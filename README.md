@@ -367,10 +367,12 @@ sources for a `go_library`.
 - embedded actions `{...}` and predicates `{...}?`
 - lexer commands: `-> skip`, `-> channel(HIDDEN)`, `-> pushMode(X)`, ...
 - `EOF` in lexer rules, matching the end of the input (`LINE : '//' ~[\n]* ('\n' | EOF) ;`)
+- lexer modes: `mode NAME;` sections and the `mode(X)`, `pushMode(X)` and `popMode`
+  commands, in the Go and Python lexers of both flavors
 
 Not supported yet, and reported as errors rather than ignored: rule arguments,
 `returns`/`locals`, rule-level options and actions, element options other than
-`<assoc=left|right>` on an alternative, lexer modes, the `tokenVocab` and
+`<assoc=left|right>` on an alternative, the `tokenVocab` and
 `caseInsensitive` options, and in the Go target, semantic predicates.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a

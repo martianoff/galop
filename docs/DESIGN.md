@@ -116,7 +116,8 @@ galop's contract is "the same grammar means the same thing as in ANTLR 4":
   `ToStringTree` prints what ANTLR's does.
 - **Lexing** follows ANTLR's lexer: longest match, the earlier rule wins a tie,
   non-greedy loops stop at the first exit, recursive fragments work, `skip`, `more`,
-  `type(...)`, `channel(...)` (lexer modes are not supported yet, see [Lexer](#lexer-lexgen)).
+  `type(...)`, `channel(...)`, and lexer modes (`mode`, `pushMode`, `popMode`; see
+  [Lexer](#lexer-lexgen)).
 
 The differential harness (`differential/`) checks all of this against ANTLR
 4.13.1 on the GALA corpus, on random sentences `galop-sample` generates from the
@@ -933,8 +934,28 @@ ignored inside a called rule), and the longest accepted prefix wins.
   if they were epsilon (`treatEofAsEpsilon`). Where states that do not accept
   form an EOF cycle, ANTLR's lexer loops forever; galop stops after as many
   steps as there are states.
-- **Not supported yet:** lexer modes, predicates and embedded actions in lexer
-  rules (reported as errors).
+- **Modes.** A lexer grammar's `mode NAME;` sections are modes, numbered as
+  ANTLR numbers them (`DEFAULT_MODE` first, then each name in the order it is
+  first declared; a name declared again goes on with the same mode). The ATN
+  has a start state per mode, with the mode's token rules as alternatives,
+  and the one DFA has a start state per mode too, so modes that share
+  fragments share states. A token's `mode(X)`, `pushMode(X)` and `popMode`
+  run in order once it is matched, as ANTLR's lexer actions do, skip and more
+  included; each accepting DFA state carries its list of them. The `antlr`
+  flavors run them on ANTLR's runtime (Go's `BaseLexer` keeps its mode
+  unexported, so the Go lexer keeps a copy and mirrors every change), the
+  native lexers keep the mode and its stack themselves, and `popMode` with no
+  mode saved fails as in ANTLR ("Empty Stack"). The checks are ANTLR's: 120
+  (modes outside a lexer grammar), 145 (a declaration followed by no
+  non-fragment rule), 162 (a channel named like a mode), 170 (a mode named
+  like a token) and 176 (an unknown mode in a command), and the syntax errors
+  ANTLR's grammar gives a mode before any rule or a parser rule in a mode.
+- **Literal rules.** A rule that is exactly a literal gives the literal its
+  token, as in ANTLR, with no command, one, or two that do not both take an
+  argument: ANTLR's tree pattern for two commands does not match two command
+  calls (`-> type(X), pushMode(M)`), which modes made common.
+- **Not supported yet:** predicates and embedded actions in lexer rules
+  (reported as errors).
 
 ANTLR's Go runtime compares two lexer configurations with no actions as equal
 whenever their hashes collide, whatever their states; galop compares them in full.

@@ -43,6 +43,8 @@ func EmitNativePython(d DFA, grammar string, channels Array[string]) string {
     })
     val chans = ArrayOf("DEFAULT_CHANNEL = 0", "HIDDEN_CHANNEL = 1")
         .AppendAll(channels.ZipWithIndex().Map((ci) => s"${NativePyName(ci.V1)} = ${ci.V2 + 2}"))
+        // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
+        .AppendAll(modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => s"${NativePyName(mi.V1)} = ${mi.V2}"))
     val names = ArrayOf(
         pyModuleList("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         pyModuleList("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
@@ -216,15 +218,30 @@ def lex(src, line=1, column=0):
     errors = []
     error_at = []
     at = 0
+    # The lexer mode, and the modes pushMode saved.
+    mode = 0
+    saved = []
     while at < n:
         start, start_line, start_column = at, line, column
         channel = DEFAULT_CHANNEL
         ttype = _MORE
         while ttype == _MORE:
-            end, ttype, ch, stop = _match(classes, at, n)
+            end, ttype, ch, stop, ops = _match(classes, at, n, mode)
             if end >= 0:
                 if ch >= 0:
                     channel = ch
+                # The token's mode commands, in order; popMode with no saved
+                # mode fails as ANTLR's lexer does.
+                for kind, m in ops:
+                    if kind == 1:
+                        mode = m
+                    elif kind == 2:
+                        saved.append(mode)
+                        mode = m
+                    elif saved:
+                        mode = saved.pop()
+                    else:
+                        raise Exception("Empty Stack")
             elif stop >= n and stop == at:
                 # A "more" token ran into the end of the input: ANTLR emits
                 # EOF from where that token started.

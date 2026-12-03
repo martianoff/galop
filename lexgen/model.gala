@@ -40,7 +40,18 @@ sealed type Action {
     case TypeAction(Type int)
     // ChannelAction sets the token channel (`channel(X)`).
     case ChannelAction(Channel int)
+    // ModeAction switches to a mode (`mode(X)`).
+    case ModeAction(Mode int)
+    // PushModeAction saves the mode and switches to another (`pushMode(X)`).
+    case PushModeAction(Mode int)
+    // PopModeAction returns to the last mode saved (`popMode`).
+    case PopModeAction()
 }
+
+// Mode operations, as ModeOps lists them: kind then mode.
+val OpMode = 1
+val OpPushMode = 2
+val OpPopMode = 3
 
 // Key renders a for interning; equal actions have equal keys, as ANTLR's
 // lexer actions compare by value.
@@ -49,6 +60,9 @@ func (a Action) Key() string = a match {
     case MoreAction() => "more"
     case TypeAction(t) => s"type($t)"
     case ChannelAction(c) => s"channel($c)"
+    case ModeAction(m) => s"mode($m)"
+    case PushModeAction(m) => s"pushMode($m)"
+    case PopModeAction() => "popMode"
 }
 
 // Edge is a transition of the model.
@@ -66,9 +80,9 @@ sealed type Edge {
 // Model is a lexer ATN prepared for DFA construction and simulation.
 struct Model(
     ATN atn.ATN,
-    // StartTargets are the token rules' start states in priority order;
-    // alternative i+1 starts at StartTargets[i].
-    StartTargets Array[int],
+    // StartTargets are the token rules' start states in priority order, by
+    // mode (ATN.ModeNames' order); alternative i+1 starts at StartTargets[i].
+    ModeTargets Array[Array[int]],
     // Out holds each state's transitions in ATN order.
     Out Array[Array[Edge]],
     IsStop Array[bool],
@@ -87,7 +101,7 @@ struct Model(
 
 // NewModel prepares the lexer ATN a. channels are the grammar's `channels {}`
 // names, numbered from 2 as ANTLR numbers them. It fails on what galop's
-// lexers do not support yet: modes, predicates and embedded actions.
+// lexers do not support yet: predicates and embedded actions.
 func NewModel(a atn.ATN, channels Array[string]) Either[Array[string], Model] = a.TokensStart match {
     case Some(start) => newModel(a, start, channels)
     case None() => Left(ArrayOf("not a lexer ATN: it has no tokens start state"))
@@ -101,7 +115,7 @@ func newModel(a atn.ATN, start int, channels Array[string]) Either[Array[string]
     val classes = Partition(sets).AppendAll(
         if (sets.Exists(_.Contains(atn.TokenEOF))) ArrayOf(atn.SetOf(atn.TokenEOF)) else EmptyArray[atn.IntervalSet](),
     )
-    val resolve = (c g4.LexerCommand) Either[string, Action] => resolveCommand(c, a.Vocab, channels)
+    val resolve = (c g4.LexerCommand) Either[string, Action] => resolveCommand(c, a.Vocab, channels, a.ModeNames)
     val resolved = a.States.FlatMap((st) => st.Out.Collect({ case atn.LexerActions(_, cmds) => cmds }))
         .FlatMap((cmds) => cmds.Map(resolve))
     val errors = resolved.Collect({ case Left(msg) => msg })
@@ -121,7 +135,8 @@ func newModel(a atn.ATN, start int, channels Array[string]) Either[Array[string]
     val nonGreedy = a.Decisions.Collect({ case d if !d.Greedy => d.State })
     Right(Model(
         ATN = a,
-        StartTargets = a.State(start).Out.Collect({ case atn.Epsilon(target) => target }),
+        ModeTargets = (if (a.ModeStarts.IsEmpty()) ArrayOf(start) else a.ModeStarts).Map((s) =>
+            a.State(s).Out.Collect({ case atn.Epsilon(target) => target })),
         Out = a.States.Map((st) => st.Out.Map((t) => toEdge(t, classes, actionIds))),
         IsStop = a.States.Map(_.IsRuleStop()),
         NonGreedy = nonGreedy.FoldLeft(ArrayFill(a.States.Size(), false), (acc, s) => acc.Updated(s, true)),
@@ -148,8 +163,9 @@ func toEdge(t atn.Transition, classes Array[atn.IntervalSet], actionIds func(Arr
 func consumeEdge(target int, set atn.IntervalSet, classes Array[atn.IntervalSet]) Edge =
     Consume(target, set, classes.Map((c) => set.Contains(c.Ranges.Head().Lo)))
 
-// resolveCommand turns a `-> name(arg)` command into an Action.
-func resolveCommand(c g4.LexerCommand, v atn.Vocabulary, channels Array[string]) Either[string, Action] =
+// resolveCommand turns a `-> name(arg)` command into an Action; modes are
+// the lexer's mode names, numbered as ANTLR numbers them.
+func resolveCommand(c g4.LexerCommand, v atn.Vocabulary, channels Array[string], modes Array[string]) Either[string, Action] =
     (c.Name, c.Arg) match {
         case ("skip", None()) => Right(SkipAction())
         case ("more", None()) => Right(MoreAction())
@@ -161,7 +177,11 @@ func resolveCommand(c g4.LexerCommand, v atn.Vocabulary, channels Array[string])
             case Some(ch) => Right(ChannelAction(ch))
             case None() => Left(s"lexer command channel($name): unknown channel")
         }
-        case ("mode" | "pushMode" | "popMode", _) => Left(s"lexer command ${c.Name}: lexer modes are not supported")
+        case ("mode", Some(name)) => modeNumber(name, modes).Map((m) => Right[string, Action](ModeAction(m)))
+            .GetOrElse(Left(s"lexer command mode($name): unknown mode"))
+        case ("pushMode", Some(name)) => modeNumber(name, modes).Map((m) => Right[string, Action](PushModeAction(m)))
+            .GetOrElse(Left(s"lexer command pushMode($name): unknown mode"))
+        case ("popMode", None()) => Right(PopModeAction())
         case _ => Left(s"lexer command ${c.Name}: not supported")
     }
 
@@ -180,6 +200,24 @@ func channelNumber(name string, channels Array[string]) Option[int] = name match
 }
 
 func intArg(s string) Option[int] = strconv.Atoi(s).ToOption()
+
+// modeNumber is the number of mode name, as ANTLR numbers modes, or a plain
+// number.
+func modeNumber(name string, modes Array[string]) Option[int] =
+    if (modes.Contains(name)) Some(modes.IndexOf(name)) else intArg(name)
+
+// StartTargets are the default mode's token rules' start states.
+func (m Model) StartTargets() Array[int] = m.ModeTargets.Head()
+
+// ModeOps lists the mode operations of the actions with ids actions, in
+// order, as (kind, mode) pairs flattened (OpMode, OpPushMode, OpPopMode; 0
+// for popMode's mode).
+func (m Model) ModeOps(actions Array[int]) Array[int] = actions.FlatMap((id) => m.Actions.Get(id) match {
+    case ModeAction(mode) => ArrayOf(OpMode, mode)
+    case PushModeAction(mode) => ArrayOf(OpPushMode, mode)
+    case PopModeAction() => ArrayOf(OpPopMode, 0)
+    case _ => EmptyArray[int]()
+})
 
 // Partition splits 0..MaxCodePoint into classes such that every set in sets
 // contains either all of a class or none of it. Classes are numbered by their

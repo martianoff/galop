@@ -1,6 +1,8 @@
 package g4
 
 import (
+    "strconv"
+
     . "martianoff/gala/collection_immutable"
 
     "github.com/martianoff/galop/diag"
@@ -31,9 +33,39 @@ func Check(g Grammar) Array[diag.Diagnostic] {
         r.Located().Collect((l) => refProblem(g, r, l.Element).Map((d) => At(d, l.Pos)))
     )
     val all = noRules.AppendAll(redefinitions).AppendAll(kindErrors).AppendAll(refErrors).AppendAll(assocProblems(g))
-        .AppendAll(repeatedSections(g)).AppendAll(actionRedefinitions(g))
+        .AppendAll(repeatedSections(g)).AppendAll(actionRedefinitions(g)).AppendAll(modeProblems(g))
     diag.InSourceOrder(all.AppendAll(tokenRedefinitions(g)).AppendAll(implicitTokens(g)))
 }
+
+// modeProblems are ANTLR's errors about lexer modes: 120 for each `mode`
+// declaration outside a lexer grammar; in a lexer grammar 145 for each
+// declaration no non-fragment rule follows, 170 at the `mode` keyword of each
+// declaration whose name is a token's (a non-fragment lexer rule's or a
+// `tokens {}` name), and 162 for a channel named like a mode; and 176 for a
+// `mode(X)` or `pushMode(X)` naming no mode (outside a lexer grammar only
+// DEFAULT_MODE is one). A number names a mode too.
+func modeProblems(g Grammar) Array[diag.Diagnostic] {
+    val lexer = g.Kind == LexerOnly()
+    val notInLexer = if (lexer) EmptyArray[diag.Diagnostic]() else g.Modes.Map((m) => At(diag.ModeNotInLexer.New(), m.Pos))
+    val empty = if (!lexer) EmptyArray[diag.Diagnostic]() else g.Modes.ZipWithIndex().Collect({
+        case (m, i) if !g.Rules.Exists((r) => r.Mode == i + 1 && !r.Fragment) => At(diag.ModeWithoutRules.New(m.Name), m.Pos)
+    })
+    val tokens = g.Tokens.AppendAll(g.Rules.Collect({ case r if r.IsLexer() && !r.Fragment => r.Name }))
+    val clashes = if (!lexer) EmptyArray[diag.Diagnostic]() else g.Modes.Collect({
+        case m if tokens.Contains(m.Name) => At(diag.ModeConflictsWithToken.New(m.Name), m.KeywordPos)
+    })
+    val channels = if (!lexer) EmptyArray[diag.Diagnostic]() else g.Channels.ZipWithIndex().Collect({
+        case (c, i) if g.Modes.Exists(_.Name == c) => At(diag.ChannelConflictsWithMode.New(c), g.ChannelsPos.GetOption(i).GetOrElse(NoPos))
+    })
+    val known = if (lexer) g.ModeNames() else ArrayOf(DefaultMode)
+    val unknown = g.Rules.FlatMap((r) => r.Alts.FlatMap((a) => a.Commands.Collect({
+        case LexerCommand(name, Some(arg), pos) if (name == "mode" || name == "pushMode") && !known.Contains(arg) && !isNumber(arg) =>
+            At(diag.UnknownModeName.New(arg), pos)
+    })))
+    notInLexer.AppendAll(empty).AppendAll(clashes).AppendAll(channels).AppendAll(unknown)
+}
+
+func isNumber(s string) bool = strconv.Atoi(s).IsSuccess()
 
 // repeatedSections are ANTLR's error 54 at the second `options`, `import` or
 // `tokens` section of g, if it has one; a third is not reported, as in ANTLR.

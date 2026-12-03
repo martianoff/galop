@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** lexer modes: `mode NAME;` sections and the `mode(X)`,
+  `pushMode(X)` and `popMode` commands, in the Go and Python lexers of both
+  flavors, with ANTLR's checks (errors 120, 145, 162, 170, 176). Checked
+  against ANTLR's Go and Python lexers on a test grammar with five modes, and
+  on omegaconf's interpolation lexer.
+- **Fixed:** a lexer rule that is exactly a literal with two commands that
+  both take an argument (`-> type(X), pushMode(M)`) no longer claims the
+  literal, as in ANTLR: the literal's token and the token numbering now
+  follow ANTLR for such rules.
 - **Added:** error recovery in the native Python parser.
   `parse_<rule>_with_recovery(tokens)` returns the tree ANTLR's Python parser
   builds while it recovers from syntax errors (error tokens and the tokens it

@@ -229,9 +229,9 @@ flowchart LR
 5. **The Go target's prediction speedups** (guessing first pass, bracket
    abstraction, repair, the full-context cache), each where it pays in Python.
 
-Grammar features ANTLR users rely on and galop does not read yet (lexer modes, embedded
-actions in the target language, `tokenVocab`) matter as much as the languages: a
-project needs all of its grammar supported too.
+Grammar features ANTLR users rely on and galop does not read yet (embedded actions in
+the target language, `tokenVocab`) matter as much as the languages: a project needs all
+of its grammar supported too. Lexer modes are done.
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with
