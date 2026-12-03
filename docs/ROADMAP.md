@@ -228,6 +228,8 @@ flowchart LR
 4. **Error recovery** (done): ANTLR's recovered tree and every error it reports.
 5. **The Go target's prediction speedups** (guessing first pass, bracket
    abstraction, repair, the full-context cache), each where it pays in Python.
+   Done: an SLL first pass, exact by the Go first pass's argument, and the
+   full-context cache. Bracket abstraction and guessing are not ported yet.
 
 Grammar features ANTLR users rely on and galop does not read yet (embedded actions in
 the target language, `tokenVocab`) matter as much as the languages: a project needs all
