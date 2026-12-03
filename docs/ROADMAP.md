@@ -189,7 +189,7 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 | Target | Why | Checked against |
 |---|---|---|
 | Go | done | ANTLR's Go runtime |
-| Python | lexers done (both flavors); native parser next (below). The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
+| Python | lexers (both flavors) and the native parser done: ANTLR's trees, first error and error recovery (below). The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
 | Java | ANTLR's reference target, the most used | ANTLR's Java runtime |
 | TypeScript / JavaScript | parsers in browsers and editors | ANTLR's TypeScript runtime |
 | C++ | native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
