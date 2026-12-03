@@ -107,7 +107,7 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         ],
     )
 
-def py_parser_test(name, grammar, grammar_name, start, sample_flags, imports = [], corpus = None):
+def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None):
     """Generates ANTLR's Python parser and galop's native one and compares them.
 
     It generates ANTLR 4.13.1's Python lexer and parser, galop's native lexer
@@ -118,41 +118,65 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags, imports = [
 
     Args:
       name: the test's name, also the prefix of the generated targets.
-      grammar: the combined grammar's label.
-      grammar_name: the name the grammar declares (`grammar Expr;`).
+      grammar: the combined grammar's label, or with lexer, the parser
+        grammar's.
+      grammar_name: the name the grammar declares (`grammar Expr;`), or with
+        lexer, the name both grammars' names start with (`Expr` for
+        `ExprLexer` and `ExprParser`).
       start: the entry rule the sentences start from.
       sample_flags: galop-sample's flags (count, seed, nesting, length).
       imports: the grammars the grammar imports, next to it.
       corpus: a corpus_manifest target whose files are parsed too.
+      lexer: the lexer grammar a parser grammar's tokenVocab option names,
+        generated with it.
+      samples: a file of sentences in galop-sample's format, used instead of
+        sampling, for a grammar galop-sample cannot sample (a parser grammar
+        whose lexer has modes).
     """
+    grammars = [grammar] + ([lexer] if lexer else [])
+    locations = " ".join(["$(location " + g + ")" for g in grammars])
     base = grammar_name.lower()
 
     native.genrule(
         name = name + "_antlr_py",
-        srcs = [grammar] + imports,
+        srcs = grammars + imports,
         outs = [name + "/" + grammar_name + f + ".py" for f in ["Lexer", "Parser"]],
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
             "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -no-listener \
-                -Xexact-output-dir -o "$$out" $(location {grammar})
+                -Xexact-output-dir -o "$$out" {grammars}
             cp "$$out"/{g}Lexer.py "$$out"/{g}Parser.py $(RULEDIR)/{name}/
             rm -rf "$$out"
-        """.format(name = name, grammar = grammar, g = grammar_name),
+        """.format(name = name, grammars = locations, g = grammar_name),
         toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
         tools = ["@antlr4_tool//jar"],
     )
 
     native.genrule(
         name = name + "_native_py",
-        srcs = ["//cmd/galop", grammar] + imports,
+        srcs = ["//cmd/galop"] + grammars + imports,
         outs = [name + "/" + base + f + ".py" for f in ["_lexer", "_parser"]],
-        cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -Xexact-output-dir -o $(RULEDIR)/{name} $(location {grammar})".format(
+        cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -Xexact-output-dir -o $(RULEDIR)/{name} {grammars}".format(
             name = name,
-            grammar = grammar,
+            grammars = locations,
         ),
     )
 
+    if samples:
+        native.genrule(
+            name = name + "_samples",
+            srcs = [samples],
+            outs = [name + "_samples.txt"],
+            cmd = "cp $< $@",
+        )
+    else:
+        _sample(name, grammar, imports, start, sample_flags)
+
+    _test(name, grammar_name, base, start, corpus)
+
+def _sample(name, grammar, imports, start, sample_flags):
+    """Samples grammar's sentences into <name>_samples.txt with galop-sample."""
     native.genrule(
         name = name + "_samples",
         srcs = ["//cmd/galop-sample", grammar] + imports,
@@ -164,6 +188,8 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags, imports = [
         ),
     )
 
+def _test(name, grammar_name, base, start, corpus):
+    """Declares the parsers' library and the test, <name>_test."""
     py_library(
         name = name + "_parsers",
         srcs = [":" + name + "_antlr_py", ":" + name + "_native_py"],

@@ -37,11 +37,18 @@ func (t pythonTarget) Flavors() Array[string] = PythonFlavors
 func native(opts codegen.Options) bool = opts.Define("flavor").Exists(_ == "native")
 
 // baseName is the grammar name without the trailing `Lexer` of a lexer
-// grammar: `ExprLexer` and `Expr` both give the class `ExprGalopLexer`.
+// grammar or `Parser` of a parser grammar: `ExprLexer` and `Expr` both give
+// the class `ExprGalopLexer`, and `ExprParser` the module `expr_parser.py`.
 func baseName(g g4.Grammar) string = g.Kind match {
     case g4.LexerOnly() if g.Name != "Lexer" => strings.TrimSuffix(g.Name, "Lexer")
+    case g4.ParserOnly() if g.Name != "Parser" => strings.TrimSuffix(g.Name, "Parser")
     case _ => g.Name
 }
+
+// vocabLexerModule is the native lexer module of the lexer grammar a parser
+// grammar's tokenVocab option names (`ExprLexer` gives `expr_lexer`).
+func vocabLexerModule(g g4.Grammar) Option[string] = g4.TokenVocabName(g).Map((name) =>
+    strings.ToLower(if (name != "Lexer") strings.TrimSuffix(name, "Lexer") else name) + "_lexer")
 
 // className is the antlr flavor's lexer class, which also names its file.
 func className(g g4.Grammar) string = baseName(g) + "GalopLexer"
@@ -56,10 +63,11 @@ func lexerFileName(g g4.Grammar, opts codegen.Options) string =
 func parserFileName(g g4.Grammar) string = strings.ToLower(baseName(g)) + "_parser.py"
 
 // FileNames lists the lexer's file, for a grammar with lexer rules, and in the
-// native flavor the parser's, for a combined grammar.
+// native flavor the parser's, for a combined grammar or a parser grammar with
+// the tokenVocab option.
 func (t pythonTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = ArrayOf(
     c.Lexer.Map((_) => lexerFileName(g, opts)),
-    c.Parser.Filter((_) => native(opts) && c.Lexer.IsDefined()).Map((_) => parserFileName(g)),
+    c.Parser.Filter((_) => native(opts) && (c.Lexer.IsDefined() || vocabLexerModule(g).IsDefined())).Map((_) => parserFileName(g)),
 ).Collect((n) => n)
 
 // Generate writes the lexer of a lexer or combined grammar and, in the native
@@ -77,7 +85,14 @@ func (t pythonTarget) Generate(in codegen.Input, opts codegen.Options) Either[Ar
                 case Left(le) => Left(le.AppendAll(parser.Fold((pe) => pe, (_) => EmptyArray[string]())))
             }
         }
-        case None() => Left(ArrayOf("Python3 target: only lexers are supported yet; use ANTLR's Python parser"))
+        // A parser grammar's native parser imports the native lexer of the
+        // lexer grammar its tokenVocab option names; the antlr flavor leaves
+        // the parser to ANTLR.
+        case None() => vocabLexerModule(in.Grammar) match {
+            case Some(module) if native(opts) => nativeParserFile(in, opts, module)
+            case Some(_) => Right(EmptyArray[codegen.OutputFile]())
+            case None() => Left(ArrayOf("Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"))
+        }
     }
 
 // nativeParserFile is the native flavor's parser module for a combined

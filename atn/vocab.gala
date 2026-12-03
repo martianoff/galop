@@ -74,7 +74,35 @@ func LiteralName(lit string) string {
 }
 
 // BuildVocabulary numbers the tokens of g the way ANTLR does.
-func BuildVocabulary(g g4.Grammar) Vocabulary {
+func BuildVocabulary(g g4.Grammar) Vocabulary = g.Vocab match {
+    case Some(tv) if g.Kind == g4.ParserOnly() => importedVocabulary(g, tv)
+    case _ => ownVocabulary(g)
+}
+
+// importedVocabulary is the vocabulary of parser grammar g, which imports tv
+// with the tokenVocab option, as ANTLR's importTokensFromTokensFile defines
+// it: tv's names and literals keep their types; g's `tokens {}` names and the
+// tokens its rules only reference (ANTLR warns, 125) follow, in that order.
+// A literal of g that tv does not define is ANTLR's error 126 (see build).
+func importedVocabulary(g g4.Grammar, tv g4.TokenVocab) Vocabulary {
+    val max = tv.Names.Map(_.V2).AppendAll(tv.Literals.Map(_.V2)).FoldLeft(0, (a, b) => if (a > b) a else b)
+    val known = (n string) bool => tv.Names.Exists(_.V1 == n)
+    val tokens = g.Tokens.Distinct().Filter(!known(_))
+    val referenced = g.Rules.Filter((r) => !r.IsLexer()).FlatMap(_.Nodes())
+        .Collect({ case g4.TokenRef(n) if n != "EOF" => n })
+        .Distinct()
+        .Filter((n) => !known(n) && !tokens.Contains(n))
+    val added = tokens.AppendAll(referenced)
+    val names = ArrayTabulate(max + 1, (t) => if (t == 0) "<INVALID>" else tv.Names.Find(_.V2 == t).Map(_.V1).GetOrElse(""))
+        .AppendAll(added)
+    // A literal is stored without its quotes, as the grammar's own are.
+    val literals = ArrayTabulate(max + 1, (t) => tv.Literals.Find(_.V2 == t).Map((l) => strings.TrimSuffix(strings.TrimPrefix(l.V1, "'"), "'")))
+        .AppendAll(added.Map((_) => None[string]()))
+    Vocabulary(names, literals, ArrayFill(names.Size(), false))
+}
+
+// ownVocabulary numbers g's tokens itself (see BuildVocabulary).
+func ownVocabulary(g g4.Grammar) Vocabulary {
     val aliases = g4.LiteralAliases(g)
     val implicitLits = g4.ImplicitLiterals(g)
     val implicitCount = implicitLits.Size()

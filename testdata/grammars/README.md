@@ -16,6 +16,7 @@ Each file's license and copyright notice, as its license requires, is in
 | `grulev3.g4` | [hyperjumptech/grule-rule-engine](https://github.com/hyperjumptech/grule-rule-engine) `antlr/grulev3.g4` | `master` at `f23b4a27` | Apache-2.0 |
 | `fileseq.g4` | [justinfx/gofileseq](https://github.com/justinfx/gofileseq) `grammar/fileseq.g4` | `master` at `2014c3fe` | MIT |
 | `JsonQuery.g4`, `SemverGrammar.g4` | [nikunjy/rules](https://github.com/nikunjy/rules) `parser/JsonQuery.g4`, `parser/SemverGrammar.g4` | `master` at `fa9c2951` | MIT |
+| `OmegaConfGrammarLexer.g4`, `OmegaConfGrammarParser.g4` | [omry/omegaconf](https://github.com/omry/omegaconf) `omegaconf/grammar/OmegaConfGrammarLexer.g4`, `omegaconf/grammar/OmegaConfGrammarParser.g4` | `master` at `3ea73190` | BSD-3-Clause |
 
 `.gitattributes` stores every grammar with LF line endings; `grulev3.g4` has CRLF
 upstream.
@@ -28,3 +29,7 @@ contiguous in the source, the case where `GetText` returns a slice of it.
 
 `JsonQuery.g4` imports `SemverGrammar.g4` (`import SemverGrammar;`): the check
 reads both, and `//differential/convert` checks the merged grammar against ANTLR.
+
+`OmegaConfGrammarParser.g4` is a parser grammar that takes its tokens from the
+lexer grammar `OmegaConfGrammarLexer.g4` (`options {tokenVocab = OmegaConfGrammarLexer;}`),
+whose interpolation lexer has five modes. The check reads both together, as ANTLR does.

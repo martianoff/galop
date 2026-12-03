@@ -1503,7 +1503,7 @@ problems only galop has use codes from 500 up:
 
 | Code | Problem |
 |---|---|
-| 500 | a construct galop does not support yet (`tokenVocab`, rule arguments, ...) |
+| 500 | a construct galop does not support yet (`caseInsensitive`, rule arguments, ...) |
 | 501 | a parser rule references a fragment rule |
 | 502 | `-check -roundtrip`: the formatter does not preserve the grammar |
 | 503 | an element that cannot appear in this kind of rule (a `[set]` in a parser rule) |
@@ -1534,8 +1534,8 @@ A `tokens {}` name that is already a token is warning 108: EOF, a name listed
 before it, or, in a combined grammar, a token of its lexer (a non-fragment lexer
 rule or an implicit literal token, `T__0` ...). A repeated name is one token,
 in the vocabulary as in ANTLR. ANTLR does not check a lexer grammar's
-`tokens {}`, and galop does not check a grammar whose `tokenVocab` supplies its
-tokens.
+`tokens {}`. A name a grammar's `tokenVocab` vocabulary supplies is a token
+like any other (see [Token vocabularies](#token-vocabularies)).
 
 **Repeated sections.** A second `options`, `import` or `tokens` section is
 error 54, at its keyword; a third is not reported. ANTLR reads only the first
@@ -1623,6 +1623,48 @@ Where galop differs, and its tests (`tool/imports_test.gala`) say so:
   no imported grammar and reports no problem with one. galop does the same,
   but merges the imported grammars it finds, because its `-depend` checks the
   grammar.
+
+### Token vocabularies
+
+A parser grammar with `options { tokenVocab = L; }` takes its tokens from
+`L`'s vocabulary, as in ANTLR 4.13.1 (`tool/vocab.gala`).
+
+- **Finding it.** ANTLR reads `L.tokens` from the `-lib` directory, the `-o`
+  directory or the grammar's own directory, in that order. It writes a lexer
+  grammar's `.tokens` file to the `-o` directory before the parser grammars
+  that read it, so a lexer grammar on the same command line is found there.
+  galop writes no `.tokens` files: after the `-lib` directory, it looks for a
+  lexer grammar named `L` on the command line, and uses the vocabulary ANTLR
+  would have written for it, imports included; then it reads `L.tokens` from
+  the `-o` directory and the grammar's directory. So `tool.Run` parses every
+  grammar on the command line before it checks any.
+- **The vocabulary.** A `.tokens` file's lines are `NAME=type` and
+  `'literal'=type`, split at the last `=` (`g4.ParseTokensFile`). The parser
+  grammar's tokens keep their types; `tokens {}` names and tokens its rules
+  only use (warning 125) are numbered after them, in that order
+  (`atn.BuildVocabulary`). A literal the vocabulary does not define is error
+  126, as in any parser grammar.
+- **Not found.** Error 114, at the option's value, names the file in the
+  grammar's directory (`.\L.tokens` on Windows), as ANTLR prints it. As in
+  ANTLR, the grammar is still checked, with every token it uses implicit.
+- **Order.** As in ANTLR, problems found loading the grammar (its name,
+  unknown options) come first, then error 114, then the checks'.
+- **Code.** In Go, a parser grammar is generated into the same package as the
+  lexer grammar its `tokenVocab` names, and both flavors' parsers read that
+  lexer's tokens. The native parser of `ExprParser` with
+  `tokenVocab = ExprLexer` uses the lexer's token types, which have its own
+  prefix (`ExprTokens`); a parser grammar `P` reading `L` declares its token
+  types as aliases of the lexer's (`type PTokens = LTokens`), so
+  `ParseS(LLex(src))` works. Each keeps its own token type constants. In Python, the native flavor writes `expr_parser.py`,
+  which imports `expr_lexer.py`; the `antlr` flavor writes nothing for a parser
+  grammar, whose parser is ANTLR's. A parser grammar without `tokenVocab` has
+  no lexer to read, and the native Python flavor reports it.
+- **`-depend`.** ANTLR lists `P.g4: L.tokens` for a parser grammar that reads
+  `L.tokens`; galop writes no `.tokens` files and lists none.
+
+`//differential/omegaconf` and `//differential/python:omegaconf_parser`
+check omegaconf's split grammar (its lexer has five modes) in both Go flavors
+and the native Python flavor against ANTLR's Go and Python parsers.
 
 ## Bazel (`rules_gala`)
 

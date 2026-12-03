@@ -1,6 +1,12 @@
 package g4
 
-import . "martianoff/gala/collection_immutable"
+import (
+    "strconv"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+)
 
 // GrammarKind is the header form a grammar declares: `grammar X;`,
 // `lexer grammar X;` or `parser grammar X;`.
@@ -55,6 +61,9 @@ struct Grammar(
     // ChannelsPos holds where each name of Channels is, in the same order;
     // it is empty for a grammar built in code.
     ChannelsPos Array[Pos] = EmptyArray[Pos](),
+    // Vocab is the vocabulary the tokenVocab option names, once the tool has
+    // found it (see TokenVocab).
+    Vocab Option[TokenVocab] = None[TokenVocab](),
 )
 
 // ModeDecl is one `mode NAME;` declaration, where its name is and where its
@@ -108,7 +117,45 @@ struct Import(Name string, Alias Option[string], Pos Pos = NoPos)
 // OptionEntry is one `name = value;` inside an `options { ... }` block.
 // Value keeps its source spelling (an identifier, a quoted string or a number).
 // Pos is where the name is.
-struct OptionEntry(Name string, Value string, Pos Pos = NoPos)
+struct OptionEntry(Name string, Value string, Pos Pos = NoPos, ValuePos Pos = NoPos)
+
+// TokenVocab is a vocabulary a grammar imports with the tokenVocab option, as
+// ANTLR reads it from a `.tokens` file: each token name and each literal
+// (as written, with its quotes: `'+'`) with its type.
+struct TokenVocab(Names Array[Tuple[string, int]], Literals Array[Tuple[string, int]])
+
+// ParseTokensFile reads a `.tokens` file: lines `NAME=type` and `'lit'=type`,
+// as ANTLR writes them. A literal may contain '=', so a line splits at its
+// last one. Blank lines are skipped; any other line is an error.
+func ParseTokensFile(text string) Either[string, TokenVocab] {
+    val lines = ArrayFromSlice(strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")).Map(strings.TrimSpace).Filter(_ != "")
+    val parsed = lines.Map((line) => (line, tokenLine(line)))
+    parsed.Find(_.V2.IsEmpty()) match {
+        case Some((line, _)) => Left(s"not a tokens file: $line")
+        case None() => {
+            val pairs = parsed.Collect({ case (_, Some(p)) => p })
+            Right(TokenVocab(pairs.Filter((p) => !strings.HasPrefix(p.V1, "'")), pairs.Filter((p) => strings.HasPrefix(p.V1, "'"))))
+        }
+    }
+}
+
+// tokenLine reads one line of a `.tokens` file: the text before its last '='
+// and the type after it.
+func tokenLine(line string) Option[Tuple[string, int]] {
+    val parts = ArrayFromSlice(strings.Split(line, "="))
+    if (parts.Size() < 2) None[Tuple[string, int]]()
+    else strconv.Atoi(strings.TrimSpace(parts.Last())).ToOption().Map((t) => Tuple[string, int](strings.TrimSpace(parts.Init().MkString("=")), t))
+}
+
+// TokenVocabOption is the value of g's tokenVocab option, if it has one.
+func TokenVocabOption(g Grammar) Option[OptionEntry] = g.Options.FindLast(_.Name == "tokenVocab")
+
+// TokenVocabName is the vocabulary g's tokenVocab option names, without the
+// quotes a quoted value has (`'ExprLexer'`).
+func TokenVocabName(g Grammar) Option[string] = TokenVocabOption(g).Map((o) =>
+    if (o.Value.ByteSize() >= 2 && strings.HasPrefix(o.Value, "'") && strings.HasSuffix(o.Value, "'"))
+        strings.TrimSuffix(strings.TrimPrefix(o.Value, "'"), "'")
+    else o.Value)
 
 // NamedAction is a top-level `@name { ... }` or `@scope::name { ... }` block.
 // Body is the text between the braces, unchanged. Pos is where the name after
@@ -169,7 +216,7 @@ func StripPositions(g Grammar) Grammar = g.Copy(
     // Sections are layout too: the formatter prints one section of each kind.
     Sections = EmptyArray[Section](),
     Actions = g.Actions.Map(_.Copy(Pos = NoPos)),
-    Options = g.Options.Map(_.Copy(Pos = NoPos)),
+    Options = g.Options.Map(_.Copy(Pos = NoPos, ValuePos = NoPos)),
     Imports = g.Imports.Map(_.Copy(Pos = NoPos)),
     Rules = g.Rules.Map(StripRulePositions),
     Modes = g.Modes.Map(_.Copy(Pos = NoPos, KeywordPos = NoPos)),
@@ -187,7 +234,7 @@ func InFile(g Grammar, file string) Grammar {
         TokensPos = g.TokensPos.Map(inFile),
         Sections = g.Sections.Map((s) => s.Copy(Pos = inFile(s.Pos))),
         Actions = g.Actions.Map((a) => a.Copy(Pos = inFile(a.Pos))),
-        Options = g.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
+        Options = g.Options.Map((o) => o.Copy(Pos = inFile(o.Pos), ValuePos = inFile(o.ValuePos))),
         Imports = g.Imports.Map((i) => i.Copy(Pos = inFile(i.Pos))),
         Rules = g.Rules.Map((r) => r.Copy(
             Pos = inFile(r.Pos),

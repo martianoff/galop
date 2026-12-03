@@ -188,7 +188,8 @@ galop options:
   tokens, same errors, about a third of the time on the GALA corpus.
   `-Dflavor=native` writes `<grammar>_lexer.py`, a module with no dependency
   whose `lex(src)` returns the same tokens as arrays, in about a sixth of
-  ANTLR's time, and for a combined grammar `<grammar>_parser.py`, whose
+  ANTLR's time, and for a combined grammar, or a parser grammar with
+  `tokenVocab`, `<grammar>_parser.py`, whose
   `parse_<rule>(tokens)` builds ANTLR's tree with no runtime, left-recursive
   rules and ANTLR's runtime prediction included, several times faster than
   ANTLR's Python parser. A syntax error raises `ParseError` with the first
@@ -226,8 +227,16 @@ galop options:
 Grammar imports (`import A, B = C;`) work as in ANTLR: an imported grammar is
 looked for in the working directory, then next to the importing grammar, then
 in the `-lib` directory, and its rules are merged in (see
-[DESIGN.md](docs/DESIGN.md#grammar-imports)). A token vocabulary (`tokenVocab`)
-is not supported yet and is reported as an error.
+[DESIGN.md](docs/DESIGN.md#grammar-imports)).
+
+A parser grammar takes its tokens from a lexer grammar with
+`options { tokenVocab = ExprLexer; }`, as in ANTLR. Give both grammars on one
+command line (`galop ExprLexer.g4 ExprParser.g4`), or put ANTLR's
+`ExprLexer.tokens` in the `-lib` directory, the `-o` directory or next to the
+parser grammar. The generated parser reads the generated lexer's tokens: in
+Go, from the same package; in Python's native flavor, `expr_parser.py`
+imports `expr_lexer.py` (see
+[DESIGN.md](docs/DESIGN.md#token-vocabularies)).
 
 Grammar files are processed concurrently and independently: an error in one
 does not stop the others, and output is reported in command-line order.
@@ -372,8 +381,8 @@ sources for a `go_library`.
 
 Not supported yet, and reported as errors rather than ignored: rule arguments,
 `returns`/`locals`, rule-level options and actions, element options other than
-`<assoc=left|right>` on an alternative, the `tokenVocab` and
-`caseInsensitive` options, and in the Go target, semantic predicates.
+`<assoc=left|right>` on an alternative, the `caseInsensitive` option, and in
+the Go target, semantic predicates.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a
 precedence loop as ANTLR rewrites them, which `-report` shows, and both flavors
