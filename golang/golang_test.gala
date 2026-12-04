@@ -617,3 +617,27 @@ func TestANTLRFlavorBuildsRecursionContexts(t T) T {
     )
     expected.FoldLeft(t, (acc, s) => IsTrue(acc, strings.Contains(code, s)))
 }
+
+
+// tokenSection is what the native parser file for src declares about tokens:
+// whether it has its own token type, aliases of another lexer's, or neither.
+func tokenSection(src string) string = generate(src, EmptyArray[g4.OptionEntry]()) match {
+    case Right(files) => files.Find((f) => strings.HasSuffix(f.Name, "_parser.go")).Map((f) => f.Content) match {
+        case Some(code) if strings.Contains(code, "type PTokens = LTokens") => "aliases"
+        case Some(code) if strings.Contains(code, "type ExprTokens struct") || strings.Contains(code, "type PTokens struct") => "own"
+        case Some(_) => "none"
+        case None() => "no parser"
+    }
+    case Left(msgs) => msgs.MkString("; ")
+}
+
+// TestParserGrammarTokens checks where a parser grammar's native parser takes
+// its token types from: its own runtime without tokenVocab; the lexer's file,
+// in the same package, when the lexer grammar's name gives the same prefix
+// (ExprLexer for ExprParser); aliases of the lexer's types otherwise.
+func TestParserGrammarTokens(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, tokenSection(in), want),
+    Case[string, string](Name = "no tokenVocab", Input = "parser grammar P;\ns : A EOF ;\n", Expected = "own"),
+    Case[string, string](Name = "the same prefix", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = "none"),
+    Case[string, string](Name = "another prefix", Input = "parser grammar P;\noptions { tokenVocab = L; }\ns : A EOF ;\n", Expected = "aliases"),
+)

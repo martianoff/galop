@@ -1,0 +1,73 @@
+package tool
+
+import (
+    "path/filepath"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/diag"
+    "github.com/martianoff/galop/g4"
+)
+
+// A grammar with the tokenVocab option imports its tokens from the vocabulary
+// it names, as ANTLR's Tool.getImportedVocabFile finds it: the `.tokens` file
+// in the -lib directory, then in the -o directory (where ANTLR has just
+// written it when the lexer grammar is on the same command line, which ANTLR
+// processes first), then in the grammar's own directory. galop writes no
+// `.tokens` files: a lexer grammar on the command line stands for the one
+// ANTLR would have written.
+
+// VocabFound is the vocabulary resolveVocab found for a grammar, and what to
+// report when it found none.
+struct VocabFound(Vocab Option[g4.TokenVocab], Problems Array[diag.Diagnostic])
+
+// NoVocab is VocabFound for a grammar without the tokenVocab option.
+val NoVocab = VocabFound(None[g4.TokenVocab](), EmptyArray[diag.Diagnostic]())
+
+// resolveVocab finds the vocabulary g's tokenVocab option names; g is the
+// grammar in path, and lexers are the command line's lexer grammars by name,
+// with their paths. Where it finds none, it reports ANTLR's error 114 and
+// gives g an empty vocabulary, as ANTLR goes on without one.
+func resolveVocab(cfg Config, files Files, path string, g g4.Grammar, lexers HashMap[string, Tuple[string, g4.Grammar]]) VocabFound =
+    (g4.TokenVocabOption(g), g4.TokenVocabName(g)) match {
+        case (Some(opt), Some(name)) => {
+            val file = name + ".tokens"
+            val fromDir = (dir string) => readTokens(files, filepath.ToSlash(filepath.Join(dir, file)))
+            val grammarDir = dirOf(path)
+            val found = cfg.LibDir.FlatMap(fromDir)
+                .OrElse(lexers.Get(name).Map((lp) => lexerVocab(cfg, files, lp.V1, lp.V2)))
+                .OrElse(cfg.OutputDir.FlatMap(fromDir))
+                .OrElse(fromDir(grammarDir))
+            found match {
+                case Some(v) => VocabFound(Some(v), EmptyArray[diag.Diagnostic]())
+                case None() => {
+                    // ANTLR names the file in the grammar's directory, as Java's File prints it.
+                    val shown = grammarDir + string(filepath.Separator) + file
+                    VocabFound(
+                        Some(g4.TokenVocab(EmptyArray[Tuple[string, int]](), EmptyArray[Tuple[string, int]]())),
+                        ArrayOf(diag.CannotFindTokensFile.New(shown).At(opt.ValuePos.Line, opt.ValuePos.Col)),
+                    )
+                }
+            }
+        }
+        case _ => NoVocab
+    }
+
+// readTokens reads the `.tokens` file at path, if there is one and it reads.
+func readTokens(files Files, path string) Option[g4.TokenVocab] =
+    if (!files.Kind(path).isRegularFile()) None[g4.TokenVocab]()
+    else files.Read(path).ToOption().FlatMap((text) => g4.ParseTokensFile(text).Fold((_) => None[g4.TokenVocab](), (v) => Some(v)))
+
+// lexerVocab is the vocabulary of the lexer grammar g in path, with its
+// imports, as ANTLR writes it to its `.tokens` file: every token name and
+// every literal a rule is exactly, with their types.
+func lexerVocab(cfg Config, files Files, path string, g g4.Grammar) g4.TokenVocab {
+    val (merged, _) = mergeImports(g, LoadImports(g, path, cfg.LibDir, files), cfg.Defines)
+    val v = atn.BuildVocabulary(merged)
+    val types = ArrayTabulate(v.MaxType(), (k) => k + 1)
+    g4.TokenVocab(
+        types.Collect({ case t if v.Names.Get(t) != "" => (v.Names.Get(t), t) }),
+        types.FlatMap((t) => v.Literals.Get(t).Map((lit) => ArrayOf(("'" + lit + "'", t))).GetOrElse(EmptyArray[Tuple[string, int]]())),
+    )
+}

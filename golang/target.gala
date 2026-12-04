@@ -94,6 +94,29 @@ func baseName(g g4.Grammar) string = g.Kind match {
     case _ => g.Name
 }
 
+// ParserTokens is where a native parser's token types come from.
+sealed type ParserTokens {
+    // LexerFile: the grammar's own lexer file declares them.
+    case LexerFile()
+    // OwnRuntime: the parser file declares them, for a parser grammar
+    // without the tokenVocab option.
+    case OwnRuntime()
+    // VocabLexer: the native lexer of the lexer grammar a parser grammar's
+    // tokenVocab option names, in the same package, whose exported prefix is
+    // Exported. One with the parser's prefix (`ExprLexer` for `ExprParser`)
+    // declares the very names the parser uses; another's are aliased.
+    case VocabLexer(Exported string)
+}
+
+// parserTokens is where the native parser of g, which has lexer rules or not,
+// takes its token types from.
+func parserTokens(g g4.Grammar, hasLexer bool) ParserTokens =
+    if (hasLexer) LexerFile()
+    else g4.TokenVocabName(g) match {
+        case Some(name) => VocabLexer(capitalize(if (name != "Lexer") strings.TrimSuffix(name, "Lexer") else name))
+        case None() => OwnRuntime()
+    }
+
 // fileBase is the prefix of the generated files' names, as ANTLR's Go target
 // names its files: the base name lowercased.
 func fileBase(g g4.Grammar) string = strings.ToLower(baseName(g))
@@ -211,7 +234,7 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
             val pkg = lexgen.PackageOf(opts)
             val file = grammar + ".g4"
             val code = f match {
-                case NativeFlavor(_) => nativeParser(e, pkg, version, file, compiled.Lexer.IsEmpty(), in.Grammar.Channels, opts)
+                case NativeFlavor(_) => nativeParser(e, pkg, version, file, parserTokens(in.Grammar, compiled.Lexer.IsDefined()), in.Grammar.Channels, opts)
                 case ANTLRFlavor() => antlrParser(e, pkg, version, file)
             }
             val converter = converterImport(opts, f).Map((imp) => codegen.OutputFile(

@@ -76,15 +76,23 @@ func Run(args Array[string], kit Toolkit) Outcome {
             val stage = Stage(cfg.Action, cfg.Werror, cfg.NoBrackets, cfg.Defines)
             val texts = cfg.Files.Map((path) => (path, kit.Files.Read(path).ToOption()))
             val parses = texts.Map((p) => Future(parseStage(stage, p.V1, p.V2)))
-            // Every parse is started before the first is awaited, and each
-            // file's second Future starts as soon as its parse is in.
-            val fronts = cfg.Files.Zip(parses).Map((pair) => {
+            // Every parse is started before the first is awaited. All are in
+            // before the second Futures start: a lexer grammar on the command
+            // line supplies the vocabulary another's tokenVocab option names
+            // (see resolveVocab), as ANTLR processes such a lexer first.
+            val parsedAll = cfg.Files.Zip(parses).Map((pair) => (pair.V1, awaited(pair.V1, pair.V2)))
+            val lexers = parsedAll.FoldLeft(EmptyHashMap[string, Tuple[string, g4.Grammar]](), (acc, p) => p.V2 match {
+                case Right(g) if g.Kind == g4.LexerOnly() => acc.Put(g.Name, (p.V1, g))
+                case _ => acc
+            })
+            val fronts = parsedAll.Map((pair) => {
                 val path = pair.V1
-                awaited(path, pair.V2) match {
+                pair.V2 match {
                     case Left(f) => FutureOf(f)
                     case Right(root) => {
                         val imported = importsOf(stage, root, path, cfg.LibDir, kit.Files)
-                        Future(checked(stage, path, root, imported))
+                        val vocab = resolveVocab(cfg, kit.Files, path, root, lexers)
+                        Future(checked(stage, path, root, imported, vocab))
                     }
                 }
             })
@@ -161,17 +169,22 @@ func importsOf(stage Stage, root g4.Grammar, path string, libDir Option[string],
 
 // checked merges root's imports, runs the semantic checks and, if they pass,
 // the rest of the front end. The checks and everything after see the merged
-// grammar; -roundtrip formats root alone, as written.
-func checked(stage Stage, path string, root g4.Grammar, imported Imported) FrontEnd {
+// grammar, with the vocabulary root's tokenVocab option names, if any (vocab,
+// whose problems come first, as in ANTLR); -roundtrip formats root alone, as
+// written.
+func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab VocabFound = NoVocab) FrontEnd {
     if imported.Unreadable {
         return done(problemsOnly(imported.Problems.Map((d) => located(d, path))))
     }
-    val (g, importProblems) = mergeImports(root, imported, stage.Defines)
+    val (merged, importProblems) = mergeImports(root, imported, stage.Defines)
+    val g = merged.Copy(Vocab = vocab.Vocab)
     val importFiles = imported.Delegates.Map(_.Pos.File)
-    // As in ANTLR, the import problems come first; the checks' follow in
-    // source order, root's own file first, then each imported file's.
-    val found = nameProblems(path, g).AppendAll(g4.Check(g)).AppendAll(optionProblems(g))
-    val ordered = diag.InFileOrder(found, (d) => importFiles.IndexOf(d.File) + 1)
+    // As in ANTLR, the import problems come first, then those found loading
+    // the grammar (its name and options), then the tokenVocab vocabulary's,
+    // then the checks'. Each group is in source order, root's own file
+    // first, then each imported file's.
+    val inOrder = (ds Array[diag.Diagnostic]) => diag.InFileOrder(ds, (d) => importFiles.IndexOf(d.File) + 1)
+    val ordered = inOrder(nameProblems(path, g).AppendAll(optionProblems(g))).AppendAll(vocab.Problems).AppendAll(inOrder(g4.Check(g)))
     val problems = importProblems.AppendAll(ordered).Map((d) => located(d, path))
     val stop = diag.HasErrors(problems) || (stage.Werror && problems.NonEmpty())
     if stop {

@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the `tokenVocab` option: a parser grammar takes its tokens from
+  the lexer grammar it names, given on the same command line, or from a
+  `.tokens` file in the `-lib` directory, the `-o` directory or next to the
+  grammar, with ANTLR's error 114 when there is none. The Go flavors and the
+  native Python flavor generate parsers for such grammars, reading the
+  generated lexer's tokens. Checked against ANTLR's Go and Python parsers on
+  omegaconf's grammar.
+- **Added:** the native Python lexer's `lex` takes the lexer mode to start in
+  (`lex(src, mode=VALUE_MODE)`), as ANTLR's `Lexer.mode` sets it.
 - **Added:** lexer modes: `mode NAME;` sections and the `mode(X)`,
   `pushMode(X)` and `popMode` commands, in the Go and Python lexers of both
   flavors, with ANTLR's checks (errors 120, 145, 162, 170, 176). Checked

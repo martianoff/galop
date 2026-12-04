@@ -46,12 +46,26 @@ func TestCombinedGrammarGetsALexer(t T) T {
 func TestLexerGrammarName(t T) T =
     Eq(t, lexerOf("lexer grammar CalcLexer;\nINT : [0-9]+ ;\n").V1, "CalcGalopLexer.py")
 
-// TestParserGrammarHasNothingToGenerate checks the message for a grammar with
-// no lexer rules: the target writes lexers only.
-func TestParserGrammarHasNothingToGenerate(t T) T {
+// TestParserGrammarNeedsTokenVocab checks the message for a parser grammar
+// without the tokenVocab option: its native parser has no lexer to read.
+func TestParserGrammarNeedsTokenVocab(t T) T {
     val (names, result) = generate("parser grammar P;\ns : A EOF ;\n")
     val t1 = Eq(t, names, EmptyArray[string]())
-    Eq(t1, result.Fold((msgs) => msgs.MkString("; "), (_) => ""), "Python3 target: only lexers are supported yet; use ANTLR's Python parser")
+    Eq(t1, result.Fold((msgs) => msgs.MkString("; "), (_) => ""), "Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads")
+}
+
+// TestParserGrammarWithTokenVocab checks that a parser grammar with the
+// tokenVocab option gets a native parser module, named without its trailing
+// Parser, that imports the native lexer module of the lexer grammar the
+// option names; the antlr flavor writes nothing for it.
+func TestParserGrammarWithTokenVocab(t T) T {
+    val src = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n"
+    val files = nativeFiles(src)
+    val t1 = Eq(t, files.Map(_.Name), ArrayOf("expr_parser.py"))
+    val t2 = IsTrue(t1, files.HeadOption().Exists((f) => strings.Contains(f.Content, "expr_lexer")))
+    val (names, result) = generate(src)
+    val t3 = Eq(t2, names, EmptyArray[string]())
+    Eq(t3, result.Fold((_) => -1, (fs) => fs.Size()), 0)
 }
 
 // TestNativeFlavorWritesAModule checks the native flavor's file name, a
@@ -67,7 +81,7 @@ func TestNativeFlavorWritesAModule(t T) T {
             val code = files.Head().Content
             val t2 = Eq(t1, files.Map(_.Name), ArrayOf("expr_lexer.py", "expr_parser.py"))
             val t3 = IsTrue(t2, strings.Contains(code, "\nID = 1\nEXTRA = 2\n"))
-            IsTrue(t3, strings.Contains(code, "def lex(src, line=1, column=0):"))
+            IsTrue(t3, strings.Contains(code, "def lex(src, line=1, column=0, mode=0):"))
         }
         case Left(msgs) => Eq(t1, msgs.MkString("; "), "")
     }

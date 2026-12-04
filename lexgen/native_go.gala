@@ -34,14 +34,32 @@ func NativeTokenName(name string) string =
 // NativeTokenRuntime renders the token runtime of vocab, with the grammar's
 // `channels {}` names, for the grammar named grammar; exported is the prefix
 // of every exported name.
-func NativeTokenRuntime(vocab atn.Vocabulary, channels Array[string], exported string, grammar string) string {
+func NativeTokenRuntime(vocab atn.Vocabulary, channels Array[string], exported string, grammar string) string =
+    tokenConstants(vocab, channels, exported, grammar) +
+        fill(goTokenRuntimeTemplate, "@X@", exported, "@GRAMMAR@", grammar, "@MAXTYPE@", strconv.Itoa(vocab.MaxType()))
+
+// NativeTokenAliases is NativeTokenRuntime for a parser grammar that reads the
+// tokens of another grammar's native lexer, in the same package, whose
+// exported prefix is lexerExported (the tokenVocab option): its own token
+// type constants and names, with the token, token list and error types
+// aliases of the lexer's, so the lexer's tokens are the parser's.
+func NativeTokenAliases(vocab atn.Vocabulary, channels Array[string], exported string, grammar string, lexerExported string) string {
+    val aliases = ArrayOf("Token", "HiddenToken", "SyntaxError", "Tokens").Map((t) => s"type $exported$t = $lexerExported$t").MkString("\n")
+    tokenConstants(vocab, channels, exported, grammar) +
+        s"// The $grammar grammar reads the tokens of the ${lexerExported}Lex lexer (its tokenVocab option).\n" +
+        aliases + "\n\n" + fill(goTokenNamesTemplate, "@X@", exported, "@GRAMMAR@", grammar, "@MAXTYPE@", strconv.Itoa(vocab.MaxType()))
+}
+
+// tokenConstants is the token types, channels and token names of
+// NativeTokenRuntime.
+func tokenConstants(vocab atn.Vocabulary, channels Array[string], exported string, grammar string) string {
     val literals = literalNames(vocab)
     val types = ArrayOf(ConstLine(exported + "EOF", "-1", "")).AppendAll(ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) =>
         ConstLine(exported + NativeTokenName(vocab.Names.Get(t)), strconv.Itoa(t), literals.Get(t))
     ))
     val chans = ArrayOf(ConstLine(exported + "DefaultChannel", "0", ""), ConstLine(exported + "HiddenChannel", "1", ""))
         .AppendAll(channels.ZipWithIndex().Map((ci) => ConstLine(s"${exported}Channel${ci.V1}", strconv.Itoa(ci.V2 + 2), "")))
-    val consts = s"// ${exported}EOF and the constants below are the token types of the $grammar grammar,\n" +
+    s"// ${exported}EOF and the constants below are the token types of the $grammar grammar,\n" +
         "// numbered as ANTLR numbers them.\n" +
         GoConstBlock(types) + "\n" +
         "// Token channels: a parser reads the tokens on the default channel; the\n" +
@@ -49,7 +67,6 @@ func NativeTokenRuntime(vocab atn.Vocabulary, channels Array[string], exported s
         GoConstBlock(chans) + "\n" +
         GoStrings(s"${exported}LiteralNames", literals, "are the token types' literal names, by type, as ANTLR lists them.") + "\n" +
         GoStrings(s"${exported}SymbolicNames", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them.") + "\n"
-    consts + fill(goTokenRuntimeTemplate, "@X@", exported, "@GRAMMAR@", grammar, "@MAXTYPE@", strconv.Itoa(vocab.MaxType()))
 }
 
 // ConstLine is one line of a Go const block: name, value and an optional
@@ -62,9 +79,12 @@ struct ConstLine(Name string, Value string, Comment string)
 func GoConstBlock(lines Array[ConstLine]) string =
     "const (\n" + lines.Map((l) => s"\t${l.Name} = ${l.Value}" + (if (l.Comment == "") "" else " // " + l.Comment)).MkString("\n") + "\n)\n"
 
-// goTokenRuntimeTemplate is the token, token list and error types. @X@ is the
-// exported prefix.
-val goTokenRuntimeTemplate = `// @X@Token is one token: its type, the byte span [Start, End) of its text in
+// goTokenRuntimeTemplate is the token, token list and error types, and how
+// ANTLR names tokens. @X@ is the exported prefix.
+val goTokenRuntimeTemplate = goTokenTypeTemplate + goTokenNamesTemplate + goTokenListTemplate
+
+// goTokenTypeTemplate is the token type. @X@ is the exported prefix.
+val goTokenTypeTemplate = `// @X@Token is one token: its type, the byte span [Start, End) of its text in
 // the source, and the line (from 1) and column (in code points, from 0) where
 // it starts, as ANTLR counts them. The EOF token is empty and sits at the end
 // of the input.
@@ -87,7 +107,11 @@ func (t @X@Token) Text(src string) string {
 	return galop@X@Text(src[t.Start:t.End])
 }
 
-// galop@X@Text is s as ANTLR's input stream reads it, which converts the
+`
+
+// goTokenNamesTemplate is how ANTLR names tokens and reads text. @X@ is the
+// exported prefix.
+val goTokenNamesTemplate = `// galop@X@Text is s as ANTLR's input stream reads it, which converts the
 // input to []rune: s itself when it is valid UTF-8 (no copy), and otherwise
 // s with each byte that is not part of a valid encoding replaced by U+FFFD.
 func galop@X@Text(s string) string {
@@ -111,7 +135,11 @@ func @X@TokenName(t int32) string {
 	return @X@SymbolicNames[t]
 }
 
-// @X@HiddenToken is a token on a channel other than the default one, such as
+`
+
+// goTokenListTemplate is the token list and error types. @X@ is the exported
+// prefix.
+val goTokenListTemplate = `// @X@HiddenToken is a token on a channel other than the default one, such as
 // a comment. Next is the index in Tokens of the first default-channel token
 // after it, so the comments in front of a token are cheap to find.
 type @X@HiddenToken struct {

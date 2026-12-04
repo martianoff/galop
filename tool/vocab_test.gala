@@ -1,0 +1,54 @@
+package tool
+
+import (
+    "path/filepath"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+)
+
+val vocabLexer = ("L.g4", "lexer grammar L;\nA : 'a' ;\nB : 'b' ;\nPLUS : '+' ;\nWS : ' ' -> skip ;\n")
+
+val vocabParser = ("P.g4", "parser grammar P;\noptions { tokenVocab = L; }\ns : A '+' B C 'x' ;\n")
+
+// ANTLR's `.tokens` file for vocabLexer.
+val vocabTokens = "A=1\nB=2\nPLUS=3\nWS=4\n'a'=1\n'b'=2\n'+'=3\n' '=4\n"
+
+// vocabProblems are what ANTLR 4.13.1 reports for vocabParser once it finds
+// vocabLexer's vocabulary: C is not in it, and neither is 'x'.
+val vocabProblems = "warning(125): P.g4:3:12: implicit definition of token C in parser\n" +
+    "error(126): P.g4:3:14: cannot create implicit token for string literal in non-combined grammar: 'x'\n"
+
+// The messages, positions and order are ANTLR 4.13.1's for the same files.
+func TestTokenVocab(t T) T = RunCases[importCase, string](t,
+    (sub, in, want) => Eq(sub, outputOf(in), want),
+    Case[importCase, string](
+        Name = "the lexer grammar on the command line, after the parser",
+        Input = importCase(ArrayOf(vocabParser, vocabLexer), "-check P.g4 L.g4"),
+        Expected = "L.g4: ok (grammar L: 0 parser rules, 4 lexer rules)\n" + vocabProblems,
+    ),
+    Case[importCase, string](
+        Name = "a tokens file in the -lib directory",
+        Input = importCase(ArrayOf(vocabParser, ("lib/L.tokens", vocabTokens)), "-check -lib lib P.g4"),
+        Expected = vocabProblems,
+    ),
+    Case[importCase, string](
+        Name = "a tokens file next to the grammar",
+        Input = importCase(ArrayOf(("g/P.g4", vocabParser.V2), ("g/L.tokens", vocabTokens)), "-check g/P.g4"),
+        Expected = vocabProblems,
+    ),
+    Case[importCase, string](
+        Name = "every token and literal in the vocabulary",
+        Input = importCase(ArrayOf(("P.g4", "parser grammar P;\noptions { tokenVocab = L; }\ns : A '+' B PLUS EOF ;\n"), vocabLexer), "-check L.g4 P.g4"),
+        Expected = "L.g4: ok (grammar L: 0 parser rules, 4 lexer rules)\nP.g4: ok (grammar P: 1 parser rules, 0 lexer rules)\n",
+    ),
+    // ANTLR reports load problems (83) first, then 114, and goes on without
+    // the vocabulary: every token is implicit.
+    Case[importCase, string](
+        Name = "no vocabulary found",
+        Input = importCase(ArrayOf(("P.g4", "parser grammar P;\noptions { tokenVocab = L; k = 2; }\na : A ;\n")), "-check P.g4"),
+        Expected = "warning(83): P.g4:2:26: unsupported option k\n" +
+            "error(114): P.g4:2:23: cannot find tokens file ." + string(filepath.Separator) + "L.tokens\n" +
+            "warning(125): P.g4:3:4: implicit definition of token A in parser\n",
+    ),
+)
