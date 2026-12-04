@@ -1153,6 +1153,21 @@ that its lexer module is still written.
   predicates are evaluated while a start state is computed, as the Go target
   does, and a left-recursive rule's decisions keep a start state per
   precedence; a loop entry's SLL start state gets ANTLR's precedence filter.
+- Two speedups keep the results ANTLR's. **An SLL first pass**: where the
+  grammar's `repair.Plan` lets an entry rule be repaired (a grammar without
+  left recursion, actions or predicates, an entry rule that ends with EOF and
+  cannot be called again from inside itself; `_SLL_FIRST`), a parse first
+  takes the smallest alternative left at an SLL conflict instead of
+  predicting with full context, as ANTLR's SLL mode does. If that parses the
+  whole input, it built the LL tree, by the property the Go target's first
+  pass rests on (see [Why the first pass is exact](#why-the-first-pass-is-exact));
+  if it fails, the parse runs again in LL mode. **A full-context cache**:
+  full-context prediction is a function of the decision, the precedence, the
+  call stack and the tokens it reads, so it is cached as an automaton per
+  (decision, precedence, call stack), as the Go target caches it. A key gets
+  its automaton the second time it is predicted: building states for
+  predictions that never repeat costs memory and collector time. The cache
+  holds at most 4,096 start states and is emptied when full.
 - Where a decision the analysis settled meets a token none of its cases
   takes, it is predicted at runtime too. That finds the alternative ANTLR's
   prediction falls back on, one that left the decision's rule (so a parse of

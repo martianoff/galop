@@ -23,6 +23,15 @@ lists every merged pull request.
   both take an argument (`-> type(X), pushMode(M)`) no longer claims the
   literal, as in ANTLR: the literal's token and the token numbering now
   follow ANTLR for such rules.
+- **Faster:** the native Python parser runs an SLL first pass where the Go
+  target's repair plan allows it (no left recursion, actions or predicates;
+  an entry rule that ends with EOF): an SLL conflict takes the smallest
+  alternative left, and only a failed first pass runs again in LL mode. The
+  tree is still ANTLR's LL tree. `gala.g4` on GALA sources the process has
+  not seen parses 3 times faster. Full-context prediction is cached per
+  decision, precedence and call stack once a prediction repeats: repeated
+  input parses up to several times faster on the left-recursive corpus
+  grammars, with first passes as fast as before.
 - **Added:** error recovery in the native Python parser.
   `parse_<rule>_with_recovery(tokens)` returns the tree ANTLR's Python parser
   builds while it recovers from syntax errors (error tokens and the tokens it

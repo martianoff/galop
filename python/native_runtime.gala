@@ -184,7 +184,7 @@ class _Parser(_Predictor):
     calls being parsed, for full-context prediction."""
 
     __slots__ = ("ts", "types", "pos", "kids", "labs", "rule", "alt", "start", "stop",
-                 "node_kids", "node_label", "token_labels", "stack", "peek", "dfas")
+                 "node_kids", "node_label", "token_labels", "stack", "peek", "dfas", "sll", "root")
 
     def __init__(self, ts):
         self.ts = ts
@@ -203,6 +203,8 @@ class _Parser(_Predictor):
         # peek is the furthest token prediction read (see _Recovery.read).
         self.peek = 0
         self.dfas = _DFAS
+        self.sll = False
+        self.root = -1
 
     def _la(self, i):
         j = self.pos + i - 1
@@ -294,12 +296,27 @@ def _parse(tokens, rule):
         tokens = lex(tokens)
     if not tokens.types or tokens.types[-1] != EOF:
         raise ParseError(1, 0, "the tokens do not end with EOF")
-    p = _Parser(tokens)
     try:
-        root = _RULE_FUNCS[rule](p)
+        p = _first_pass(tokens, rule)
     except _Stop:
         raise _syntax_error(tokens, rule) from None
-    return Node(p._tree(), root)
+    return Node(p._tree(), p.root)
+
+
+def _first_pass(tokens, rule):
+    """Parses tokens as rule: an SLL first pass where _SLL_FIRST allows it (see
+    _Predictor), then, if that fails, in LL mode. Returns the parser, its root
+    in root; raises _Stop where LL fails."""
+    p = _Parser(tokens)
+    if _SLL_FIRST[rule]:
+        p.sll = True
+        try:
+            p.root = _RULE_FUNCS[rule](p)
+            return p
+        except _Stop:
+            p = _Parser(tokens)
+    p.root = _RULE_FUNCS[rule](p)
+    return p
 
 
 def merge_errors(tokens, root, errors):

@@ -329,13 +329,19 @@ def _finished_entry_rule(items):
 
 
 class _DFAState:
-    __slots__ = ("configs", "edges", "alt", "full")
+    """A state of a decision's SLL DFA: its configurations, its edges by
+    token type, and its answer: alt when one alternative is left, or full on
+    an SLL conflict, where min_alt is the smallest alternative left (what an
+    SLL first pass takes, see _Predictor)."""
+
+    __slots__ = ("configs", "edges", "alt", "full", "min_alt")
 
     def __init__(self, configs):
         self.configs = configs
         self.edges = {}
         self.alt = 0
         self.full = False
+        self.min_alt = 0
 
 
 _ERROR = _DFAState(None)
@@ -363,6 +369,7 @@ class _DFA:
                 st.alt = alt
             elif _sll_conflict(items):
                 st.full = True
+                st.min_alt = min(c[1] for c in items)
             self.states[key] = st
         return st
 
@@ -370,13 +377,49 @@ class _DFA:
 _DFAS = [_DFA() for _ in _DEC_STATE]
 
 
+class _FullState:
+    """A state of full-context prediction: its configurations, and by token
+    type the next state, or the answer (an alternative; 0 where prediction
+    fails with no alternative to fall back on)."""
+
+    __slots__ = ("configs", "edges")
+
+    def __init__(self, configs):
+        self.configs = configs
+        self.edges = {}
+
+
+# Full-context prediction is a function of the decision, the precedence its
+# rule was called with, the call stack and the tokens it reads, and ANTLR
+# keeps none of it in its DFA. _FULL caches it as an automaton per (decision,
+# precedence, call stack), so prediction that repeats an earlier one reads its
+# answer instead of computing closures. Keeping states costs memory and
+# collector time, so a key gets its automaton the second time it is predicted
+# (_FULL_SEEN holds the keys seen once). _FULL holds at most _FULL_MAX start
+# states, and both are emptied when it is full.
+_FULL = {}
+_FULL_SEEN = set()
+_FULL_MAX = 4096
+
+
 class _Predictor:
     """Runtime prediction for a parser: the methods _Parser gets when the
     grammar has decisions the analysis leaves to it. dfas are the decisions'
     SLL DFAs it predicts over: _DFAS, shared by every parse, or a set of its
-    own (see _Replay)."""
+    own (see _Replay).
+
+    With sll set (a first pass, see _parse), an SLL conflict takes the
+    smallest alternative left instead of predicting with full context, as
+    ANTLR's SLL mode does. A first pass that parses the whole input that way
+    has built the LL tree: LL stops only where every smaller alternative is
+    dead, so an alternative the first pass took, and parsed the rest of the
+    input with, is the one LL takes. It needs an entry rule that ends with
+    EOF and cannot be called again from inside itself, and a grammar without
+    left recursion, actions or predicates (_SLL_FIRST); a first pass that
+    fails is run again in LL mode."""
 
     __slots__ = ()
+    sll = False
 
     def _outer_ctx(self):
         ctx = 0
@@ -410,7 +453,7 @@ class _Predictor:
                 alt = _finished_entry_rule(s.configs.items)
                 return alt if alt else self._dead_end(d, i)
             if nxt.full:
-                return self._predict_full(pr)
+                return nxt.min_alt if self.sll else self._predict_full(pr)
             if nxt.alt:
                 return nxt.alt
             s = nxt
@@ -418,7 +461,43 @@ class _Predictor:
                 i += 1
 
     def _predict_full(self, pr):
-        """ANTLR's execATNWithFullContext, from the parser's call stack."""
+        """ANTLR's execATNWithFullContext, from the parser's call stack,
+        through the automaton _FULL caches."""
+        key = (pr.decision, pr.prec, tuple(self.stack))
+        st = _FULL.get(key)
+        if st is None:
+            if key not in _FULL_SEEN:
+                if len(_FULL_SEEN) >= _FULL_MAX:
+                    _FULL_SEEN.clear()
+                _FULL_SEEN.add(key)
+                return self._predict_full_stack(pr)
+            if len(_FULL) >= _FULL_MAX:
+                _FULL.clear()
+                _FULL_SEEN.clear()
+            st = _FullState(_start(pr, self._outer_ctx(), True))
+            _FULL[key] = st
+        types = self.types
+        i = self.pos
+        while True:
+            t = types[i]
+            nxt = st.edges.get(t)
+            if nxt is None:
+                reach = _reach(pr, st.configs, t, True)
+                if reach is None:
+                    nxt = _finished_entry_rule(st.configs.items)
+                else:
+                    nxt = _unique_alt(reach.items) or _single_viable(reach.items) or _FullState(reach)
+                st.edges[t] = nxt
+            if i > self.peek:
+                self.peek = i
+            if nxt.__class__ is int:
+                return nxt if nxt else self._dead_end(pr.decision, i)
+            st = nxt
+            if t != EOF:
+                i += 1
+
+    def _predict_full_stack(self, pr):
+        """execATNWithFullContext from the call stack, uncached."""
         prev = _start(pr, self._outer_ctx(), True)
         types = self.types
         i = self.pos
