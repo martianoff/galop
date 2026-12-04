@@ -231,9 +231,9 @@ flowchart LR
    Done: an SLL first pass, exact by the Go first pass's argument, and the
    full-context cache. Bracket abstraction and guessing are not ported yet.
 
-Grammar features ANTLR users rely on and galop does not read yet (lexer modes, embedded
-actions in the target language, `tokenVocab`) matter as much as the languages: a
-project needs all of its grammar supported too.
+Grammar features ANTLR users rely on and galop does not read yet (embedded actions in
+the target language, `tokenVocab`) matter as much as the languages: a project needs all
+of its grammar supported too. Lexer modes are done.
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with

@@ -163,9 +163,27 @@ func TestPartitionClasses(t T) T {
     Eq(t, classes.Map(_.String()).MkString(" "), "{0..47, 58..96, 123..1114111} {48..57} {97..100, 102..122} {101}")
 }
 
+// TestModes checks lexer modes: pushMode and popMode nest, mode replaces the
+// mode on top of the stack, and the same text is another token in another
+// mode; commands run even with skip and more.
+func TestModes(t T) T {
+    val g = `lexer grammar L;
+OPEN : '<' -> pushMode(TAG) ;
+TEXT : ~[<]+ ;
+mode TAG;
+CLOSE : '>' -> popMode ;
+NAME : [a-z]+ ;
+INNER : '<' -> skip, pushMode(TAG) ;
+EQ : '=' -> more, mode(VAL) ;
+mode VAL;
+VALUE : [a-z]+ -> popMode ;
+`
+    Eq(t, lexNames(g, "a<b<c>d>e<f=g>h"), "TEXT:a OPEN:< NAME:b NAME:c CLOSE:> NAME:d CLOSE:> TEXT:e OPEN:< NAME:f VALUE:=g TEXT:>h EOF")
+}
+
 func TestUnsupportedCommandsAreReported(t T) T {
     val g = `lexer grammar L;
-A : 'a' -> pushMode(X) ;
+A : 'a' -> pushBack(X) ;
 `
     val errs = g4.Parse(g).Map((gr) => atn.Compile(gr).Map((c) => NewModel(c.Lexer.Get(), gr.Channels).IsLeft()))
     Eq(t, errs, Right[diag.Diagnostic, Either[Array[diag.Diagnostic], bool]](Right[Array[diag.Diagnostic], bool](true)))

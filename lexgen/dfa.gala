@@ -99,9 +99,9 @@ func (s Sim) closure(c Config, set Ptr[configSet], reached bool, eof bool = fals
 }
 
 // Start is the closure of the tokens start state: one alternative per token rule.
-func (s Sim) Start() Ptr[configSet] {
+func (s Sim) Start(mode int = 0) Ptr[configSet] {
     val set = newConfigSet()
-    s.M.StartTargets.ZipWithIndex().ForEach((ti) => {
+    s.M.ModeTargets.Get(mode).ZipWithIndex().ForEach((ti) => {
         s.closure(Config(ti.V1, ti.V2 + 1, EmptyList[int](), false, EmptyArray[int]()), set, false)
     })
     set
@@ -151,6 +151,8 @@ struct DFA(
     MaxDepth int,
     States Array[DFAState],
     Edges Array[Array[int]],
+    // Starts is each mode's start state, in mode order; the first mode's is 0.
+    Starts Array[int] = ArrayOf(0),
 )
 
 // Options configure DFA construction.
@@ -198,17 +200,19 @@ func (s Sim) row(configs Array[Config]) Array[rowTarget] {
 // either way.
 func Build(m Model, opts Options) Either[Array[string], DFA] {
     val sim = Sim(m, opts.MaxDepth)
-    val start = sim.Start()
-    if start.overflow {
+    // One start state per mode, in mode order; modes that start alike share one.
+    val starts = ArrayTabulate(m.ModeTargets.Size(), (mode) => sim.Start(mode))
+    if starts.Exists(_.overflow) {
         return Left(ArrayOf(s"the lexer's start state needs rule calls deeper than ${opts.MaxDepth}"))
     }
-    val first = growth(
-        ArrayOf(DFAState(0, start.configs, sim.AcceptOf(start.configs))),
-        EmptyHashMap[string, int]().Put(setKey(start.configs), 0),
-        EmptyArray[Array[int]](),
-    )
+    val empty = growth(EmptyArray[DFAState](), EmptyHashMap[string, int](), EmptyArray[Array[int]]())
+    val (first, ids) = starts.FoldLeft((empty, EmptyArray[int]()), (acc, st) => {
+        val (g, ids) = acc
+        val (next, id) = g.target(sim, Reached(st.configs, setKey(st.configs)))
+        (next, ids.Append(id))
+    })
     val done = grow(sim, opts.Parallel, first)
-    Right(DFA(m, opts.MaxDepth, done.States, done.Edges))
+    Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids))
 }
 
 // growth is a DFA under construction: its states, their ids by

@@ -2,6 +2,7 @@ package lexgen
 
 import (
     . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_builtins"
     . "martianoff/gala/go_interop"
 )
 
@@ -32,6 +33,26 @@ func (m Model) EffectOf(actions Array[int]) Effect =
         case MoreAction() => e.Copy(Type = Some(TypeMore))
         case TypeAction(t) => e.Copy(Type = Some(t))
         case ChannelAction(c) => e.Copy(Channel = Some(c))
+        case _ => e
+    })
+
+// Modes is a lexer's mode and its stack of saved modes, innermost first.
+struct Modes(Mode int, Stack List[int])
+
+// Apply runs the mode operations ops (see Model.ModeOps) in order, as ANTLR's
+// lexer runs mode, pushMode and popMode. popMode with no saved mode panics
+// with ANTLR's message.
+func (ms Modes) Apply(ops Array[int]) Modes =
+    ops.Grouped(2).FoldLeft(ms, (cur, op) => op.Head() match {
+        case k if k == OpMode => cur.Copy(Mode = op.Last())
+        case k if k == OpPushMode => Modes(op.Last(), cur.Stack.Prepend(cur.Mode))
+        case _ => cur.Stack match {
+            case Cons(top, rest) => Modes(top, rest)
+            case _ => {
+                Panic("Empty Stack")
+                cur
+            }
+        }
     })
 
 // Position is a place in the input: Index is a code-point index, and the
@@ -70,18 +91,18 @@ func (l Lookup) ClassOf(c int) int {
     l.Ranges.Get(lo).Class
 }
 
-// MatchDFA runs the DFA from pos over cps, longest match first. A dynamic edge
-// hands the whole token over to MatchATN.
-func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position) MatchResult {
-    var state = 0
+// MatchDFA runs the DFA from pos over cps in lexer mode mode, longest match
+// first. A dynamic edge hands the whole token over to MatchATN.
+func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position, mode int = 0) MatchResult {
+    var state = d.Starts.Get(mode)
     var at = from
-    var accepted = d.States.Get(0).Accept.Map((a) => Matched(a, from))
+    var accepted = d.States.Get(state).Accept.Map((a) => Matched(a, from))
     // Reason 5 (a lexer's scan loop): it stops where the DFA has no edge.
     for at.Index < cps.Size() {
         val c = cps.Get(at.Index)
         val next = d.Edges.Get(state).Get(lookup.ClassOf(c))
         if next == DynamicEdge {
-            return MatchATN(Sim(d.Model, 0), cps, lookup, from)
+            return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode)
         }
         if next == ErrorEdge {
             break
@@ -102,7 +123,7 @@ func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position) MatchResult 
     for eof >= 0 && at.Index >= cps.Size() && steps < d.States.Size() {
         val next = d.Edges.Get(state).Get(eof)
         if next == DynamicEdge {
-            return MatchATN(Sim(d.Model, 0), cps, lookup, from)
+            return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode)
         }
         if next == ErrorEdge {
             break
@@ -124,10 +145,10 @@ func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position) MatchResult 
     }
 }
 
-// MatchATN runs ANTLR's lexer simulation directly on the ATN, with no limit
-// on rule-call depth.
-func MatchATN(sim Sim, cps Array[int], lookup Lookup, from Position) MatchResult {
-    var configs = sim.Start().configs
+// MatchATN runs ANTLR's lexer simulation directly on the ATN in lexer mode
+// mode, with no limit on rule-call depth.
+func MatchATN(sim Sim, cps Array[int], lookup Lookup, from Position, mode int = 0) MatchResult {
+    var configs = sim.Start(mode).configs
     var at = from
     var accepted = sim.AcceptOf(configs).Map((a) => Matched(a, from))
     // Reason 5: the same scan loop over configuration sets.
@@ -181,6 +202,7 @@ func (d DFA) Tokenize(input string) Lexed {
     var tokens = EmptyArray[Token]()
     var errors = EmptyArray[string]()
     var hitEOF = false
+    var modes = Modes(0, EmptyList[int]())
     // Reason 5: one token per iteration, as BaseLexer.NextToken.
     for {
         if hitEOF {
@@ -192,9 +214,10 @@ func (d DFA) Tokenize(input string) Lexed {
         var tokenType = TypeMore
         for tokenType == TypeMore {
             val segment = at
-            tokenType = d.MatchDFA(cps, lookup, segment) match {
+            tokenType = d.MatchDFA(cps, lookup, segment, modes.Mode) match {
                 case Matched(acc, end) => {
                     val effect = d.Model.EffectOf(acc.Actions)
+                    modes = modes.Apply(d.Model.ModeOps(acc.Actions))
                     effect.Channel.ForEach((ch) => {
                         channel = ch
                     })

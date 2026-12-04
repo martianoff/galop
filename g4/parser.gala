@@ -131,6 +131,7 @@ func (p Ptr[parser]) grammar() Grammar {
     var options = EmptyArray[OptionEntry]()
     var tokens = EmptyArray[Tuple[string, Pos]]()
     var channels = EmptyArray[string]()
+    var channelsPos = EmptyArray[Pos]()
     var actions = EmptyArray[NamedAction]()
     var imports = EmptyArray[Import]()
     var optionsPos = NoPos
@@ -158,7 +159,9 @@ func (p Ptr[parser]) grammar() Grammar {
                 true
             }
             case "channels" if opensBlock => {
-                channels = channels.AppendAll(p.nameList().Map(_.V1))
+                val more = p.nameList()
+                channels = channels.AppendAll(more.Map(_.V1))
+                channelsPos = channelsPos.AppendAll(more.Map(_.V2))
                 true
             }
             case "import" if t.Kind.isTokId() => {
@@ -175,15 +178,32 @@ func (p Ptr[parser]) grammar() Grammar {
         }
     }
     var rules = EmptyArray[Rule]()
+    var modes = EmptyArray[ModeDecl]()
     for p.ok() && !p.atEOF() {
         if p.atModeDeclaration() {
-            p.unsupported("lexer modes")
+            // ANTLR's grammar reads lexer rules before the first mode.
+            if rules.IsEmpty() {
+                p.fail("'mode' came as a complete surprise to me")
+                break
+            }
+            val keyword = p.peek()
+            p.advance()
+            val modeTok = p.peek()
+            modes = modes.Append(ModeDecl(p.expectId("a mode name"), posOf(modeTok), posOf(keyword)))
+            p.expectPunct(";")
         } else {
-            rules = rules.Append(p.rule())
+            // A mode holds lexer rules only, in ANTLR's grammar.
+            val t = p.peek()
+            if modes.NonEmpty() && t.Kind.isTokId() && !IsTokenName(t.Text) && t.Text != "fragment" {
+                p.fail(s"'${t.Text}' came as a complete surprise to me")
+                break
+            }
+            rules = rules.Append(p.rule().Copy(Mode = modes.Size()))
         }
     }
     Grammar(kind, name, options, tokens.Map(_.V1), channels, actions, rules, posOf(nameTok),
-        Imports = imports, OptionsPos = optionsPos, TokensPos = tokens.Map(_.V2), Sections = sections)
+        Imports = imports, OptionsPos = optionsPos, TokensPos = tokens.Map(_.V2), Sections = sections,
+        Modes = modes, ChannelsPos = channelsPos)
 }
 
 // importStatement reads `import A, B = C;`: each grammar, optionally with an
@@ -403,7 +423,7 @@ func (p Ptr[parser]) command() LexerCommand {
     }
     p.advance()
     p.expectPunct(")")
-    LexerCommand(name, Some(t.Text))
+    LexerCommand(name, Some(t.Text), posOf(t))
 }
 
 // --- elements ---

@@ -277,12 +277,15 @@ func @P@Lex(ts *@X@Tokens, line, column int) {
 	// Every byte of src is read by some match, so the matches tell whether
 	// src is valid UTF-8 at no extra pass.
 	invalid := false
+	// The lexer mode, and the modes pushMode saved.
+	mode := 0
+	var saved []int
 	for at.off < len(src) {
 		start := at
 		channel := int32(@X@DefaultChannel)
 		ttype := int32(@P@More)
 		for ttype == @P@More {
-			@P@Match(src, at, &m)
+			@P@Match(src, at, mode, &m)
 			invalid = invalid || m.invalid
 			switch {
 			case m.accepted:
@@ -290,6 +293,22 @@ func @P@Lex(ts *@X@Tokens, line, column int) {
 				ttype = m.ttype
 				if m.channel >= 0 {
 					channel = m.channel
+				}
+				// The token's mode commands, in order; popMode with no saved
+				// mode panics, as ANTLR's lexer does.
+				for i := 0; i < len(m.ops); i += 2 {
+					switch k := m.ops[i]; {
+					case k == 1:
+						mode = int(m.ops[i+1])
+					case k == 2:
+						saved = append(saved, mode)
+						mode = int(m.ops[i+1])
+					case len(saved) == 0:
+						panic("Empty Stack")
+					default:
+						mode = saved[len(saved)-1]
+						saved = saved[:len(saved)-1]
+					}
 				}
 			case m.stop.off >= len(src) && m.stop.index == at.index:
 				// A "more" token ran into the end of the input: ANTLR emits

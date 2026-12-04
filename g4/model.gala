@@ -48,7 +48,30 @@ struct Grammar(
     // first of each kind in places (see FirstSectionSize) and reports a second
     // one (error 54).
     Sections Array[Section] = EmptyArray[Section](),
+    // Modes are the grammar's `mode NAME;` declarations in source order; a
+    // name may be declared more than once, and each later declaration goes
+    // on with the same mode (see Rule.Mode).
+    Modes Array[ModeDecl] = EmptyArray[ModeDecl](),
+    // ChannelsPos holds where each name of Channels is, in the same order;
+    // it is empty for a grammar built in code.
+    ChannelsPos Array[Pos] = EmptyArray[Pos](),
 )
+
+// ModeDecl is one `mode NAME;` declaration, where its name is and where its
+// `mode` keyword is.
+struct ModeDecl(Name string, Pos Pos = NoPos, KeywordPos Pos = NoPos)
+
+// DefaultMode is the name of a lexer's first mode, which holds the rules
+// before any `mode` declaration.
+val DefaultMode = "DEFAULT_MODE"
+
+// ModeNames are the lexer modes of g in ANTLR's numbering: DefaultMode, then
+// each other name in the order it is first declared.
+func (g Grammar) ModeNames() Array[string] =
+    ArrayOf(DefaultMode).AppendAll(g.Modes.Map(_.Name).Filter(_ != DefaultMode).Distinct())
+
+// RuleMode is the name of the mode rule r belongs to.
+func (g Grammar) RuleMode(r Rule) string = if (r.Mode == 0) DefaultMode else g.Modes.Get(r.Mode - 1).Name
 
 // Section is one `options {}`, `import` or `tokens {}` section: its keyword,
 // where the keyword is, and how many entries (options, imported grammars,
@@ -102,6 +125,9 @@ struct Rule(
     Alts Array[Alt],
     Pos Pos = NoPos,
     NodePos Array[Pos] = EmptyArray[Pos](),
+    // Mode is the 1-based index in Grammar.Modes of the `mode` declaration
+    // the rule follows, 0 for none (DefaultMode).
+    Mode int = 0,
 )
 
 // IsLexer reports whether r is a lexer rule: its name starts with an uppercase letter.
@@ -146,6 +172,8 @@ func StripPositions(g Grammar) Grammar = g.Copy(
     Options = g.Options.Map(_.Copy(Pos = NoPos)),
     Imports = g.Imports.Map(_.Copy(Pos = NoPos)),
     Rules = g.Rules.Map(StripRulePositions),
+    Modes = g.Modes.Map(_.Copy(Pos = NoPos, KeywordPos = NoPos)),
+    ChannelsPos = EmptyArray[Pos](),
 )
 
 // InFile returns g with file set on every known position, as for a grammar
@@ -164,8 +192,13 @@ func InFile(g Grammar, file string) Grammar {
         Rules = g.Rules.Map((r) => r.Copy(
             Pos = inFile(r.Pos),
             NodePos = r.NodePos.Map(inFile),
-            Alts = r.Alts.Map((a) => a.Copy(Options = a.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))))),
+            Alts = r.Alts.Map((a) => a.Copy(
+                Options = a.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
+                Commands = a.Commands.Map((c) => c.Copy(ArgPos = inFile(c.ArgPos))),
+            )),
         )),
+        Modes = g.Modes.Map((m) => m.Copy(Pos = inFile(m.Pos), KeywordPos = inFile(m.KeywordPos))),
+        ChannelsPos = g.ChannelsPos.Map(inFile),
     )
 }
 
@@ -174,7 +207,10 @@ func InFile(g Grammar, file string) Grammar {
 func StripRulePositions(r Rule) Rule = r.Copy(
     Pos = NoPos,
     NodePos = EmptyArray[Pos](),
-    Alts = r.Alts.Map((a) => a.Copy(Options = a.Options.Map(_.Copy(Pos = NoPos)))),
+    Alts = r.Alts.Map((a) => a.Copy(
+        Options = a.Options.Map(_.Copy(Pos = NoPos)),
+        Commands = a.Commands.Map(_.Copy(ArgPos = NoPos)),
+    )),
 )
 
 // Alt is one alternative of a rule or a block: a sequence of elements, an
@@ -191,8 +227,9 @@ struct Alt(
 // RightAssoc says whether a has `<assoc=right>`.
 func (a Alt) RightAssoc() bool = a.Options.Exists((o) => o.Name == "assoc" && o.Value == "right")
 
-// LexerCommand is one command after `->`: `skip`, `channel(HIDDEN)`, `pushMode(X)`.
-struct LexerCommand(Name string, Arg Option[string])
+// LexerCommand is one command after `->`: `skip`, `channel(HIDDEN)`,
+// `pushMode(X)`. ArgPos is where its argument is.
+struct LexerCommand(Name string, Arg Option[string], ArgPos Pos = NoPos)
 
 // Quantifier is the suffix of an element: `?`, `*` or `+`, greedy unless followed by `?`.
 sealed type Quantifier {
@@ -242,16 +279,21 @@ func TokenPositions(g Grammar) Array[Pos] =
 
 // LiteralRules pairs a literal with each lexer rule that is exactly that
 // literal (`VAL: 'val';`), as (literal, rule name), in file order. As in ANTLR
-// (Grammar.getStringLiteralAliasesFromLexerRules), the rule may have up to two
-// commands (`AT: '@' -> more;`).
+// (Grammar.getStringLiteralAliasesFromLexerRules), the rule may have one
+// command (`AT: '@' -> more;`) or two, but not two that both take an
+// argument (`-> type(X), pushMode(M)`): ANTLR's tree pattern for two commands
+// does not match two command calls.
 func LiteralRules(g Grammar) Array[Tuple[string, string]] =
     g.Rules.Filter((r) => r.IsLexer() && !r.Fragment).Collect((r) => r.Alts match {
-        case Array(alt) if alt.Commands.Size() <= 2 => alt.Elements match {
+        case Array(alt) if literalCommands(alt.Commands) => alt.Elements match {
             case Array(Literal(v)) => Some(Tuple(v, r.Name))
             case _ => None[Tuple[string, string]]()
         }
         case _ => None[Tuple[string, string]]()
     })
+
+func literalCommands(cmds Array[LexerCommand]) bool =
+    cmds.Size() <= 1 || cmds.Size() == 2 && !cmds.ForAll(_.Arg.IsDefined())
 
 // LiteralAliases pairs a literal with the lexer rule that is exactly that
 // literal, as (literal, rule name), when one rule is: a parser-rule literal

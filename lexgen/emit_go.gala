@@ -115,6 +115,7 @@ func dfaTables(d DFA, prefix string) string {
         }
         case None() => Tuple(TypeInvalid, -1)
     })
+    val (opLists, accModes) = modeOpLists(d)
     val ranges = m.ClassRanges()
     // The runs cover every code point in order, so those below 128 spell out the ASCII table.
     val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
@@ -136,6 +137,11 @@ func dfaTables(d DFA, prefix string) string {
             "is the token type each DFA state accepts (0: none); skip and more are ANTLR's\n// Lexer.SKIP and Lexer.MORE."),
         goTable(s"${prefix}AccChannel", signedType(accepts.Map(_.V2)), accepts.Map(_.V2),
             "is the channel each accepting state sets, or -1."),
+        goTable(s"${prefix}ModeStart", "int32", d.Starts, "is each lexer mode's start state."),
+        goTable(s"${prefix}AccModes", unsignedType(accModes), accModes, "indexes each accepting state's mode operations in ModeOps."),
+        s"// ${prefix}ModeOps are the mode operations a token's commands run, in order, as\n" +
+            "// (kind, mode) pairs: 1 mode(m), 2 pushMode(m), 3 popMode.\n" +
+            s"var ${prefix}ModeOps = [][]int32{\n" + opLists.Map((ops) => "\t{" + ops.MkString(", ") + "},").MkString("\n") + "\n}\n",
     ).AppendAll(if (m.EOFClass() >= 0) ArrayOf(
         s"// ${prefix}EOFClass is the input class of the end of the input.\n" +
             s"const ${prefix}EOFClass = ${m.EOFClass()}\n",
@@ -166,12 +172,13 @@ func atnTables(m Model, prefix string) string {
         case SkipAction() => TypeSkip
         case MoreAction() => TypeMore
         case TypeAction(t) => t
-        case ChannelAction(_) => 0
+        case _ => 0
     })
     val actChannel = m.Actions.Map((a) => a match {
         case ChannelAction(c) => c
         case _ => -1
     })
+    val actMode = ArrayTabulate(m.Actions.Size(), (id) => m.ModeOps(ArrayOf(id)))
     val transRows = trans.FlatMap((out) => out)
     ArrayOf(
         "",
@@ -189,7 +196,10 @@ func atnTables(m Model, prefix string) string {
             s"var ${prefix}ActLists = [][]int32{\n" + actLists.Map((l) => "\t{" + strings.ReplaceAll(l, ",", ", ") + "},").MkString("\n") + "\n}\n",
         goTable(s"${prefix}ActType", "int32", actType, "is the type each action sets (0: none)."),
         goTable(s"${prefix}ActChannel", "int32", actChannel, "is the channel each action sets (-1: none)."),
-        goTable(s"${prefix}StartTargets", "int32", m.StartTargets, "are the token rules' start states, in priority order."),
+        goTable(s"${prefix}ActModeKind", "int32", actMode.Map(_.HeadOption().GetOrElse(0)), "is the mode operation each action runs (0: none), as in ModeOps."),
+        goTable(s"${prefix}ActModeArg", "int32", actMode.Map(_.LastOption().GetOrElse(0)), "is the mode each action's mode operation names."),
+        goTable(s"${prefix}ModeTargetStart", "int32", codegen.Offsets(m.ModeTargets.Map(_.Size())), "indexes each mode's first token rule start state in ModeTargets."),
+        goTable(s"${prefix}ModeTargets", "int32", m.ModeTargets.FlatMap((ts) => ts), "are each mode's token rules' start states, in priority order."),
     ).MkString("\n")
 }
 
@@ -259,6 +269,10 @@ type @T@ struct {
 	// deferErr, when set, takes each token recognition error's report
 	// instead of the error listeners, to be run later (see galopDeferErrors).
 	deferErr func(report func())
+	// mode is the lexer mode and modes the modes pushMode saved, as in
+	// BaseLexer, whose copies are unexported (see runModeOps).
+	mode  int
+	modes []int
 }
 
 var _ antlr.Lexer = (*@T@)(nil)
@@ -288,6 +302,7 @@ func (l *@T@) load(input antlr.CharStream) {
 	l.data = ""
 	l.lastIndex, l.lastOff = 0, 0
 	l.hitEOF = false
+	l.mode, l.modes = antlr.LexerDefaultMode, l.modes[:0]
 	if input != nil && input.Size() > 0 {
 		l.data = input.GetText(0, input.Size()-1)
 	}
@@ -303,6 +318,7 @@ func (l *@T@) SetInputStream(input antlr.CharStream) {
 func (l *@T@) Reset() {
 	l.BaseLexer.Reset()
 	l.hitEOF = false
+	l.mode, l.modes = antlr.LexerDefaultMode, l.modes[:0]
 }
 
 // offset is the byte offset in data of code point index.
@@ -358,7 +374,7 @@ func (l *@T@) NextToken() antlr.Token {
 		ttype := antlr.LexerMore
 		var m @P@Result
 		for ttype == antlr.LexerMore {
-			@P@Match(data, at, &m)
+			@P@Match(data, at, l.mode, &m)
 			switch {
 			case m.accepted:
 				at = m.end
@@ -366,6 +382,7 @@ func (l *@T@) NextToken() antlr.Token {
 				if m.channel >= 0 {
 					channel = int(m.channel)
 				}
+				l.runModeOps(m.ops)
 			case m.stop.off >= len(data) && m.stop.index == at.index:
 				ttype = antlr.TokenEOF
 			default:
@@ -389,6 +406,28 @@ func (l *@T@) NextToken() antlr.Token {
 			l.SetChannel(channel)
 			l.SetText("")
 			return l.BaseLexer.Emit()
+		}
+	}
+}
+
+// runModeOps runs a token's mode commands, in order, as ANTLR's lexer runs
+// mode, pushMode and popMode. BaseLexer keeps its mode unexported, so the
+// lexer keeps its own copy and mirrors each change there; popMode with no
+// saved mode panics in BaseLexer.PopMode, as in ANTLR.
+func (l *@T@) runModeOps(ops []int32) {
+	for i := 0; i < len(ops); i += 2 {
+		switch m := int(ops[i+1]); ops[i] {
+		case 1:
+			l.mode = m
+			l.SetMode(m)
+		case 2:
+			l.modes = append(l.modes, l.mode)
+			l.mode = m
+			l.PushMode(m)
+		default:
+			l.PopMode()
+			l.mode = l.modes[len(l.modes)-1]
+			l.modes = l.modes[:len(l.modes)-1]
 		}
 	}
 }
@@ -452,6 +491,9 @@ type @P@Result struct {
 	accepted, invalid bool
 	ttype, channel    int32
 	end, stop         @P@Pos
+	// ops are the mode operations of the accepted token's commands, as
+	// ModeOps lists them.
+	ops []int32
 }
 
 // @P@Class is the input class of code point c.
@@ -471,16 +513,17 @@ func @P@Class(c rune) int {
 	return int(@P@RangeClass[lo])
 }
 
-// @P@Match runs the DFA from from and stores the outcome in r: ANTLR's
-// LexerATNSimulator.execATN. The scan keeps the longest match in locals and
-// writes r once: the result is too big to return by value on every token.
-func @P@Match(data string, from @P@Pos, r *@P@Result) {
-	accepted, ttype, channel, end := false, int32(0), int32(0), from
+// @P@Match runs the DFA from from in lexer mode mode and stores the outcome
+// in r: ANTLR's LexerATNSimulator.execATN. The scan keeps the longest match in
+// locals and writes r once: the result is too big to return by value on every
+// token.
+func @P@Match(data string, from @P@Pos, mode int, r *@P@Result) {
+	s := int(@P@ModeStart[mode])
+	accepted, ttype, channel, end, best := false, int32(0), int32(0), from, s
 	invalid := false
-	if t := @P@AccType[0]; t != 0 {
-		accepted, ttype, channel = true, int32(t), int32(@P@AccChannel[0])
+	if t := @P@AccType[s]; t != 0 {
+		accepted, ttype, channel = true, int32(t), int32(@P@AccChannel[s])
 	}
-	s := 0
 	index, off, line, colBase := from.index, from.off, from.line, from.colBase
 	for off < len(data) {
 		c, size := rune(data[off]), 1
@@ -496,7 +539,7 @@ func @P@Match(data string, from @P@Pos, r *@P@Result) {
 		next := int(@P@Edges[s*@P@NumClasses+class])
 		if next < 0 {
 			if next == @P@Dynamic {
-				*r = @P@MatchATN(data, from)
+				*r = @P@MatchATN(data, from, mode)
 				r.invalid = r.invalid || invalid
 				return
 			}
@@ -510,18 +553,19 @@ func @P@Match(data string, from @P@Pos, r *@P@Result) {
 		off += size
 		s = next
 		if t := @P@AccType[s]; t != 0 {
-			accepted, ttype, channel = true, int32(t), int32(@P@AccChannel[s])
+			accepted, ttype, channel, best = true, int32(t), int32(@P@AccChannel[s]), s
 			end = @P@Pos{index, off, line, colBase}
 		}
 	}
-@EOF@	*r = @P@Result{accepted: accepted, ttype: ttype, channel: channel, end: end, stop: @P@Pos{index, off, line, colBase}, invalid: invalid}
+@EOF@	*r = @P@Result{accepted: accepted, ttype: ttype, channel: channel, end: end, stop: @P@Pos{index, off, line, colBase}, invalid: invalid,
+		ops: @P@ModeOps[@P@AccModes[best]]}
 }
 `
 
 // goNoSimTemplate stands in for the simulator when the DFA has no dynamic edge.
 val goNoSimTemplate = `
 // @P@MatchATN is never called: this DFA has no dynamic edges.
-func @P@MatchATN(data string, from @P@Pos) @P@Result {
+func @P@MatchATN(data string, from @P@Pos, mode int) @P@Result {
 	panic("galop: dynamic DFA edge without an ATN")
 }
 `
@@ -657,9 +701,9 @@ func @P@Reach(configs []@P@Config, class int) *@P@Set {
 	return s
 }
 
-// @P@Accept is what configs accept: the type and channel of the first
-// configuration at a rule stop state, after its actions.
-func @P@Accept(configs []@P@Config) (ok bool, ttype, channel int32) {
+// @P@Accept is what configs accept: the type, channel and mode operations
+// of the first configuration at a rule stop state, after its actions.
+func @P@Accept(configs []@P@Config) (ok bool, ttype, channel int32, ops []int32) {
 	for _, c := range configs {
 		if @P@StateFlags[c.state]&1 == 0 {
 			continue
@@ -676,24 +720,27 @@ func @P@Accept(configs []@P@Config) (ok bool, ttype, channel int32) {
 			if ch := @P@ActChannel[ids[i]]; ch >= 0 {
 				channel = ch
 			}
+			if k := @P@ActModeKind[ids[i]]; k != 0 {
+				ops = append(ops, k, @P@ActModeArg[ids[i]])
+			}
 		}
-		return true, ttype, channel
+		return true, ttype, channel, ops
 	}
-	return false, 0, 0
+	return false, 0, 0, nil
 }
 
-// @P@MatchATN matches one token on the ATN, with no limit on rule-call
-// depth: ANTLR's execATN without a DFA cache.
-func @P@MatchATN(data string, from @P@Pos) @P@Result {
+// @P@MatchATN matches one token on the ATN in lexer mode mode, with no
+// limit on rule-call depth: ANTLR's execATN without a DFA cache.
+func @P@MatchATN(data string, from @P@Pos, mode int) @P@Result {
 	var r @P@Result
 	start := @P@NewSet()
-	for i, target := range @P@StartTargets {
+	for i, target := range @P@ModeTargets[@P@ModeTargetStart[mode]:@P@ModeTargetStart[mode+1]] {
 		start.closure(@P@Config{state: target, alt: int32(i + 1)}, false)
 	}
 	configs := start.configs
 	at := from
-	if ok, t, ch := @P@Accept(configs); ok {
-		r = @P@Result{accepted: true, ttype: t, channel: ch, end: at}
+	if ok, t, ch, ops := @P@Accept(configs); ok {
+		r = @P@Result{accepted: true, ttype: t, channel: ch, end: at, ops: ops}
 	}
 	for at.off < len(data) {
 		c, size := @P@At(data, at.off)
@@ -704,8 +751,8 @@ func @P@MatchATN(data string, from @P@Pos) @P@Result {
 		}
 		at = at.advance(c, size)
 		configs = reach
-		if ok, t, ch := @P@Accept(configs); ok {
-			r.accepted, r.ttype, r.channel, r.end = true, t, ch, at
+		if ok, t, ch, ops := @P@Accept(configs); ok {
+			r.accepted, r.ttype, r.channel, r.end, r.ops = true, t, ch, at, ops
 		}
 	}
 @SIMEOFSTEP@	r.stop = at
@@ -722,7 +769,7 @@ val goEOFStep = `	for step := 0; off >= len(data) && step < len(@P@AccType); ste
 		next := int(@P@Edges[s*@P@NumClasses+@P@EOFClass])
 		if next < 0 {
 			if next == @P@Dynamic {
-				*r = @P@MatchATN(data, from)
+				*r = @P@MatchATN(data, from, mode)
 				r.invalid = r.invalid || invalid
 				return
 			}
@@ -730,7 +777,7 @@ val goEOFStep = `	for step := 0; off >= len(data) && step < len(@P@AccType); ste
 		}
 		s = next
 		if t := @P@AccType[s]; t != 0 {
-			accepted, ttype, channel = true, int32(t), int32(@P@AccChannel[s])
+			accepted, ttype, channel, best = true, int32(t), int32(@P@AccChannel[s]), s
 			end = @P@Pos{index, off, line, colBase}
 			break
 		}
@@ -752,8 +799,8 @@ val goSimEOFStep = `	for step := 0; at.off >= len(data) && step < len(@P@StateFl
 			break
 		}
 		configs = reach
-		if ok, t, ch := @P@Accept(configs); ok {
-			r.accepted, r.ttype, r.channel, r.end = true, t, ch, at
+		if ok, t, ch, ops := @P@Accept(configs); ok {
+			r.accepted, r.ttype, r.channel, r.end, r.ops = true, t, ch, at, ops
 			break
 		}
 	}

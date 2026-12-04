@@ -42,12 +42,15 @@ func EmitPython(d DFA, grammar string, className string, channels Array[string],
     val literals = ArrayOf("<INVALID>").AppendAll(literalNames(vocab).Filter(_ != ""))
     val symbols = ArrayOf("<INVALID>").AppendAll(symbolicNames(vocab).Filter(_ != ""))
     val channelConsts = channels.ZipWithIndex().Map((ci) => s"    ${PyName(ci.V1)} = ${ci.V2 + 2}")
+    val modes = modeNames(m)
+    // ANTLR declares every mode but the first as a constant.
+    val modeConsts = modes.ZipWithIndex().Drop(1).Map((mi) => s"    ${mi.V1} = ${mi.V2}")
     val tokenConsts = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Filter((t) => vocab.Names.Get(t) != "")
         .Map((t) => s"    ${PyName(vocab.Names.Get(t))} = $t")
-    val consts = ArrayOf(channelConsts, tokenConsts).Filter(_.NonEmpty()).Map(_.MkString("\n") + "\n").MkString("\n")
+    val consts = ArrayOf(channelConsts, modeConsts, tokenConsts).Filter(_.NonEmpty()).Map(_.MkString("\n") + "\n").MkString("\n")
     val names = ArrayOf(
         pyList("channelNames", ArrayOf("DEFAULT_TOKEN_CHANNEL", "HIDDEN").AppendAll(channels)),
-        pyList("modeNames", ArrayOf("DEFAULT_MODE")),
+        pyList("modeNames", modes),
         pyList("literalNames", literals),
         pyList("symbolicNames", symbols),
         pyList("ruleNames", m.ATN.RuleNames),
@@ -84,6 +87,18 @@ val pyReserved = ArrayOf(
 // underscore when it is a reserved word (a token named `None`).
 func PyName(name string) string = if (pyReserved.Contains(name)) name + "_" else name
 
+// modeNames are the lexer's modes, DEFAULT_MODE first.
+func modeNames(m Model) Array[string] = if (m.ATN.ModeNames.IsEmpty()) ArrayOf(g4.DefaultMode) else m.ATN.ModeNames
+
+// modeOpLists are the distinct mode operation lists of d's accepting states,
+// the empty one first, and each state's index among them.
+func modeOpLists(d DFA) Tuple[Array[Array[int]], Array[int]] {
+    val ops = d.States.Map((st) => st.Accept.Map((acc) => d.Model.ModeOps(acc.Actions)).GetOrElse(EmptyArray[int]()))
+    val keys = ArrayOf("").AppendAll(ops.Map(_.MkString(",")).Filter(_ != "")).Distinct()
+    val lists = keys.Map((k) => ops.Find(_.MkString(",") == k).GetOrElse(EmptyArray[int]()))
+    (lists, ops.Map((o) => keys.IndexOf(o.MkString(","))))
+}
+
 // pyList renders a class attribute holding a list of strings, eight to a line.
 func pyList(name string, values Array[string]) string =
     s"    $name = [\n" + values.Grouped(8).Map((row) => "        " + row.Map((v) => strconv.Quote(v)).MkString(", ") + ",").MkString("\n") + "\n    ]\n"
@@ -107,6 +122,7 @@ func pyTables(d DFA) string {
     val ranges = m.ClassRanges()
     val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
     val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
+    val (opLists, accModes) = modeOpLists(d)
     val edges = "# _EDGES is the DFA, " + s"${d.States.Size()} states by $numClasses classes: _EDGES[s][c] is the\n" +
         "# next state, -1 to stop, or _DYNAMIC.\n_EDGES = (\n" +
         d.Edges.Map((row) => "    (" + row.Grouped(24).Map(_.MkString(", ")).MkString(",\n     ") + (if (row.Size() == 1) ",)," else "),")).MkString("\n") +
@@ -121,6 +137,11 @@ func pyTables(d DFA) string {
         edges,
         pyTuple("_ACC_TYPE", accepts.Map(_.V1), "is the token type each DFA state accepts (0: none); skip and more\n# are ANTLR's Lexer.SKIP and Lexer.MORE."),
         pyTuple("_ACC_CHANNEL", accepts.Map(_.V2), "is the channel each accepting state sets, or -1."),
+        pyTuple("_MODE_STARTS", d.Starts, "is each lexer mode's start state."),
+        pyTuple("_ACC_MODES", accModes, "indexes each accepting state's mode operations in _MODE_OPS."),
+        "# _MODE_OPS are the mode operations a token's commands run, in order, as\n" +
+            "# (kind, mode) pairs: 1 mode(m), 2 pushMode(m), 3 popMode.\n_MODE_OPS = (\n" +
+            opLists.Map((ops) => "    (" + ops.Grouped(2).Map((p) => s"(${p.Head()}, ${p.Last()}), ").MkString("") + "),").MkString("\n") + "\n)\n",
     )
     val sim = if (d.HasDynamicEdges()) pyATNTables(m) + pySimTemplate else pyNoSimTemplate
     tables.MkString("\n") + pyMatchTemplate + sim
@@ -144,7 +165,7 @@ func pyATNTables(m Model) string {
         case SkipAction() => TypeSkip
         case MoreAction() => TypeMore
         case TypeAction(t) => t
-        case ChannelAction(_) => 0
+        case _ => 0
     })
     val actChannel = m.Actions.Map((a) => a match {
         case ChannelAction(c) => c
@@ -165,7 +186,13 @@ func pyATNTables(m Model) string {
             actLists.Map((l) => "    (" + gostrings.ReplaceAll(l, ",", ", ") + (if (gostrings.Contains(l, ",")) ")," else ",),")).MkString("\n") + "\n)\n",
         pyTuple("_ACT_TYPE", actType, "is the type each action sets (0: none)."),
         pyTuple("_ACT_CHANNEL", actChannel, "is the channel each action sets (-1: none)."),
-        pyTuple("_START_TARGETS", m.StartTargets, "are the token rules' start states, in priority order."),
+        "# _MODE_TARGETS are each mode's token rules' start states, in priority order.\n_MODE_TARGETS = (\n" +
+            m.ModeTargets.Map((ts) => "    (" + ts.Map((t) => s"$t, ").MkString("") + "),").MkString("\n") + "\n)\n",
+        "# _ACT_MODE is the mode operation each action runs, as in _MODE_OPS ((0, 0):\n# none).\n_ACT_MODE = (\n" +
+            m.Actions.Map((a) => {
+                val ops = m.ModeOps(ArrayOf(m.Actions.IndexOf(a)))
+                if (ops.IsEmpty()) "    (0, 0)," else s"    (${ops.Head()}, ${ops.Last()}),"
+            }).MkString("\n") + "\n)\n",
     ).MkString("\n")
 }
 
@@ -240,7 +267,7 @@ class @CLASS@(Lexer):
             start, start_line, start_column = at, line, column
             channel = Token.DEFAULT_CHANNEL
             while True:
-                end, ttype, ch, stop = _match(classes, at, n)
+                end, ttype, ch, stop, ops = _match(classes, at, n, self._mode)
                 if end < 0:
                     if stop >= n and stop == at:
                         ttype = Token.EOF
@@ -273,6 +300,14 @@ class @CLASS@(Lexer):
                     at = end
                     if ch >= 0:
                         channel = ch
+                    # The token's mode commands, in order.
+                    for kind, mode in ops:
+                        if kind == 1:
+                            self.mode(mode)
+                        elif kind == 2:
+                            self.pushMode(mode)
+                        else:
+                            self.popMode()
                 if at >= n:
                     self._hitEOF = True
                 if ttype != Lexer.MORE:
@@ -312,21 +347,22 @@ def _classes(text):
     return [ord(c) for c in text.translate(_CLASS_MAP)]
 
 
-def _match(classes, i, n):
-    """Runs the DFA from index i: ANTLR's LexerATNSimulator.execATN. It
-    returns where the longest match ends (-1 for none), its token type and
-    channel, and where the scan stopped."""
+def _match(classes, i, n, mode=0):
+    """Runs the DFA from index i in lexer mode mode: ANTLR's
+    LexerATNSimulator.execATN. It returns where the longest match ends (-1 for
+    none), its token type, channel and mode operations, and where the scan
+    stopped."""
     start = i
     edges = _EDGES
     acc = _ACC_TYPE
-    best = 0 if acc[0] else -1
+    s = _MODE_STARTS[mode]
+    best = s if acc[s] else -1
     end = i
-    s = 0
     while i < n:
         s = edges[s][classes[i]]
         if s < 0:
             if s == _DYNAMIC:
-                return _match_atn(classes, start, n)
+                return _match_atn(classes, start, n, mode)
             break
         i += 1
         if acc[s]:
@@ -342,21 +378,21 @@ def _match(classes, i, n):
                 s = edges[s][_EOF_CLASS]
                 if s < 0:
                     if s == _DYNAMIC:
-                        return _match_atn(classes, start, n)
+                        return _match_atn(classes, start, n, mode)
                     break
                 if acc[s]:
                     best = s
                     end = i
                     break
     if best < 0:
-        return -1, 0, -1, i
-    return end, acc[best], _ACC_CHANNEL[best], i
+        return -1, 0, -1, i, ()
+    return end, acc[best], _ACC_CHANNEL[best], i, _MODE_OPS[_ACC_MODES[best]]
 `
 
 // pyNoSimTemplate stands in for the simulator when the DFA has no dynamic edge.
 val pyNoSimTemplate = `
 
-def _match_atn(classes, i, n):
+def _match_atn(classes, i, n, mode):
     """Never called: this DFA has no dynamic edges."""
     raise RuntimeError("galop: dynamic DFA edge without an ATN")
 `
@@ -428,8 +464,8 @@ def _reach(configs, k):
 
 
 def _accept(configs):
-    """What configs accept: the type and channel of the first configuration
-    at a rule stop state, after its actions; None if none is."""
+    """What configs accept: the type, channel and mode operations of the first
+    configuration at a rule stop state, after its actions; None if none is."""
     for c in configs:
         if not _STATE_FLAGS[c[0]] & 1:
             continue
@@ -438,28 +474,31 @@ def _accept(configs):
         while a is not None:
             ids.append(a[0])
             a = a[1]
-        ttype, channel = _STATE_TYPE[c[0]], -1
+        ttype, channel, ops = _STATE_TYPE[c[0]], -1, []
         for a in reversed(ids):
             if _ACT_TYPE[a]:
                 ttype = _ACT_TYPE[a]
             if _ACT_CHANNEL[a] >= 0:
                 channel = _ACT_CHANNEL[a]
-        return ttype, channel
+            if _ACT_MODE[a][0]:
+                ops.append(_ACT_MODE[a])
+        return ttype, channel, tuple(ops)
     return None
 
 
-def _match_atn(classes, i, n):
-    """Matches one token on the ATN, with no limit on rule-call depth:
-    ANTLR's execATN without a DFA cache. It returns what _match returns."""
+def _match_atn(classes, i, n, mode):
+    """Matches one token on the ATN in lexer mode mode, with no limit on
+    rule-call depth: ANTLR's execATN without a DFA cache. It returns what
+    _match returns."""
     configs = []
     seen = set()
-    for alt, target in enumerate(_START_TARGETS, 1):
+    for alt, target in enumerate(_MODE_TARGETS[mode], 1):
         _closure(configs, seen, (target, alt, False, None, None), False)
-    end, ttype, channel = -1, 0, -1
+    end, ttype, channel, ops = -1, 0, -1, ()
     accepted = _accept(configs)
     if accepted is not None:
         end = i
-        ttype, channel = accepted
+        ttype, channel, ops = accepted
     while i < n:
         reach = _reach(configs, classes[i])
         if not reach:
@@ -469,7 +508,7 @@ def _match_atn(classes, i, n):
         accepted = _accept(configs)
         if accepted is not None:
             end = i
-            ttype, channel = accepted
+            ttype, channel, ops = accepted
     else:
         # The end-of-input step, as in _match.
         if _EOF_CLASS >= 0:
@@ -481,7 +520,7 @@ def _match_atn(classes, i, n):
                 accepted = _accept(configs)
                 if accepted is not None:
                     end = i
-                    ttype, channel = accepted
+                    ttype, channel, ops = accepted
                     break
-    return end, ttype, channel, i
+    return end, ttype, channel, i, ops
 `

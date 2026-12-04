@@ -35,7 +35,10 @@ func Compile(g g4.Grammar) Either[Array[diag.Diagnostic], Compiled] {
     val returns = parser.tailReturns()
     val ruleIRs = built.Map((ir) => ir.Copy(Alts = ir.Alts.Map((a) => a.Copy(Steps = retargetCalls(a.Steps, returns)))))
     val lexer = newBuilder(true, vocab, lexerRules)
-    val tokensStart = lexer.tokensStart()
+    // Implicit literal rules are in the first mode.
+    val modes = g.ModeNames()
+    val ruleModes = lexerRules.Map((r) => if (r.Mode == 0) g4.DefaultMode else g.RuleMode(r))
+    val modeStarts = modes.Map((m) => lexer.tokensStart(ruleModes.Map(_ == m)))
     lexerRules.ZipWithIndex().ForEach((ri) => lexer.rule(ri.V2, ri.V1))
     val errors = rewriteErrors.AppendAll(parser.located(g)).AppendAll(lexer.located(g))
     if errors.NonEmpty() {
@@ -46,7 +49,8 @@ func Compile(g g4.Grammar) Either[Array[diag.Diagnostic], Compiled] {
         Vocab = vocab,
         Parser = When(parserRules.NonEmpty(), parser.finish(ParserATN(), g.Name, None[int](), EmptyArray[Option[int]]())),
         Rules = ruleIRs,
-        Lexer = When(lexerRules.NonEmpty(), lexer.finish(LexerATN(), g.Name, Some(tokensStart), tokenTypes)),
+        Lexer = When(lexerRules.NonEmpty(), lexer.finish(LexerATN(), g.Name, Some(modeStarts.Head()), tokenTypes)
+            .Copy(ModeNames = modes, ModeStarts = modeStarts)),
     ))
 }
 
@@ -219,11 +223,12 @@ func (b Ptr[builder]) finish(kind ATNKind, name string, tokensStart Option[int],
     ATN(kind, name, states, b.names, b.ruleStart, b.ruleStop, b.decisions, b.vocab, tokensStart, tokenTypes, b.labels, b.wildcards, b.precedences, b.contextSteps)
 }
 
-// tokensStart creates a lexer's start state: one alternative per token rule,
-// in rule order, which is the priority order for equally long matches.
-func (b Ptr[builder]) tokensStart() int {
+// tokensStart creates the start state of a lexer mode: one alternative per
+// token rule in the mode (inMode, by rule), in rule order, which is the
+// priority order for equally long matches.
+func (b Ptr[builder]) tokensStart(inMode Array[bool]) int {
     val start = b.state(-1, TokensStartState())
-    b.rules.ZipWithIndex().Filter((ri) => !ri.V1.Fragment).ForEach((ri) => b.eps(start, b.ruleStart.Get(ri.V2)))
+    b.rules.ZipWithIndex().Filter((ri) => !ri.V1.Fragment && inMode.Get(ri.V2)).ForEach((ri) => b.eps(start, b.ruleStart.Get(ri.V2)))
     b.decide(start, -1, AltBlock(), true, "tokens")
     start
 }

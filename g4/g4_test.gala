@@ -151,7 +151,9 @@ func TestParseErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "element options other than assoc", Input = "grammar g;\na: <fail=x> b;", Expected = "2:5: galop does not support the element option fail yet"),
     Case[string, string](Name = "import without a name", Input = "grammar g;\nimport ;", Expected = "2:8: syntax error: expected a grammar name, found ';'"),
     Case[string, string](Name = "import without a semicolon", Input = "grammar g;\nimport A\na: b;", Expected = "3:1: syntax error: expected ';', found 'a'"),
-    Case[string, string](Name = "lexer modes", Input = "lexer grammar g;\nA: 'a';\nmode M;\nB: 'b';", Expected = "3:1: galop does not support lexer modes yet"),
+    // ANTLR's grammar reads lexer rules before the first mode, and only lexer rules in a mode.
+    Case[string, string](Name = "mode before any rule", Input = "lexer grammar g;\nmode M;\nB: 'b';", Expected = "2:1: syntax error: 'mode' came as a complete surprise to me"),
+    Case[string, string](Name = "parser rule in a mode", Input = "lexer grammar g;\nA: 'a';\nmode M;\nb: 'b';", Expected = "4:1: syntax error: 'b' came as a complete surprise to me"),
     Case[string, string](Name = "bad range", Input = "grammar g;\nA: 'a'..B;", Expected = "2:9: syntax error: expected a literal after '..', found 'B'"),
     Case[string, string](Name = "lex error surfaces", Input = "grammar g;\nA: 'a", Expected = "2:4: unterminated string literal"),
 )
@@ -163,7 +165,7 @@ func TestParseErrorCodes(t T) T = RunCases[string, int](t,
     }, want),
     Case[string, int](Name = "syntax error", Input = "a: b;", Expected = 50),
     Case[string, int](Name = "unterminated string", Input = "grammar g;\nA: 'a", Expected = 152),
-    Case[string, int](Name = "unsupported", Input = "lexer grammar g;\nA: 'a';\nmode M;\nB: 'b';", Expected = 500),
+    Case[string, int](Name = "unsupported", Input = "grammar g;\na[int x]: b;", Expected = 500),
 )
 
 // checkText runs Check on src and renders each diagnostic as `code line:col: message`.
@@ -196,6 +198,28 @@ func TestCheck(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "parser grammar without a vocabulary", Input = "parser grammar g;\na: B;", Expected = "125 2:4: implicit definition of token B in parser"),
     Case[string, string](Name = "tokenVocab supplies the tokens", Input = "parser grammar g;\noptions { tokenVocab = L; }\na: B;", Expected = ""),
     Case[string, string](Name = "no rules", Input = "lexer grammar Empty;", Expected = "99 1:15: grammar Empty has no rules"),
+    // Lexer modes, with ANTLR 4.13.1's errors and positions.
+    Case[string, string](
+        Name = "modes",
+        Input = "lexer grammar g;\nA: 'a' -> pushMode(M), mode(DEFAULT_MODE), pushMode(1);\nmode M;\nB: 'b' -> popMode;\nmode M;\nC: 'c';\nmode DEFAULT_MODE;\nD: 'd';",
+        Expected = "",
+    ),
+    Case[string, string](Name = "unknown mode", Input = "lexer grammar g;\nA: 'a' -> pushMode(N);\nmode M;\nB: 'b';", Expected = "176 2:20: N is not a recognized mode name"),
+    Case[string, string](
+        Name = "each mode declaration needs a non-fragment rule",
+        Input = "lexer grammar g;\nA: 'a';\nmode M;\nmode N;\nB: 'b';\nmode M;\nfragment F: 'f';",
+        Expected = "145 3:6: lexer mode M must contain at least one non-fragment rule; 145 6:6: lexer mode M must contain at least one non-fragment rule",
+    ),
+    Case[string, string](
+        Name = "a mode named like a token, a channel like a mode",
+        Input = "lexer grammar g;\ntokens { T }\nchannels { CH }\nA: 'a';\nmode A;\nB: 'b';\nmode T;\nC: 'c';\nmode CH;\nD: 'd';",
+        Expected = "162 3:12: channel CH conflicts with mode with same name; 170 5:1: mode A conflicts with token with same name; 170 7:1: mode T conflicts with token with same name",
+    ),
+    Case[string, string](
+        Name = "modes outside a lexer grammar",
+        Input = "grammar g;\ns: A;\nA: 'a' -> pushMode(M);\nmode M;\nB: 'b' -> popMode;",
+        Expected = "176 3:20: M is not a recognized mode name; 120 4:6: lexical modes are only allowed in lexer grammars",
+    ),
     Case[string, string](Name = "unknown associativity", Input = "grammar g;\ne: <assoc=up> e '^' e | B;\nB: 'b';", Expected = "84 2:5: unsupported option value assoc=up"),
     // ANTLR checks a combined grammar's actions in the lexer it extracts and
     // again in the parser, and reports a repeat in both.
@@ -341,6 +365,19 @@ WS : [ \t\r\n]+ -> skip ;
 LINE_COMMENT: '//' ~[\r\n]* -> channel(COMMENTS) ;
 BLOCK_COMMENT: '/*' .*? '*/' -> channel(HIDDEN), type(EXTRA) ;
 `
+
+// TestParseModes checks the model of lexer modes: each rule's declaration,
+// the modes in ANTLR's numbering, and the formatted grammar.
+func TestParseModes(t T) T {
+    val src = "lexer grammar L;\nA: 'a' -> pushMode(M);\nmode M;\nB: 'b' -> popMode;\nmode N;\nC: 'c';\nmode M;\nD: 'd';\n"
+    val (t1, g) = parseOrFail(t, src)
+    val t2 = Eq(t1, g.Modes.Map(_.Name), ArrayOf("M", "N", "M"))
+    val t3 = Eq(t2, g.Rules.Map((r) => g.RuleMode(r)), ArrayOf("DEFAULT_MODE", "M", "N", "M"))
+    val t4 = Eq(t3, g.ModeNames(), ArrayOf("DEFAULT_MODE", "M", "N"))
+    val t5 = Eq(t4, g.Rules.Get(0).Alts.Head().Commands.Head().ArgPos, Pos(2, 20))
+    val t6 = Eq(t5, Format(g), "lexer grammar L;\n\nA: 'a' -> pushMode(M);\n\nmode M;\n\nB: 'b' -> popMode;\n\nmode N;\n\nC: 'c';\n\nmode M;\n\nD: 'd';\n")
+    Eq(t6, RoundTrip(g), None[string]())
+}
 
 func TestFeatureGrammarRoundTrips(t T) T {
     val (t1, g) = parseOrFail(t, featureGrammar)
