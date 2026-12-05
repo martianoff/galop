@@ -1,0 +1,647 @@
+package python
+
+// antlrRuntimeTemplate is the antlr flavor's parser runtime: the parse runs
+// as the native parser's does, on the default-channel tokens of ANTLR's token
+// stream, and then replays the tree through the ANTLR parser's own
+// tree-building methods (enterRule, enterOuterAlt, consume, exitRule and the
+// left-recursion ones), which build ANTLR's contexts, tell its parse
+// listeners, and leave the parser and its token stream as ANTLR's parse
+// leaves them. Errors go to the parser's error listeners at the point of the
+// replay where ANTLR's parse reports them, and the lexer's, which filling the
+// token stream records instead of reporting, to the lexer's, where ANTLR's
+// stream would read the token after them (see DESIGN.md, "The Python parser,
+// antlr flavor").
+val antlrRuntimeTemplate = `
+
+class _Hidden:
+    """An off-channel token between default-channel tokens: its text's span
+    in _StreamTokens.src, and the index of the default-channel token after it."""
+
+    __slots__ = ("start", "end", "next")
+
+    def __init__(self, start, end, nxt):
+        self.start = start
+        self.end = end
+        self.next = nxt
+
+
+def _hidden_next(h):
+    return h.next
+
+
+class _StreamTokens:
+    """What the native parse reads of an ANTLR token stream, as the native
+    lexer's Tokens has it: the default-channel tokens from the stream's
+    position to EOF (antlr holds ANTLR's), and the lexer's errors, recorded
+    while the stream filled, each with the index of the first default-channel
+    token after it (error_at). What only error messages read is worked out
+    when first read (see _messages): src, the tokens' text joined, as ANTLR's
+    BufferedTokenStream.getText reads it, each token's span in it, its line
+    and column, and the off-channel tokens between them (hidden)."""
+
+    def __init__(self, tokens, types, antlr):
+        # tokens are all of the stream's tokens from its position, to EOF.
+        self.tokens = tokens
+        self.types = types
+        self.antlr = antlr
+        self.errors = []
+        self.error_at = []
+
+    def __len__(self):
+        return len(self.types)
+
+    def __getattr__(self, name):
+        if name in ("src", "starts", "ends", "lines", "columns", "hidden"):
+            self._messages()
+            return getattr(self, name)
+        raise AttributeError(name)
+
+    def _messages(self):
+        texts, starts, ends, lines, columns, hidden = [], [], [], [], [], []
+        pos = 0
+        for t in self.tokens:
+            text = t.text if t.type != EOF else ""
+            if t.channel == self.channel or t.type == EOF:
+                starts.append(pos)
+                ends.append(pos + len(text))
+                lines.append(t.line)
+                columns.append(t.column)
+            else:
+                hidden.append(_Hidden(pos, pos + len(text), len(starts)))
+            texts.append(text)
+            pos += len(text)
+        self.src = "".join(texts)
+        self.starts, self.ends, self.lines, self.columns, self.hidden = starts, ends, lines, columns, hidden
+
+    def text(self, i):
+        if self.types[i] == EOF:
+            return "<EOF>"
+        return self.src[self.starts[i]:self.ends[i]]
+
+    def hidden_before(self, i):
+        """The off-channel tokens between token i-1 and token i."""
+        lo = _bisect_left(self.hidden, i, key=_hidden_next)
+        return self.hidden[lo:_bisect_right(self.hidden, i, lo=lo, key=_hidden_next)]
+
+
+class _LexerErrors(_ErrorListener):
+    """Records a lexer's errors while its token stream fills, each with how
+    many tokens the stream held then."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.calls = []
+
+    def syntaxError(self, recognizer, offendingSymbol, line, column, msg, e):
+        self.calls.append((len(self.stream.tokens), (recognizer, offendingSymbol, line, column, msg, e)))
+
+
+def _stream_tokens(stream):
+    """Fills stream and returns its _StreamTokens from its position."""
+    stream.LT(1)
+    first = stream.index
+    source = stream.tokenSource
+    listeners = getattr(source, "_listeners", None)
+    recorder = _LexerErrors(stream)
+    if listeners is not None:
+        source._listeners = [recorder]
+    try:
+        stream.fill()
+    finally:
+        if listeners is not None:
+            source._listeners = listeners
+    channel = stream.channel
+    tokens = stream.tokens[first:]
+    if all(t.channel == channel for t in tokens):
+        antlr = tokens
+    else:
+        antlr = [t for t in tokens if t.channel == channel or t.type == EOF]
+    # fill reads to EOF, the last token.
+    ts = _StreamTokens(tokens, [t.type for t in antlr], antlr)
+    ts.channel = channel
+    # The lexer reported an error made while the stream held n tokens when the
+    # stream read token n.
+    k = 0
+    for n, call in recorder.calls:
+        while k < len(antlr) - 1 and antlr[k].tokenIndex < n:
+            k += 1
+        ts.errors.append(call)
+        ts.error_at.append(k)
+    return ts
+
+
+class _Tables:
+    """What the replay needs of the ANTLR parser class, looked up once: each
+    rule's context classes (the rule's, then its labeled alternatives', as the
+    tree numbers them), its labels and its start state in ANTLR's ATN."""
+
+    def __init__(self, cls):
+        self.contexts = tuple(tuple(getattr(cls, name) for name in names) for names in _CONTEXT_NAMES)
+        self.start = tuple(cls.atn.ruleToStartState[r].stateNumber for r in range(len(_CONTEXT_NAMES)))
+        # direct says the class builds contexts with the runtime's own
+        # methods, so that _Direct may build them without calling them.
+        self.direct = all(getattr(cls, m) is getattr(_RuntimeParser, m) for m in _TREE_METHODS)
+
+
+# _TREE_METHODS are the Parser methods that build the tree and tell parse
+# listeners; a parser class that overrides one is replayed through them.
+_TREE_METHODS = (
+    "enterRule", "exitRule", "enterOuterAlt", "enterRecursionRule", "pushNewRecursionContext",
+    "unrollRecursionContexts", "consume", "addContextToParseTree", "triggerEnterRuleEvent",
+    "triggerExitRuleEvent", "match", "matchWildcard",
+)
+
+
+class _Proto:
+    """What a labeled alternative's context copies from the rule's (copyFrom),
+    for _Direct, which makes no context for the rule."""
+
+    __slots__ = ("parentCtx", "invokingState", "start", "stop", "children")
+
+    def __init__(self):
+        self.stop = None
+        self.children = None
+
+
+class _Direct:
+    """Builds ANTLR's contexts for a native tree without syntax errors, for a
+    parser without parse listeners: the contexts, their fields and the
+    parser's state are what _Build leaves, without calling the parser's
+    methods for each node and token."""
+
+    def __init__(self, parser, tables, tree):
+        self.p = parser
+        self.tables = tables
+        self.tree = tree
+        self.antlr = tree.tokens.antlr
+        # state is the parser's state as ANTLR's methods would set it.
+        self.state = parser.state
+        self.proto = _Proto()
+        # before is the token before the parse's first, the stop token of a
+        # node that ends before it.
+        self.before = parser._input.LT(-1)
+        labels = {}
+        for node, tok, label in tree.token_labels:
+            labels.setdefault(node, []).append((tok, label))
+        self.token_labels = labels
+        self.label = _Build.label.__get__(self)
+
+    def stop(self, node):
+        i = self.tree.stop[node]
+        return self.antlr[i] if i >= 0 else self.before
+
+    def context(self, rule, alt, parent, invoking, start):
+        """A rule's context, or its labeled alternative's, as ANTLR makes it."""
+        classes = self.tables.contexts[rule]
+        if not alt:
+            ctx = classes[0](self.p, parent, invoking)
+            ctx.start = start
+            return ctx
+        proto = self.proto
+        proto.parentCtx = parent
+        proto.invokingState = invoking
+        proto.start = start
+        return classes[alt](self.p, proto)
+
+    def kids(self, node, ctx, first):
+        tree = self.tree
+        kids = tree.kids[node]
+        rule = tree.rule[node]
+        labs = self.token_labels.get(node)
+        antlr = self.antlr
+        children = ctx.children
+        if children is None:
+            children = ctx.children = []
+        for j in range(first, len(kids)):
+            k = kids[j]
+            if k >= 0:
+                child = self.build(k, ctx)
+                if tree.node_label[k]:
+                    self.label(ctx, rule, tree.node_label[k], child)
+                continue
+            tok = antlr[-1 - k]
+            tn = _TerminalNode(tok)
+            tn.parentCtx = ctx
+            children.append(tn)
+            if labs:
+                for t, lab in labs:
+                    if t == -1 - k:
+                        self.label(ctx, rule, lab, tok)
+        if not children:
+            ctx.children = None
+
+    def build(self, node, parent):
+        tree = self.tree
+        rule = tree.rule[node]
+        if _RECURSIVE[rule]:
+            return self.build_recursive(node, rule, parent)
+        ctx = self.context(rule, tree.alt[node], parent, self.state, self.antlr[tree.start[node]])
+        self.state = self.tables.start[rule]
+        if parent is not None:
+            parent.addChild(ctx)
+        self.kids(node, ctx, 0)
+        ctx.stop = self.stop(node)
+        self.state = ctx.invokingState
+        return ctx
+
+    def build_recursive(self, node, rule, parent):
+        tree = self.tree
+        chain = [node]
+        while True:
+            kids = tree.kids[chain[-1]]
+            if kids and kids[0] >= 0 and tree.rule[kids[0]] == rule:
+                chain.append(kids[0])
+            else:
+                break
+        chain.reverse()
+        parent_state = self.state
+        start = self.tables.start[rule]
+        primary = chain[0]
+        ctx = self.context(rule, tree.alt[primary], parent, parent_state, self.antlr[tree.start[primary]])
+        self.state = start
+        self.kids(primary, ctx, 0)
+        ctx.stop = self.stop(primary)
+        for i in range(1, len(chain)):
+            n = chain[i]
+            prev = ctx
+            ctx = self.context(rule, tree.alt[n], parent, parent_state, None)
+            left = tree.node_label[chain[i - 1]]
+            if left:
+                self.label(ctx, rule, left, prev)
+            # pushNewRecursionContext
+            prev.parentCtx = ctx
+            prev.invokingState = start
+            ctx.start = prev.start
+            ctx.addChild(prev)
+            self.kids(n, ctx, 1)
+        # unrollRecursionContexts
+        ctx.stop = self.stop(chain[-1])
+        ctx.parentCtx = parent
+        if parent is not None:
+            parent.addChild(ctx)
+        return ctx
+
+
+class _Build:
+    """Builds ANTLR's contexts for a native tree with the parser's own
+    tree-building methods. events are the errors to report, in order, as
+    (node, kids, how, error): a syntax error (a ParseError) while node has
+    kids children (how 0); a lexer error (the lexer listener's arguments) at
+    its point of Tree.lexer_points."""
+
+    def __init__(self, parser, tables, tree, events):
+        self.p = parser
+        self.tables = tables
+        self.tree = tree
+        self.ts = tree.tokens
+        self.events = events
+        self.next_event = 0
+        self.conjured = {}
+        self.reported = {}
+        labels = {}
+        for node, tok, label in tree.token_labels:
+            labels.setdefault(node, []).append((tok, label))
+        self.token_labels = labels
+        exceptions = {}
+        for node, at, kind, start in tree.exceptions:
+            exceptions.setdefault(node, []).append((at, kind, start))
+        self.exceptions = exceptions
+        # The left-recursive nodes whose loop began an iteration that an
+        # error ended, with their number of children then.
+        self.iterating = {it[0]: it[1] for it in tree.open_iterations}
+
+    def flush(self, node, kids, how):
+        """Reports the errors ANTLR reports at this point of the replay: while
+        node has kids children (how 0), or as consuming child kids moves the
+        token stream on (how 1)."""
+        ev = self.events
+        i = self.next_event
+        while i < len(ev) and ev[i][0] == node and ev[i][1] == kids and ev[i][2] == how:
+            self.report(ev[i])
+            i += 1
+        self.next_event = i
+
+    def finish(self):
+        """Reports any errors left."""
+        while self.next_event < len(self.events):
+            self.report(self.events[self.next_event])
+            self.next_event += 1
+
+    def report(self, ev):
+        err = ev[3]
+        if err is None:
+            # A loop iteration of a left-recursive rule begins.
+            if self.p._parseListeners is not None:
+                self.p.triggerExitRuleEvent()
+            return
+        if not isinstance(err, ParseError):
+            err[0].getErrorListenerDispatch().syntaxError(*err)
+            return
+        e = None
+        if err.kind:
+            e = self.exception(err.kind, err.token, err.start, err.msg)
+            self.reported[(err.node, err.token)] = e
+        self.p.notifyErrorListeners(err.msg, self.token(err.token), e)
+
+    def exception(self, kind, at, start, msg):
+        """The RecognitionException ANTLR raises for an error of kind at token at."""
+        p = self.p
+        tok = self.token(at)
+        if kind == NO_VIABLE_ALT:
+            return _NoViableAlt(p, p._input, self.token(start) if start >= 0 else tok, tok, None, p._ctx)
+        if kind == INPUT_MISMATCH:
+            e = _InputMismatch(p)
+        else:
+            e = _FailedPredicate(p, msg[msg.find("{") + 1:msg.rfind("}?")])
+        e.offendingToken = tok
+        return e
+
+    def set_exception(self, node, ctx):
+        """Sets the exception of node's context, ctx, if an error ended it."""
+        for at, kind, start in self.exceptions.get(node, ()):
+            e = self.reported.get((node, at))
+            ctx.exception = e if e is not None else self.exception(kind, at, start, "rule {}?")
+
+    def token(self, i):
+        """ANTLR's token i; past the tokens, the one the recovery made up, made
+        as ANTLR's getMissingSymbol makes it."""
+        ts = self.ts
+        if i < len(ts.types):
+            return ts.antlr[i]
+        t = self.conjured.get(i)
+        if t is None:
+            typ, text, line, column = self.tree.conjured[i - len(ts.types)]
+            cur = self.p.getCurrentToken()
+            t = self.p.getTokenFactory().create(cur.source, typ, text, _AToken.DEFAULT_CHANNEL, -1, -1, line, column)
+            self.conjured[i] = t
+        return t
+
+    def label(self, ctx, rule, number, value):
+        if number < 0:
+            # The current token, before a set match that raised.
+            name, is_list, _ = _LABELS[rule][-number - 1]
+            if not is_list:
+                setattr(ctx, name, value)
+            return
+        name, is_list, temps = _LABELS[rule][number - 1]
+        if not is_list:
+            setattr(ctx, name, value)
+            return
+        if temps:
+            # The attribute the generated code stores the value in first.
+            p = self.p
+            if isinstance(value, _ParserRuleContext):
+                setattr(ctx, "_" + p.ruleNames[value.getRuleIndex()], value)
+            else:
+                attrs = vars(ctx)
+                temp = "s%d" % value.type
+                if temp not in attrs and 0 <= value.type < len(p.symbolicNames):
+                    temp = "_" + p.symbolicNames[value.type]
+                if temp in attrs:
+                    setattr(ctx, temp, value)
+        getattr(ctx, name).append(value)
+
+    def kids(self, node, first, loop=-1):
+        """Adds node's children from first to the parser's context; the
+        caller then reports the errors after them (end). loop is where the
+        loop of a left-recursive rule begins among a primary node's children,
+        whose stop token the generated code sets then."""
+        tree = self.tree
+        p = self.p
+        errs = tree.error_kids
+        labs = self.token_labels.get(node)
+        kids = tree.kids[node]
+        rule = tree.rule[node]
+        n = len(self.ts.types)
+        for j in range(first, len(kids)):
+            if j == loop:
+                p._ctx.stop = p._input.LT(-1)
+            self.flush(node, j, 0)
+            k = kids[j]
+            if k >= 0:
+                child = self.build(k)
+                if tree.node_label[k]:
+                    self.label(p._ctx, rule, tree.node_label[k], child)
+                continue
+            i = -1 - k
+            if i < n:
+                # Parser.consume: the stream moves on, reading the next token,
+                # before the node is added and the listeners hear of it.
+                o = p.getCurrentToken()
+                if o.type != EOF:
+                    p._input.consume()
+                    self.flush(node, j, 1)
+                listeners = p._parseListeners
+                if p.buildParseTrees or listeners:
+                    if errs and (node, j) in errs:
+                        tn = p._ctx.addErrorNode(o)
+                        if listeners:
+                            for listener in listeners:
+                                listener.visitErrorNode(tn)
+                    else:
+                        tn = p._ctx.addTokenNode(o)
+                        if listeners:
+                            for listener in listeners:
+                                listener.visitTerminal(tn)
+            elif p.buildParseTrees:
+                # Parser.match adds the token single-token insertion made up.
+                p._ctx.addErrorNode(self.token(i))
+            if labs:
+                for tok, lab in labs:
+                    if tok == i:
+                        self.label(p._ctx, rule, lab, self.token(i))
+        if loop == len(kids):
+            p._ctx.stop = p._input.LT(-1)
+        if labs:
+            # Labels of tokens that are not children: the token a set match
+            # made up, or the current token when it raised.
+            for tok, lab in labs:
+                if -1 - tok not in kids:
+                    self.label(p._ctx, rule, lab, self.token(tok))
+
+    def end(self, node):
+        """Reports the errors after node's children."""
+        self.flush(node, len(self.tree.kids[node]), 0)
+
+    def build(self, node):
+        """Builds node's context as ANTLR's rule method does; returns it."""
+        tree = self.tree
+        rule = tree.rule[node]
+        if _RECURSIVE[rule]:
+            return self.build_recursive(node, rule)
+        p = self.p
+        classes = self.tables.contexts[rule]
+        ctx = classes[0](p, p._ctx, p.state)
+        p.enterRule(ctx, self.tables.start[rule], rule)
+        alt = tree.alt[node]
+        if alt:
+            ctx = classes[alt](p, ctx)
+            p.enterOuterAlt(ctx, alt)
+        elif len(classes) == 1:
+            p.enterOuterAlt(ctx, 1)
+        self.kids(node, 0)
+        self.end(node)
+        self.set_exception(node, ctx)
+        p.exitRule()
+        return ctx
+
+    def build_recursive(self, node, rule):
+        """build for a left-recursive rule: node is the last of a chain of
+        contexts, each the first child of the next."""
+        tree = self.tree
+        p = self.p
+        chain = [node]
+        while True:
+            kids = tree.kids[chain[-1]]
+            if kids and kids[0] >= 0 and tree.rule[kids[0]] == rule:
+                chain.append(kids[0])
+            else:
+                break
+        chain.reverse()
+        parent, parent_state = p._ctx, p.state
+        classes = self.tables.contexts[rule]
+        start = self.tables.start[rule]
+        ctx = classes[0](p, parent, parent_state)
+        p.enterRecursionRule(ctx, start, rule, 0)
+        p.enterOuterAlt(ctx, 1)
+        primary = chain[0]
+        if tree.alt[primary]:
+            ctx = classes[tree.alt[primary]](p, ctx)
+            p._ctx = ctx
+        # The generated code sets the stop token as the loop begins: after the
+        # primary alternative, unless it raised.
+        if primary in self.iterating:
+            loop = self.iterating[primary]
+        elif primary not in self.exceptions:
+            loop = len(tree.kids[primary])
+        else:
+            loop = -1
+        self.kids(primary, 0, loop)
+        self.end(primary)
+        self.set_exception(primary, ctx)
+        for i in range(1, len(chain)):
+            n = chain[i]
+            if p._parseListeners is not None:
+                p.triggerExitRuleEvent()
+            prev = ctx
+            alt = tree.alt[n]
+            ctx = classes[0](p, parent, parent_state)
+            if alt:
+                ctx = classes[alt](p, ctx)
+            left = tree.node_label[chain[i - 1]]
+            if left:
+                self.label(ctx, rule, left, prev)
+            p.pushNewRecursionContext(ctx, start, rule)
+            self.kids(n, 1)
+            self.end(n)
+            self.set_exception(n, ctx)
+        p.unrollRecursionContexts(parent)
+        return ctx
+
+
+class _BailReplay(_Replay):
+    """The first-error replay under BailErrorStrategy, whose sync does nothing
+    and whose recoverInline raises at once; peek is how far it read."""
+
+    __slots__ = ()
+
+    def _la(self, i):
+        j = self.pos + i - 1
+        if j > self.peek:
+            self.peek = j
+        types = self.types
+        return types[j] if j < len(types) else types[-1]
+
+    def _sync(self, s, block_start):
+        return
+
+    def _recover_inline(self, s, nxt):
+        raise _Report(self.pos, "mismatched input")
+
+
+def _bail(parser, ts, rule):
+    """BailErrorStrategy: ANTLR's first syntax error ends the parse with
+    ParseCancellationException. A failed prediction or precedence predicate
+    raises in a rule, whose generated code reports it before the strategy's
+    recover cancels; a failed match cancels unreported. The lexer's errors
+    are reported up to the token the parse read, or all of them when the
+    report's message filled the token stream."""
+    r = _BailReplay(ts)
+    try:
+        r.run(_RULE_START[rule])
+        # No error where the native parse failed: a bug; report the first error.
+        pe = _syntax_error(ts, rule)
+        err = _Report(max(pe.token, 0), pe.msg, False, pe.start)
+    except _Report as e:
+        err = e
+    kind = _exception_kind(err.msg)
+    reported = kind != INPUT_MISMATCH
+    read = len(ts.types) - 1 if reported and err.fills else min(max(r.pos, r.peek), len(ts.types) - 1)
+    for call, at in zip(ts.errors, ts.error_at):
+        if at <= read:
+            call[0].getErrorListenerDispatch().syntaxError(*call)
+    tok = ts.antlr[err.at]
+    if kind == NO_VIABLE_ALT:
+        e = _NoViableAlt(parser, parser._input, ts.antlr[err.start] if err.start >= 0 else tok, tok, None, parser._ctx)
+    elif kind == FAILED_PREDICATE:
+        e = _FailedPredicate(parser, err.msg[err.msg.find("{") + 1:err.msg.rfind("}?")])
+        e.offendingToken = tok
+    else:
+        e = _InputMismatch(parser)
+        e.offendingToken = tok
+    if reported:
+        parser.notifyErrorListeners(err.msg, tok, e)
+    return _Cancel(e)
+
+
+def _galop_parse(parser, rule):
+    """Parses parser's token stream as rule and returns rule's context, as
+    ANTLR's rule method does."""
+    ts = _stream_tokens(parser._input)
+    try:
+        np = _first_pass(ts, rule)
+    except _Stop:
+        np = None
+    if np is None and isinstance(parser._errHandler, _Bail):
+        raise _bail(parser, ts, rule) from None
+    events = []
+    if np is not None and not ts.errors:
+        tree, root = np._tree(), np.root
+    else:
+        # The recovering walk, also for a valid parse with lexer errors: it
+        # finds where ANTLR reads the token after each.
+        r = _Recovery(ts)
+        root = r.recover(rule)
+        tree = r.tree()
+        points = tree.lexer_points
+        # Where each error and lexer error is in events, to place iterations.
+        at_error, at_lexed = [-1], [-1]
+        for e in r.errors():
+            while len(at_lexed) <= e.lexed:
+                events.append(points[len(at_lexed) - 1] + (ts.errors[len(at_lexed) - 1],))
+                at_lexed.append(len(events) - 1)
+            events.append((e.node, e.kids, 0, e))
+            at_error.append(len(events) - 1)
+        while len(at_lexed) <= len(points):
+            events.append(points[len(at_lexed) - 1] + (ts.errors[len(at_lexed) - 1],))
+            at_lexed.append(len(events) - 1)
+        for node, kids, errs, lexed in reversed(tree.open_iterations):
+            events.insert(max(at_error[errs], at_lexed[lexed]) + 1, (node, kids, 0, None))
+    cls = type(parser)
+    tables = cls.__dict__.get("_galop_tables")
+    if tables is None:
+        tables = _Tables(cls)
+        cls._galop_tables = tables
+    if np is not None and not ts.errors and tables.direct and not parser._parseListeners and parser.buildParseTrees:
+        d = _Direct(parser, tables, tree)
+        ctx = d.build(root, parser._ctx)
+        parser.state = d.state
+        # The stream is past the tokens the parse consumed, as consume leaves it.
+        parser._input.seek(ts.antlr[np.pos].tokenIndex)
+        return ctx
+    b = _Build(parser, tables, tree, events)
+    b.flush(-1, 0, 0)
+    ctx = b.build(root)
+    b.finish()
+    return ctx
+`

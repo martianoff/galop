@@ -181,11 +181,18 @@ galop options:
   `-Dflavor=native|antlr` its output style, `native` by default (see
   [design](docs/DESIGN.md#code-generation-codegen-golang)). `-D` options override
   the grammar's own `options {}`; an unknown flavor is error 508.
-- **Python.** `-Dlanguage=Python3` writes lexers, in two flavors (see
-  [design](docs/DESIGN.md#the-python-lexer)). `-Dflavor=antlr` (the default)
-  writes `<grammar>GalopLexer.py`, a lexer for ANTLR's Python runtime (4.13.1)
-  that stands in for ANTLR's generated lexer in front of ANTLR's parser: same
-  tokens, same errors, about a third of the time on the GALA corpus.
+- **Python.** `-Dlanguage=Python3` writes lexers and parsers, in two flavors
+  (see [design](docs/DESIGN.md#the-python-lexer)). `-Dflavor=antlr` (the
+  default) writes `<grammar>GalopLexer.py`, a lexer for ANTLR's Python runtime
+  (4.13.1) that stands in for ANTLR's generated lexer: same tokens, same
+  errors, about a third of the time on the GALA corpus; and
+  `<grammar>GalopParser.py`, a subclass of ANTLR's generated parser to use in
+  its place. Its rule methods return ANTLR's own contexts, and parse
+  listeners, visitors and error listeners see what they see with ANTLR's
+  parser, error recovery and `BailErrorStrategy` included; warm, it parses 8
+  to 17 times faster than ANTLR's parser on test grammars with left recursion
+  and runtime prediction, and 1.6 times on CEL's (see
+  [design](docs/DESIGN.md#the-python-parser-antlr-flavor) for what differs).
   `-Dflavor=native` writes `<grammar>_lexer.py`, a module with no dependency
   whose `lex(src)` returns the same tokens as arrays, in about a sixth of
   ANTLR's time, and for a combined grammar, or a parser grammar with

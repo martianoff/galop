@@ -71,8 +71,18 @@ func isCode(s atn.Step) bool = s match {
     case _ => false
 }
 
-// NativeParser renders the parser module.
-func nativeParser(e penv) string {
+// nativeParser renders the parser module.
+func nativeParser(e penv) string = fill(
+    headerTemplate,
+    "@GRAMMAR@", e.grammar,
+    "@GRAMMARFILE@", e.grammar + ".g4",
+    "@LEXER@", e.lexerModule,
+) + parserBody(e)
+
+// parserBody is the parser module after its header, which declares the token
+// types, EOF and the lexer's Tokens and lex; the antlr flavor's module has it
+// too.
+func parserBody(e penv) string {
     val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
     val setKeys = setDefs.Map(_.String())
@@ -88,12 +98,7 @@ func nativeParser(e penv) string {
     ).MkString("\n") + "\n)\n" +
         "# Whether a parse of each rule may run an SLL first pass (see _Predictor).\n" +
         pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0))
-    fill(
-        headerTemplate,
-        "@GRAMMAR@", e.grammar,
-        "@GRAMMARFILE@", e.grammar + ".g4",
-        "@LEXER@", e.lexerModule,
-    ) + ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate +
+    ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate +
         atnTables(e) + errorTables(e) + recoveryTables(e) + predictTemplate + parserTemplate + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsTemplate + recoveryTemplate + parseTemplate + entries
 }
 
@@ -206,13 +211,17 @@ func tokenStep(call string, label Option[atn.LabelRef], labels Array[string], in
 // position here plus one.
 func ruleLabels(r atn.RuleIR) Array[string] = atn.SourceAlts(r).FlatMap((a) => labelNames(a.Steps)).Distinct()
 
-func labelNames(ss Array[atn.Step]) Array[string] = ss.FlatMap((s) => s match {
-    case atn.MatchToken(_, Some(l)) => ArrayOf(l.Name)
-    case atn.MatchSet(_, Some(l), _) => ArrayOf(l.Name)
-    case atn.CallRule(_, _, Some(l), _, _) => ArrayOf(l.Name)
-    case atn.Choose(_, alts, _) => alts.FlatMap(labelNames)
-    case atn.Loop(_, _, _, body) => labelNames(body)
-    case _ => EmptyArray[string]()
+func labelNames(ss Array[atn.Step]) Array[string] = labelUses(ss).Map(_.V1.Name)
+
+// labelUses are the labels of steps, in order, each with whether a set match
+// uses it.
+func labelUses(ss Array[atn.Step]) Array[Tuple[atn.LabelRef, bool]] = ss.FlatMap((s) => s match {
+    case atn.MatchToken(_, Some(l)) => ArrayOf((l, false))
+    case atn.MatchSet(_, Some(l), _) => ArrayOf((l, true))
+    case atn.CallRule(_, _, Some(l), _, _) => ArrayOf((l, false))
+    case atn.Choose(_, alts, _) => alts.FlatMap(labelUses)
+    case atn.Loop(_, _, _, body) => labelUses(body)
+    case _ => EmptyArray[Tuple[atn.LabelRef, bool]]()
 })
 
 // emitDecision emits the method that picks an alternative of one decision.

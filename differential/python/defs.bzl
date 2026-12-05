@@ -108,13 +108,15 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
     )
 
 def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None):
-    """Generates ANTLR's Python parser and galop's native one and compares them.
+    """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
 
     It generates ANTLR 4.13.1's Python lexer and parser, galop's native lexer
-    and parser, and sentences from galop-sample, and runs parser_test.py over
-    them as `<name>_test`: where ANTLR parses an input without a syntax error,
-    galop must build the same tree; where ANTLR reports one, galop must raise
-    ParseError.
+    and parser, galop's antlr-flavor parser, and sentences from galop-sample,
+    and runs parser_test.py over them as `<name>_test`: where ANTLR parses an
+    input without a syntax error, galop must build the same tree; where ANTLR
+    reports one, galop must raise ParseError. `<name>_antlr_test` runs
+    antlr_parser_test.py: the antlr flavor must build ANTLR's contexts and
+    tell listeners what ANTLR's parser tells them.
 
     Args:
       name: the test's name, also the prefix of the generated targets.
@@ -163,6 +165,19 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         ),
     )
 
+    native.genrule(
+        name = name + "_galop_py",
+        srcs = ["//cmd/galop"] + grammars + imports,
+        outs = [name + "/" + grammar_name + "GalopParser.py"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_galop_out
+            $(location //cmd/galop) -Dlanguage=Python3 -Xexact-output-dir -o "$$out" {grammars}
+            cp "$$out"/{g}GalopParser.py $(RULEDIR)/{name}/
+            rm -rf "$$out"
+        """.format(name = name, grammars = locations, g = grammar_name),
+    )
+
     if samples:
         native.genrule(
             name = name + "_samples",
@@ -192,26 +207,35 @@ def _test(name, grammar_name, base, start, corpus):
     """Declares the parsers' library and the test, <name>_test."""
     py_library(
         name = name + "_parsers",
-        srcs = [":" + name + "_antlr_py", ":" + name + "_native_py"],
+        srcs = [":" + name + "_antlr_py", ":" + name + "_native_py", ":" + name + "_galop_py"],
         imports = [name],
     )
 
-    args = [grammar_name, base, start, "$(rlocationpath :" + name + "_samples)"]
-    data = [":" + name + "_samples"]
-    if corpus:
-        args.append("$(rlocationpath " + corpus + ")")
-        data.append(corpus)
+    samples = "$(rlocationpath :" + name + "_samples)"
+    extra = ["$(rlocationpath " + corpus + ")"] if corpus else []
+    data = [":" + name + "_samples"] + ([corpus] if corpus else [])
+    deps = [
+        ":" + name + "_parsers",
+        requirement("antlr4-python3-runtime"),
+        "@rules_python//python/runfiles",
+    ]
 
     py_test(
         name = name + "_test",
         size = "large" if corpus else "medium",
         srcs = ["parser_test.py"],
         main = "parser_test.py",
-        args = args,
+        args = [grammar_name, base, start, samples] + extra,
         data = data,
-        deps = [
-            ":" + name + "_parsers",
-            requirement("antlr4-python3-runtime"),
-            "@rules_python//python/runfiles",
-        ],
+        deps = deps,
+    )
+
+    py_test(
+        name = name + "_antlr_test",
+        size = "large" if corpus else "medium",
+        srcs = ["antlr_parser_test.py", "parser_test.py"],
+        main = "antlr_parser_test.py",
+        args = [grammar_name, grammar_name + "GalopParser", base, start, samples] + extra,
+        data = data,
+        deps = deps,
     )
