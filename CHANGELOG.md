@@ -1,9 +1,9 @@
-# Changelog
+﻿# Changelog
 
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.10.1
 
 - **Faster:** lexer generation. A lexer rule whose alternatives each match
   one set (`'a'..'z' | 'A'..'Z' | '_'`, or a Unicode category of hundreds of
