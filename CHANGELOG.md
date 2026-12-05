@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the Python antlr-flavor parser, without parse listeners, left
+  the stop token of a left-recursive rule's inner contexts unset (ANTLR sets
+  it when it pushes the next context). Its differential test now also parses
+  without listeners.
+- **Faster:** the Python antlr-flavor parser builds contexts directly (without
+  calling the parser's methods per node) also for a parser class that
+  overrides only `triggerEnterRuleEvent` or `triggerExitRuleEvent`, which
+  ANTLR calls only with parse listeners. omegaconf's parser is such a class:
+  its uncached parses run 1.7 to 2.1 times faster than with ANTLR's parser.
 - **Added:** the Python target's antlr flavor writes a parser,
   `<grammar>GalopParser.py`: a subclass of ANTLR's generated Python parser
   whose rule methods parse with galop's native parser and return ANTLR's
