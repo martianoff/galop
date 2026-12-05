@@ -8,7 +8,8 @@ Two harnesses guard the generated parsers.
 
 Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
-whose expression rule is left-recursive). The input generator works for any grammar
+whose expression rule is left-recursive). The [Python gate](#the-python-gate) holds
+galop's Python parsers to the same rules. The input generator works for any grammar
 galop accepts.
 
 ```mermaid
@@ -350,3 +351,50 @@ How each number is judged is policy, kept in the baseline file rather than in co
 A verdict of `better` means a number fell below its baseline by more than its
 tolerance. It doesn't fail the gate, but the baseline should be tightened to it so
 the gain is kept.
+
+## The Python gate
+
+`bazel run //differential/python:perfgate` measures galop's Python parsers, both
+flavors, against ANTLR's Python runtime (hermetic Python 3.12,
+`antlr4-python3-runtime` 4.13.1) on the Python benchmark's four inputs:
+
+- **gala:** every third file of the GALA corpus;
+- **plan, grule, cel:** the galop-sample sentences of Milvus's `Plan.g4`, Grule's
+  `grulev3.g4` and `CEL.g4`.
+
+It keeps the inputs ANTLR's parser in SLL mode reads without a syntax error. The
+reference is ANTLR in SLL mode, its fastest: the speed-ups galop claims are against it.
+
+The Python gate writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
+judges it against
+[`differential/perf/python_baseline.json`](../differential/perf/python_baseline.json)
+with the code and the [rules](#the-baselines-rules) the Go gate uses.
+
+- **Counters, exact:** `calls-first-pass` and `calls-per-pass`, the Python
+  function calls (profiler `call` and `c_call` events) of each flavor's first pass
+  in a fresh process and of a warm pass after it. Python has no allocation count to
+  gate, and the call count stands in for it: it rises with any extra work per token
+  or per rule, and with a cache that stops working (the first pass fills the
+  prediction caches). With the interpreter, the runtime and the hash seed
+  (`PYTHONHASHSEED=0`) fixed, two runs count the same on any machine.
+- **Ratios, within 40%:** `<input>/w1/warm/<flavor>-vs-sll`, galop's warm time over
+  ANTLR's (the median over five rounds of each round's ratio, each sample at least
+  50 ms), and `<input>/w1/first/<flavor>-vs-sll`, the time to import the generated
+  modules and parse every input once in a fresh process (the median over three
+  runs). A cold start that gets slower, such as a module that takes longer to import,
+  shows there. An input with a ratio worse than its baseline is timed again, and
+  each of its ratios is judged on the better of the two, as in the Go gate.
+
+CI runs it in the `performance gate` job after the Go gate, enforcing, under its own
+time budget (15 minutes): a cold cache skips it with a notice. Its numbers are in the
+`perf` artifact (`perf-python.json`).
+
+```sh
+bazel run //differential/python:perfgate                       # report against the baseline
+bazel run //differential/python:perfgate -- --times=false      # counters only
+bazel run //differential/python:perfgate -- --enforce=true     # exit 1 on a regression
+bazel run //differential/python:perfgate -- --update=differential/perf/python_baseline.json
+```
+
+The baseline is updated as the Go gate's is: counters from any machine, ratios as the
+median of CI runs (see [Updating the baseline](#updating-the-baseline)).
