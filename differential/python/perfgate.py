@@ -29,6 +29,7 @@ import importlib
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -189,6 +190,16 @@ def main(argv):
     ap.add_argument("--runs", type=int, default=3, help="fresh processes per first-pass time, one per round")
     ap.add_argument("workloads", nargs="+")
     args = ap.parse_args(argv)
+    tmp = tempfile.mkdtemp(prefix="perfgate-py-")
+    try:
+        return gate(args, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def gate(args, tmp):
+    """Measures the workloads with the inputs written to tmp, has perfjudge
+    judge the numbers, and returns its exit code."""
     rf = runfiles.Create()
     baseline_path = rf.Rlocation(args.baseline)
     with open(baseline_path, encoding="utf-8") as f:
@@ -196,7 +207,6 @@ def main(argv):
 
     r = {"counters": {}, "ratios": {}, "info": {}}
     work = []
-    tmp = tempfile.mkdtemp(prefix="perfgate-py-")
     for i in range(0, len(args.workloads), 5):
         name, grammar, base, start, spec = args.workloads[i:i + 5]
         texts = load_inputs(rf, spec, grammar, base, start)
