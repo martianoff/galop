@@ -37,20 +37,23 @@ func NativeGoLexerFile(in codegen.Input, opts codegen.Options, name string, pref
 func PackageOf(opts codegen.Options) string = if (opts.Package == "") "parser" else opts.Package
 
 // buildDFA builds the lexer DFA of in's grammar to the `lexerDepth` define.
+// Without it, the depth is the default, lowered when the DFA would outgrow
+// DefaultMaxStates.
 func buildDFA(in codegen.Input, opts codegen.Options) Either[Array[string], DFA] = lexerDepth(opts) match {
     case Left(msg) => Left(ArrayOf(msg))
-    case Right(depth) => in.Compiled.Lexer match {
-        case Some(lexer) => NewModel(lexer, in.Grammar.Channels).FlatMap((m) => Build(m, Options(MaxDepth = depth)))
+    case Right(dfaOpts) => in.Compiled.Lexer match {
+        case Some(lexer) => NewModel(lexer, in.Grammar.Channels).FlatMap((m) => Build(m, dfaOpts))
         case None() => Left(ArrayOf(s"grammar ${in.Grammar.Name} has no lexer rules"))
     }
 }
 
-// lexerDepth is the `lexerDepth` define, or the default. It must be a positive
-// number: the static DFA is only finite with a bound on rule-call depth.
-func lexerDepth(opts codegen.Options) Either[string, int] = opts.Define(DepthOption) match {
-    case None() => Right(Options().MaxDepth)
+// lexerDepth is the DFA options the `lexerDepth` define asks for, or the
+// default depth with the state budget. The depth must be a positive number:
+// the static DFA is only finite with a bound on rule-call depth.
+func lexerDepth(opts codegen.Options) Either[string, Options] = opts.Define(DepthOption) match {
+    case None() => Right(Options(MaxStates = DefaultMaxStates))
     case Some(v) => intArg(v) match {
-        case Some(n) if n > 0 => Right(n)
+        case Some(n) if n > 0 => Right(Options(MaxDepth = n))
         case _ => Left(s"$DepthOption must be a positive number, not '$v'")
     }
 }

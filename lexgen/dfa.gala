@@ -161,7 +161,17 @@ struct Options(
     MaxDepth int = 12,
     // Parallel computes the transitions of a DFA frontier concurrently.
     Parallel bool = true,
+    // MaxStates, when positive, is a budget: a DFA that grows past it is
+    // built again with half the rule-call depth, down to a depth of 1 or the
+    // least depth its start states need.
+    MaxStates int = 0,
 )
+
+// DefaultMaxStates is the state budget of a DFA whose depth was not chosen.
+// Recursive fragments called from several places multiply the states at each
+// level of depth; a deeper static DFA only spares deeply nested tokens a run
+// on the ATN.
+val DefaultMaxStates = 2000
 
 // HasDynamicEdges reports whether some edge leaves the static DFA.
 func (d DFA) HasDynamicEdges() bool = d.Edges.Exists(_.Contains(DynamicEdge))
@@ -211,7 +221,13 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
         val (next, id) = g.target(sim, Reached(st.configs, setKey(st.configs)))
         (next, ids.Append(id))
     })
-    val done = grow(sim, opts.Parallel, first)
+    val done = grow(sim, opts.Parallel, opts.MaxStates, first)
+    if done.Edges.Size() < done.States.Size() {
+        // Over budget: halve the depth. At depth 1, or when half the depth
+        // cannot hold the start states, build this depth's whole DFA.
+        val whole = opts.Copy(MaxStates = 0)
+        return if (opts.MaxDepth > 1) Build(m, opts.Copy(MaxDepth = opts.MaxDepth / 2)).Fold((_) => Build(m, whole), (d) => Right[Array[string], DFA](d)) else Build(m, whole)
+    }
     Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids))
 }
 
@@ -220,9 +236,10 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
 struct growth(States Array[DFAState], Ids HashMap[string, int], Edges Array[Array[int]])
 
 // grow computes the rows of every state not yet processed, one frontier at a
-// time, until no new state appears.
-func grow(sim Sim, parallel bool, g growth) growth {
-    if g.Edges.Size() == g.States.Size() {
+// time, until no new state appears or, with a positive maxStates, the states
+// outnumber it (some then have no row).
+func grow(sim Sim, parallel bool, maxStates int, g growth) growth {
+    if g.Edges.Size() == g.States.Size() || (maxStates > 0 && g.States.Size() > maxStates) {
         return g
     }
     val frontier = g.States.Drop(g.Edges.Size())
@@ -231,7 +248,7 @@ func grow(sim Sim, parallel bool, g growth) growth {
     } else {
         frontier.Map((st) => sim.row(st.Configs))
     }
-    grow(sim, parallel, rows.FoldLeft(g, (acc, r) => acc.withRow(sim, r)))
+    grow(sim, parallel, maxStates, rows.FoldLeft(g, (acc, r) => acc.withRow(sim, r)))
 }
 
 // withRow numbers the targets of row, adding the states it reaches first, and
