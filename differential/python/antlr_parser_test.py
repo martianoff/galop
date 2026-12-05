@@ -6,7 +6,8 @@ ANTLR's modules are <grammar name>Lexer and <grammar name>Parser; galop's
 parser is <galop class> in the module of that name, a subclass of ANTLR's.
 The inputs are parser_test.py's. Both parsers read tokens from ANTLR's lexer,
 with a parse listener and error listeners on the lexer and the parser, and
-must give the same:
+must give the same (and, without a parse listener, the same tree and
+errors):
 
   - parse listener events (enterEveryRule, exitEveryRule, visitTerminal,
     visitErrorNode), with the lexer's and the parser's errors among them, in
@@ -148,9 +149,10 @@ def main(argv):
                     inputs.append((name, src.read()))
     method = start + "_" if hasattr(parser_cls, start + "_") else start
 
-    def parse(cls, text, bail=False):
+    def parse(cls, text, bail=False, listen=True):
         """A parse of text with cls: its events, tree, stream position and
-        syntax error count; with bail, its events and the exception."""
+        syntax error count; with bail, its events and the exception. Without
+        listen, no parse listener: the events are the errors alone."""
         out = []
         lexer = lexer_cls(InputStream(text))
         lexer.removeErrorListeners()
@@ -166,7 +168,8 @@ def main(argv):
             except ParseCancellationException as e:
                 return [x for x in out if x[0] in ("lexer", "parser")], exc(e.args[0] if e.args else None)
             return [x for x in out if x[0] in ("lexer", "parser")], None
-        parser.addParseListener(Trace(out))
+        if listen:
+            parser.addParseListener(Trace(out))
         tree = getattr(parser, method)()
         return out, dump(tree), stream.index, parser.getNumberOfSyntaxErrors()
 
@@ -203,6 +206,13 @@ def main(argv):
             want_bail, got_bail = fresh(text, True), parse(galop_cls, text, True)
             if want_bail != got_bail:
                 problems.append("%s %r: BailErrorStrategy:\n  ANTLR %s\n  galop %s" % (name, text[:80], want_bail, got_bail))
+        # Without parse listeners galop builds the contexts directly where the
+        # parse has no errors: the same tree and errors.
+        plain = parse(galop_cls, text, listen=False)
+        want_plain = ([x for x in want[0] if x[0] in ("lexer", "parser")],) + want[1:]
+        if plain != want_plain:
+            problems.append("%s %r: without parse listeners, different %s" % (
+                name, text[:80], ", ".join(p for p, w, g in zip(["errors", "tree", "stream index", "syntax errors"], want_plain, plain) if w != g)))
         if want != got:
             parts = ["events", "tree", "stream index", "syntax errors"]
             for part, w, g in zip(parts, want, got):
