@@ -181,7 +181,7 @@ Roughly by payoff, and not before M4 ships:
 
 ### More target languages
 
-Go is galop's complete target today; Python has a lexer. Projects that use ANTLR often generate one grammar
+Go and Python are galop's complete targets today. Projects that use ANTLR often generate one grammar
 into several languages, and a project whose parsers are not all in languages galop
 supports cannot adopt it: a second generator for some languages is extra work, not a
 gain. More targets therefore come next, in the order ANTLR users most need them:
@@ -234,9 +234,13 @@ flowchart LR
    parses with the native parser and builds ANTLR's contexts, for projects whose
    code walks ANTLR's trees (omegaconf, Hydra).
 
-Grammar features ANTLR users rely on and galop does not read yet (embedded actions in
-the target language) matter as much as the languages: a project needs all of its grammar
-supported too. Lexer modes and `tokenVocab` (split lexer and parser grammars) are done.
+Grammar features ANTLR users rely on and galop does not read yet matter as much as the
+languages: a project needs all of its grammar supported too. Lexer modes and
+`tokenVocab` (split lexer and parser grammars) are done. In the first 86 grammar
+directories of grammars-v4, the `caseInsensitive` option (grammar-wide or on a rule)
+blocks the most, 22 of them, about one in four; then embedded actions and predicates in
+lexer rules, parser predicates in the Go target, and Unicode property escapes
+(`\p{...}`).
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with

@@ -19,15 +19,15 @@ needs no grammar file at runtime and no deserialization.
 ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
-> **Status: early development.** galop generates a Go lexer and parser for the
-> GALA compiler's grammar that produce exactly ANTLR's tokens and trees on the
-> whole GALA source corpus (722 of 722 files ANTLR accepts) and on code it was
-> not tuned on, in two flavors: its own compact tree (the default, 11× to 290×
-> faster than ANTLR) or ANTLR's tree types (3× to 54×).
-> Other grammars work as far as their features are supported (see below); see the
-> [roadmap](docs/ROADMAP.md).
+> **Status: early development.** galop generates Go and Python lexers and
+> parsers that produce exactly ANTLR's tokens and trees, checked against ANTLR's
+> Go and Python runtimes on the whole GALA source corpus (722 of 722 files ANTLR
+> accepts), on code it was not tuned on and on the test grammars, in two flavors:
+> its own compact tree (the default in Go, 11× to 290× faster than ANTLR) or
+> ANTLR's tree types (3× to 54×). Other grammars work as far as their features
+> are supported (see below); see the [roadmap](docs/ROADMAP.md).
 
-Time to lex and parse a whole corpus, against ANTLR driven the way the GALA
+In Go, the time to lex and parse a whole corpus, against ANTLR driven the way the GALA
 compiler drives it (SLL, with an LL retry on a syntax error). "Warm" is a repeat
 pass in a long-running process; "fresh process" is the first pass after start-up,
 which is what a compiler run pays. From `bazel run -c opt //differential/cmd/bench`,
@@ -54,6 +54,25 @@ large files where its fast pass fails and it parses the whole file again in its
 slow mode. galop's first pass predicts nothing at runtime and settles a wrong
 guess by replaying, so a fresh process costs about what a warm pass does (see
 [design](docs/DESIGN.md#guessing-first-pass-and-search)).
+
+In Python, against ANTLR's Python runtime (4.13.1) on the same kind of input:
+the GALA corpus and generated sentences of three test grammars (Milvus's filter
+expressions, Grule's rules, CEL), keeping those ANTLR parses without an error.
+ANTLR runs as it does by default (LL prediction) and in SLL mode, its fastest;
+speed-ups are against SLL. From `bazel run -c opt //differential/python:bench`,
+Python 3.12, same machine, best of three warm passes:
+
+| Lex and parse, warm | ANTLR 4.13.1, LL (default) | ANTLR, SLL | galop, `antlr` flavor | galop, `native` |
+|---|---:|---:|---:|---:|
+| GALA compiler corpus (722 inputs, 1.7 MB) | 181.1 s | 11.0 s | 6.8 s (1.6×) | 1.1 s (9.7×) |
+| Milvus filter expressions (300 inputs, 116 KB) | 911 ms | 340 ms | 123 ms (2.8×) | 42.4 ms (8.0×) |
+| Grule rules (200 inputs, 91 KB) | 3.7 s | 616 ms | 177 ms (3.5×) | 60.8 ms (10.1×) |
+| CEL expressions (300 inputs, 138 KB) | 1.2 s | 1.1 s | 570 ms (1.9×) | 134 ms (8.0×) |
+
+The `antlr` flavor is a drop-in: galop's lexer and parser classes in place of
+ANTLR's, the rest of the program unchanged. In a real program the gain also
+depends on what it does with the tree: omegaconf's uncached parses, evaluation
+included, run 1.7 to 2.1 times faster than with ANTLR's.
 
 On more than 60,000 broken files from both corpora, galop's first syntax error
 has the same message, line and column as ANTLR's when ANTLR parses that input in
@@ -185,21 +204,18 @@ galop options:
   (see [design](docs/DESIGN.md#the-python-lexer)). `-Dflavor=antlr` (the
   default) writes `<grammar>GalopLexer.py`, a lexer for ANTLR's Python runtime
   (4.13.1) that stands in for ANTLR's generated lexer: same tokens, same
-  errors, about a third of the time on the GALA corpus; and
+  errors; and
   `<grammar>GalopParser.py`, a subclass of ANTLR's generated parser to use in
   its place. Its rule methods return ANTLR's own contexts, and parse
   listeners, visitors and error listeners see what they see with ANTLR's
-  parser, error recovery and `BailErrorStrategy` included; warm, it parses 8
-  to 17 times faster than ANTLR's parser on test grammars with left recursion
-  and runtime prediction, and 1.6 times on CEL's (see
+  parser, error recovery and `BailErrorStrategy` included (see
   [design](docs/DESIGN.md#the-python-parser-antlr-flavor) for what differs).
   `-Dflavor=native` writes `<grammar>_lexer.py`, a module with no dependency
-  whose `lex(src)` returns the same tokens as arrays, in about a sixth of
-  ANTLR's time, and for a combined grammar, or a parser grammar with
+  whose `lex(src)` returns the same tokens as arrays, and for a combined
+  grammar, or a parser grammar with
   `tokenVocab`, `<grammar>_parser.py`, whose
   `parse_<rule>(tokens)` builds ANTLR's tree with no runtime, left-recursive
-  rules and ANTLR's runtime prediction included, several times faster than
-  ANTLR's Python parser. A syntax error raises `ParseError` with the first
+  rules and ANTLR's runtime prediction included (timings above). A syntax error raises `ParseError` with the first
   error ANTLR reports: same line, column and message.
   `parse_<rule>_with_recovery(tokens)` recovers as ANTLR's default error
   strategy does: it returns ANTLR's error-recovered tree and every error ANTLR
@@ -388,8 +404,9 @@ sources for a `go_library`.
 
 Not supported yet, and reported as errors rather than ignored: rule arguments,
 `returns`/`locals`, rule-level options and actions, element options other than
-`<assoc=left|right>` on an alternative, the `caseInsensitive` option, and in
-the Go target, semantic predicates.
+`<assoc=left|right>` on an alternative, the `caseInsensitive` option, Unicode
+property escapes (`\p{...}`), embedded actions and predicates in lexer rules,
+and in the Go target, semantic predicates in parser rules.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a
 precedence loop as ANTLR rewrites them, which `-report` shows, and both flavors

@@ -917,12 +917,22 @@ ignored inside a called rule), and the longest accepted prefix wins.
 
 - **Alphabet.** Code points are partitioned into classes that every transition
   treats alike (62 for `gala.g4`); DFA edges are per class.
+- **Rules of sets.** A lexer rule whose every alternative matches one symbol
+  from a set (`'a'..'z' | 'A'..'Z' | '_'`) compiles to one set transition, as
+  ANTLR's ATN optimizer merges them (`optimizeSets`). A Unicode category
+  fragment of hundreds of ranges would otherwise put one configuration per
+  range in every DFA state that can call it: goflow's contact-query lexer,
+  which calls such fragments, took 70 s to generate and now takes 3 s.
 - **Recursive fragments.** Rule-call stacks are unbounded (`BRACE_CONTENT` calls
   itself), so the static DFA keeps stacks up to a depth (`lexerDepth`, default 12:
   274 states for `gala.g4`, about 8 more per level). An edge that would need a
   deeper stack is *dynamic*: the generated lexer then re-matches that token on the
   ATN, from the token's start, with a small simulator over emitted ATN tables. The
-  answer is ANTLR's at any depth; only deeply nested tokens pay for it.
+  answer is ANTLR's at any depth; only deeply nested tokens pay for it. A
+  recursive fragment called from several places can multiply the states at
+  every level (moto's JSONPath lexer has 173 states at depth 2 and 1,054 at
+  depth 8), so without `-DlexerDepth` the depth is halved until the DFA has at
+  most 2,000 states; `-DlexerDepth=N` keeps depth N whatever the size.
 - **Reference.** `DFA.Tokenize` runs the DFA the way `BaseLexer.NextToken` runs
   ANTLR's simulator (skip, more, type, channel, EOF, error recovery). The unit
   tests use it, and the generated Go lexer follows it.

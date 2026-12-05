@@ -239,10 +239,27 @@ func (b Ptr[builder]) rule(index int, r g4.Rule) RuleIR = b.rewrites.GetOption(i
     case None() => b.plainRule(index, r)
 }
 
-// plainRule compiles a rule ANTLR does not rewrite.
+// plainRule compiles a rule ANTLR does not rewrite. A lexer rule whose every
+// alternative matches one symbol from a set becomes one set match, as ANTLR's
+// ATN optimizer merges them (optimizeSets): the rule matches the same code
+// points, and a rule of many ranges, like a Unicode category, does not put one
+// configuration per range in every lexer DFA state.
 func (b Ptr[builder]) plainRule(index int, r g4.Rule) RuleIR {
     val start = b.ruleStart.Get(index)
     val stop = b.ruleStop.Get(index)
+    (if (b.lexer && r.Alts.Size() > 1) b.setOf(g4.Block(r.Alts)) else None[IntervalSet]()) match {
+        case Some(set) => {
+            val p = b.matchSet(index, set, None[LabelRef](), true, true)
+            b.eps(start, p.Frag.Entry)
+            b.eps(p.Frag.Exit, stop)
+            RuleIR(index, r.Name, None[int](), ArrayOf(AltIR(None[string](), p.Steps)))
+        }
+        case None() => b.altsRule(index, r, start, stop)
+    }
+}
+
+// altsRule compiles a plain rule's alternatives between start and stop.
+func (b Ptr[builder]) altsRule(index int, r g4.Rule, start int, stop int) RuleIR =
     r.Alts match {
         case Array(only) => {
             val p = b.alt(index, only)
@@ -260,7 +277,6 @@ func (b Ptr[builder]) plainRule(index int, r g4.Rule) RuleIR {
             }
         }
     }
-}
 
 // alt compiles one alternative: its elements in sequence, then its lexer commands.
 func (b Ptr[builder]) alt(rule int, a g4.Alt) Piece {

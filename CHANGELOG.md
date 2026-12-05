@@ -3,6 +3,20 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Faster:** lexer generation. A lexer rule whose alternatives each match
+  one set (`'a'..'z' | 'A'..'Z' | '_'`, or a Unicode category of hundreds of
+  ranges) compiles to one set match, as ANTLR's ATN optimizer merges them:
+  goflow's contact-query grammar, which calls such fragments, generated in
+  70 s and now in 3 s. Without `-DlexerDepth`, the static lexer DFA's
+  rule-call depth is halved until it has at most 2,000 states: moto's
+  JSONPath lexer, whose recursive fragment is called from several rules,
+  took over 5 minutes and now takes 2 s. Tokens are unchanged; only tokens
+  nested past the depth run on the lexer's ATN simulator.
+- **Added:** `bazel run -c opt //differential/python:bench`, timings of the
+  Python lexers and parsers of both flavors against ANTLR's Python runtime.
+
 ## 0.10.0
 
 - **Fixed:** the Python antlr-flavor parser, without parse listeners, left

@@ -1,3 +1,5 @@
+load("@pypi//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_binary")
 load(":defs.bzl", "py_lexer_test", "py_parser_test")
 
 # galop's Python lexers against ANTLR's (see lexer_test.py). Commands.g4 is
@@ -111,4 +113,33 @@ py_parser_test(
     grammar_name = "gala",
     sample_flags = "-n 200 -seed 1 -nesting 3 -tokens 200",
     start = "sourceFile",
+)
+
+# Timings of galop's Python lexers and parsers against ANTLR's, in a Markdown
+# table (see bench.py): `bazel run -c opt //differential/python:bench`.
+_BENCH = [
+    # label, test name (parser, lexer), grammar, native base, start, corpus
+    ("GALA compiler corpus", "gala", "gala", "gala", "sourceFile", "//differential:corpus"),
+    ("Milvus filter expressions", "plan", "Plan", "plan", "expr", None),
+    ("Grule rules", "grule", "grulev3", "grulev3", "grl", None),
+    ("CEL expressions", "cel", "CEL", "cel", "start", None),
+]
+
+py_binary(
+    name = "bench",
+    srcs = ["bench.py", "parser_test.py"],
+    args = [a for label, name, grammar, base, start, corpus in _BENCH for a in [
+        "'%s'" % label,
+        grammar,
+        base,
+        start,
+        "$(rlocationpath :%s_parser_samples)" % name,
+        "$(rlocationpath %s)" % corpus if corpus else "-",
+    ]],
+    data = [":%s_parser_samples" % name for _, name, _, _, _, _ in _BENCH] + ["//differential:corpus"],
+    deps = [":%s_parser_parsers" % name for _, name, _, _, _, _ in _BENCH] +
+           [":%s_lexers" % name for _, name, _, _, _, _ in _BENCH] + [
+        requirement("antlr4-python3-runtime"),
+        "@rules_python//python/runfiles",
+    ],
 )
