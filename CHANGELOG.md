@@ -5,6 +5,21 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Python target's antlr flavor writes a parser,
+  `<grammar>GalopParser.py`: a subclass of ANTLR's generated Python parser
+  whose rule methods parse with galop's native parser and return ANTLR's
+  contexts, built with the parser's own methods, so that parse listeners,
+  visitors and error listeners see what ANTLR's parser gives them, in error
+  recovery and with `BailErrorStrategy` too. Checked against ANTLR's Python
+  parser, event by event, on every grammar of the Python differential tests.
+  Warm, 8 to 17 times faster than ANTLR's on the test grammars with left
+  recursion and runtime prediction, 1.6 times on CEL's.
+- **Added:** the native Python parser's recovering parse records what ANTLR's
+  contexts hold besides the tree: the exception of each rule an error ended
+  (`Tree.exceptions`), where ANTLR reads the token after each lexer error
+  (`Tree.lexer_points`), and a made-up or current token a set match's label
+  keeps; `ParseError` has the exception's `kind` and, for "no viable
+  alternative", its `start` token.
 - **Added:** the `tokenVocab` option: a parser grammar takes its tokens from
   the lexer grammar it names, given on the same command line, or from a
   `.tokens` file in the `-lib` directory, the `-o` directory or next to the

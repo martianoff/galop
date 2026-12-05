@@ -38,8 +38,11 @@ package python
 // nodes, a token single-token insertion makes up ("<missing ')'>") is an error
 // node of the rule whose match made it up, and a left-recursive rule's loop
 // makes the node so far the first child of the next one. Labels record what
-// the native parse records: each labeled token and rule node, leaving out
-// made-up tokens.
+// the native parse records, each labeled token and rule node, and a made-up
+// token where ANTLR stores it in a label (a set match makes one up without
+// adding it). Each error that ends a rule is recorded with the rule's node
+// (Tree.exceptions), reported or not, as the generated code's except clause
+// sets the context's exception.
 val recoveryTemplate = `
 class _Recovery(_Replay):
     """A parse that recovers from syntax errors as ANTLR's Python runtime does;
@@ -48,7 +51,7 @@ class _Recovery(_Replay):
     __slots__ = ("state", "recovering", "last_index", "last_states", "frames", "kids",
                  "kid_err", "labs", "errs", "node_of", "root", "rule", "alt", "start",
                  "stop", "node_kids", "node_label", "token_labels", "error_kids",
-                 "conjured", "last")
+                 "conjured", "last", "excs", "lex_at", "lex_i", "lex_points", "iters")
 
     def __init__(self, ts):
         super().__init__(ts)
@@ -57,7 +60,8 @@ class _Recovery(_Replay):
         self.last_index = -1
         self.last_states = []
         # frames are the rules being parsed, innermost last: [rule, invoking
-        # state, first token, start of its kids, of its labels, serial, alt].
+        # state, first token, start of its kids, of its labels, serial, alt,
+        # the iteration of its loop begun without a new context yet].
         self.frames = []
         self.kids = []
         self.kid_err = []
@@ -76,13 +80,46 @@ class _Recovery(_Replay):
         self.conjured = []
         # last is the last real token added, -1 for none.
         self.last = -1
+        # excs are the errors that ended a rule: (serial, token, kind, start).
+        self.excs = []
+        # lex_points are where the walk first read the token after each of the
+        # lexer's errors (see Tree.lexer_points): (serial, kids, how); lex_i
+        # is the next error.
+        self.lex_at = ts.error_at
+        self.lex_i = 0
+        self.lex_points = []
+        # iters are the iterations of a left-recursive rule's loop that an
+        # error ended before they made a context (see Tree.open_iterations).
+        self.iters = []
 
     def _la(self, i):
         j = self.pos + i - 1
+        types = self.types
         if j > self.peek:
             self.peek = j
-        types = self.types
+            if self.lex_i < len(self.lex_at):
+                self._reach(j, 0)
         return types[j] if j < len(types) else types[-1]
+
+    def _adaptive(self, d, prec=0):
+        # Prediction reads ahead without _la.
+        try:
+            return super()._adaptive(d, prec)
+        finally:
+            if self.lex_i < len(self.lex_at):
+                self._reach(self.peek, 0)
+
+    def _reach(self, j, how):
+        """Records the lexer's errors before token j, which the walk has just
+        read: by looking ahead (how 0) or consuming the token before it (1)."""
+        at = self.lex_at
+        while self.lex_i < len(at) and at[self.lex_i] <= j:
+            if self.frames:
+                f = self.frames[-1]
+                self.lex_points.append((f[5], len(self.kids) - f[3] - how, how))
+            else:
+                self.lex_points.append((-1, 0, 0))
+            self.lex_i += 1
 
     def read(self):
         """How far ANTLR's token stream has read: the current token, or one
@@ -103,6 +140,8 @@ class _Recovery(_Replay):
         self.last = i
         if self.types[i] != EOF:
             self.pos = i + 1
+            if self.lex_i < len(self.lex_at):
+                self._reach(i + 1, 1)
         return i
 
     def _report_err(self, err):
@@ -112,13 +151,14 @@ class _Recovery(_Replay):
         self.recovering = True
         if err.fills:
             self.peek = len(self.types) - 1
+            self._reach(self.peek, 0)
         f = self.frames[-1]
         self.errs.append((err.at, err.msg, f[5], len(self.kids) - f[3], self.read(),
-                          sorted(self._expected(self.state))))
+                          sorted(self._expected(self.state)), err.start, len(self.lex_points)))
 
-    def _conjure(self, exp):
-        """Adds the token ANTLR's getMissingSymbol makes up, the first type of
-        exp, as an error node, and returns its index."""
+    def _conjure(self, exp, add):
+        """Makes up the token ANTLR's getMissingSymbol makes, of the first type
+        of exp, adds it as an error node when add, and returns its index."""
         typ = min(exp) if exp else 0
         if typ == EOF:
             text = "<missing EOF>"
@@ -130,14 +170,15 @@ class _Recovery(_Replay):
             at -= 1
         self.conjured.append((typ, text, ts.lines[at], ts.columns[at]))
         ref = len(ts.types) + len(self.conjured) - 1
-        self.kids.append(-1 - ref)
-        self.kid_err.append(True)
+        if add:
+            self.kids.append(-1 - ref)
+            self.kid_err.append(True)
         return ref
 
     def _recover_inline(self, s, nxt, add):
         """recoverInline at match state s, whose transition leads to nxt: the
         token single-token deletion consumes, or the made-up one (added when
-        add), or a raised mismatch. Returns the token's index, -1 for none."""
+        add), or a raised mismatch. Returns the token's index."""
         exp = self._expected(s)
         if self._la(2) in exp:
             self._report_err(self._report("extraneous", exp))
@@ -146,7 +187,7 @@ class _Recovery(_Replay):
             return self._take(False)
         if self.types[self.pos] in self._expected(nxt, False):
             self._report_err(_Report(self.pos, "missing %s at %s" % (_set_str(exp), _quote(self.ts.text(self.pos)))))
-            return self._conjure(exp) if add else -1
+            return self._conjure(exp, add)
         raise self._report("mismatched", exp)
 
     def _sync(self, s, block_start):
@@ -192,7 +233,7 @@ class _Recovery(_Replay):
         return _Replay._decide(self, d, s, from_back)
 
     def _enter(self, rule, invoking):
-        self.frames.append([rule, invoking, self.pos, len(self.kids), len(self.labs), len(self.node_of), _RULE_ALT[rule]])
+        self.frames.append([rule, invoking, self.pos, len(self.kids), len(self.labs), len(self.node_of), _RULE_ALT[rule], None])
         self.node_of.append(-1)
 
     def _finish(self, f):
@@ -212,11 +253,10 @@ class _Recovery(_Replay):
         del kids[mark:]
         del self.kid_err[mark:]
         self.node_label.append(0)
-        n = len(self.ts.types)
         for label, child, tok in self.labs[f[4]:]:
             if child >= 0:
                 self.node_label[child] = label
-            elif 0 <= tok < n:
+            else:
                 self.token_labels.append((node, tok, label))
         del self.labs[f[4]:]
         self.node_of[f[5]] = node
@@ -240,7 +280,12 @@ class _Recovery(_Replay):
         return self.stack.pop()
 
     def _error_exit(self, err):
-        """The generated code's except clause: reportError, then recover."""
+        """The generated code's except clause: the context's exception,
+        reportError, then recover."""
+        f = self.frames[-1]
+        self.excs.append((f[5], err.at, _exception_kind(err.msg), err.start))
+        if f[7] is not None:
+            self.iters.append((f[5],) + f[7])
         self._report_err(err)
         if self.last_index == self.pos and self.state in self.last_states:
             self._take(self.recovering)
@@ -256,6 +301,7 @@ class _Recovery(_Replay):
             f[6] = alt
             return
         # pushNewRecursionContext: the node so far is the new one's first child.
+        f[7] = None
         node = self._finish(f)
         self.kids.append(node)
         self.kid_err.append(False)
@@ -267,6 +313,7 @@ class _Recovery(_Replay):
 
     def recover(self, rule):
         """Parses from the first token as rule; returns the root's index."""
+        self._reach(0, 0)
         self._enter(rule, -1)
         s = _RULE_START[rule]
         back = False
@@ -293,6 +340,11 @@ class _Recovery(_Replay):
                         s = after
                         continue
                     alt = self._decide(d, s, from_back)
+                    if alt == 1 and _DEC_LOOP_ENTRY[d]:
+                        # The generated code tells the listeners the context
+                        # so far ends as the iteration begins.
+                        f = self.frames[-1]
+                        f[7] = (len(self.kids) - f[3], len(self.errs), len(self.lex_points))
                     outer = _DEC_OUTER[d]
                     if outer:
                         self.frames[-1][6] = outer[alt - 1]
@@ -327,6 +379,14 @@ class _Recovery(_Replay):
                     if t != EOF if wildcard else (t == arg if kind == 2 else t in _TSETS[arg]):
                         self._report_match()
                         tok = self._take(False)
+                    elif kind == 3 and not wildcard and _S_LABEL[s]:
+                        # A set match's label is set to the current token
+                        # first: it keeps it if the match raises (as -label).
+                        try:
+                            tok = self._recover_inline(s, target, False)
+                        except _Report:
+                            self.labs.append((-_S_LABEL[s], -1, self.pos))
+                            raise
                     else:
                         # Match and matchWildcard add the token they make up; a
                         # set match does not.
@@ -353,13 +413,18 @@ class _Recovery(_Replay):
         tree.error_kids = self.error_kids
         tree.conjured = self.conjured
         tree.read = self.read()
+        tree.exceptions = [(self.node_of[serial], at, kind, start) for serial, at, kind, start in self.excs]
+        tree.lexer_points = [(self.node_of[serial] if serial >= 0 else -1, kids, how)
+                             for serial, kids, how in self.lex_points]
+        tree.open_iterations = [(self.node_of[serial], kids, errs, lexed)
+                                for serial, kids, errs, lexed in self.iters]
         return tree
 
     def errors(self):
         ts = self.ts
         return [ParseError(ts.lines[at], ts.columns[at], msg, token=at, node=self.node_of[serial],
-                           kids=kids, read=read, expected=expected)
-                for at, msg, serial, kids, read, expected in self.errs]
+                           kids=kids, read=read, expected=expected, start=start, lexed=lexed)
+                for at, msg, serial, kids, read, expected, start, lexed in self.errs]
 
 
 def _parse_with_recovery(tokens, rule):

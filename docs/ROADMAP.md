@@ -189,7 +189,7 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 | Target | Why | Checked against |
 |---|---|---|
 | Go | done | ANTLR's Go runtime |
-| Python | lexers (both flavors) and the native parser done: ANTLR's trees, first error and error recovery (below). The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
+| Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
 | Java | ANTLR's reference target, the most used | ANTLR's Java runtime |
 | TypeScript / JavaScript | parsers in browsers and editors | ANTLR's TypeScript runtime |
 | C++ | native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
@@ -230,6 +230,9 @@ flowchart LR
    abstraction, repair, the full-context cache), each where it pays in Python.
    Done: an SLL first pass, exact by the Go first pass's argument, and the
    full-context cache. Bracket abstraction and guessing are not ported yet.
+6. **The antlr flavor** (done): a subclass of ANTLR's generated parser that
+   parses with the native parser and builds ANTLR's contexts, for projects whose
+   code walks ANTLR's trees (omegaconf, Hydra).
 
 Grammar features ANTLR users rely on and galop does not read yet (embedded actions in
 the target language) matter as much as the languages: a project needs all of its grammar

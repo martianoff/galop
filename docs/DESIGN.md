@@ -1237,6 +1237,90 @@ recovering parse must build ANTLR's recovered tree, and its errors merged with
 the lexer's must be every error a listener on ANTLR's lexer and parser gets,
 in order.
 
+### The Python parser, antlr flavor
+
+The antlr flavor writes `<base>GalopParser.py` (`python/antlr_emit.gala`,
+`python/antlr_runtime.gala`) for code that walks ANTLR's trees: a subclass of
+the parser ANTLR generates for the grammar, used in its place. A rule method
+fills the token stream, parses its default-channel tokens with the native
+parser's code (in the same module), and then builds ANTLR's contexts from the
+native tree:
+
+```mermaid
+flowchart LR
+    S["ANTLR token stream<br/>(filled; lexer errors recorded)"] --> N["native parse:<br/>first pass, or the<br/>recovering walk"]
+    N --> D{"errors, listeners,<br/>overridden methods?"}
+    D -->|no| F["direct build:<br/>contexts and fields"]
+    D -->|yes| R["replay through ANTLR's<br/>enterRule, consume, exitRule ..."]
+    F --> C["ANTLR's contexts,<br/>stream and parser state"]
+    R --> C
+```
+
+- **The replay** drives the parser's own methods over the native tree:
+  `enterRule`, `enterOuterAlt`, `consume`, `exitRule`, and for a
+  left-recursive rule `enterRecursionRule`, `pushNewRecursionContext` and
+  `unrollRecursionContexts`, in the order ANTLR's generated code calls them,
+  with the labels it sets. ANTLR's code then builds the contexts, tells the
+  parse listeners and moves the token stream, so a parser that overrides one
+  of these methods (omegaconf's does) sees ANTLR's calls. Errors go to the
+  error listeners where ANTLR's parse reports them: a syntax error once its
+  rule has as many children as when ANTLR reported it, with the
+  `RecognitionException` ANTLR raises (also set as the context's exception
+  for an error ANTLR's recovery does not report); a lexer error where ANTLR's
+  stream reads the token after it, which the recovering walk records
+  (`Tree.lexer_points`: a prediction's lookahead, or a consume). Two more
+  things the walk records follow ANTLR's generated code: a set match sets its
+  label to the current token before matching, so a match that raises leaves it
+  there; and a left-recursive rule's loop tells the listeners the context so
+  far exits as an iteration begins, also when an error then ends the
+  iteration before it makes a context (`Tree.open_iterations`).
+- **The direct build** makes the same contexts without calling the parser's
+  methods for each node and token, where nothing can observe the calls: a
+  parse without syntax or lexer errors, by a parser with no parse listeners
+  whose class overrides none of the tree-building methods. It sets the
+  fields the methods set (start and stop tokens, parents, invoking states,
+  children, labels), the parser's state, and moves the stream past the
+  parse.
+- **`BailErrorStrategy`**: a replay of ANTLR's generated code whose sync does
+  nothing and whose recoverInline raises finds the error ANTLR's bail
+  strategy cancels at. A failed prediction or precedence predicate is still
+  reported first (the rule's except clause reports it before the strategy's
+  recover cancels), and its message lexes the whole input, which reports
+  every lexer error before it.
+- A grammar with actions or predicates, which the native parser does not
+  read, gets a subclass that is ANTLR's parser, unchanged, with the reasons
+  in the module's docstring.
+
+`//differential/python`'s `<grammar>_parser_antlr_test` checks it against
+ANTLR's parser on the inputs of the native parser's test: the parse listener
+events with the lexer's and parser's errors among them (position, message,
+exception and offending token), every context (class, start and stop tokens,
+exception, labels, children, error nodes and made-up tokens), the stream's
+position and the number of syntax errors; and with `BailErrorStrategy`, the
+errors and the exception.
+
+**Differences**, none of which a parse listener, visitor or error listener
+sees in a valid parse:
+
+- A context's `invokingState`, and the parser's `state`, are the ANTLR ATN
+  start state of the rule being parsed, not the state of the call: galop's
+  tree does not record call sites.
+- The parse is the one ANTLR's default LL prediction mode makes. A parser set
+  to SLL mode gets the LL tree, which differs from ANTLR's SLL one only for a
+  grammar SLL cannot parse; error listeners' `reportAmbiguity`,
+  `reportAttemptingFullContext` and `reportContextSensitivity` are not
+  called.
+- A list label that a set match fills (`ops+=('+'|'-')`) leaves the
+  temporary attribute ANTLR fills first (`_tset<n>`, named after a state of
+  ANTLR's ATN) unset; the list itself is ANTLR's.
+- Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
+  fails, and the contexts the strategy marks with the exception are not
+  built.
+- A rule method's precedence argument (`expr(_p)`) is ignored: a parse from
+  outside starts at precedence 0.
+- As with the native parser, errors are those ANTLR reports in a fresh
+  process (see above).
+
 ## Code generation (`codegen`, `golang`)
 
 `codegen.Target` (in `codegen/target.gala`) is the extension point for languages:

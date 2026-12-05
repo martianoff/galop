@@ -1,0 +1,174 @@
+package python
+
+import (
+    "strconv"
+    "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// The antlr flavor's parser: `<base>GalopParser.py`, a subclass of the parser
+// ANTLR generates for the grammar whose rule methods parse with galop (the
+// native parser's code, on the tokens of ANTLR's token stream) and build
+// ANTLR's contexts with ANTLR's own methods (antlrRuntimeTemplate).
+
+// antlrParserClass is the antlr flavor's parser class, which also names its
+// file: `ExprGalopParser` for the grammar `Expr` or `ExprParser`.
+func antlrParserClass(g g4.Grammar) string = baseName(g) + "GalopParser"
+
+// antlrRecognizer is the class, and module, of the parser ANTLR generates for
+// g: `<name>Parser` for a combined grammar, a parser grammar's own name.
+func antlrRecognizer(g g4.Grammar) string = g.Kind match {
+    case g4.ParserOnly() => g.Name
+    case _ => g.Name + "Parser"
+}
+
+// antlrParserFile is the antlr flavor's parser module for a grammar with
+// parser rules; none otherwise. A grammar the native parser cannot parse
+// (see unsupported) gets a subclass that is ANTLR's parser, unchanged, with
+// the reasons in its docstring.
+func antlrParserFile(in codegen.Input) Array[codegen.OutputFile] = (in.Compiled.Parser, in.Analysis) match {
+    case (Some(parser), Some(an)) => {
+        val code = unsupported(in.Compiled.Rules, an.Plans) match {
+            case Array() => antlrParser(penv(
+                grammar = in.Grammar.Name,
+                lexerModule = "",
+                vocab = in.Compiled.Vocab,
+                parser = parser,
+                rules = in.Compiled.Rules,
+                plans = an.Plans,
+                analysis = an,
+            ), in.Grammar)
+            case problems => antlrFallback(in.Grammar, problems)
+        }
+        ArrayOf(codegen.OutputFile(antlrParserClass(in.Grammar) + ".py", code))
+    }
+    case _ => EmptyArray[codegen.OutputFile]()
+}
+
+// antlrParser renders the antlr flavor's parser module for grammar g.
+func antlrParser(e penv, g g4.Grammar) string {
+    val consts = ArrayTabulate(e.vocab.MaxType(), (k) => k + 1).Map((t) => s"${e.tokenName(t)} = $t").MkString("\n")
+    val methods = e.rules.Map((r) => {
+        val params = if (e.recursive(r.Index)) ", _p:int=0" else ""
+        s"    def ${lexgen.PyName(r.Name)}(self$params):\n        return _galop_parse(self, ${r.Index})\n"
+    }).MkString("\n")
+    antlrHeader(g, "") + "EOF = -1\n" + consts + "\n\n" + parserBody(e) + antlrRuntimeTemplate + antlrTables(e) +
+        s"\n\nclass ${antlrParserClass(g)}(_ANTLRParser):\n" +
+        s"    \"\"\"${antlrRecognizer(g)}, parsing with galop (see the module's docstring).\"\"\"\n\n" + methods
+}
+
+// antlrHeader starts the antlr flavor's parser module: its docstring, with
+// note, and its imports.
+func antlrHeader(g g4.Grammar, note string) string = fill(
+    antlrHeaderTemplate,
+    "@GRAMMAR@", g.Name,
+    "@GRAMMARFILE@", g.Name + ".g4",
+    "@CLASS@", antlrParserClass(g),
+    "@ANTLR@", antlrRecognizer(g),
+    "@NOTE@", note,
+)
+
+// antlrFallback is the antlr flavor's module for a grammar the native parser
+// cannot parse: ANTLR's parser, unchanged, under the antlr flavor's name.
+func antlrFallback(g g4.Grammar, problems Array[string]) string {
+    val note = s"galop cannot parse the ${g.Name} grammar itself, so ${antlrParserClass(g)} is\n" +
+        s"${antlrRecognizer(g)}, unchanged:\n\n" + problems.Map((m) => m + "\n").MkString("")
+    fill(antlrFallbackTemplate, "@GRAMMARFILE@", g.Name + ".g4", "@NOTE@", note, "@ANTLR@", antlrRecognizer(g)) +
+        s"\n\nclass ${antlrParserClass(g)}(_ANTLRParser):\n" +
+        s"    \"\"\"${antlrRecognizer(g)}, unchanged (see the module's docstring).\"\"\"\n"
+}
+
+// antlrTables renders what the replay needs of each rule: the names of its
+// context classes (the rule's, then its labeled alternatives', as the tree
+// numbers them), its labels as (attribute, whether a list label), and
+// whether it is left-recursive.
+func antlrTables(e penv) string {
+    val contexts = e.rules.Map((r) => {
+        val alts = atn.SourceAlts(r).Collect((a) => a.Label).Distinct()
+        "    (" + ArrayOf(r.Name).AppendAll(alts).Map((n) => strconv.Quote(capitalize(n) + "Context") + ", ").MkString("") + "),"
+    })
+    val labels = e.rules.Map((r) => "    (" + ruleLabelKinds(r).Map((l) =>
+        s"(${strconv.Quote(lexgen.PyName(l.Name))}, ${pyBool(l.List)}, ${pyBool(l.Temps)}), ").MkString("") + "),")
+    ArrayOf(
+        "",
+        "# What the replay needs of each rule (see antlrTables in galop's python/antlr_emit.gala).",
+        "_CONTEXT_NAMES = (\n" + contexts.MkString("\n") + "\n)\n",
+        "_LABELS = (\n" + labels.MkString("\n") + "\n)\n",
+        pyInts("_RECURSIVE", e.rules.Map((r) => if (e.recursive(r.Index)) 1 else 0)),
+    ).MkString("\n")
+}
+
+// labelKind is how the replay stores a rule's label: a list label (`+=`) if
+// any of its uses is; with Temps, ANTLR's generated code first stores each
+// value in an attribute it names after the element (`_expr`, `_ID`, `s12`
+// for a literal), which the replay does too. A list label some set match
+// uses gets none: ANTLR names its attribute after a state of its own ATN.
+struct labelKind(Name string, List bool, Temps bool)
+
+// ruleLabelKinds are r's labels, numbered as ruleLabels numbers them.
+func ruleLabelKinds(r atn.RuleIR) Array[labelKind] {
+    val uses = atn.SourceAlts(r).FlatMap((a) => labelUses(a.Steps))
+    ruleLabels(r).Map((name) => {
+        val mine = uses.Filter(_.V1.Name == name)
+        val list = mine.Exists(_.V1.Append)
+        labelKind(name, list, list && !mine.Exists(_.V2))
+    })
+}
+
+// capitalize is name with its first letter upper-cased, as ANTLR names a
+// rule's or labeled alternative's context class.
+func capitalize(name string) string = strings.S(name).Capitalize().ToString()
+
+// antlrHeaderTemplate starts the antlr flavor's parser module.
+val antlrHeaderTemplate = `# Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
+"""@CLASS@: the parser ANTLR 4.13.1 generates for the @GRAMMAR@ grammar,
+@ANTLR@, parsing with galop. Use it where you use @ANTLR@.
+
+A rule method parses the parser's token stream as ANTLR's does, with its
+default LL prediction and error strategy (or BailErrorStrategy), and returns
+ANTLR's context, built with the parser's own tree-building methods: parse
+listeners, visitors and error listeners see what they see with @ANTLR@.
+galop's docs/DESIGN.md lists the differences.
+@NOTE@"""
+
+from bisect import bisect_left as _bisect_left, bisect_right as _bisect_right
+
+from antlr4.Parser import Parser as _RuntimeParser
+from antlr4.ParserRuleContext import ParserRuleContext as _ParserRuleContext
+from antlr4.Token import Token as _AToken
+from antlr4.tree.Tree import TerminalNodeImpl as _TerminalNode
+from antlr4.error.ErrorListener import ErrorListener as _ErrorListener
+from antlr4.error.ErrorStrategy import BailErrorStrategy as _Bail
+from antlr4.error.Errors import FailedPredicateException as _FailedPredicate
+from antlr4.error.Errors import InputMismatchException as _InputMismatch
+from antlr4.error.Errors import NoViableAltException as _NoViableAlt
+from antlr4.error.Errors import ParseCancellationException as _Cancel
+
+if "." in __name__:
+    from .@ANTLR@ import @ANTLR@ as _ANTLRParser
+else:
+    from @ANTLR@ import @ANTLR@ as _ANTLRParser
+
+
+def lex(text):
+    raise TypeError("this module parses ANTLR token streams, through its parser class")
+
+
+`
+
+// antlrFallbackTemplate starts the antlr flavor's module for a grammar the
+// native parser cannot parse.
+val antlrFallbackTemplate = `# Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
+"""@NOTE@"""
+
+if "." in __name__:
+    from .@ANTLR@ import @ANTLR@ as _ANTLRParser
+else:
+    from @ANTLR@ import @ANTLR@ as _ANTLRParser
+`

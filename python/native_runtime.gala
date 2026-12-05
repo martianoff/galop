@@ -34,9 +34,15 @@ class ParseError(Exception):
     the node of the rule being parsed when ANTLR reported it, and kids, the
     number of children it had then; read, the furthest token ANTLR's parse had
     read (it reports the lexer's errors up to there first); and expected, the
-    token types ANTLR's getExpectedTokens() gives then, ascending, EOF first."""
+    token types ANTLR's getExpectedTokens() gives then, ascending, EOF first.
+    start is the first token of the prediction that failed, for "no viable
+    alternative" (-1 otherwise). kind is the RecognitionException ANTLR
+    reports with the error: NO_VIABLE_ALT, INPUT_MISMATCH, FAILED_PREDICATE,
+    or 0 for none (extraneous and missing tokens). An error of
+    parse_<rule>_with_recovery also has lexed, how many of the lexer's errors
+    ANTLR reports before it (see Tree.lexer_points)."""
 
-    def __init__(self, line, column, msg, token=-1, node=-1, kids=0, read=-1, expected=()):
+    def __init__(self, line, column, msg, token=-1, node=-1, kids=0, read=-1, expected=(), start=-1, lexed=0):
         super().__init__("line %d:%d %s" % (line, column, msg))
         self.line = line
         self.column = column
@@ -46,6 +52,28 @@ class ParseError(Exception):
         self.kids = kids
         self.read = read
         self.expected = expected
+        self.start = start
+        self.lexed = lexed
+
+    @property
+    def kind(self):
+        return _exception_kind(self.msg)
+
+
+NO_VIABLE_ALT = 1
+INPUT_MISMATCH = 2
+FAILED_PREDICATE = 3
+
+
+def _exception_kind(msg):
+    """The RecognitionException ANTLR reports an error of message msg with."""
+    if msg.startswith("no viable alternative"):
+        return NO_VIABLE_ALT
+    if msg.startswith("mismatched input"):
+        return INPUT_MISMATCH
+    if msg.startswith("rule "):
+        return FAILED_PREDICATE
+    return 0
 
 
 class Tree:
@@ -59,10 +87,31 @@ class Tree:
     (node, child position) for each, and a token index past the tokens is
     conjured[index - len(tokens)], a token ANTLR's recovery made up, as
     (type, text, line, column). read is how far ANTLR's parse read (see
-    ParseError), -1 when no lexer error needs it."""
+    ParseError), -1 when no lexer error needs it. exceptions lists, in order,
+    each error that ended a rule (ANTLR's generated code catches it and sets
+    the rule's context's exception, whether it reports it or not) as (node,
+    token, kind, start): the node, the offending token, the ParseError kind
+    and a failed prediction's first token. A labeled token may be one the
+    recovery made up, in a set match's label without being a child; a
+    negative label number is a set match's label, set to the current token
+    before the match raised (ANTLR's generated code keeps it in a label that
+    is not a list label).
+
+    lexer_points says where ANTLR's parse first reads the token after each
+    of the lexer's errors it reports (its token stream lexes as it is read,
+    so that is when it reports the error), in order: (node, kids, 0) when a
+    prediction looks ahead to it while node has kids children (node -1:
+    before the first rule starts), (node, kids, 1) when consuming child kids
+    of node moves the stream to it.
+
+    open_iterations lists the iterations of a left-recursive rule's loop that
+    began, and that an error ended before they made their context, as (node,
+    kids, errors, lexed): the node so far and its number of children, and how
+    many syntax and lexer errors ANTLR reported before. ANTLR's generated
+    code tells parse listeners that node exits as such an iteration begins."""
 
     __slots__ = ("tokens", "rule", "alt", "start", "stop", "kids", "node_label", "token_labels",
-                 "error_kids", "conjured", "read")
+                 "error_kids", "conjured", "read", "exceptions", "lexer_points", "open_iterations")
 
     def __init__(self, tokens):
         self.tokens = tokens
@@ -76,6 +125,9 @@ class Tree:
         self.error_kids = ()
         self.conjured = ()
         self.read = -1
+        self.exceptions = ()
+        self.lexer_points = ()
+        self.open_iterations = ()
 
     def node(self, i):
         return Node(self, i)

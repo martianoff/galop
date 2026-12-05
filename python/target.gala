@@ -15,8 +15,8 @@ import (
 // pythonTarget generates Python 3 (`-Dlanguage=Python3`, ANTLR's name for it).
 struct pythonTarget()
 
-// Target is the Python code generator. It writes lexers only, so far, in
-// either flavor (see PythonFlavors).
+// Target is the Python code generator: lexers and parsers, in either flavor
+// (see PythonFlavors).
 func Target() codegen.Target = pythonTarget()
 
 func (t pythonTarget) Language() string = "Python3"
@@ -25,9 +25,10 @@ func (t pythonTarget) Language() string = "Python3"
 // first is the default.
 //
 //   - `antlr`: `<base>GalopLexer.py`, a subclass of the ANTLR Python
-//     runtime's Lexer, to use with ANTLR's generated parser.
-//   - `native`: `<base>_lexer.py`, galop's own token arrays, with no
-//     dependency; the native parser will read them.
+//     runtime's Lexer, and `<base>GalopParser.py`, a subclass of ANTLR's
+//     generated parser that parses with galop and builds ANTLR's contexts.
+//   - `native`: `<base>_lexer.py` and `<base>_parser.py`, galop's own token
+//     arrays and tree, with no dependency.
 val PythonFlavors = ArrayOf("antlr", "native")
 
 func (t pythonTarget) Flavors() Array[string] = PythonFlavors
@@ -62,35 +63,37 @@ func lexerFileName(g g4.Grammar, opts codegen.Options) string =
 // parserFileName names the native flavor's parser module (`expr_parser.py`).
 func parserFileName(g g4.Grammar) string = strings.ToLower(baseName(g)) + "_parser.py"
 
-// FileNames lists the lexer's file, for a grammar with lexer rules, and in the
-// native flavor the parser's, for a combined grammar or a parser grammar with
-// the tokenVocab option.
+// FileNames lists the lexer's file, for a grammar with lexer rules, and the
+// parser's, for a grammar with parser rules: in the native flavor, one
+// combined or with the tokenVocab option.
 func (t pythonTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = ArrayOf(
     c.Lexer.Map((_) => lexerFileName(g, opts)),
-    c.Parser.Filter((_) => native(opts) && (c.Lexer.IsDefined() || vocabLexerModule(g).IsDefined())).Map((_) => parserFileName(g)),
+    c.Parser.Filter((_) => !native(opts) || c.Lexer.IsDefined() || vocabLexerModule(g).IsDefined()).Map((_) =>
+        if (native(opts)) parserFileName(g) else antlrParserClass(g) + ".py"),
 ).Collect((n) => n)
 
-// Generate writes the lexer of a lexer or combined grammar and, in the native
-// flavor, the parser of a combined grammar; the antlr flavor leaves the parser
-// to ANTLR. A parser grammar has nothing to generate yet.
+// Generate writes the lexer of a lexer or combined grammar and the parser of
+// a combined or parser grammar: the native parser reads the native lexer's
+// tokens (a parser grammar's, those of the lexer grammar its tokenVocab
+// option names); the antlr flavor's reads ANTLR's token stream.
 func (t pythonTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
     in.Compiled.Lexer match {
         case Some(_) => {
             val name = lexerFileName(in.Grammar, opts)
             val lexer = if (native(opts)) lexgen.NativePythonLexerFile(in, opts, name)
                 else lexgen.PythonLexerFile(in, opts, name, className(in.Grammar))
-            val parser = nativeParserFile(in, opts, strings.TrimSuffix(name, ".py"))
+            val parser = if (native(opts)) nativeParserFile(in, opts, strings.TrimSuffix(name, ".py"))
+                else Right(antlrParserFile(in))
             lexer match {
                 case Right(l) => parser.Map((p) => ArrayOf(l).AppendAll(p))
                 case Left(le) => Left(le.AppendAll(parser.Fold((pe) => pe, (_) => EmptyArray[string]())))
             }
         }
         // A parser grammar's native parser imports the native lexer of the
-        // lexer grammar its tokenVocab option names; the antlr flavor leaves
-        // the parser to ANTLR.
+        // lexer grammar its tokenVocab option names.
+        case None() if !native(opts) => Right(antlrParserFile(in))
         case None() => vocabLexerModule(in.Grammar) match {
-            case Some(module) if native(opts) => nativeParserFile(in, opts, module)
-            case Some(_) => Right(EmptyArray[codegen.OutputFile]())
+            case Some(module) => nativeParserFile(in, opts, module)
             case None() => Left(ArrayOf("Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"))
         }
     }

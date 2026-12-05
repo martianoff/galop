@@ -25,15 +25,15 @@ func lexerOf(src string) Tuple[string, string] = generate(src).V2 match {
     case Left(_) => ("", "")
 }
 
-// TestCombinedGrammarGetsALexer checks that a combined grammar gets its lexer
-// only, named after the grammar, with the token constants ANTLR's Python
-// lexer declares: those of the lexer's rules and implicit literals, not a
-// name only the parser's tokens {} declares.
+// TestCombinedGrammarGetsALexer checks that a combined grammar gets its lexer,
+// named after the grammar, with the token constants ANTLR's Python lexer
+// declares: those of the lexer's rules and implicit literals, not a name only
+// the parser's tokens {} declares; and its parser (see TestAntlrParser).
 func TestCombinedGrammarGetsALexer(t T) T {
     val src = "grammar Expr;\ntokens { EXTRA }\ns : 'x' ID None EOF ;\nID : [a-z]+ ;\nNone : 'none' ;\n"
     val (names, _) = generate(src)
     val (name, code) = lexerOf(src)
-    val t1 = Eq(t, names, ArrayOf("ExprGalopLexer.py"))
+    val t1 = Eq(t, names, ArrayOf("ExprGalopLexer.py", "ExprGalopParser.py"))
     val t2 = Eq(t1, name, "ExprGalopLexer.py")
     val t3 = IsTrue(t2, strings.Contains(code, "class ExprGalopLexer(Lexer):"))
     val t4 = IsTrue(t3, strings.Contains(code, "    T__0 = 1\n    ID = 2\n    None_ = 3\n"))
@@ -47,25 +47,32 @@ func TestLexerGrammarName(t T) T =
     Eq(t, lexerOf("lexer grammar CalcLexer;\nINT : [0-9]+ ;\n").V1, "CalcGalopLexer.py")
 
 // TestParserGrammarNeedsTokenVocab checks the message for a parser grammar
-// without the tokenVocab option: its native parser has no lexer to read.
+// without the tokenVocab option: its native parser has no lexer to read. The
+// antlr flavor's reads ANTLR's token stream, and needs none.
 func TestParserGrammarNeedsTokenVocab(t T) T {
-    val (names, result) = generate("parser grammar P;\ns : A EOF ;\n")
-    val t1 = Eq(t, names, EmptyArray[string]())
-    Eq(t1, result.Fold((msgs) => msgs.MkString("; "), (_) => ""), "Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads")
+    val src = "parser grammar P;\ns : A EOF ;\n"
+    val (g, c) = grammartest.Compile(src)
+    val result = Target().Generate(codegen.Input(g, c, Some(analysis.Analyze(c.Parser.Get(), repair.PlanFor(g, c), true))), nativeOptions)
+    val t1 = Eq(t, Target().FileNames(g, c, nativeOptions), EmptyArray[string]())
+    val t2 = Eq(t1, result.Fold((msgs) => msgs.MkString("; "), (_) => ""), "Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads")
+    Eq(t2, antlrFiles(src).Map(_.Name), ArrayOf("PGalopParser.py"))
 }
 
 // TestParserGrammarWithTokenVocab checks that a parser grammar with the
 // tokenVocab option gets a native parser module, named without its trailing
 // Parser, that imports the native lexer module of the lexer grammar the
-// option names; the antlr flavor writes nothing for it.
+// option names; the antlr flavor's subclasses ANTLR's parser, named as the
+// grammar is.
 func TestParserGrammarWithTokenVocab(t T) T {
     val src = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n"
     val files = nativeFiles(src)
     val t1 = Eq(t, files.Map(_.Name), ArrayOf("expr_parser.py"))
     val t2 = IsTrue(t1, files.HeadOption().Exists((f) => strings.Contains(f.Content, "expr_lexer")))
-    val (names, result) = generate(src)
-    val t3 = Eq(t2, names, EmptyArray[string]())
-    Eq(t3, result.Fold((_) => -1, (fs) => fs.Size()), 0)
+    val (names, _) = generate(src)
+    val t3 = Eq(t2, names, ArrayOf("ExprGalopParser.py"))
+    val code = antlrFiles(src).HeadOption().Map(_.Content).GetOrElse("")
+    val t4 = IsTrue(t3, strings.Contains(code, "    from ExprParser import ExprParser as _ANTLRParser\n"))
+    IsTrue(t4, strings.Contains(code, "class ExprGalopParser(_ANTLRParser):"))
 }
 
 // TestNativeFlavorWritesAModule checks the native flavor's file name, a
@@ -87,10 +94,18 @@ func TestNativeFlavorWritesAModule(t T) T {
     }
 }
 
+// nativeOptions pick the native flavor.
+val nativeOptions = codegen.Options(Defines = ArrayOf(g4.OptionEntry("flavor", "native")))
+
 // nativeFiles generates the native flavor's files for src.
-func nativeFiles(src string) Array[codegen.OutputFile] {
+func nativeFiles(src string) Array[codegen.OutputFile] = filesOf(src, nativeOptions)
+
+// antlrFiles generates the antlr flavor's parser for src.
+func antlrFiles(src string) Array[codegen.OutputFile] = filesOf(src, codegen.Options()).Filter((f) => strings.HasSuffix(f.Name, "GalopParser.py"))
+
+// filesOf generates src's files with opts, with the grammar's analysis.
+func filesOf(src string, opts codegen.Options) Array[codegen.OutputFile] {
     val (g, c) = grammartest.Compile(src)
-    val opts = codegen.Options(Defines = ArrayOf(g4.OptionEntry("flavor", "native")))
     Target().Generate(codegen.Input(g, c, Some(analysis.Analyze(c.Parser.Get(), repair.PlanFor(g, c), true))), opts).Fold((_) => EmptyArray[codegen.OutputFile](), (files) => files)
 }
 
@@ -155,4 +170,32 @@ func TestNativeParserNotSupported(t T) T {
     val t1 = Eq(t, files.Map(_.Name), ArrayOf("e_lexer.py", "e_parser.py"))
     val code = files.Find(_.Name == "e_parser.py").Map(_.Content).GetOrElse("")
     IsTrue(t1, strings.Contains(code, "raise NotImplementedError(") && strings.Contains(code, "actions and predicates are not supported: e"))
+}
+
+// TestAntlrParser checks the antlr flavor's parser module: a subclass of
+// ANTLR's generated parser with a method per rule (a left-recursive rule's
+// takes the precedence, a rule named like a reserved word is escaped as
+// ANTLR's Python target escapes it), and the tables the replay reads: each
+// rule's context classes, its labels, and whether it is left-recursive.
+func TestAntlrParser(t T) T {
+    val src = "grammar E;\ninput : xs+=e (',' xs+=e)* EOF ;\ne : e op=('*'|'/') e # Mul | ID # Id ;\nID : [a-z]+ ;\n"
+    val files = antlrFiles(src)
+    val code = files.HeadOption().Map(_.Content).GetOrElse("")
+    val t1 = Eq(t, files.Map(_.Name), ArrayOf("EGalopParser.py"))
+    val t2 = IsTrue(t1, strings.Contains(code, "    from EParser import EParser as _ANTLRParser\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "class EGalopParser(_ANTLRParser):"))
+    val t4 = IsTrue(t3, strings.Contains(code, "    def input_(self):\n        return _galop_parse(self, 0)\n"))
+    val t5 = IsTrue(t4, strings.Contains(code, "    def e(self, _p:int=0):\n        return _galop_parse(self, 1)\n"))
+    val t6 = IsTrue(t5, strings.Contains(code, "_CONTEXT_NAMES = (\n    (\"InputContext\", ),\n    (\"EContext\", \"MulContext\", \"IdContext\", ),\n)\n"))
+    val t7 = IsTrue(t6, strings.Contains(code, "_LABELS = (\n    ((\"xs\", True, True), ),\n    ((\"op\", False, False), ),\n)\n"))
+    IsTrue(t7, strings.Contains(code, "_RECURSIVE = (\n    0, 1,\n)\n"))
+}
+
+// TestAntlrParserNotSupported checks that the antlr flavor's parser for a
+// grammar with actions is ANTLR's parser, unchanged, and says so.
+func TestAntlrParserNotSupported(t T) T {
+    val code = antlrFiles("grammar E;\ne : ID {print(1)} ;\nID : [a-z]+ ;\n").HeadOption().Map(_.Content).GetOrElse("")
+    val t1 = IsTrue(t, strings.Contains(code, "galop cannot parse the E grammar itself, so EGalopParser is\nEParser, unchanged:\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "class EGalopParser(_ANTLRParser):"))
+    IsTrue(t2, !strings.Contains(code, "_galop_parse"))
 }
