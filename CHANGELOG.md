@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.10.0
 
 - **Fixed:** the Python antlr-flavor parser, without parse listeners, left
   the stop token of a left-recursive rule's inner contexts unset (ANTLR sets
