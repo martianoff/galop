@@ -1,4 +1,4 @@
-﻿# Changelog
+# Changelog
 
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
