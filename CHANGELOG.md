@@ -3,6 +3,12 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** a Python parser, of either flavor, for a grammar with a literal
+  holding double quotes (`KEY : '"Comment"' ;`) was not valid Python: the
+  literal's quotes are now escaped, as ANTLR's Python target writes them.
+
 ## 0.10.1
 
 - **Faster:** lexer generation. A lexer rule whose alternatives each match
