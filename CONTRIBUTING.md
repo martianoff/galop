@@ -26,7 +26,7 @@ bazel run //:gazelle                             # after adding or removing a .g
 4. Open a PR using the template, and keep the description true to the diff.
 5. CI must be green on the final commit.
 
-A pull request runs Bazel, the performance gate, `gala test` on Linux and, unless it
+A pull request runs Bazel, the performance gates (Go and Python), `gala test` on Linux and, unless it
 only changes Markdown, the large fuzz runs. The full lanes (the large fuzz runs, the
 performance sweep, and `gala test` on Linux and Windows) run on every push to `main` and on demand through the CI
 workflow's **Run workflow** button. `gala test` on macOS takes about 2 hours, so it

@@ -28,12 +28,13 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `milvus/` | Milvus's filter expressions (`exprs.json`, below) parsed by galop's native flavor of Milvus's `Plan.g4`, by ANTLR out of the box and by ANTLR as Milvus drives it: the performance gate's `milvus` input, and a test that galop builds ANTLR's tree for each |
 | `convert/` | For each test grammar and each corpus grammar with left-recursive rules: ANTLR's parser, both flavors and the converter, checked against each other (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
 | `lexdiff/` | galop's generated lexers (both flavors) against ANTLR's, token by token over the corpus; lexer benchmarks |
-| `python/` | galop's Python lexers and parsers, both flavors, against ANTLR's Python runtime (hermetic Python 3.12, `antlr4-python3-runtime` 4.13.1): the corpus and test grammars, `Commands.g4` for lexer commands, the GALA corpus, and `bench`, the Python timing table |
+| `python/` | galop's Python lexers and parsers, both flavors, against ANTLR's Python runtime (hermetic Python 3.12, `antlr4-python3-runtime` 4.13.1): the corpus and test grammars, `Commands.g4` for lexer commands, the GALA corpus, `bench`, the Python timing table, and `perfgate`, the Python performance gate (against `perf/python_baseline.json`) |
 | `cmd/treedump` | Print each file's tree (ANTLR's `ToStringTree`) |
 | `cmd/difftest` | Compare two parsers over a corpus; exit 1 on any mismatch |
 | `cmd/bench` | Lexer and parser timings, warm and in a fresh process |
 | `cmd/perfgate` | The performance gate: counters and time ratios against `perf/baseline.json` (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
-| `perf/` | The gate's rules and its checked-in baseline |
+| `cmd/perfjudge` | Judges a report another gate measured (the Python gate's) against a baseline, with the Go gate's rules |
+| `perf/` | The gates' rules and their checked-in baselines (`baseline.json`, `python_baseline.json`) |
 
 ## The corpus
 
@@ -62,6 +63,7 @@ bazel run //differential/cmd/treedump -- -parser antlr-ll path/to/file.gala
 bazel run -c opt //differential/cmd/bench           # timing table (Markdown)
 bazel run -c opt //differential/python:bench       # Python timing table (Markdown)
 bazel run //differential/cmd/perfgate               # the performance gate (report only)
+bazel run //differential/python:perfgate            # the Python performance gate (report only)
 bazel run -c opt //differential/diff:diff_test -- -test.run='^$' -test.bench=. -test.benchmem
 bazel test //differential/lexdiff:lexdiff_test         # galop's lexer vs ANTLR's, token by token
 ```

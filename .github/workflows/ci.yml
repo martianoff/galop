@@ -134,9 +134,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/cache.sh prune bazel-disk- bazel-disk-${{ github.run_id }}
 
-  # The performance gate (docs/FUZZ_AND_PERF.md): counters and wall-clock
-  # ratios of galop's parsers for gala.g4, judged against
-  # differential/perf/baseline.json. It reports in the job summary and keeps
+  # The performance gates (docs/FUZZ_AND_PERF.md): counters and wall-clock
+  # ratios of galop's Go parsers for gala.g4 and Milvus's Plan.g4, judged
+  # against differential/perf/baseline.json, then of its Python parsers,
+  # judged against differential/perf/python_baseline.json. It reports in the job summary and keeps
   # its numbers as an artifact; with PERF_ENFORCE "true" a regression fails
   # the job. A cold cache must never turn a pull request red: the build and
   # the measurement run under a time budget, and running out of it skips the
@@ -144,11 +145,13 @@ jobs:
   perf:
     name: performance gate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PERF_ENFORCE: "true"
-      # Seconds for the build and the measurement, inside the job limit.
+      # Seconds for the build and the measurement of each gate, inside the
+      # job limit.
       PERF_BUDGET: 1500
+      PY_PERF_BUDGET: 900
     steps:
       # The runner's root disk has about 14 GB free, and Bazel's output base for
       # these builds outgrows it ("no space left on device"). Drop preinstalled
@@ -187,11 +190,26 @@ jobs:
           fi
           exit "$status"
 
+      # The same gate over galop's Python parsers, judged against
+      # differential/perf/python_baseline.json with the same rules.
+      - name: Python performance gate
+        run: |
+          set +e
+          timeout "$PY_PERF_BUDGET" bazel run //differential/python:perfgate --jobs=2 -- --enforce=$PERF_ENFORCE --json="$RUNNER_TEMP/perf-python.json"
+          status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "::notice::Python performance gate skipped: the build and measurement ran past ${PY_PERF_BUDGET}s (a cold cache)."
+            exit 0
+          fi
+          exit "$status"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: perf
-          path: ${{ runner.temp }}/perf.json
+          path: |
+            ${{ runner.temp }}/perf.json
+            ${{ runner.temp }}/perf-python.json
           if-no-files-found: ignore
 
   # Whether a pull request changes anything besides documentation. Pull
