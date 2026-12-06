@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.10.2
 
 - **Fixed:** the Go parsers' full-context prediction cache could keep
   hundreds of MB for good after one deeply nested input: it keyed start
