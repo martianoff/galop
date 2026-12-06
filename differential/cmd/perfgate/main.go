@@ -6,8 +6,8 @@
 // mutated corpus files (mostly invalid code). The fourth, milvus, is Milvus's
 // filter expressions with Milvus's Plan.g4, whose expression rule is
 // left-recursive (see //differential/milvus): its times have a third side,
-// Milvus's own driver around ANTLR's parser, and its counters are the native
-// flavor's allocations. For each input it records
+// Milvus's own driver around ANTLR's parser, and its counters are both
+// flavors' allocations. For each input it records
 //
 //   - deterministic counters, each in a fresh process so the process-wide
 //     prediction caches start empty: runtime (adaptive) predictions,
@@ -22,6 +22,12 @@
 //   - the warm time of converting ANTLR trees to the native tree (see
 //     GalaToNative), only reported.
 //
+// It also times galop generating each grammar -gen_grammars lists (the
+// corpus grammars and the guard grammars of differential/perf/grammars), for
+// both targets and both flavors: the best of -gen_runs runs of each, summed
+// per grammar ("generate/<grammar>/w1/seconds") and over the corpus grammars
+// ("generate/corpus/w1/seconds").
+//
 // The baseline file's rules say how far each number may move and which are
 // only reported; a number the baseline has and the run lacks fails. Without
 // -enforce the gate only reports. -update writes the run's numbers as the new
@@ -32,9 +38,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -65,9 +74,12 @@ var (
 	runs        = flag.Int("runs", 5, "fresh processes per first-pass time, one per round (the median is kept)")
 	passes      = flag.Int("passes", 5, "warm samples per time, one per round (the median is kept)")
 	times       = flag.Bool("times", true, "measure wall-clock times (false: counters only)")
-	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:milvus or time:<input>:<phase>:<workers>)")
+	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:milvus, counters:milvus-antlr or time:<input>:<phase>:<workers>)")
 	inputFile   = flag.String("input_file", "", "internal, with -child: the input to measure, in galop-sample's format")
 	milvusExprs = flag.String("milvus", "", "Milvus's filter expressions, a JSON array of strings, by runfiles location or path")
+	galop       = flag.String("galop", "", "the galop binary, by runfiles location or path: times generating the -gen_grammars grammars")
+	genGrammars = flag.String("gen_grammars", "", "a file listing the grammars to time generating, one runfiles location or path per line")
+	genRuns     = flag.Int("gen_runs", 3, "runs per generation time (the best is kept)")
 )
 
 // galaInputs are the inputs parsed with gala.g4's parsers.
@@ -133,6 +145,11 @@ func run() int {
 			measureConversion(r, inputs[in], in)
 		}
 		confirm(r, inputs, files)
+		if *galop != "" && *genGrammars != "" {
+			data, err := os.ReadFile(corpus.Locate(*genGrammars))
+			check(err)
+			measureGeneration(r, strings.Fields(string(data)))
+		}
 	}
 	return report(r)
 }
@@ -196,6 +213,7 @@ func measureCounters(files map[string]string) map[string]int64 {
 		}
 	}
 	add("milvus", "native", "milvus")
+	add("milvus", "antlrflavor", "milvus-antlr")
 	wg.Wait()
 	return counters
 }
@@ -340,8 +358,12 @@ func runChild(srcs []string) {
 	kind, rest, _ := strings.Cut(*child, ":")
 	switch kind {
 	case "counters":
-		if rest == "milvus" {
-			check(json.NewEncoder(os.Stdout).Encode(milvusCounters(srcs)))
+		switch rest {
+		case "milvus":
+			check(json.NewEncoder(os.Stdout).Encode(milvusCounters(srcs, milvus.Native)))
+			return
+		case "milvus-antlr":
+			check(json.NewEncoder(os.Stdout).Encode(milvusCounters(srcs, milvus.Galop)))
 			return
 		}
 		check(json.NewEncoder(os.Stdout).Encode(counters(rest, srcs)))
@@ -402,19 +424,20 @@ func counters(flavor string, srcs []string) map[string]int64 {
 	return c
 }
 
-// milvusCounters parses Milvus's expressions once with the native flavor, in
-// a fresh process, then counts the allocations of one more pass on the warm
-// caches.
-func milvusCounters(qs []string) map[string]int64 {
+// milvusCounters parses Milvus's expressions once with parse (a galop
+// flavor), in a fresh process, then counts the allocations of one more pass
+// on the warm caches. The expressions are short, so the antlr flavor's count
+// is mostly what setting up a parse allocates.
+func milvusCounters(qs []string, parse func(string) bool) map[string]int64 {
 	c := map[string]int64{"files": int64(len(qs))}
 	for _, q := range qs {
-		if milvus.Native(q) {
+		if parse(q) {
 			c["accepted"]++
 		}
 	}
 	c["allocs-per-pass"] = int64(measure.Once(func() {
 		for _, q := range qs {
-			milvus.Native(q)
+			parse(q)
 		}
 	}).Allocs)
 	return c
@@ -560,4 +583,76 @@ func measureConversion(r perf.Report, srcs []string, name string) {
 		samples = append(samples, warm(all, convert, 1, reps))
 	}
 	r.Info[name+"/w1/convert/warm-ms"] = median(samples)
+}
+
+// genTargets are the target and flavor options generation is timed with.
+var genTargets = [][]string{
+	{"-Dflavor=native"},
+	{"-Dflavor=antlr"},
+	{"-Dlanguage=Python3", "-Dflavor=native"},
+	{"-Dlanguage=Python3", "-Dflavor=antlr"},
+}
+
+// guards are the guard grammars (differential/perf/grammars): each reproduces
+// a generation time galop once regressed on, and the baseline holds it to a
+// fixed bar. The others are the corpus grammars, also judged by their total
+// ("generate/corpus/w1/seconds"): most take a fraction of a second, too
+// short to judge one by one against a baseline.
+var guards = map[string]bool{"Letters.g4": true, "Nested.g4": true}
+
+// tokenVocab finds the tokenVocab option of a parser grammar.
+var tokenVocab = regexp.MustCompile(`tokenVocab\s*=\s*(\w+)`)
+
+// measureGeneration times galop generating each of grammars for every target
+// and flavor, keeping the best of -gen_runs runs of each and summing them per
+// grammar. The grammars are copied into one directory, which is also -lib (for
+// the grammars one imports) and the output directory. A parser grammar whose
+// tokenVocab names one of them is generated with that lexer grammar on the
+// same command line, as galop takes it.
+func measureGeneration(r perf.Report, grammars []string) {
+	dir, err := os.MkdirTemp("", "perfgate-gen-")
+	check(err)
+	defer os.RemoveAll(dir)
+	srcs := map[string]string{}
+	for _, g := range grammars {
+		src, err := os.ReadFile(corpus.Locate(g))
+		check(err)
+		name := filepath.Base(g)
+		check(os.WriteFile(filepath.Join(dir, name), src, 0o644))
+		srcs[name] = string(src)
+	}
+	bin := corpus.Locate(*galop)
+	corpusTotal := 0.0
+	for _, name := range slices.Sorted(maps.Keys(srcs)) {
+		files := []string{filepath.Join(dir, name)}
+		if m := tokenVocab.FindStringSubmatch(srcs[name]); m != nil {
+			if _, ok := srcs[m[1]+".g4"]; ok {
+				files = append([]string{filepath.Join(dir, m[1]+".g4")}, files...)
+			}
+		}
+		total := 0.0
+		for _, opts := range genTargets {
+			best := 0.0
+			for i := 0; i < *genRuns; i++ {
+				args := append(slices.Concat(opts, []string{"-lib", dir, "-o", dir}), files...)
+				cmd := exec.Command(bin, args...)
+				cmd.Dir = dir
+				start := time.Now()
+				out, err := cmd.CombinedOutput()
+				d := time.Since(start).Seconds()
+				if err != nil {
+					check(fmt.Errorf("galop %s: %v\n%s", strings.Join(args, " "), err, out))
+				}
+				if i == 0 || d < best {
+					best = d
+				}
+			}
+			total += best
+		}
+		r.Ratios["generate/"+strings.TrimSuffix(name, ".g4")+"/w1/seconds"] = total
+		if !guards[name] {
+			corpusTotal += total
+		}
+	}
+	r.Ratios["generate/corpus/w1/seconds"] = corpusTotal
 }

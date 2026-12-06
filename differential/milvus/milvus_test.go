@@ -50,7 +50,7 @@ func TestNativeMatchesANTLR(t *testing.T) {
 // every expression.
 func TestEveryWayParses(t *testing.T) {
 	for _, q := range load(t) {
-		for name, parse := range map[string]func(string) bool{"native": Native, "LL": LL, "driver": Driver} {
+		for name, parse := range map[string]func(string) bool{"native": Native, "antlr flavor": Galop, "LL": LL, "driver": Driver} {
 			if !parse(q) {
 				t.Errorf("%s rejects %q", name, q)
 			}
