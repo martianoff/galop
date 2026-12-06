@@ -25,9 +25,7 @@ func ParseWithStats(src string) (SourceFileNode, Stats, error) {
 // full-context cache hold.
 func CacheStates() (sll, fullContext int) {
 	sll, _, _ = galaGalopDFAStats()
-	galaGalopFull.mu.RLock()
-	fullContext = len(galaGalopFull.states)
-	galaGalopFull.mu.RUnlock()
+	fullContext, _, _ = galaGalopFullStats()
 	return sll, fullContext
 }
 

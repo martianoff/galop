@@ -389,7 +389,7 @@ flowchart TD
 | [Bracket abstraction](#bracket-abstraction) | reads each bracketed group as one symbol, so prediction stops scanning operands | `-Xno-brackets`; the grammar has actions, predicates or left recursion, or no entry rule may be repaired (the grammar's `repair.Plan`: no bracket families are generated); an entry rule that may not be repaired; after a failed first pass |
 | [Guessing first pass](#guessing-first-pass-and-search) | settles every runtime decision of a first pass without predicting: go-on-or-stop decisions guess, others are scanned or read a bounded automaton; searches a failed first pass by replaying it with other guesses | whenever repair is off (below), and after the search |
 | [Repair](#repairing-a-failed-sll-parse) | settles a failed first pass with a few full-context predictions instead of ANTLR's whole-input LL rerun | the grammar has actions, predicates or left recursion, or the entry rule does not end with EOF or can be called again from inside itself: then the parser reruns in LL mode, as ANTLR does; also after 8 passes, or once its replays would cover more tokens than the input holds |
-| [Full-context cache](#full-context-cache) | caches full-context prediction per decision and call stack | never; it stops growing past 32,768 states or 2^20 contexts |
+| [Full-context cache](#full-context-cache) | caches full-context prediction per decision and call stack | under call stacks deeper than 64 frames; it starts over past 32,768 states, 2^20 contexts or 2^21 configurations |
 
 The sections below take them in that order: what is decided ahead of time,
 how runtime prediction reads the input, what happens when its first pass fails,
@@ -614,13 +614,30 @@ empty context LL prediction ends with.
 
 For a decision and a call stack, full-context prediction depends only on the
 tokens ahead, so the predictor caches it like the SLL DFA, as a DFA per
-(decision, stack) with its contexts in one pool that is never reset. Finding a cached start state takes a read lock and walking
-cached edges no lock; new states are built under the write lock. Past 32,768
-states or 2^20 contexts the cache stops growing (a flag read without a lock)
-and prediction it cannot answer runs uncached: starting over instead thrashes
-once the predictions in use outgrow the cache, and building cached states
-costs more than predicting uncached. It speeds up the conflicts the repair
-checks, and the whole-input rerun where that still runs.
+(decision, stack) with its contexts in its generation's pool, which is never
+reset. A start state is keyed by the decision, the precedence (for a
+left-recursive rule's decision) and the stack's context in that pool: the
+stack's return states interned as a chain of singleton contexts, so stacks
+share their common bottoms and a key is three numbers however deep the stack.
+A start state's configurations hold the stack's context too, so every stack
+of deeply nested input gets states of its own that no later prediction meets:
+predictions under stacks deeper than 64 frames (`PFXFullMaxDepth`) run
+uncached, as ANTLR runs every full-context prediction. (Keying by the stack's
+bytes and caching every depth kept 350 MB for good after one Milvus filter
+nested 8,000 deep, #118; now it keeps nothing measurable, and the parse takes
+1.6 s instead of 1.8 s.) Finding a cached start state takes a read lock and
+walking cached edges no lock; new states are built under the write lock.
+
+The cache is bounded as the SLL DFA cache is (see "The SLL DFA cache is
+bounded" below, with the parsers' concurrency): once its generation holds
+32,768 states, 2^20 contexts or 2^21 configurations, it starts over with an
+empty one, and a prediction walking the old generation finishes uncached where
+it would need a new state. Stopping growth instead, as it once did, kept its
+first inputs' states for good, and every later prediction it lacked ran
+uncached. `PFXFullStats` reports its states, the most any generation held and
+the resets; `PFXFullReset` empties it; `PFXFullMaxStates`,
+`PFXFullMaxContexts` and `PFXFullMaxConfigs` set the bounds. It speeds up the
+conflicts the repair checks, and the whole-input rerun where that still runs.
 
 ### Why the first pass is exact
 
@@ -693,8 +710,12 @@ the first error ANTLR reports (`golang/errors_go.gala`). Where that replay finds
 no error, only alternatives ANTLR's prediction fell back on, the parse runs
 again taking them. The replay reads token types alone, so that answer holds
 for every input with the same types; the parser caches it by entry rule and
-token types (`FallbackCache`, at most 4,096 inputs of at most 1,024 tokens),
-as ANTLR's DFA caches prediction by token types. An entry rule that does not
+token types (`FallbackCache`, for inputs of at most 1,024 tokens), as ANTLR's
+DFA caches prediction by token types. Once a generation of it holds 4,096
+answers or 4 MB of keys and answers, it starts over with an empty one, and an
+answer is counted only when it is stored, so parses racing on one new shape
+count it once (#120). `PFXFallbackStats` and `PFXFallbackReset` report and
+empty it. An entry rule that does not
 end with EOF meets this on ordinary input: prediction that reads to the end of
 the input finds nothing after the rule and falls back (37 of Milvus's 1,613
 filter expressions). It walks the ATN with
@@ -1564,9 +1585,9 @@ peaks at the memory below:
 | peak memory, `-Xno-brackets` | 4.9 GB | 0.8 GB | 0.8 GB |
 
 Over tokens alone that stream needs more states than the bound, and starting
-over costs 1.8 times the time; stopping growth, as the full-context cache
-does, costs 3.3 times, since every prediction the full cache lacks runs
-uncached. With eight goroutines, where new states wait for one lock,
+over costs 1.8 times the time; stopping growth costs 3.3 times, since every
+prediction the full cache lacks runs uncached. The full-context cache starts
+over too (see [Full-context cache](#full-context-cache)). With eight goroutines, where new states wait for one lock,
 stopping growth was the faster of the two. `PFXDFAMaxStates` and
 `PFXDFAMaxContexts` set the bounds, and `PFXDFAStats` reports the current
 states, the most any generation held, and the resets.
