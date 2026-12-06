@@ -3,8 +3,8 @@
 Two harnesses guard the generated parsers.
 
 - **Fuzzing** checks that galop parses exactly like ANTLR on input no corpus holds.
-- **The performance gate** checks that a change does not make galop slower or
-  make it predict more at runtime.
+- **The performance gate** checks that a change does not make galop's parsers
+  slower, make them predict or allocate more, or make galop slower to generate them.
 
 Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
@@ -185,8 +185,10 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 Counters are deterministic, so they are gated exactly. Each is measured on one
 goroutine in a fresh process, so the process-wide caches start empty. They are taken
-for both flavors on gala.g4's inputs; on milvus, for the native flavor, only
-`allocs-per-pass`, `files` and `accepted`.
+for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files` and
+`accepted`, for both flavors. Milvus's expressions are short (about 33 bytes), so the
+antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's
+generated parser is used out of the box, is mostly what setting up a parse costs.
 
 | Counter | Meaning |
 |---|---|
@@ -268,6 +270,26 @@ lexer's gap is the floor any Go program pays.
 the native tree on one goroutine (the antlr flavor's tree where it accepts the file,
 ANTLR's recovered one where it does not). It is only reported.
 
+### Generation time
+
+A grammar galop takes minutes to generate is a regression too, so the gate times galop
+generating every corpus grammar and two guard grammars, for both targets and both
+flavors (`-Dflavor=native` and `-Dflavor=antlr`, in Go and in Python): the best of
+three runs of each, summed per grammar as `generate/<grammar>/w1/seconds`. A parser
+grammar with a `tokenVocab` is generated with its lexer grammar, as galop takes them.
+The baseline's rules allow each twice its baseline time, which runner noise stays
+well inside.
+
+The guard grammars in [`differential/perf/grammars`](../differential/perf/grammars)
+reproduce two generation times galop once regressed on:
+
+| Grammar | Shape | Before the fix | Now (all four targets) |
+|---|---|---:|---:|
+| `Letters.g4` | rules made of hundreds of single-range alternatives (Unicode letters and digits, written by `letters.py`) | 13 s for one target | under 1 s |
+| `Nested.g4` | a recursive fragment that several tokens reach through another fragment | 36 s for one target | about 3 s |
+
+`-times=false` skips them with the other times.
+
 ### CI
 
 | Where | What | Judged |
@@ -332,6 +354,7 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "milvus/w32/warm/galop-vs-antlr", "tolerance": 0, "max": 0.1},
   {"pattern": "milvus/w32/warm/galop-vs-driver", "tolerance": 0, "max": 0.1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},
+  {"pattern": "generate/*/w1/seconds", "tolerance": 1},
   {"pattern": "*/*/*/*", "tolerance": 0.4}
 ]
 ```

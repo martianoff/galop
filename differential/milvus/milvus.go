@@ -3,8 +3,8 @@
 // left-recursive, and the input is exprs.json, the expressions of Milvus's plan
 // parser tests (see the differential README for its source).
 //
-// It parses them three ways: galop's native flavor, ANTLR's default LL parse, which galop reproduces, and
-// Milvus's own driver around ANTLR's parser.
+// It parses them four ways: galop's native flavor, galop's antlr flavor (the drop-in subclass of ANTLR's
+// parser), ANTLR's default LL parse, which galop reproduces, and Milvus's own driver around ANTLR's parser.
 package milvus
 
 import (
@@ -59,6 +59,21 @@ func LL(q string) bool {
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(errs)
 	p := plan.NewPlanParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
+	p.RemoveErrorListeners()
+	p.AddErrorListener(errs)
+	p.Expr()
+	return errs.n == 0
+}
+
+// Galop parses q with galop's antlr flavor, used as ANTLR's generated parser is out of the box (a fresh lexer
+// and parser per expression), and reports whether it parsed. The expressions are short, so this is mostly
+// what setting up a parse costs.
+func Galop(q string) bool {
+	errs := &errorCount{DefaultErrorListener: antlr.NewDefaultErrorListener()}
+	lexer := plan.NewPlanGalopLexer(antlr.NewInputStream(q))
+	lexer.RemoveErrorListeners()
+	lexer.AddErrorListener(errs)
+	p := plan.NewPlanGalopParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
 	p.RemoveErrorListeners()
 	p.AddErrorListener(errs)
 	p.Expr()
