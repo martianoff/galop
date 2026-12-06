@@ -875,18 +875,25 @@ The galop parser embeds an instance of ANTLR's generated parser, which never
 parses: it holds the error listeners, the token factory and the parser API a
 listener calls (`GetParserRuleContext`, `GetRuleInvocationStack`, the token and
 rule names). The galop parser passes it to the contexts it makes, as ANTLR's
-code passes itself. Two answers come from galop instead. galop's ATN numbers
+code passes itself. Some answers come from galop instead. galop's ATN numbers
 its states differently from ANTLR's (it has more of them; only the rule start
-and stop states agree), so ANTLR's `GetExpectedTokens`, which reads ANTLR's ATN
-at the parser's state, cannot answer: the galop parser's `GetExpectedTokens`
-gives the replay's expected set, turned into an `antlr.IntervalSet` by ANTLR's
-own `NextTokens` over a throwaway state (the runtime exports no other way to
-fill one). And `GetNumberOfSyntaxErrors` counts the errors it reported.
-`GetState()` and a context's invoking state are galop's state numbers.
+and stop states agree), so ANTLR's methods that read ANTLR's ATN at the
+parser's state cannot answer, and would index it out of range. The galop
+parser answers them from its own tables, as ANTLR's do while an error listener
+runs: `GetExpectedTokens` gives the replay's expected set, turned into an
+`antlr.IntervalSet` by ANTLR's own `NextTokens` over a throwaway state (the
+runtime exports no other way to fill one); `IsExpectedToken` whether that set
+holds a token; and `GetExpectedTokensWithinCurrentRule` the state's next tokens
+within its rule, with epsilon where the rule's end can be reached
+(`StateNext`, `StateReachesEnd`). And `GetNumberOfSyntaxErrors` counts the
+errors it reported. **Difference:** `GetState()`, a context's invoking state
+and an exception's offending state are galop's state numbers, so what reads
+ANTLR's ATN at them elsewhere (`GetATN()` with one of them) does not apply.
 
 The differential tests compare the two parsers through an error listener and
 the trees: every call with its message, position, offending token, exception
-and the expected tokens, rule stack and context it reads; and every node of the
+and the expected tokens (also within the current rule, and whether EOF is),
+rule stack and context it reads; and every node of the
 tree, with context types, start and stop tokens, exceptions, error nodes and
 made-up tokens, and the label fields through the converter.
 
@@ -1011,10 +1018,16 @@ method, so only a type embedding an antlr type can implement it.
 ANTLR's token stream lexes as its parser reads, so a token recognition error
 reaches the error listeners when the parse first reads past it, and not at all
 past where the parse stops; the antlr flavor's parser reads every token before
-it parses. Under a `CommonTokenStream`, the parser asks galop's lexer to hand
-it each error's report instead (`galopDeferErrors`) and notes the first
-on-channel token lexed after it, as the native lexer's `ErrorAt` does. It runs
-each report as the native flavor places lexical errors (see
+it parses. Under a `CommonTokenStream`, the parser asks galop's lexer to hold
+the errors back (`galopDeferErrors`). The lexer keeps them in runs, not one by
+one: a run is where lexing started (position and mode) and where it ended,
+over errors and skipped tokens with no mode command between two tokens, and
+`galopReportErrors` lexes it again to report its errors. However many invalid
+characters there are, they cost a run between two tokens (an error after a
+`more` token's mode command, in the same chain, keeps its own report). The
+parser notes, for each run, the first on-channel token lexed after it, as the
+native lexer's `ErrorAt` does. It reports each run as the native flavor places
+lexical errors (see
 [Lexical errors among syntax errors](#recovering-from-syntax-errors-as-antlr-does)):
 before the first syntax error reported once the parse has read that token,
 and at the end of a recovering parse up to how far it read. A parse without
@@ -1023,10 +1036,22 @@ every parse reads, and otherwise runs the recovering replay for how far
 ANTLR's parse read. `Parse<Rule>` reports them all first. Another token source
 (GALA's line-break rule wraps the lexer) reports its errors as it lexes, while
 the parser reads the tokens.
+
+**Difference:** reading every token first, the antlr flavor's parser lexes the
+whole input, also past where ANTLR's parse stops (an entry rule without EOF
+that stops early, or a syntax error), so on such input it creates tokens ANTLR's
+never does. The errors it holds back there cost only their runs, and none are
+reported.
+
 As in ANTLR's lexer, the line and column live in `Interpreter`, a
 `*antlr.LexerATNSimulator`; callers may set its `Line` and `CharPositionInLine`
 before the first token (GALA does for `ParseExpressionAt`). That simulator only
-counts: it holds no ATN, and `GetATN()` returns nil.
+counts: it holds no ATN, and `GetATN()` returns nil. So the lexer answers
+`GetText` itself, as ANTLR's simulator would: what `SetText` set, or the input
+from the token's start to the input's position (in an error listener, up to
+where no token matched). **Difference:** to make that answer reachable, the
+error listeners get the galop lexer as the recognizer, where ANTLR's get its
+`*antlr.BaseLexer`.
 
 The lexer scans the input's text directly with tables indexed by class (an ASCII
 table, binary search above it). All tables are immutable package-level data, so
