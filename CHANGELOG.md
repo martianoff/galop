@@ -5,6 +5,21 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the Go parsers' full-context prediction cache could keep
+  hundreds of MB for good after one deeply nested input: it keyed start
+  states by the whole call stack's bytes, and stopped growing instead of
+  starting over (#118). It now keys them by the stack's interned context,
+  leaves predictions under stacks deeper than 64 frames uncached, and starts
+  over, as the SLL DFA cache does, once it holds 32,768 states, 2^20 contexts
+  or 2^21 configurations. The reporter's input, nested 8,000 deep, kept 350 MB
+  and now keeps nothing. `<Prefix>FullStats` and `<Prefix>FullReset` report
+  and empty it.
+- **Fixed:** the Go parsers' fallback cache (answers ANTLR's prediction falls
+  back on, by token types) never forgot an answer, counted parses racing to
+  store one shape more than once, and kept its first 4,096 shapes for good
+  (#120). It now counts what it stores, and starts over once it holds 4,096
+  answers or 4 MB. `<Prefix>FallbackStats` and `<Prefix>FallbackReset` report
+  and empty it.
 - **Fixed:** a Python parser, of either flavor, for a grammar with a literal
   holding double quotes (`KEY : '"Comment"' ;`) was not valid Python: the
   literal's quotes are now escaped, as ANTLR's Python target writes them.

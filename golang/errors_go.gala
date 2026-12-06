@@ -136,10 +136,11 @@ func (p *PARSER) deadEnd(d int) int {
 func (p *PARSER) antlrError(start int32, err error) error {
 	// Most inputs that reach here have a syntax error and store nothing, so
 	// the key is built only once the cache holds something.
-	if PFXFallbackCount.Load() > 0 {
+	cache := PFXFallbacks.Load()
+	if cache.entries.Load() > 0 {
 		if key := PFXFallbackKey(start, p.types); key != "" {
-			if f, ok := PFXFallbackCache.Load(key); ok {
-				p.fallbacks = f.([]PFXFallback)
+			if f, ok := cache.load(key); ok {
+				p.fallbacks = f
 				return nil
 			}
 		}
@@ -158,8 +159,8 @@ func (p *PARSER) antlrError(start int32, err error) error {
 		return p.syntaxErrorAt(found.at, found.msg)
 	case len(e.fallbacks) > 0:
 		p.fallbacks = e.fallbacks
-		if key := PFXFallbackKey(start, p.types); key != "" && PFXFallbackCount.Add(1) <= PFXFallbackMax {
-			PFXFallbackCache.Store(key, e.fallbacks)
+		if key := PFXFallbackKey(start, p.types); key != "" {
+			cache.store(key, e.fallbacks)
 		}
 		return nil
 	}
@@ -170,15 +171,68 @@ func (p *PARSER) antlrError(start int32, err error) error {
 // antlrError found ANTLR's prediction falling back on where the parse reports
 // no error. The replay reads token types alone, so its answer is the same for
 // any input with the same types, as an SLL DFA state is; the cache spares
-// inputs of one shape replaying it again. It keeps at most PFXFallbackMax
-// answers, for inputs of at most PFXFallbackMaxTokens tokens, and never
-// forgets one.
+// inputs of one shape replaying it again. It caches inputs of at most
+// PFXFallbackMaxTokens tokens. Once a generation holds PFXFallbackMax answers
+// or PFXFallbackMaxBytes bytes of keys and answers, it is replaced by an
+// empty one, so a long-lived process keeps at most about one generation and
+// caches the shapes its inputs have now.
+type PFXFallbackCache struct {
+	m sync.Map
+	// entries and bytes count what m holds: an answer is counted once
+	// LoadOrStore has stored it.
+	entries, bytes atomic.Int64
+}
+
 var (
-	PFXFallbackCache     sync.Map
-	PFXFallbackCount     atomic.Int64
+	// PFXFallbacks is the current generation of the fallback cache, and
+	// PFXFallbackResets counts replaced generations.
+	PFXFallbacks         atomic.Pointer[PFXFallbackCache]
+	PFXFallbackResets    atomic.Int64
 	PFXFallbackMax       = int64(1 << 12)
+	PFXFallbackMaxBytes  = int64(1 << 22)
 	PFXFallbackMaxTokens = 1 << 10
 )
+
+func init() {
+	PFXFallbacks.Store(&PFXFallbackCache{})
+}
+
+// PFXFallbackStats reports the fallback cache: the answers and bytes its
+// current generation holds, and how many times it started over.
+func PFXFallbackStats() (entries, bytes, resets int64) {
+	c := PFXFallbacks.Load()
+	return c.entries.Load(), c.bytes.Load(), PFXFallbackResets.Load()
+}
+
+// PFXFallbackReset empties the fallback cache. It changes no answer, only
+// speed.
+func PFXFallbackReset() {
+	PFXFallbacks.Store(&PFXFallbackCache{})
+	PFXFallbackResets.Add(1)
+}
+
+// load returns the answer cached for key.
+func (c *PFXFallbackCache) load(key string) ([]PFXFallback, bool) {
+	f, ok := c.m.Load(key)
+	if !ok {
+		return nil, false
+	}
+	return f.([]PFXFallback), true
+}
+
+// store caches f under key, counting it (a PFXFallback is 16 bytes) only if
+// this call stored it, and starts the cache over once this generation
+// reaches its bounds.
+func (c *PFXFallbackCache) store(key string, f []PFXFallback) {
+	if _, loaded := c.m.LoadOrStore(key, f); loaded {
+		return
+	}
+	n := c.entries.Add(1)
+	b := c.bytes.Add(int64(len(key) + 16*len(f)))
+	if (n >= PFXFallbackMax || b >= PFXFallbackMaxBytes) && PFXFallbacks.CompareAndSwap(c, &PFXFallbackCache{}) {
+		PFXFallbackResets.Add(1)
+	}
+}
 
 // PFXFallbackKey is the cache key of a replay from start over types, or ""
 // for an input too long to cache.
