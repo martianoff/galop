@@ -6,24 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/antlr4-go/antlr/v4"
-
 	plan "github.com/martianoff/galop/differential/convert/plan/antlr"
 )
-
-// antlrFlavor parses q with galop's antlr flavor, a fresh lexer and parser
-// as ANTLR's generated parser is used, and reports whether it parsed.
-func antlrFlavor(q string) bool {
-	errs := &errorCount{DefaultErrorListener: antlr.NewDefaultErrorListener()}
-	lexer := plan.NewPlanGalopLexer(antlr.NewInputStream(q))
-	lexer.RemoveErrorListeners()
-	lexer.AddErrorListener(errs)
-	p := plan.NewPlanGalopParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
-	p.RemoveErrorListeners()
-	p.AddErrorListener(errs)
-	p.Expr()
-	return errs.n == 0
-}
 
 // retained is how many bytes of heap parse leaves reachable after a GC.
 func retained(parse func()) int64 {
@@ -52,7 +36,7 @@ func TestDeepInputLeavesLittleInTheFullContextCache(t *testing.T) {
 	plan.PlanGalopFullReset()
 	q := nested(2000)
 	var ok bool
-	kept := retained(func() { ok = antlrFlavor(q) })
+	kept := retained(func() { ok = Galop(q) })
 	if !ok {
 		t.Fatal("galop rejects the nested expression")
 	}
@@ -74,12 +58,12 @@ func TestFullContextCacheStartsOver(t *testing.T) {
 	_, _, before := plan.PlanGalopFullStats()
 	for depth := 1; depth <= 20; depth++ {
 		q := nested(depth)
-		if antlrFlavor(q) != LL(q) {
+		if Galop(q) != LL(q) {
 			t.Fatalf("galop and ANTLR disagree on %q", q)
 		}
 	}
 	for _, q := range load(t) {
-		if !antlrFlavor(q) {
+		if !Galop(q) {
 			t.Errorf("galop rejects %q", q)
 		}
 	}
@@ -104,7 +88,7 @@ func TestFallbackCacheCountsWhatItStores(t *testing.T) {
 	plan.PlanGalopFallbackReset()
 	var wg sync.WaitGroup
 	for range 64 {
-		wg.Go(func() { antlrFlavor(fallbackShape) })
+		wg.Go(func() { Galop(fallbackShape) })
 	}
 	wg.Wait()
 	if entries, _, _ := plan.PlanGalopFallbackStats(); entries != 1 {
@@ -122,7 +106,7 @@ func TestFallbackCacheStartsOver(t *testing.T) {
 	for n := 1; n <= 10; n++ {
 		// Each length is a new shape of token types.
 		q := strings.Repeat("x == 1 and ", n) + fallbackShape
-		if antlrFlavor(q) != LL(q) {
+		if Galop(q) != LL(q) {
 			t.Fatalf("galop and ANTLR disagree on %q", q)
 		}
 	}
