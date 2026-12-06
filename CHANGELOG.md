@@ -23,6 +23,17 @@ lists every merged pull request.
 - **Fixed:** a Python parser, of either flavor, for a grammar with a literal
   holding double quotes (`KEY : '"Comment"' ;`) was not valid Python: the
   literal's quotes are now escaped, as ANTLR's Python target writes them.
+- **Fixed:** the Go `antlr` flavor parser held each of the lexer's token
+  recognition errors back as a closure, about 200 bytes per invalid character
+  (4 MiB of them kept over 800 MB) (#119). It now keeps one small run of
+  errors between two tokens and lexes the run again to report it, with the
+  same reports in the same order.
+- **Fixed:** in the Go `antlr` flavor, an error listener calling the parser's
+  `IsExpectedToken` or `GetExpectedTokensWithinCurrentRule`, or the lexer's
+  `GetText`, panicked or got a wrong answer (#121): they read ANTLR's state
+  machine at galop's state numbers, or ANTLR's simulator, which galop does
+  not run. They now answer as ANTLR's do. The lexer's error listeners get the
+  galop lexer as the recognizer, not its `*antlr.BaseLexer`.
 
 ## 0.10.1
 

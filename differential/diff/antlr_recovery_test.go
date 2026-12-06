@@ -16,9 +16,10 @@ import (
 
 // observed is everything an error listener sees of a parser, ANTLR's or the
 // antlr flavor's: each error's position, message, offending token and
-// exception, and the parser's expected tokens, rule stack and context (its
-// type and number of children) when the error is reported. ATN state
-// numbers are left out: the antlr flavor's are galop's.
+// exception, and the parser's expected tokens (also within the current rule,
+// and whether EOF is), rule stack and context (its type and number of
+// children) when the error is reported. ATN state numbers are left out: the
+// antlr flavor's are galop's.
 type observed struct {
 	*antlr.DefaultErrorListener
 	reports []string
@@ -32,15 +33,28 @@ func (l *observed) SyntaxError(rec antlr.Recognizer, offending interface{}, line
 	if e != nil && e.GetOffendingToken() != nil {
 		offendingOfE = fmt.Sprint(e.GetOffendingToken().GetTokenIndex())
 	}
-	var expected []int
-	for _, iv := range p.GetExpectedTokens().GetIntervals() {
+	l.reports = append(l.reports, fmt.Sprintf("%d:%d: %s | token %d | %T %s | expected %v | within rule %v | expects EOF %v | stack %v | %T with %d children",
+		line, column, msg, offending.(antlr.Token).GetTokenIndex(), e, offendingOfE, types(p.GetExpectedTokens()),
+		types(rec.(withinRule).GetExpectedTokensWithinCurrentRule()), rec.(withinRule).IsExpectedToken(antlr.TokenEOF),
+		p.GetRuleInvocationStack(nil), ctx, ctx.GetChildCount()))
+}
+
+// withinRule is what a parser answers beyond antlr.Parser: BaseParser's
+// methods, which both parsers have.
+type withinRule interface {
+	IsExpectedToken(int) bool
+	GetExpectedTokensWithinCurrentRule() *antlr.IntervalSet
+}
+
+// types lists the token types in s.
+func types(s *antlr.IntervalSet) []int {
+	var out []int
+	for _, iv := range s.GetIntervals() {
 		for t := iv.Start; t < iv.Stop; t++ {
-			expected = append(expected, t)
+			out = append(out, t)
 		}
 	}
-	l.reports = append(l.reports, fmt.Sprintf("%d:%d: %s | token %d | %T %s | expected %v | stack %v | %T with %d children",
-		line, column, msg, offending.(antlr.Token).GetTokenIndex(), e, offendingOfE, expected,
-		p.GetRuleInvocationStack(nil), ctx, ctx.GetChildCount()))
+	return out
 }
 
 // dumpTree prints every node of an ANTLR tree: each context's type, start

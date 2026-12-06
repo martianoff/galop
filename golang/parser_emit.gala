@@ -167,7 +167,10 @@ func parserCore(e env) string {
 // listener asks of its recognizer, but never parses with it: an error
 // strategy, parse listeners or a prediction mode set on it are not used, and
 // ATN state numbers (GetState, a context's invoking state) are galop's, not
-// ANTLR's. Each instance is single-use and not safe for concurrent use;
+// ANTLR's, so what reads ANTLR's ATN at them does not apply; the parser
+// answers GetExpectedTokens, IsExpectedToken and
+// GetExpectedTokensWithinCurrentRule itself, as ANTLR's does while an error
+// listener runs. Each instance is single-use and not safe for concurrent use;
 // separate instances are independent.
 type PARSER struct {
 	*ANTLRPARSER
@@ -180,18 +183,20 @@ type PARSER struct {
 	// number of errors reported (see recoverParse).
 	expected     *antlr.IntervalSet
 	syntaxErrors int
-	// lexErrs are the token recognition errors not reported yet (see
-	// NewPARSER).
-	lexErrs []PFXLexError
+	// lexErrs are, for each run of token recognition errors the lexer holds
+	// back (see NewPARSER), the token ANTLR's parse first reads after it (an
+	// index into the parser's tokens); lexSrc is the lexer, and lexNext the
+	// first run not reported yet.
+	lexErrs []int
+	lexSrc  PFXErrorSource
+	lexNext int
 }
 
-// PFXLexError is a token recognition error held back from the error
-// listeners: its report, which ANTLR's parse runs when it first reads token
-// at (an index into the parser's tokens), the first on-channel token lexed
-// after the error.
-type PFXLexError struct {
-	at     int
-	report func()
+// PFXErrorSource is galop's antlr flavor lexer as the parser sees it: it can
+// hold its token recognition errors back in runs and report each run later.
+type PFXErrorSource interface {
+	galopDeferErrors(onRun func())
+	galopReportErrors(run int)
 }
 
 // NewPARSER reads the on-channel tokens of input for parsing.
@@ -206,12 +211,11 @@ func NewPARSER(input antlr.TokenStream) *PARSER {
 	// ANTLR's parser reads the first token as it starts.
 	p := &PARSER{ANTLRPARSER: NewANTLRPARSER(input), input: input}
 	if cts, ok := input.(*antlr.CommonTokenStream); ok {
-		src, deferring := cts.GetTokenSource().(interface{ galopDeferErrors(func(func())) })
+		src, deferring := cts.GetTokenSource().(PFXErrorSource)
 		if deferring {
-			// The error arises while the stream's next token is lexed.
-			src.galopDeferErrors(func(report func()) {
-				p.lexErrs = append(p.lexErrs, PFXLexError{cts.Size(), report})
-			})
+			// A run's errors arise while the stream's next token is lexed.
+			p.lexSrc = src
+			src.galopDeferErrors(func() { p.lexErrs = append(p.lexErrs, cts.Size()) })
 		}
 		// Buffer the whole input first: its size bounds the on-channel tokens,
 		// so the slices below are allocated once instead of grown.
@@ -233,11 +237,11 @@ func NewPARSER(input antlr.TokenStream) *PARSER {
 	}
 	// From the stream's token index to the first on-channel token at or after it.
 	j := 0
-	for i := range p.lexErrs {
-		for j < len(p.toks)-1 && p.toks[j].GetTokenIndex() < p.lexErrs[i].at {
+	for i, at := range p.lexErrs {
+		for j < len(p.toks)-1 && p.toks[j].GetTokenIndex() < at {
 			j++
 		}
-		p.lexErrs[i].at = j
+		p.lexErrs[i] = j
 	}
 	return p
 }
@@ -245,12 +249,10 @@ func NewPARSER(input antlr.TokenStream) *PARSER {
 // flushLexErrors reports the held-back token recognition errors that
 // ANTLR's parse has lexed once it has read token read, in input order.
 func (p *PARSER) flushLexErrors(read int) {
-	n := 0
-	for n < len(p.lexErrs) && p.lexErrs[n].at <= read {
-		p.lexErrs[n].report()
-		n++
+	for p.lexNext < len(p.lexErrs) && p.lexErrs[p.lexNext] <= read {
+		p.lexSrc.galopReportErrors(p.lexNext)
+		p.lexNext++
 	}
-	p.lexErrs = p.lexErrs[n:]
 }
 
 // lexErrorsRead reports the held-back token recognition errors after a parse
@@ -259,7 +261,7 @@ func (p *PARSER) flushLexErrors(read int) {
 // false, reporting none, when some come later: how far ANTLR's parse read
 // then decides (see recoverParse).
 func (p *PARSER) lexErrorsRead() bool {
-	if len(p.lexErrs) > 0 && p.lexErrs[len(p.lexErrs)-1].at > p.pos {
+	if p.lexNext < len(p.lexErrs) && p.lexErrs[len(p.lexErrs)-1] > p.pos {
 		return false
 	}
 	p.flushLexErrors(p.pos)
