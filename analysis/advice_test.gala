@@ -1,0 +1,56 @@
+package analysis
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/grammartest"
+    "github.com/martianoff/galop/repair"
+)
+
+// advised compiles src and lists its advice as `rule: message`.
+func advised(src string) Array[string] {
+    val (g, c) = grammartest.Compile(src)
+    val a = c.Parser.Get()
+    val an = Analyze(a, repair.PlanFor(g, c), false)
+    Advise(a, an, c.Rules.Map((r) => repair.EndsWithEOF(c.Rules, r))).Map((ad) => s"${a.RuleNames.Get(ad.Rule)}: ${ad.Message}")
+}
+
+// TestAdviseSelfCallingEntry checks the advice for an entry rule that calls
+// itself and does not end with EOF, as Milvus's Plan.g4 expr did: ANTLR's SLL
+// prediction pays at the end of every input.
+func TestAdviseSelfCallingEntry(t T) T {
+    val advice = advised("grammar E;\ne : e '+' e | ID ;\nID : [a-z]+ ;\n")
+    val t1 = Eq(t, advice.Size(), 1)
+    val t2 = IsTrue(t1, strings.HasPrefix(advice.Head(), "e: rule e starts a parse (no other rule calls it) but calls itself and does not end with EOF"))
+    IsTrue(t2, strings.HasSuffix(advice.Head(), "If a whole input is one e, add `entry: e EOF;` and parse with entry."))
+}
+
+// TestAdviseEntryWithoutEOF checks the advice for a grammar none of whose
+// entry rules ends with EOF: only galop's SLL first pass is missing.
+func TestAdviseEntryWithoutEOF(t T) T {
+    val advice = advised("grammar S;\ns : ID ID ;\nID : [a-z]+ ;\n")
+    val t1 = Eq(t, advice.Size(), 1)
+    IsTrue(t1, strings.HasPrefix(advice.Head(), "s: rule s starts a parse (no other rule calls it) but does not end with EOF: galop's parsers run their SLL first pass only from a rule that ends with EOF"))
+}
+
+// TestAdviseIgnoresHelpers checks that a rule no rule calls gets no advice
+// when another entry rule ends with EOF: it is most likely a helper.
+func TestAdviseIgnoresHelpers(t T) T =
+    Eq(t, advised("grammar H;\ns : ID EOF ;\nhelper : ID ID ;\nID : [a-z]+ ;\n"), EmptyArray[string]())
+
+// TestAdviseFullContext checks the advice for a decision whose SLL prediction
+// conflicts: r's optional 'a' is followed by 'a' in one caller and by EOF in
+// the other, so on `a EOF` both of its alternatives reach the end of s, and
+// ANTLR's LL mode predicts again with full context.
+func TestAdviseFullContext(t T) T {
+    val advice = advised("grammar C;\ns : 'x' r 'a' EOF | 'y' r EOF ;\nr : 'a'? ;\n")
+    Eq(t, advice, ArrayOf(
+        "r: decision 1 in rule r (optional): 'a'?: ANTLR's SLL prediction conflicts on input starting with 'a' <EOF>, " +
+            "so its default LL mode predicts again with full context there, on every such input, and its SLL mode " +
+            "takes the smallest alternative, which may not be the one LL takes. Alternatives that tell themselves " +
+            "apart within a few tokens, or a common prefix factored out of them, avoid the fallback.",
+    ))
+}

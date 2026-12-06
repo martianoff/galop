@@ -63,17 +63,29 @@ struct automatonBuilder(
     finalIndex Ptr[m.HashMap[int, int]],
     // stops records why construction gave up, if it did.
     stops Ptr[m.Array[string]],
+    // parents records, for each state, the state its first edge in came from
+    // and a token on that edge (-1 for the start state and final states), so
+    // conflicts can name an input that reaches them.
+    parents Ptr[m.Array[Tuple[int, int]]],
+    // conflict holds the tokens that lead to an SLL conflict, if construction
+    // gave up at one.
+    conflict Ptr[m.Array[Array[int]]],
 )
 
-// buildAutomaton builds the SLL automaton of dec if it settles every input,
-// or None (see above; also when the start state cannot be computed, a runaway
-// call stack).
-func (g grammarInfo) buildAutomaton(dec atn.Decision) Option[Lookahead] {
+// automatonResult is a decision's SLL automaton, if it settles every input,
+// and the tokens of an input on which ANTLR's SLL prediction conflicts, if
+// construction gave up at such a conflict.
+struct automatonResult(Lookahead Option[Lookahead], SLLConflict Option[Array[int]])
+
+// buildAutomaton builds the SLL automaton of dec if it settles every input
+// (see above; none when the start state cannot be computed, a runaway call
+// stack), and records the input of the SLL conflict it gave up at, if any.
+func (g grammarInfo) buildAutomaton(dec atn.Decision) automatonResult {
     val d = newDecider(g, 1, false)
     val seed = decisionSeed(g, dec, d)
     val r = d.closure(seed.Starts, 0)
     if r.Overflow {
-        return None()
+        return automatonResult(None(), None())
     }
     val b = automatonBuilder(
         d,
@@ -83,8 +95,10 @@ func (g grammarInfo) buildAutomaton(dec atn.Decision) Option[Lookahead] {
         m.EmptyArray[Array[move]](),
         m.EmptyHashMap[int, int](),
         m.EmptyArray[string](),
+        m.EmptyArray[Tuple[int, int]](),
+        m.EmptyArray[Array[int]](),
     )
-    b.state(b.frontier(seed.Moves.AppendAll(r.Moves)))
+    b.state(b.frontier(seed.Moves.AppendAll(r.Moves)), -1, -1)
     var next = 0
     // A worklist: each state's edges may add new states; it stops when
     // construction gives up.
@@ -95,7 +109,23 @@ func (g grammarInfo) buildAutomaton(dec atn.Decision) Option[Lookahead] {
         }
         next = next + 1
     }
-    When(b.stops.IsEmpty(), Automaton(ArrayTabulate(b.edges.Size(), (i) => DFAState(b.edges.Get(i), b.finals.Get(i)))))
+    automatonResult(
+        When(b.stops.IsEmpty(), Automaton(ArrayTabulate(b.edges.Size(), (i) => DFAState(b.edges.Get(i), b.finals.Get(i))))),
+        b.conflict.HeadOption(),
+    )
+}
+
+// path is the tokens of an input that reaches state id from the start state.
+func (b automatonBuilder) path(id int) Array[int] = b.parents.Get(id) match {
+    case (-1, _) => EmptyArray[int]()
+    case (from, token) => b.path(from).Append(token)
+}
+
+// giveUpAtConflict stops construction at an SLL conflict reached from state
+// from on token.
+func (b automatonBuilder) giveUpAtConflict(why string, from int, token int) Option[int] {
+    b.conflict.Append(b.path(from).Append(token))
+    b.giveUp(why)
 }
 
 // frontier merges the configurations the moves start from the way ANTLR's
@@ -132,8 +162,9 @@ func (b automatonBuilder) frontier(moves Array[move]) dfaFrontier {
     dfaFrontier(key, merged)
 }
 
-// state returns the non-final DFA state for f, creating it when it is new.
-func (b automatonBuilder) state(f dfaFrontier) int {
+// state returns the non-final DFA state for f, creating it when it is new,
+// reached from state from on token (-1 for the start state).
+func (b automatonBuilder) state(f dfaFrontier, from int, token int) int {
     if b.index.Contains(f.Key) {
         return b.index.Get(f.Key).Get()
     }
@@ -142,6 +173,7 @@ func (b automatonBuilder) state(f dfaFrontier) int {
     b.edges.Append(EmptyArray[DFAEdge]())
     b.finals.Append(None[int]())
     b.pending.Append(f.Moves)
+    b.parents.Append((from, token))
     id
 }
 
@@ -155,6 +187,7 @@ func (b automatonBuilder) final(alt int) int {
     b.edges.Append(EmptyArray[DFAEdge]())
     b.finals.Append(Some(alt))
     b.pending.Append(EmptyArray[move]())
+    b.parents.Append((-1, -1))
     id
 }
 
@@ -212,7 +245,7 @@ func (b automatonBuilder) expandState(id int) {
     }
     // Once construction has given up, the rest of the edges do not matter.
     val targets = tokenClasses(moves).Collect((cls) =>
-        if (b.stops.NonEmpty()) None[DFAEdge]() else b.target(cls).Map((t) => DFAEdge(cls.Tokens, t)))
+        if (b.stops.NonEmpty()) None[DFAEdge]() else b.target(id, cls).Map((t) => DFAEdge(cls.Tokens, t)))
     val merged = unique(targets.Map(_.Target)).Map((t) => {
         val tokens = targets.Filter(_.Target == t).FoldLeft(atn.EmptySet(), (acc, e) => acc.Union(e.Tokens))
         DFAEdge(tokens, t)
@@ -220,8 +253,9 @@ func (b automatonBuilder) expandState(id int) {
     b.edges.Set(id, merged)
 }
 
-// target is the state reached on the tokens of cls, or None when none is.
-func (b automatonBuilder) target(cls tokenClass) Option[int] {
+// target is the state reached from state from on the tokens of cls, or None
+// when none is.
+func (b automatonBuilder) target(from int, cls tokenClass) Option[int] {
     val next = cls.Moves.Map(_.Next)
     if next.Exists((c) => b.d.stacks.depths.Get(c.Stack) > dfaStackLimit) {
         return b.giveUp("stack bound")
@@ -236,7 +270,7 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
         return ended match {
             case Array() => None()
             case Array(alt) => Some(b.final(alt))
-            case _ => b.giveUp("conflict at EOF")
+            case _ => b.giveUpAtConflict("conflict at EOF", from, atn.TokenEOF)
         }
     }
     val f = b.frontier(r.Moves)
@@ -244,10 +278,10 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
     // never final, as ANTLR decides only after the first token.
     sllFinal(f.Moves) match {
         case sllPredicts(alt) => Some(b.final(alt))
-        case sllConflicts() => b.giveUp("SLL conflict")
+        case sllConflicts() => b.giveUpAtConflict("SLL conflict", from, cls.Tokens.Min().Get())
         case sllGoesOn() =>
             if (!b.index.Contains(f.Key) && b.edges.Size() >= dfaStateLimit) b.giveUp("state budget")
-            else Some(b.state(f))
+            else Some(b.state(f, from, cls.Tokens.Min().Get()))
     }
 }
 
