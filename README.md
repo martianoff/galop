@@ -170,6 +170,21 @@ galop -format Expr.g4                     # print the grammar in canonical form
 galop -report Expr.g4                     # list the decisions static lookahead cannot settle
 ```
 
+`-report` also ends with **performance advice**: grammar changes that make ANTLR's
+own generated parser, and galop's, predict faster, each at its rule. It flags an
+entry rule that calls itself and does not end with EOF, where ANTLR's SLL prediction
+takes its error path at the end of every input (adding `entry: expr EOF;` made
+Milvus's ANTLR parser about 3 times faster,
+[milvus-io/milvus#56446](https://github.com/milvus-io/milvus/pull/56446)), and
+decisions whose SLL prediction conflicts, where ANTLR's default LL mode predicts
+again with full context (see [DESIGN.md](docs/DESIGN.md#performance-advice)):
+
+```text
+Performance advice:
+Plan.g4:3:1: rule expr starts a parse (no other rule calls it) but calls itself and does not end with EOF, ...
+fileseq.g4:79:1: decision 17 in rule basename (plus): basenameChar+: ANTLR's SLL prediction conflicts on input starting with DOT_FRAME_RANGE '<UDIM>' <EOF>, ...
+```
+
 ```
 galop 0.0.0-dev, a parser generator for ANTLR 4 grammars
 usage: galop [options] grammar.g4...
@@ -190,7 +205,7 @@ galop options:
  -check              validate grammars without generating anything
  -roundtrip          with -check, also verify that formatting keeps each grammar
  -format             print each grammar in canonical form
- -report             print the decisions static lookahead cannot settle
+ -report             print the decisions static lookahead cannot settle, and grammar changes that speed up prediction
  -Xno-brackets       predict over tokens only, never reading a bracketed group as one
  -version            print the galop version
  -help               print this help
