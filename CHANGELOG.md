@@ -3,6 +3,16 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Added:** `-report` ends with performance advice: grammar changes that make
+  ANTLR's own parser, and galop's, predict faster. It flags an entry rule that
+  calls itself and does not end with EOF (ANTLR's SLL prediction takes its
+  error path at the end of every input; adding `entry: expr EOF;` made
+  Milvus's ANTLR parser about 3 times faster), and decisions whose SLL
+  prediction conflicts, where ANTLR's default LL mode predicts again with full
+  context, with an input that reaches each.
+
 ## 0.10.2
 
 - **Fixed:** the Go parsers' full-context prediction cache could keep

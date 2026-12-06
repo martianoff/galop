@@ -201,7 +201,7 @@ func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab
                     case Validate(roundTrip) => done(validated(path, root, g, roundTrip))
                     // -depend only needs the file names, which come from the compiled grammar.
                     case Depend() => FrontEnd(printed(""), Some(Analyzed(g, c, None())))
-                    case PrintReport() => done(report(path, c, plan, stage.NoBrackets))
+                    case PrintReport() => done(report(path, g, c, plan, stage.NoBrackets))
                     case _ => {
                         val plans = c.Parser.Map((p) => analysis.Analyze(p, plan, stage.NoBrackets))
                         FrontEnd(printed(""), Some(Analyzed(g, c, plans)))
@@ -254,10 +254,27 @@ func validated(path string, root g4.Grammar, g g4.Grammar, roundTrip bool) FileR
     }
 }
 
-// report is -report: the decision report of the parser network, if any.
-func report(path string, c atn.Compiled, plan repair.Plan, noBrackets bool) FileResult = c.Parser match {
-    case Some(p) => printed(analysis.Report(p, analysis.Analyze(p, plan, noBrackets)))
+// report is -report: the decision report of the parser network, if any, and
+// the grammar changes that would make prediction faster (analysis.Advise),
+// each at its rule.
+func report(path string, g g4.Grammar, c atn.Compiled, plan repair.Plan, noBrackets bool) FileResult = c.Parser match {
+    case Some(p) => {
+        val an = analysis.Analyze(p, plan, noBrackets)
+        val advice = analysis.Advise(p, an, c.Rules.Map((r) => repair.EndsWithEOF(c.Rules, r)))
+        printed(analysis.Report(p, an) + adviceSection(path, g, p, advice))
+    }
     case None() => printed(s"$path: no parser rules, so no decisions\n")
+}
+
+// adviceSection renders advice for -report, each item at its rule's position
+// in path, or nothing when there is none.
+func adviceSection(path string, g g4.Grammar, p atn.ATN, advice Array[analysis.Advice]) string = advice match {
+    case Array() => ""
+    case _ => "\nPerformance advice:\n" + advice.Map((a) => {
+        val name = p.RuleNames.Get(a.Rule)
+        val pos = g.Rules.Find(_.Name == name).Map(_.Pos).GetOrElse(g4.NoPos)
+        s"$path:${pos.Line}:${pos.Col}: ${a.Message}\n"
+    }).MkString("")
 }
 
 // mergedOptions are the grammar's options followed by the command line's -D

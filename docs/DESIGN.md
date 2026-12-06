@@ -349,6 +349,38 @@ The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an
 example lookahead. It is the grammar lint the roadmap describes.
 
+#### Performance advice
+
+The report ends with grammar changes that make prediction faster, in ANTLR's own
+parser as much as in galop's (`analysis.Advise`), each printed at its rule's
+position:
+
+- **An entry rule that calls itself and does not end with EOF.** A rule no other
+  rule calls is where a parse starts. When it calls itself, its end leads in the ATN
+  only back into its own calls, so nothing lets EOF follow it, whatever input
+  follows: at the end of every input ANTLR's SLL prediction finds no viable
+  alternative and takes its error path (a `NoViableAltException`, then
+  `getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule`), which its DFA does not
+  cache, once for each nested call that ends there. galop's parsers also run their
+  SLL first pass only from a rule that ends with EOF. The advice is
+  `entry: <rule> EOF;`. Milvus's `Plan.g4` had this shape: adding the rule made its
+  ANTLR parser about 3 times faster on short filters
+  ([milvus-io/milvus#56446](https://github.com/milvus-io/milvus/pull/56446)).
+- **An entry rule that does not end with EOF**, when no entry rule of the grammar
+  does: only galop's parsers pay, without their SLL first pass. When some entry rule
+  ends with EOF, the other rules no rule calls are taken for helpers and get no advice.
+- **A decision whose SLL prediction conflicts.** Where the decision's SLL automaton
+  (see [Runtime prediction](#runtime-prediction)) gives up at an SLL conflict, or at
+  a conflict at EOF, the advice names an input that reaches it. On such input ANTLR's
+  default LL mode predicts again with full context (`execATNWithFullContext`), and its
+  SLL mode takes the smallest alternative, which may not be LL's. This is where a
+  grammar's ANTLR parser loses most of its time: `fileseq.g4`'s `basename` decision
+  is one, and splitting the rule that shared it made the project's ANTLR parser many
+  times faster. Decisions of left-recursive rules, planned by precedence, and those
+  whose automaton stops for another reason (its state budget, a deep stack) are not
+  examined, so the list can be incomplete; every item on it is an SLL conflict
+  ANTLR's heuristic (`hasSLLConflictTerminatingPrediction`) also finds.
+
 ### Runtime prediction
 
 Static lookahead settles most decisions (86 of `gala.g4`'s 107). The rest are
