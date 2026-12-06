@@ -25,7 +25,8 @@
 // It also times galop generating each grammar -gen_grammars lists (the
 // corpus grammars and the guard grammars of differential/perf/grammars), for
 // both targets and both flavors: the best of -gen_runs runs of each, summed
-// per grammar ("generate/<grammar>/w1/seconds").
+// per grammar ("generate/<grammar>/w1/seconds") and over the corpus grammars
+// ("generate/corpus/w1/seconds").
 //
 // The baseline file's rules say how far each number may move and which are
 // only reported; a number the baseline has and the run lacks fails. Without
@@ -592,6 +593,13 @@ var genTargets = [][]string{
 	{"-Dlanguage=Python3", "-Dflavor=antlr"},
 }
 
+// guards are the guard grammars (differential/perf/grammars): each reproduces
+// a generation time galop once regressed on, and the baseline holds it to a
+// fixed bar. The others are the corpus grammars, also judged by their total
+// ("generate/corpus/w1/seconds"): most take a fraction of a second, too
+// short to judge one by one against a baseline.
+var guards = map[string]bool{"Letters.g4": true, "Nested.g4": true}
+
 // tokenVocab finds the tokenVocab option of a parser grammar.
 var tokenVocab = regexp.MustCompile(`tokenVocab\s*=\s*(\w+)`)
 
@@ -614,6 +622,7 @@ func measureGeneration(r perf.Report, grammars []string) {
 		srcs[name] = string(src)
 	}
 	bin := corpus.Locate(*galop)
+	corpusTotal := 0.0
 	for _, name := range slices.Sorted(maps.Keys(srcs)) {
 		files := []string{filepath.Join(dir, name)}
 		if m := tokenVocab.FindStringSubmatch(srcs[name]); m != nil {
@@ -641,5 +650,9 @@ func measureGeneration(r perf.Report, grammars []string) {
 			total += best
 		}
 		r.Ratios["generate/"+strings.TrimSuffix(name, ".g4")+"/w1/seconds"] = total
+		if !guards[name] {
+			corpusTotal += total
+		}
 	}
+	r.Ratios["generate/corpus/w1/seconds"] = corpusTotal
 }
