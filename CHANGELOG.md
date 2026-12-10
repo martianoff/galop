@@ -3,6 +3,14 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** two threads parsing with one generated Python module could give
+  two prediction contexts the same id, so a later prediction could read the
+  wrong context: interning a context read the next id and appended the
+  context in separate steps. Adding a context now takes a lock; finding one,
+  and a warm parse, take none. Reported by OmegaConf's evaluation of galop.
+
 ## 0.10.2
 
 - **Fixed:** the Go parsers' full-context prediction cache could keep

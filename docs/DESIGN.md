@@ -1224,6 +1224,18 @@ that its lexer module is still written.
   its automaton the second time it is predicted: building states for
   predictions that never repeat costs memory and collector time. The cache
   holds at most 4,096 start states and is emptied when full.
+- **Threads.** Parses may run on several threads at once, into one module.
+  The caches they share (the interned prediction contexts, their merges, the
+  SLL DFAs and the full-context cache) are filled as parses run. Interning
+  gives a context its index in `_CTX` as its id, which takes several steps
+  that two threads must not interleave, so adding a context takes a lock
+  (`_CTX_LOCK`); finding one does not. Every other shared cache only
+  memoizes answers: threads that race to fill one entry store equal values,
+  and keep no lock. A warm parse takes no lock, and the parses' results do
+  not depend on how threads interleave, also on free-threaded CPython.
+  `//differential/python:concurrency_test` forces the interleaving that gave
+  two contexts one id before the lock, and parses from 8 threads at once
+  from empty caches.
 - Where a decision the analysis settled meets a token none of its cases
   takes, it is predicted at runtime too. That finds the alternative ANTLR's
   prediction falls back on, one that left the decision's rule (so a parse of

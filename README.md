@@ -222,6 +222,9 @@ galop options:
   reports, in order (`merge_errors` adds the lexer's where ANTLR reports
   them). It does not read grammars with actions or predicates (see the
   [roadmap](docs/ROADMAP.md#the-python-parser)). Python 3.10 or later.
+  Threads may parse with one module at once: the prediction caches it shares
+  are safe for concurrent use, and a warm parse takes no lock (see
+  [design](docs/DESIGN.md#the-native-python-parser)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
