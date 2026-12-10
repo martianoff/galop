@@ -21,7 +21,7 @@ func NativePythonLexerFile(in codegen.Input, opts codegen.Options, name string) 
 // pyNativeNames are the module-level names the native lexer declares itself.
 // A token named like one of them (`Tokens`) gets a trailing underscore.
 val pyNativeNames = ArrayOf(
-    "EOF", "Token", "Tokens", "HiddenToken", "LexError", "lex", "token_name",
+    "EOF", "Token", "Tokens", "HiddenToken", "LexError", "LexerModeError", "lex", "token_name",
     "LITERAL_NAMES", "SYMBOLIC_NAMES", "DEFAULT_CHANNEL", "HIDDEN_CHANNEL",
 )
 
@@ -137,11 +137,27 @@ class LexError:
         return hash((self.line, self.column, self.msg))
 
 
+class LexerModeError(Exception):
+    """Lexing stopped because a token's popMode found no saved mode (ANTLR's
+    runtime raises a bare Exception("Empty Stack") there). errors holds the
+    token recognition errors lexing met before it, then the mode error itself,
+    a LexError at the start of the token that popped, all in input order;
+    line, column and msg are the mode error's."""
+
+    def __init__(self, errors):
+        self.errors = list(errors)
+        last = self.errors[-1]
+        self.line, self.column, self.msg = last.line, last.column, last.msg
+        super().__init__(str(last))
+
+
 class Tokens:
     """A lexed input: the default-channel tokens a parser reads, ending with
     EOF, as parallel lists (types, starts, ends, lines, columns); the other
     channels' tokens, in input order (hidden); and the token recognition
-    errors, after each of which lexing went on.
+    errors, after each of which lexing went on. stopped is True when lex was
+    asked to stop at the first error and met one: the tokens then end with an
+    EOF where the error starts, and errors holds that error alone.
 
     error_at is, for each of errors, the index of the first default-channel
     token after it. ANTLR's lexer runs as its token stream is read, so it
@@ -151,9 +167,9 @@ class Tokens:
     lists' lengths and the EOF token; a parser reads only the types.
     """
 
-    __slots__ = ("src", "types", "starts", "ends", "lines", "columns", "hidden", "errors", "error_at")
+    __slots__ = ("src", "types", "starts", "ends", "lines", "columns", "hidden", "errors", "error_at", "stopped")
 
-    def __init__(self, src, types, starts, ends, lines, columns, hidden, errors, error_at):
+    def __init__(self, src, types, starts, ends, lines, columns, hidden, errors, error_at, stopped=False):
         self.src = src
         self.types = types
         self.starts = starts
@@ -163,6 +179,7 @@ class Tokens:
         self.hidden = hidden
         self.errors = errors
         self.error_at = error_at
+        self.stopped = stopped
 
     def __len__(self):
         return len(self.types)
@@ -203,11 +220,17 @@ def _display(s):
     return s.replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
 
 
-def lex(src, line=1, column=0, mode=0):
+def lex(src, line=1, column=0, mode=0, stop_at_error=False):
     """Lexes src with the @GRAMMAR@ grammar's lexer, counting lines from line
     and the first line's columns from column (for text cut from a larger
     input), starting in lexer mode mode (one of the mode constants), as
-    ANTLR's lexer does after Lexer.mode(mode)."""
+    ANTLR's lexer does after Lexer.mode(mode).
+
+    Where no token matches, it records ANTLR's token recognition error and
+    goes on, as ANTLR's lexer does. With stop_at_error it stops at the first
+    one instead: the tokens before it, then EOF where it starts, with
+    stopped set (see Tokens). A token whose popMode finds no saved mode
+    raises LexerModeError."""
     classes = _classes(src)
     n = len(classes)
     types = []
@@ -230,8 +253,9 @@ def lex(src, line=1, column=0, mode=0):
             if end >= 0:
                 if ch >= 0:
                     channel = ch
-                # The token's mode commands, in order; popMode with no saved
-                # mode fails as ANTLR's lexer does.
+                # The token's mode commands, in order. popMode with no saved
+                # mode ends lexing, as in ANTLR, but located, with the errors
+                # met before it.
                 for kind, m in ops:
                     if kind == 1:
                         mode = m
@@ -241,7 +265,9 @@ def lex(src, line=1, column=0, mode=0):
                     elif saved:
                         mode = saved.pop()
                     else:
-                        raise Exception("Empty Stack")
+                        raise LexerModeError(errors + [LexError(
+                            start_line, start_column,
+                            "popMode with no saved mode at: '" + _display(src[start:end]) + "'")])
             elif stop >= n and stop == at:
                 # A "more" token ran into the end of the input: ANTLR emits
                 # EOF from where that token started.
@@ -257,6 +283,13 @@ def lex(src, line=1, column=0, mode=0):
                 errors.append(LexError(start_line, start_column,
                                        "token recognition error at: '" + _display(src[start:stop + 1]) + "'"))
                 error_at.append(len(types))
+                if stop_at_error:
+                    types.append(EOF)
+                    starts.append(start)
+                    ends.append(start)
+                    lines.append(start_line)
+                    columns.append(start_column)
+                    return Tokens(src, types, starts, ends, lines, columns, hidden, errors, error_at, True)
                 end = stop + 1 if stop < n else stop
                 ttype = _SKIP
             # Count lines as ANTLR's lexer does: one after each "\n".

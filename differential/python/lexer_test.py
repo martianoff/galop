@@ -110,7 +110,7 @@ def main(argv):
     for k, v in vars(antlr).items():
         if isinstance(v, int) and not k.startswith("_") and getattr(galop, k, None) != v:
             problems.append("constant %s: ANTLR %r, galop %r" % (k, v, getattr(galop, k, None)))
-        native_name = k + "_" if k in ("Token", "Tokens", "HiddenToken", "LexError") else k
+        native_name = k + "_" if k in ("Token", "Tokens", "HiddenToken", "LexError", "LexerModeError") else k
         if isinstance(v, int) and not k.startswith("_") and k not in ("DEFAULT_MODE", "MORE", "SKIP", "DEFAULT_TOKEN_CHANNEL", "HIDDEN", "MIN_CHAR_VALUE", "MAX_CHAR_VALUE") and getattr(native, native_name, None) != v:
             problems.append("native constant %s: ANTLR %r, galop %r" % (k, v, getattr(native, native_name, None)))
 

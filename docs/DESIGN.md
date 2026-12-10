@@ -982,8 +982,13 @@ ignored inside a called rule), and the longest accepted prefix wins.
   included; each accepting DFA state carries its list of them. The `antlr`
   flavors run them on ANTLR's runtime (Go's `BaseLexer` keeps its mode
   unexported, so the Go lexer keeps a copy and mirrors every change), the
-  native lexers keep the mode and its stack themselves, and `popMode` with no
-  mode saved fails as in ANTLR ("Empty Stack"). The checks are ANTLR's: 120
+  native lexers keep the mode and its stack themselves. `popMode` with no
+  mode saved fails as in ANTLR ("Empty Stack") in the `antlr` flavors; the
+  native lexers, which have no ANTLR contract to keep there, end lexing with a
+  located error instead, after the token recognition errors met before it: in
+  Go a `SyntaxError` at the end of `Errors`, read with an EOF where the
+  popping token starts, and `Stopped` set; in Python `LexerModeError`, whose
+  `errors` hold them all. The checks are ANTLR's: 120
   (modes outside a lexer grammar), 145 (a declaration followed by no
   non-fragment rule), 162 (a channel named like a mode), 170 (a mode named
   like a token) and 176 (an unknown mode in a command), and the syntax errors
@@ -1086,6 +1091,16 @@ so several grammars can share a package:
 - Token recognition errors go to `Errors` with ANTLR's message, line and column,
   and lexing goes on past them exactly as ANTLR's lexer does, so it always
   reaches EOF. Skipped tokens are dropped; `more` and `type(...)` behave as in ANTLR.
+- `GalaLexStopAtError(src, line, column)` stops at the first token recognition
+  error instead: `Tokens` are those before it, then an EOF where it starts,
+  `Errors` holds it alone, and `Stopped` is set. A caller that needs only the
+  first error (to reject an input) then pays nothing for the rest: a run of
+  131,072 invalid characters records one error instead of 131,072.
+- A token whose `popMode` finds no saved mode, where ANTLR's lexer panics with
+  "Empty Stack", ends lexing too: a located `popMode with no saved mode at:
+  '<text>'` error after the errors before it, an EOF where the token starts,
+  and `Stopped` set. The native flavor has no ANTLR contract to keep there,
+  and a panic on input text is no way to report it.
 - The token types are `GalaIDENTIFIER`-style constants, numbered as ANTLR numbers
   them, with `GalaLiteralNames`, `GalaSymbolicNames` and `GalaTokenName(t)`.
 
@@ -1152,8 +1167,8 @@ the GALA corpus (1.8 MB) it lexes in about a third of ANTLR's time.
 The **native flavor** (`-Dflavor=native`, `lexgen.NativePythonLexerFile`)
 writes `<base>_lexer.py`, a module that needs no runtime, the first step of
 the native Python parser (see the [roadmap](ROADMAP.md#the-python-parser)). It
-runs the same scanner, and its `lex(src, line=1, column=0)` returns `Tokens`,
-as the Go native lexer does:
+runs the same scanner, and its `lex(src, line=1, column=0, mode=0)` returns
+`Tokens`, as the Go native lexer does:
 
 - the default-channel tokens as parallel lists (`types`, `starts`, `ends`,
   `lines`, `columns`), spans in code points, ending with EOF, so lexing
@@ -1165,11 +1180,25 @@ as the Go native lexer does:
   Python runtime gives, which shows newlines, carriage returns and tabs
   escaped, unlike its Go runtime), and `error_at`, for each, the index of the
   first default-channel token after it.
+- `stopped`, set when `lex(src, stop_at_error=True)` stopped at the first
+  token recognition error: the tokens before it, then an EOF where it starts,
+  with that error alone in `errors`, as the Go lexer's `LexStopAtError`.
+
+Where a token's `popMode` finds no saved mode, ANTLR's Python runtime raises a
+bare `Exception("Empty Stack")`, which tells neither where nor what came
+before. The native lexer raises `LexerModeError`, an `Exception` (so code that
+caught ANTLR's still catches it) whose `errors` are the token recognition
+errors met before it and then the mode error itself, `popMode with no saved
+mode at: '<text>'` at the start of the popping token, in input order; its
+`line`, `column` and `msg` are the mode error's. Both came from OmegaConf's
+evaluation of the native flavor
+([omry/omegaconf#1466](https://github.com/omry/omegaconf/issues/1466)).
 
 The module declares every token type of the grammar, the parser's
 `tokens {}` names included, with `LITERAL_NAMES` and `SYMBOLIC_NAMES` indexed
 by type and `token_name(t)`, since the native parser will share them. A token
-named like one of the module's own names (`Tokens`) gets a trailing `_`. The
+named like one of the module's own names (`Tokens`, `LexerModeError`) gets a
+trailing `_`. The
 same differential test checks it on every input against ANTLR's tokens,
 split into default-channel and hidden ones; on the GALA corpus it lexes in
 about a sixth of ANTLR's time.

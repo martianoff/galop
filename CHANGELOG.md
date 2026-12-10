@@ -10,6 +10,19 @@ lists every merged pull request.
   wrong context: interning a context read the next id and appended the
   context in separate steps. Adding a context now takes a lock; finding one,
   and a warm parse, take none. Reported by OmegaConf's evaluation of galop.
+- **Changed:** the native lexers no longer fail without a location where a
+  token's `popMode` finds no saved mode (ANTLR's runtime raises "Empty
+  Stack"). Python's `lex` raises `LexerModeError`, an `Exception` whose
+  `errors` hold the token recognition errors before it and then the located
+  mode error; Go's ends lexing there with that error last in `Errors`, an EOF
+  where the token starts and `Stopped` set, where it panicked. The `antlr`
+  flavors keep ANTLR's behavior. From OmegaConf's evaluation
+  ([omry/omegaconf#1466](https://github.com/omry/omegaconf/issues/1466)).
+- **Added:** native lexers that stop at the first token recognition error,
+  for callers that need only that one: `lex(src, stop_at_error=True)` in
+  Python and `<Prefix>LexStopAtError(src, line, column)` in Go. A long run of
+  invalid characters no longer costs a recorded error per character. Also
+  from OmegaConf's evaluation.
 
 ## 0.10.2
 

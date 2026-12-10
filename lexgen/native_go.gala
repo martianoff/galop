@@ -171,6 +171,12 @@ type @X@Tokens struct {
 	Hidden []@X@HiddenToken
 	Errors []@X@SyntaxError
 
+	// Stopped says lexing ended early, at the last of Errors: a token whose
+	// popMode found no saved mode (where ANTLR's lexer panics with "Empty
+	// Stack"), or, with @X@LexStopAtError, the first token recognition error.
+	// Tokens then end with an EOF where that error starts.
+	Stopped bool
+
 	// ErrorAt is, for each of Errors, the index in Tokens of the first token
 	// after it. ANTLR's lexer runs as its token stream is read, so it
 	// reports Errors[i] when a parser first reads token ErrorAt[i] (see a
@@ -275,9 +281,23 @@ func @X@Lex(src string) *@X@Tokens { return @X@LexAt(src, 1, 0) }
 // token recognition error and skips what ANTLR's lexer skips, so it always
 // reaches the end of the input.
 //
+// A token whose popMode finds no saved mode, where ANTLR's lexer panics with
+// "Empty Stack", ends lexing instead, with a located error after the ones met
+// before it (see @X@Tokens.Stopped).
+//
 // Matching runs a DFA computed when the code was generated (@STATS@).
 // Its tables are immutable, so lexing on many goroutines at once is safe.
-func @X@LexAt(src string, line, column int) *@X@Tokens {
+func @X@LexAt(src string, line, column int) *@X@Tokens { return @P@LexAt(src, line, column, false) }
+
+// @X@LexStopAtError lexes src as @X@LexAt does, but stops at the first token
+// recognition error: Tokens are those before it, then EOF where it starts,
+// Errors holds that error alone, and Stopped is set. For a caller that needs
+// only the first error, it skips the work of lexing a long invalid input.
+func @X@LexStopAtError(src string, line, column int) *@X@Tokens { return @P@LexAt(src, line, column, true) }
+
+// @P@LexAt lexes src into new tokens, stopping at the first token recognition
+// error when stopAtError is set.
+func @P@LexAt(src string, line, column int, stopAtError bool) *@X@Tokens {
 	// The tokens are collected in an array kept for the next lexing and
 	// copied out at exactly their number: sized up front at a token per four
 	// bytes, a short input with short tokens outgrew the array and allocated
@@ -287,7 +307,7 @@ func @X@LexAt(src string, line, column int) *@X@Tokens {
 		*buf = make([]@X@Token, 0, len(src)/4+1)
 	}
 	ts := &@X@Tokens{Src: src, Tokens: (*buf)[:0]}
-	@P@Lex(ts, line, column)
+	@P@Lex(ts, line, column, stopAtError)
 	*buf = ts.Tokens[:0]
 	ts.Tokens = slices.Clone(ts.Tokens)
 	@P@Scratch.Put(buf)
@@ -297,8 +317,9 @@ func @X@LexAt(src string, line, column int) *@X@Tokens {
 // @P@Scratch holds the arrays @X@LexAt collects tokens in.
 var @P@Scratch = sync.Pool{New: func() any { return new([]@X@Token) }}
 
-// @P@Lex lexes ts.Src into ts, as @X@LexAt describes.
-func @P@Lex(ts *@X@Tokens, line, column int) {
+// @P@Lex lexes ts.Src into ts, as @X@LexAt describes, stopping at the first
+// token recognition error when stopAtError is set.
+func @P@Lex(ts *@X@Tokens, line, column int, stopAtError bool) {
 	src := ts.Src
 	at := @P@Pos{line: line, colBase: -column}
 	var m @P@Result
@@ -322,8 +343,9 @@ func @P@Lex(ts *@X@Tokens, line, column int) {
 				if m.channel >= 0 {
 					channel = m.channel
 				}
-				// The token's mode commands, in order; popMode with no saved
-				// mode panics, as ANTLR's lexer does.
+				// The token's mode commands, in order. popMode with no saved
+				// mode ends lexing, where ANTLR's lexer panics, with a
+				// located error.
 				for i := 0; i < len(m.ops); i += 2 {
 					switch k := m.ops[i]; {
 					case k == 1:
@@ -332,7 +354,9 @@ func @P@Lex(ts *@X@Tokens, line, column int) {
 						saved = append(saved, mode)
 						mode = int(m.ops[i+1])
 					case len(saved) == 0:
-						panic("Empty Stack")
+						ts.Errors = append(ts.Errors, @X@SyntaxError{start.line, start.column(), "popMode with no saved mode at: '" + galop@X@Text(src[start.off:at.off]) + "'"})
+						ts.stop(start)
+						return
 					default:
 						mode = saved[len(saved)-1]
 						saved = saved[:len(saved)-1]
@@ -348,6 +372,10 @@ func @P@Lex(ts *@X@Tokens, line, column int) {
 				return
 			default:
 				ts.recognitionError(start, m.stop)
+				if stopAtError {
+					ts.stop(start)
+					return
+				}
 				at = m.stop
 				if at.off < len(src) {
 					at = at.advance(@P@At(src, at.off))
@@ -381,6 +409,19 @@ func (ts *@X@Tokens) recognitionError(start, stop @P@Pos) {
 	}
 	ts.Errors = append(ts.Errors, @X@SyntaxError{start.line, start.column(), "token recognition error at: '" + galop@X@Text(ts.Src[start.off:end]) + "'"})
 	ts.ErrorAt = append(ts.ErrorAt, int32(len(ts.Tokens)))
+}
+
+// stop ends lexing at the error just recorded, which starts at start: EOF
+// goes there, and the error is read with it.
+func (ts *@X@Tokens) stop(start @P@Pos) {
+	if len(ts.ErrorAt) < len(ts.Errors) {
+		ts.ErrorAt = append(ts.ErrorAt, int32(len(ts.Tokens)))
+	}
+	ts.Tokens = append(ts.Tokens, @X@Token{@X@EOF, int32(start.off), int32(start.off), int32(start.line), int32(start.column())})
+	ts.Stopped = true
+	if !utf8.ValidString(ts.Src) {
+		ts.fillTexts()
+	}
 }
 
 // @P@Skip and @P@More are the token types of ANTLR's skip and more commands.

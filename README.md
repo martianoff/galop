@@ -211,7 +211,10 @@ galop options:
   parser, error recovery and `BailErrorStrategy` included (see
   [design](docs/DESIGN.md#the-python-parser-antlr-flavor) for what differs).
   `-Dflavor=native` writes `<grammar>_lexer.py`, a module with no dependency
-  whose `lex(src)` returns the same tokens as arrays, and for a combined
+  whose `lex(src)` returns the same tokens as arrays
+  (`lex(src, stop_at_error=True)` stops at the first token recognition
+  error, and a `popMode` with no saved mode raises `LexerModeError`, located
+  and with the errors before it), and for a combined
   grammar, or a parser grammar with
   `tokenVocab`, `<grammar>_parser.py`, whose
   `parse_<rule>(tokens)` builds ANTLR's tree with no runtime, left-recursive
@@ -357,7 +360,11 @@ v := parser.ExprAccept[int](expr.Ref(), myVisitor) // VisitX per rule and labele
 
 To parse text cut from a larger file, such as an expression inside a string,
 start the lexer at the text's position so tokens and errors report positions in
-the enclosing file. The native flavor has `ExprLexAt(src, line, column)`. The
+the enclosing file. The native flavor has `ExprLexAt(src, line, column)`, and
+`ExprLexStopAtError(src, line, column)` for a caller that needs only the first
+token recognition error: it stops there instead of lexing the rest. Where a
+token's `popMode` finds no saved mode, ANTLR's lexer panics; the native lexer
+ends lexing with a located error instead (`Tokens.Stopped`). The
 antlr flavor's lexer counts from its `Interpreter`'s `Line` and
 `CharPositionInLine`, as ANTLR's lexer does. An entry rule that is not anchored
 to EOF stops after its match: `Tree().Next` (native) or the stream's next token
