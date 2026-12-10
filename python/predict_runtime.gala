@@ -21,17 +21,30 @@ _EMPTY_RET = 0x7FFFFFFF
 # pairs in ascending order of return state. Context 0 is EMPTY, whose only
 # pair is (_EMPTY_RET, -1). They are shared by every parse, as ANTLR's
 # context cache is, so that the cached DFA states keep their meaning.
+#
+# Parses may run on several threads at once. A context's id is its index in
+# _CTX, so adding one is a step of several operations that two threads must not
+# interleave: _intern takes _CTX_LOCK to add a context, and reads without it.
+# The other caches shared by parses (_MERGED, the DFAs, _FULL) only memoize
+# answers: two threads that race to fill one store equal values, so they need
+# no lock.
+import threading as _threading
+
 _CTX = [((_EMPTY_RET, -1),)]
 _CTX_ID = {_CTX[0]: 0}
+_CTX_LOCK = _threading.Lock()
 _MERGED = {}
 
 
 def _intern(pairs):
     i = _CTX_ID.get(pairs)
     if i is None:
-        i = len(_CTX)
-        _CTX.append(pairs)
-        _CTX_ID[pairs] = i
+        with _CTX_LOCK:
+            i = _CTX_ID.get(pairs)
+            if i is None:
+                _CTX.append(pairs)
+                i = len(_CTX) - 1
+                _CTX_ID[pairs] = i
     return i
 
 
