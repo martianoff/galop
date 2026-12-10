@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.11.0
 
 - **Fixed:** two threads parsing with one generated Python module could give
   two prediction contexts the same id, so a later prediction could read the
