@@ -107,7 +107,7 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         ],
     )
 
-def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None):
+def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None):
     """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
 
     It generates ANTLR 4.13.1's Python lexer and parser, galop's native lexer
@@ -134,6 +134,9 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
       samples: a file of sentences in galop-sample's format, used instead of
         sampling, for a grammar galop-sample cannot sample (a parser grammar
         whose lexer has modes).
+      shard_count: how many shards each of the two tests runs in, each
+        checking a share of the inputs (see parser_test.py's shard), for a
+        test that would otherwise come near its size's timeout.
     """
     grammars = [grammar] + ([lexer] if lexer else [])
     locations = " ".join(["$(location " + g + ")" for g in grammars])
@@ -188,7 +191,7 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     else:
         _sample(name, grammar, imports, start, sample_flags)
 
-    _test(name, grammar_name, base, start, corpus)
+    _test(name, grammar_name, base, start, corpus, shard_count)
 
 def _sample(name, grammar, imports, start, sample_flags):
     """Samples grammar's sentences into <name>_samples.txt with galop-sample."""
@@ -203,7 +206,7 @@ def _sample(name, grammar, imports, start, sample_flags):
         ),
     )
 
-def _test(name, grammar_name, base, start, corpus):
+def _test(name, grammar_name, base, start, corpus, shard_count):
     """Declares the parsers' library and the test, <name>_test."""
     py_library(
         name = name + "_parsers",
@@ -228,6 +231,7 @@ def _test(name, grammar_name, base, start, corpus):
         args = [grammar_name, base, start, samples] + extra,
         data = data,
         deps = deps,
+        shard_count = shard_count,
     )
 
     py_test(
@@ -238,4 +242,5 @@ def _test(name, grammar_name, base, start, corpus):
         args = [grammar_name, grammar_name + "GalopParser", base, start, samples] + extra,
         data = data,
         deps = deps,
+        shard_count = shard_count,
     )
