@@ -40,7 +40,7 @@ from antlr4.error.Errors import ParseCancellationException
 from antlr4.tree.Tree import ErrorNode, ParseTreeListener, TerminalNode
 from python.runfiles import runfiles
 
-from differential.python.parser_test import mutants, samples
+from differential.python.parser_test import mutants, samples, shard
 
 # The context attributes the tree comparison leaves out: links (compared by
 # position), the invoking state (galop's is the parent rule's start state)
@@ -147,6 +147,7 @@ def main(argv):
                 name, location = line.rstrip("\n").split("\t")
                 with open(r.Rlocation(location), encoding="utf-8") as src:
                     inputs.append((name, src.read()))
+    inputs = shard(inputs)
     method = start + "_" if hasattr(parser_cls, start + "_") else start
 
     def parse(cls, text, bail=False, listen=True):

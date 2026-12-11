@@ -32,6 +32,7 @@ galop's errors and recovered tree with that parse.
 """
 
 import importlib
+import os
 import random
 import sys
 import time
@@ -100,6 +101,21 @@ def mutants(sentences, native, rnd):
     return out
 
 
+def shard(inputs):
+    """This shard's inputs when Bazel shards the test: every
+    TEST_TOTAL_SHARDS-th input from the TEST_SHARD_INDEX-th, so each shard
+    gets samples, mutants, pairs and corpus files alike, and the shards
+    together check every input once. Touching TEST_SHARD_STATUS_FILE tells
+    Bazel the test shards."""
+    status = os.environ.get("TEST_SHARD_STATUS_FILE")
+    if status:
+        open(status, "a").close()
+    total = int(os.environ.get("TEST_TOTAL_SHARDS", "1"))
+    if total <= 1:
+        return inputs
+    return inputs[int(os.environ["TEST_SHARD_INDEX"])::total]
+
+
 def main(argv):
     r = runfiles.Create()
     grammar, base, start, sample_path = argv[:4]
@@ -120,6 +136,7 @@ def main(argv):
                 name, location = line.rstrip("\n").split("\t")
                 with open(r.Rlocation(location), encoding="utf-8") as src:
                     inputs.append((name, src.read()))
+    inputs = shard(inputs)
 
     def antlr_parse(text):
         """ANTLR's parse of text: its tree, the parser's errors (a Counter) and
