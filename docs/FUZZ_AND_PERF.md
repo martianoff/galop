@@ -407,7 +407,7 @@ How each number is judged is policy, kept in the baseline file rather than in co
   `worse`.
 - A number whose rule has `max` is judged against that fixed bar instead of its
   baseline: above it is `worse`, at or below it `ok`.
-  `chain/w1/warm/galop-vs-lexer` has one of 150: about 20 on a local machine
+  `chain/w1/warm/galop-vs-lexer` has one of 150: about 19 on the CI runner
   with the caches keeping only their states' contexts, about 600 before
   (galop#132), when every warm pass rebuilt states.
 - A `report_only` number is shown and never fails the gate. `files` and `accepted`
