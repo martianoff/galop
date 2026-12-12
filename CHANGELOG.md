@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Changed:** galop's Python parsers start faster. Runtime prediction's
+  closure now reads, for each state, what it reaches within its rule from a
+  table the generator computes, as the Go parsers already did, instead of
+  walking the ATN state by state. A fresh process parses Grule's rules about
+  twice as fast as before (1.4 s instead of 3.2 s, where ANTLR takes 2.1 s in
+  SLL mode and 5.0 s by default), Milvus's filter expressions 1.7 times and
+  the GALA corpus 1.8 times as fast with the native flavor; the `antlr`
+  flavor gains 1.5 to 1.8 times. Trees, syntax errors
+  and error recovery are unchanged.
 - **Changed:** the native parsers are faster on large inputs. When a large
   file needs the first pass's search (or, in Python, its LL retry), the
   search now replays only the top-level item that failed, and keeps the
