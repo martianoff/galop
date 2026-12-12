@@ -393,7 +393,6 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "*/*/allocs-per-pass", "tolerance": 0.01},
   {"pattern": "milvus/w32/warm/galop-vs-antlr", "tolerance": 0, "max": 0.1},
   {"pattern": "milvus/w32/warm/galop-vs-driver", "tolerance": 0, "max": 0.1},
-  {"pattern": "chain/w1/warm/galop-vs-lexer", "tolerance": 0, "max": 150},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},
   {"pattern": "generate/corpus/w1/seconds", "tolerance": 1},
   {"pattern": "generate/Letters/w1/seconds", "tolerance": 0, "max": 5},
@@ -407,9 +406,6 @@ How each number is judged is policy, kept in the baseline file rather than in co
   `worse`.
 - A number whose rule has `max` is judged against that fixed bar instead of its
   baseline: above it is `worse`, at or below it `ok`.
-  `chain/w1/warm/galop-vs-lexer` has one of 150: about 19 on the CI runner
-  with the caches keeping only their states' contexts, about 600 before
-  (galop#132), when every warm pass rebuilt states.
 - A `report_only` number is shown and never fails the gate. `files` and `accepted`
   are report-only because the parity tests already fail on any difference from ANTLR
   in what parses; fewer accepted files is a correctness failure there, not a speed-up.
