@@ -3,6 +3,22 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Changed:** the native parsers are faster on large inputs. When a large
+  file needs the first pass's search (or, in Python, its LL retry), the
+  search now replays only the top-level item that failed, and keeps the
+  items before it as they were, rather than parsing the whole file again: on
+  a 1 MB GALA file made from the corpus, the Go parser is about 4 times
+  faster than before warm and 11 times in a fresh process, and it no
+  longer falls back to full-context prediction there; in Python, a 400 KB
+  one parses 2.5 times faster. It applies to an entry rule that ends with EOF and
+  repeats one rule (`prefix item* EOF`), under the conditions of the first
+  pass. Trees and syntax errors are unchanged (see
+  [design](docs/DESIGN.md#why-a-retry-of-one-item-is-exact)). The `antlr`
+  flavors keep ANTLR's behavior. The Go parser's `Stats` count the new
+  work: `ItemReplays` and `ItemsKept`.
+
 ## 0.11.0
 
 - **Fixed:** two threads parsing with one generated Python module could give

@@ -171,11 +171,20 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 ## The performance gate: `perfgate`
 
-`bazel run //differential/cmd/perfgate` measures four fixed inputs:
+`bazel run //differential/cmd/perfgate` measures five fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
 - **generated:** `//differential:samples`;
 - **mutants:** 100 mutants of the corpus subset (seed 1);
+- **large:** one GALA file of about 400 KB, a package clause and then the
+  top-level declarations of the corpus subset, in order. Some of them fail the
+  first pass, as in their own files, so the native parser's search settles them
+  item by item (see [DESIGN.md](DESIGN.md#why-a-retry-of-one-item-is-exact)).
+  Its counters guard that: the search's replays of the whole file, its
+  full-context predictions and its allocations would all rise many times if it
+  went back to replaying the whole file. ANTLR's SLL pass fails on this file
+  and its LL pass takes seconds, so it is not timed against ANTLR: only galop
+  and the lexer, on one goroutine, and its time is judged against the lexer's;
 - **milvus:** the 1,613 filter expressions of Milvus's plan parser tests
   ([`differential/milvus`](../differential/milvus), about 33 bytes each), parsed
   with Milvus's `Plan.g4`.
@@ -196,6 +205,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `full-context` | full-context (LL) predictions |
 | `replayed-files` | files that needed more than one pass (repair, rerun over tokens) |
 | `replays-median`, `replays-max` | extra passes per such file; the maximum is the worst file, so a rise there fails even when the median holds |
+| `item-replays` | the native search's replays of one item alone, in the middle of a pass (0 in the antlr flavor) |
 | `sll-states`, `full-context-states` | states the prediction caches built: the warm-up |
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
 | `allocs-per-pass` | allocations of a warm pass |
@@ -396,6 +406,14 @@ flavors, against ANTLR's Python runtime (hermetic Python 3.12,
 
 It keeps the inputs ANTLR's parser in SLL mode reads without a syntax error. The
 reference is ANTLR in SLL mode, its fastest: the speed-ups galop claims are against it.
+
+A fifth workload, **gala-large**, is the Go gate's large input built the same way:
+one file of the top-level declarations of every third corpus file. The native
+parser's SLL first pass fails in some of its items and retries each on its own in
+LL mode (see [DESIGN.md](DESIGN.md#why-a-retry-of-one-item-is-exact)). It gets only
+the native flavor's call counters, which rise about three times if the parser
+goes back to rerunning the whole file in LL mode. It is not timed: ANTLR's LL pass,
+and the antlr flavor's, over the whole file would take minutes.
 
 The Python gate writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against

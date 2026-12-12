@@ -55,6 +55,28 @@ slow mode. galop's first pass predicts nothing at runtime and settles a wrong
 guess by replaying, so a fresh process costs about what a warm pass does (see
 [design](docs/DESIGN.md#guessing-first-pass-and-search)).
 
+**Large files.** galop's native parsers are fastest where a file is large. A
+first pass that fails is settled one top-level declaration at a time, not by
+parsing the whole file again (see
+[design](docs/DESIGN.md#why-a-retry-of-one-item-is-exact)). These are single GALA
+files made of the corpus's top-level declarations, in order, repeated up to the
+size; some of those declarations fail the first pass, as they do in their own
+files. One goroutine, same machine, with a harness over the same parsers:
+
+| Lex and parse, one file | ANTLR 4.13.1 | galop 0.11.0, `native` | galop, `native` | galop, `antlr` flavor |
+|---|---:|---:|---:|---:|
+| 400 KB, warm | 4.73 s | 66 ms | 16 ms (300×) | 329 ms (14×) |
+| 400 KB, fresh process | 5.80 s | 279 ms | 20 ms (290×) | 619 ms (9.4×) |
+| 1 MB, warm | 12.4 s | 165 ms | 44 ms (280×) | 987 ms (13×) |
+| 1 MB, fresh process | 15.2 s | 600 ms | 53 ms (290×) | 1.51 s (10×) |
+| 10 MB, warm | | 1.35 s | 406 ms | |
+| 10 MB, fresh process | | 2.14 s | 454 ms | |
+
+ANTLR's SLL pass fails on these files, and it parses each again in LL mode. The
+Python native parser retries a failed declaration on its own in LL mode: the
+400 KB file takes 0.25 s instead of 0.61 s, and a 1.2 MB one 1.15 s instead of
+1.50 s.
+
 In Python, against ANTLR's Python runtime (4.13.1) on the same kind of input:
 the GALA corpus and generated sentences of three test grammars (Milvus's filter
 expressions, Grule's rules, CEL), keeping those ANTLR parses without an error.

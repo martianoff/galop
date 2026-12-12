@@ -2,7 +2,9 @@ package nativegala
 
 // Stats is the work one parse did, as the generated parser counts it:
 // Passes (1 when the first pass succeeds), Predictions (runtime SLL
-// predictions) and FullContext (full-context predictions).
+// predictions), FullContext (full-context predictions), and ItemReplays and
+// ItemsKept (the search's replays of one item alone, and the items its
+// replays of the whole file took as they were).
 type Stats = galaGalopStats
 
 // ParseWithStats parses src as Parse does (the entry's start state and

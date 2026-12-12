@@ -147,7 +147,7 @@ func nativeRuleRef(e env, r atn.RuleIR) string =
 func emitNativeRule(e env, r atn.RuleIR) string {
     val altLabels = altLabelsOf(r)
     val labeled = altLabels.NonEmpty()
-    val sc = scope(Labels = ruleLabels(r), Rule = r.Index, AltLabels = altLabels)
+    val sc = scope(Labels = ruleLabels(r), Rule = r.Index, AltLabels = altLabels, Items = retriesItems(e) && itemsIn(e, r))
     val vars = if (labeled) "\tmark, start, alt := len(p.kids), p.pos, uint8(0)" else "\tmark, start := len(p.kids), p.pos"
     val altArg = if (labeled) "alt" else "0"
     val labMark = if (e.tokenLabels) ArrayOf("\tlabs := len(p.labs)") else EmptyArray[string]()
@@ -325,7 +325,10 @@ func nativeParserCore(e env) string {
     // what it inserts, so their own placeholders are filled first.
     val labelHelpers = if (e.tokenLabels) fill(nativeLabelHelpers, "PARSER", e.parserType, "@X@", e.exported()) else ""
     val ruleFuncs = e.rules.Map((r) => s"\n\t${nativeRuleRef(e, r)},").MkString("")
-    fill(nativeCoreTemplate, "PREDICTOR", predictor, "RULEFUNCS", ruleFuncs, "GROUPON", groupsOn(e), "LABS", labs, "RETRY", retry, "ERRORS", errorsHook("root"), "RESETSTACK", resetPass,
+    val items = retriesItems(e)
+    val itemHelpers = if (items) itemCode(e) else ""
+    fill(nativeCoreTemplate, "PREDICTOR", predictor + (if (items) itemFields(e) else ""), "SCOPE", if (items) s"\n\tp.scoped, p.ss, p.items, p.itemAt = p.first && !${e.pfx}ItemsOff, ${e.pfx}Search{}, p.items[:0], 0" else "",
+        "KEEPITEMS", if (items) "\n\titems := p.items[:0]" else "", "RESTOREITEMS", if (items) "\n\tp.items = items" else "", "ITEMS", itemHelpers, "RULEFUNCS", ruleFuncs, "GROUPON", groupsOn(e), "LABS", labs, "RETRY", retry, "ERRORS", errorsHook("root"), "RESETSTACK", resetPass,
         "RESETLABS", resetLabs, "LABELHELPERS", labelHelpers, "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported())
 }
 
@@ -428,10 +431,10 @@ func PFXRun(ts *@X@Tokens, rule func(*PARSER) int32, start int32, repair bool) (
 
 // reuse prepares p, which parsed before, for a parse of the tokens of ts as
 // newPARSER does, keeping the capacity of its scratch.
-func (p *PARSER) reuse(ts *@X@Tokens) {
+func (p *PARSER) reuse(ts *@X@Tokens) {KEEPITEMS
 	types, kids, stack, pred, nodes, treeKids := p.types, p.kids[:0], p.stack[:0], p.pred, p.nodeBuf, p.kidBuf
 	*p = PARSER{kids: kids, stack: stack, pred: pred, nodeBuf: nodes, kidBuf: treeKids}
-	p.init(ts, types)
+	p.init(ts, types)RESTOREITEMS
 }
 
 // run parses with rule, whose start state is start; repair says whether a
@@ -441,7 +444,7 @@ func (p *PARSER) reuse(ts *@X@Tokens) {
 func (p *PARSER) run(rule func(*PARSER) int32, start int32, repair bool) (*@X@Tree, int32, error) {
 	if err := PFXNoEOF(p.ts); err != nil {
 		return nil, -1, err
-	}GROUPON
+	}GROUPONSCOPE
 	root, err := p.attempt(rule)RETRYERRORS
 	if err != nil {
 		return nil, -1, err
@@ -450,6 +453,7 @@ func (p *PARSER) run(rule func(*PARSER) int32, start int32, repair bool) (*@X@Tr
 	return p.tree, root, nil
 }
 
+ITEMS
 // PFXNoEOF is the error of tokens that do not end with EOF, or nil: reported
 // at the last token, or at the start of an empty input.
 func PFXNoEOF(ts *@X@Tokens) *@X@SyntaxError {

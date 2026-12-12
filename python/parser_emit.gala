@@ -9,6 +9,7 @@ import (
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/lexgen"
+    "github.com/martianoff/galop/repair"
 )
 
 // The native Python parser (`-Dflavor=native`): `<base>_parser.py`, which
@@ -87,7 +88,7 @@ func parserBody(e penv) string {
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
     val setKeys = setDefs.Map(_.String())
     val setNames = (s atn.IntervalSet) => s"_SET${setKeys.IndexOf(s.String())}"
-    val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n")
+    val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (e.rules.Exists((r) => itemsIn(e, r))) itemMethod else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
     val setCode = setDefs.ZipWithIndex().Map((si) => s"_SET${si.V2} = frozenset((${si.V1.Values().MkString(", ")},))").MkString("\n")
     val ruleConsts = e.rules.Map((r) => s"RULE_${r.Name} = ${r.Index}").MkString("\n")
@@ -97,7 +98,8 @@ func parserBody(e penv) string {
         if (e.recursive(r.Index)) s"    lambda p: p._r${r.Index}(0)," else s"    _Parser._r${r.Index},"
     ).MkString("\n") + "\n)\n" +
         "# Whether a parse of each rule may run an SLL first pass (see _Predictor).\n" +
-        pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0))
+        pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0)) +
+        (if (e.rules.Exists((r) => itemsIn(e, r))) itemsSwitch else "")
     ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate +
         atnTables(e) + errorTables(e) + recoveryTables(e) + predictTemplate + parserTemplate + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsTemplate + recoveryTemplate + parseTemplate + entries
 }
@@ -118,6 +120,10 @@ func lookaheadSets(l analysis.Lookahead) Array[atn.IntervalSet] = l match {
     case _ => EmptyArray[atn.IntervalSet]()
 }
 
+// loopScope is the scope of a loop's body: in an entry rule's own steps that
+// retry items, a body of one rule call is an item (see repair.ItemLoop).
+func loopScope(sc scope, body Array[atn.Step]) scope = sc.Copy(ItemCall = sc.Items && repair.ItemLoop(body))
+
 // tokenName is the native lexer module's constant for token type t.
 func (e penv) tokenName(t int) string = if (t == atn.TokenEOF) "EOF" else lexgen.NativePyName(e.vocab.Name(t))
 
@@ -127,8 +133,10 @@ func emitRule(e penv, r atn.RuleIR, setName func(atn.IntervalSet) string) string
     val labels = ruleLabels(r)
     val (names, values) = if (altLabels.NonEmpty()) (", alt", ", 0") else ("", "")
     val params = if (r.Rewrite.IsDefined()) ", _p" else ""
+    val items = itemsIn(e, r)
     val header = ArrayOf(s"    def _r${r.Index}(self$params):", s"        # ${r.Name}", s"        mark, start$names = len(self.kids), self.pos$values", "        labs = len(self.labs)")
-    val sc = scope(r.Index, labels, altLabels, setName)
+        .AppendAll(if (items) ArrayOf("        child, top = -1, not self.stack") else EmptyArray[string]())
+    val sc = scope(r.Index, labels, altLabels, setName, Items = items)
     val body = r.Decision match {
         case Some(d) => ifChain(e.decideCall(d), r.Alts.ZipWithIndex().Map((ai) => (ai.V2 + 1, altSteps(e, ai.V1, sc, "            "))), "        ")
         case None() => r.Alts.FlatMap((a) => altSteps(e, a, sc, "        "))
@@ -140,7 +148,76 @@ func emitRule(e penv, r atn.RuleIR, setName func(atn.IntervalSet) string) string
 // scope is what emitting a rule's steps needs: the rule, its label names
 // (a label's number is its position plus one), its alternative labels and
 // the names of the token sets.
-struct scope(Rule int, Labels Array[string], AltLabels Array[string], SetName func(atn.IntervalSet) string)
+//
+// Items says the steps are an entry rule's own that retry an item on its own
+// (see itemsIn): a loop over one rule call there calls it as an item
+// (ItemCall).
+struct scope(Rule int, Labels Array[string], AltLabels Array[string], SetName func(atn.IntervalSet) string, Items bool = false, ItemCall bool = false)
+
+// itemsIn says whether rule r is an entry whose SLL first pass retries a
+// failed item of its loops on its own, in LL mode (see itemMethod): an entry
+// that may run an SLL first pass (repair.Plan.ScopesItems), with a loop over
+// one rule call (repair.ItemLoop) among its own steps and no labels of its
+// own, so that an item adds nothing to the parse but its node.
+func itemsIn(e penv, r atn.RuleIR) bool = e.analysis.Repair.ScopesItems(r.Index) && ruleLabels(r).IsEmpty() &&
+    r.Alts.Exists((a) => atn.HasStep(a.Steps, (s) => s match {
+        case atn.Loop(_, _, _, body) => repair.ItemLoop(body)
+        case _ => false
+    }))
+
+// itemStep calls rule, whose return state is follow, as an item of an entry
+// rule's loop: with a list of its own for the children it collects, so that
+// the entry's are as they were when it fails. When it fails, _retry_item
+// parses it again. On the way that does not fail it makes no call the
+// parse did not make before. child + 1 is the tree's node count where the
+// item starts: a node is added once its rule's children are, every call
+// among the entry's own steps sets child, and the entry is the outermost
+// rule, so its latest child is the tree's latest node (-1 before any).
+func itemStep(rule int, follow int, ind string) Array[string] = ArrayOf(
+    s"${ind}self.stack.append($follow)",
+    s"${ind}at, kids = self.pos, self.kids",
+    s"${ind}self.kids = []",
+    s"${ind}try:",
+    s"$ind    child = self._r$rule()",
+    s"${ind}except _Stop:",
+    s"$ind    child = self._retry_item(_Parser._r$rule, at, child + 1, top)",
+    s"${ind}self.kids = kids",
+    s"${ind}self.stack.pop()",
+    s"${ind}self.kids.append(child)",
+)
+
+// itemsSwitch is the module's switch for items: a test turns it off to
+// compare with the parse without them.
+val itemsSwitch = "# Whether the SLL first pass retries a failed item on its own (see\n# _Parser._retry_item); a test turns it off to compare.\n_ITEMS = True\n"
+
+// itemMethod is _retry_item, for a parser with items (see itemsIn).
+val itemMethod = `
+    def _retry_item(self, rule, at, nodes, top):
+        """Parses again, in LL mode, an item of the entry rule's loop that
+        failed in the SLL first pass: its call of rule started at token at,
+        when the tree had nodes nodes. Raises _Stop when that fails too, or
+        outside an SLL first pass of the entry, and _first_pass runs the
+        whole parse again in LL mode.
+
+        Where the first pass took the smallest alternative of an SLL conflict
+        and LL mode predicted with full context under the same call stack, a
+        parse that reaches EOF is the LL parse: see docs/DESIGN.md, "Why a
+        retry of one item is exact"."""
+        if not (self.sll and top and _ITEMS):
+            raise _Stop
+        for column in (self.rule, self.alt, self.start, self.stop, self.node_kids, self.node_label):
+            del column[nodes:]
+        labels = self.token_labels
+        while labels and labels[-1][0] >= nodes:
+            labels.pop()
+        del self.stack[1:]
+        del self.labs[:]
+        self.kids, self.pos, self.sll = [], at, False
+        try:
+            return rule(self)
+        finally:
+            self.sll = True
+`
 
 // altSteps are an alternative's statements: the label's number in `alt` for
 // a labeled alternative, then its steps.
@@ -165,6 +242,7 @@ func steps(e penv, ss Array[atn.Step], sc scope, ind string) Array[string] = ss.
 func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
     case atn.MatchToken(t, label) => tokenStep(s"self._match(${e.tokenName(t)})", label, sc.Labels, ind)
     case atn.MatchSet(set, label, _) => tokenStep(s"self._match_in(${sc.SetName(set)})", label, sc.Labels, ind)
+    case atn.CallRule(rule, follow, _, _, _) if sc.ItemCall => itemStep(rule, follow, ind)
     case atn.CallRule(rule, follow, label, precedence, _) => {
         val call = if (e.recursive(rule)) s"self._r$rule($precedence)" else s"self._r$rule()"
         // Full-context prediction reads the call stack.
@@ -180,10 +258,10 @@ func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
         ifChain(e.decideCall(d), branches, ind)
     }
     case atn.Loop(plus, d, cont, body) if plus => ArrayOf(s"${ind}while True:")
-        .AppendAll(steps(e, body, sc, ind + "    "))
+        .AppendAll(steps(e, body, loopScope(sc, body), ind + "    "))
         .AppendAll(ArrayOf(s"$ind    if ${e.decideCall(d)} != $cont:", s"$ind        break"))
     case atn.Loop(_, d, cont, body) => ArrayOf(s"${ind}while ${e.decideCall(d)} == $cont:")
-        .AppendAll(orPass(steps(e, body, sc, ind + "    "), ind + "    "))
+        .AppendAll(orPass(steps(e, body, loopScope(sc, body), ind + "    "), ind + "    "))
     // A rewritten left-recursive rule's steps, as the Go native flavor has
     // them: precpred(_p, level) at the start of a loop alternative; a new
     // node whose first child is the rule's node so far (ANTLR's

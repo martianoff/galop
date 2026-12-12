@@ -1,0 +1,251 @@
+package golang
+
+import (
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/repair"
+)
+
+// retriesItems says whether e's native parser searches a failed first pass
+// item by item (see itemSource): some entry that may be repaired
+// (repair.Plan.ScopesItems) has a loop over one rule call (repair.ItemLoop)
+// among its own steps.
+func retriesItems(e env) bool = (e.flavor match {
+    case NativeFlavor(_) => e.adaptive
+    case _ => false
+}) && e.rules.Exists((r) => itemsIn(e, r))
+
+// itemsIn says whether rule r is an entry whose first pass goes item by item.
+func itemsIn(e env, r atn.RuleIR) bool = e.repairPlan.ScopesItems(r.Index) && r.Alts.Exists((a) => atn.HasStep(a.Steps, (s) => s match {
+    case atn.Loop(_, _, _, body) => repair.ItemLoop(body)
+    case _ => false
+}))
+
+// itemFields are the parser's fields for searching item by item.
+func itemFields(e env) string =
+    s"\n\t// scoped says the first pass and its search go item by item; ss is the\n\t// search, items the items of the latest pass and itemAt the next one (see\n\t// item).\n\tscoped bool\n\tss     ${e.pfx}Search\n\titems  []${e.pfx}Item\n\titemAt int"
+
+// itemSource searches a failed first pass item by item. The search of a
+// failed first pass (see guessSource) replays the parse from its first token,
+// changing the latest guess point that has an untried alternative. On a large
+// input whose items each need a guess or two, that is a pass over the input
+// per wrong guess, and the search gave up after a few such passes: the input
+// was then repaired or rerun in LL mode, several more passes over all of it.
+//
+// In an entry that may be repaired, a loop over one rule call among the
+// entry's own steps parses each iteration, an item, through item. The search
+// makes the same replays in the same order, but a replay parses only from the
+// item where it changed a guess:
+//
+//   - When an item fails, the replays that change only that item's own guess
+//     points (the latest ones) replay that item alone, from where it started,
+//     in the middle of the pass.
+//   - When none is left there, the pass fails and the search goes on as
+//     before, from the first token; but a replay takes the items of the
+//     previous replay whose guess points all come before the one it changed
+//     as they were, without parsing them again. Only replays of the whole
+//     pass record their items: a first pass that succeeds, as most do,
+//     records nothing and allocates nothing.
+//
+// A replay is charged the tokens it parses, not the tokens it takes as they
+// were, and PFXGuessReplays bounds the replays of the whole pass and those of
+// each item: a large input has many items that may each need a few. So the
+// search is guessSource's, with the same order, the same test of success and
+// the same bounds on stalls and wide guess points; its budget lasts as many
+// parsed tokens as before, so it may go on through a large input. Why its
+// result is ANTLR's: docs/DESIGN.md, "Why a retry of one item is exact".
+// PFX is the per-grammar prefix, PARSER the parser type, @X@ the exported
+// prefix; LABSFIELDS, LABSMARK, LABSEND, LABSRESTORE and LABSTAKE keep token
+// labels.
+val itemSource = `
+// PFXItemsOff, when set (by a test), makes the first pass and its search go
+// as without items, over the whole input, for comparison.
+var PFXItemsOff bool
+
+// PFXSearch is the search of a failed first pass that goes item by item: on
+// once it started, done once it reached one of its bounds, and its counts
+// (see search). whole says the pass is a replay of the whole pass, keep is
+// the guess point it changed, and kept the tokens of the items it took as
+// they were.
+type PFXSearch struct {
+	on, done, whole                  bool
+	replays, stall, furthest, budget int
+	keep, kept                       int
+}
+
+// PFXItem is the state of a pass where an item starts (pos, kids, nodes,
+// treeKids, seq) and, once parsed, where it ends and its node.
+type PFXItem struct {
+	pos, kids, nodes, treeKids, seq int
+	end, endNodes, endKids, endSeq  int
+	child                           int32LABSFIELDS
+}
+
+// start starts the search of a failed first pass, at its first failure.
+func (s *PFXSearch) start(p *PARSER) {
+	if !s.on {
+		*s = PFXSearch{on: true, budget: max(PFXGuessTokens*len(p.types), PFXGuessFloor), furthest: p.pos}
+	}
+}
+
+// failed counts a failed replay that parsed tokens tokens and failed at pos,
+// and stops the search at its budget or when it stalls.
+func (s *PFXSearch) failed(tokens, pos int) {
+	if s.budget -= tokens; s.budget <= 0 {
+		s.done = true
+	} else if pos > s.furthest {
+		s.furthest, s.stall = pos, 0
+	} else if s.stall++; s.stall >= PFXGuessStall {
+		s.done = true
+	}
+}
+
+// more says whether the search may make another replay, the replays-th of
+// the whole pass or of one item.
+func (s *PFXSearch) more(g *PFXGuesses, replays int) bool {
+	return !s.done && !g.wide && replays < PFXGuessReplays
+}
+
+// item parses an item of an entry rule's loop, the call of rule whose return
+// state is follow: item by item in that entry's first pass and its search
+// (see itemSource).
+func (p *PARSER) item(follow int32, rule func(*PARSER) int32) int32 {
+	p.stack = append(p.stack, follow)
+	var child int32
+	if p.scoped && len(p.stack) == 1 {
+		child = p.scopedItem(rule)
+	} else {
+		child = rule(p)
+	}
+	p.stack = p.stack[:len(p.stack)-1]
+	return child
+}
+
+// scopedItem parses the next item of a pass: as the previous pass did, when
+// the replay keeps it; otherwise with rule, searching its own guess points
+// when it fails (see searchItem). In a replay of the whole pass it records the
+// item for the next one.
+func (p *PARSER) scopedItem(rule func(*PARSER) int32) int32 {
+	k := p.itemAt
+	p.itemAt++
+	if k < len(p.items) {
+		if it := &p.items[k]; it.pos == p.pos && it.kids == len(p.kids) && it.endSeq <= p.ss.keep {
+			return p.takeItem(it)
+		}
+		p.items = p.items[:k]
+	}
+	it := PFXItem{pos: p.pos, kids: len(p.kids), nodes: len(p.tree.Nodes), treeKids: len(p.tree.Kids), seq: p.gs.seqLABSMARK}
+	it.child = p.searchItem(rule, &it)
+	it.end, it.endNodes, it.endKids, it.endSeq = p.pos, len(p.tree.Nodes), len(p.tree.Kids), p.gs.seqLABSEND
+	if p.ss.whole && len(p.items) == k {
+		p.items = append(p.items, it)
+	}
+	return it.child
+}
+
+// takeItem takes item it of the previous pass as it was. The replay made
+// the same choices up to the item's end, so it would build the same nodes,
+// and those are still in the tree's arrays: a pass only appends to them, and
+// takes them back only to an item that has not ended.
+func (p *PARSER) takeItem(it *PFXItem) int32 {
+	p.pos = it.end
+	p.tree.Nodes, p.tree.Kids = p.tree.Nodes[:it.endNodes], p.tree.Kids[:it.endKids]LABSTAKE
+	p.gs.seq = it.endSeq
+	p.ss.kept += it.end - it.pos
+	p.stats.ItemsKept++
+	return it.child
+}
+
+// searchItem parses an item with rule. When that fails, the search of the
+// pass starts or goes on (see itemSource) with the replays that change only
+// the item's own guess points, which replay the item alone. When none parses
+// it, it panics with the item's last syntax error, failing the pass.
+func (p *PARSER) searchItem(rule func(*PARSER) int32, it *PFXItem) int32 {
+	child, err := p.tryItem(rule)
+	if err == nil {
+		return child
+	}
+	g, s := &p.gs, &p.ss
+	s.start(p)
+	for replays := 0; s.more(g, replays) && g.nextFrom(it.seq); replays++ {
+		p.stats.ItemReplays++
+		p.restoreItem(it)
+		g.seq = it.seq
+		if child, err = p.tryItem(rule); err == nil {
+			return child
+		}
+		s.failed(p.pos-it.pos+1, p.pos)
+	}
+	panic(err)
+}
+
+// tryItem parses one item with rule; a syntax error is returned, not panicked.
+func (p *PARSER) tryItem(rule func(*PARSER) int32) (child int32, err *@X@SyntaxError) {
+	defer func() {
+		if r := recover(); r != nil {
+			se, ok := r.(*@X@SyntaxError)
+			if !ok {
+				panic(r)
+			}
+			child, err = -1, se
+		}
+	}()
+	return rule(p), nil
+}
+
+// restoreItem takes back what parsing item it added.
+func (p *PARSER) restoreItem(it *PFXItem) {
+	p.pos, p.kids = it.pos, p.kids[:it.kids]
+	p.tree.Nodes, p.tree.Kids = p.tree.Nodes[:it.nodes], p.tree.Kids[:it.treeKids]
+	p.stack = p.stack[:1]LABSRESTORE
+}
+
+// nextFrom is next for the guess points from lo on.
+func (g *PFXGuesses) nextFrom(lo int) bool {
+	for j := min(g.seq, len(g.pts)) - 1; j >= lo; j-- {
+		pt := &g.pts[j]
+		if rest := pt.alts &^ (uint64(2)<<pt.cur - 1); rest != 0 {
+			pt.cur = uint8(bits.TrailingZeros64(rest))
+			g.pts = g.pts[:j+1]
+			g.forced = j + 1
+			return true
+		}
+	}
+	return false
+}
+
+// searchItems is search for a first pass that goes item by item: it goes on
+// with the search its items started, replaying the pass from its first token
+// with the items before the changed guess point taken as they were (see
+// itemSource). The parse goes on without items once it returns.
+func (p *PARSER) searchItems(rule func(*PARSER) int32) (root int32, ok bool) {
+	g, s := &p.gs, &p.ss
+	defer func() {
+		g.forced, g.pts = 0, g.pts[:0]
+		p.scoped, p.ss, p.items = false, PFXSearch{}, p.items[:0]
+	}()
+	s.start(p)
+	for ; s.more(g, s.replays) && g.next(); s.replays++ {
+		s.whole, s.keep, s.kept, p.itemAt = true, g.forced-1, 0, 0
+		root, err := p.attempt(rule)
+		if err == nil {
+			return root, true
+		}
+		s.failed(p.pos+1-s.kept, p.pos)
+	}
+	return -1, false
+}
+`
+
+// itemCode is itemSource for e: its token label bookkeeping when some rule
+// labels a token.
+func itemCode(e env) string {
+    val (fields, mark, end, restore, take) = if (e.tokenLabels)
+        ("\n\tlabs, tokenLabels, endLabs, endTokenLabels int",
+            ", labs: len(p.labs), tokenLabels: len(p.tree.TokenLabels)",
+            "\n\tit.endLabs, it.endTokenLabels = len(p.labs), len(p.tree.TokenLabels)",
+            "\n\tp.labs, p.tree.TokenLabels = p.labs[:it.labs], p.tree.TokenLabels[:it.tokenLabels]",
+            "\n\tp.labs, p.tree.TokenLabels = p.labs[:it.endLabs], p.tree.TokenLabels[:it.endTokenLabels]")
+    else ("", "", "", "", "")
+    fill(itemSource, "LABSFIELDS", fields, "LABSMARK", mark, "LABSEND", end, "LABSRESTORE", restore, "LABSTAKE", take,
+        "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported())
+}
