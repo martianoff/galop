@@ -4,9 +4,15 @@ the rules of the Go gate (see docs/FUZZ_AND_PERF.md).
 
 Usage: perfgate.py [flags] <workload>..., each workload five arguments: <name>
 <grammar name> <native base> <start rule> <inputs>, where inputs is
-"samples:<galop-sample file>" or "corpus:<manifest>:<every>" (every Nth file of
-a corpus manifest). The inputs are those ANTLR's parser in SLL mode reads
-without a syntax error.
+"samples:<galop-sample file>", "corpus:<manifest>:<every>" (every Nth file of
+a corpus manifest) or "large:<manifest>:<every>". The inputs are those ANTLR's
+parser in SLL mode reads without a syntax error. A large workload is one file:
+a package clause, then the top-level declarations of every Nth corpus file, in
+order (about 400 KB of GALA). Its first pass fails in some of them, as they do
+in their own files, and the native parser retries those items on their own
+(see galop's docs/DESIGN.md, "Why a retry of one item is exact"); it gets only
+the native flavor's counters: timing it against ANTLR, or counting the antlr
+flavor's calls, would take minutes, its LL pass over the whole file.
 
 Engines: ANTLR's generated lexer and parser in SLL mode (the reference: ANTLR at
 its fastest), galop's antlr flavor (<grammar>GalopLexer and <grammar>GalopParser)
@@ -159,6 +165,24 @@ def measure_times(w, texts, path, args, r):
     ratios(first, name + "/w1/first", r)
 
 
+def large(base, start, texts):
+    """One file of a package clause, then the top-level declarations of the
+    texts the native parser accepts, in order."""
+    lexer = importlib.import_module(base + "_lexer")
+    parser = importlib.import_module(base + "_parser")
+    out = ["package large\n\n"]
+    for text in texts:
+        ts = lexer.lex(text)
+        try:
+            root = getattr(parser, "parse_" + start)(ts)
+        except parser.ParseError:
+            continue
+        for c in root.children:
+            if isinstance(c, parser.Node) and c.rule_name == "topLevelDeclaration":
+                out.append(text[ts.starts[c.start]:ts.ends[c.stop]] + "\n\n")
+    return ["".join(out)]
+
+
 def load_inputs(rf, spec, grammar, base, start):
     kind, _, rest = spec.partition(":")
     if kind == "samples":
@@ -171,6 +195,8 @@ def load_inputs(rf, spec, grammar, base, start):
         for line in lines[::int(every)]:
             with open(rf.Rlocation(line.split("\t")[-1]), encoding="utf-8") as src:
                 texts.append(src.read())
+        if kind == "large":
+            return large(base, start, texts)
     sll = engine("sll", grammar, base, start)
     return [t for t in texts if sll(t) == 0]
 
@@ -213,22 +239,24 @@ def gate(args, tmp):
         path = os.path.join(tmp, name + ".json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(texts, f)
-        work.append(((name, grammar, base, start), texts, path))
-        for flavor in FLAVORS:
+        flavors = ("native",) if spec.startswith("large:") else FLAVORS
+        work.append(((name, grammar, base, start), texts, path, flavors))
+        for flavor in flavors:
             r["counters"][flavor + "/" + name + "/files"] = len(texts)
 
     # Counters do not depend on timing: their children run all at once.
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
         jobs = {(flavor, w[0]): pool.submit(spawn, ["counters", flavor, w[1], w[2], w[3], path])
-                for w, _, path in work for flavor in FLAVORS}
+                for w, _, path, flavors in work for flavor in flavors}
         for (flavor, name), job in jobs.items():
             for counter, n in json.loads(job.result()).items():
                 r["counters"][flavor + "/" + name + "/" + counter] = n
 
     if args.times == "true":
-        for w, texts, path in work:
+        timed = [(w, texts, path) for w, texts, path, flavors in work if flavors == FLAVORS]
+        for w, texts, path in timed:
             measure_times(w, texts, path, args, r)
-        for w, texts, path in work:
+        for w, texts, path in timed:
             prefix = w[0] + "/"
             if any(v > baseline["ratios"].get(k, math.inf) for k, v in r["ratios"].items() if k.startswith(prefix)):
                 again = {"ratios": {}, "info": {}}

@@ -41,8 +41,10 @@ func itemFields(e env) string =
 //     in the middle of the pass.
 //   - When none is left there, the pass fails and the search goes on as
 //     before, from the first token; but a replay takes the items of the
-//     previous pass whose guess points all come before the one it changed
-//     as they were, without parsing them again.
+//     previous replay whose guess points all come before the one it changed
+//     as they were, without parsing them again. Only replays of the whole
+//     pass record their items: a first pass that succeeds, as most do,
+//     records nothing and allocates nothing.
 //
 // A replay is charged the tokens it parses, not the tokens it takes as they
 // were, and PFXGuessReplays bounds the replays of the whole pass and those of
@@ -61,10 +63,11 @@ var PFXItemsOff bool
 
 // PFXSearch is the search of a failed first pass that goes item by item: on
 // once it started, done once it reached one of its bounds, and its counts
-// (see search). keep is the guess point the current replay of the whole pass
-// changed, and kept the tokens of the items it took as they were.
+// (see search). whole says the pass is a replay of the whole pass, keep is
+// the guess point it changed, and kept the tokens of the items it took as
+// they were.
 type PFXSearch struct {
-	on, done                         bool
+	on, done, whole                  bool
 	replays, stall, furthest, budget int
 	keep, kept                       int
 }
@@ -119,7 +122,8 @@ func (p *PARSER) item(follow int32, rule func(*PARSER) int32) int32 {
 
 // scopedItem parses the next item of a pass: as the previous pass did, when
 // the replay keeps it; otherwise with rule, searching its own guess points
-// when it fails (see searchItem). It records the item for the next replay.
+// when it fails (see searchItem). In a replay of the whole pass it records the
+// item for the next one.
 func (p *PARSER) scopedItem(rule func(*PARSER) int32) int32 {
 	k := p.itemAt
 	p.itemAt++
@@ -132,7 +136,9 @@ func (p *PARSER) scopedItem(rule func(*PARSER) int32) int32 {
 	it := PFXItem{pos: p.pos, kids: len(p.kids), nodes: len(p.tree.Nodes), treeKids: len(p.tree.Kids), seq: p.gs.seqLABSMARK}
 	it.child = p.searchItem(rule, &it)
 	it.end, it.endNodes, it.endKids, it.endSeq = p.pos, len(p.tree.Nodes), len(p.tree.Kids), p.gs.seqLABSEND
-	p.items = append(p.items, it)
+	if p.ss.whole && len(p.items) == k {
+		p.items = append(p.items, it)
+	}
 	return it.child
 }
 
@@ -219,7 +225,7 @@ func (p *PARSER) searchItems(rule func(*PARSER) int32) (root int32, ok bool) {
 	}()
 	s.start(p)
 	for ; s.more(g, s.replays) && g.next(); s.replays++ {
-		s.keep, s.kept, p.itemAt = g.forced-1, 0, 0
+		s.whole, s.keep, s.kept, p.itemAt = true, g.forced-1, 0, 0
 		root, err := p.attempt(rule)
 		if err == nil {
 			return root, true

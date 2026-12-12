@@ -574,10 +574,13 @@ the item where it changed a guess:
   lets the pass go on.
 - When none is left there, the pass fails and the search goes on as before,
   with a replay from the first token. That replay takes each item of the
-  previous pass whose guess points all come before the one it changed as it
+  previous replay whose guess points all come before the one it changed as it
   was: it made the same choices up to that item's end, so it would build the
   same nodes, and those are still in the tree's arrays, which a pass only
-  appends to and takes back only to an item that has not ended.
+  appends to and takes back only to an item that has not ended. Only replays
+  from the first token record their items, so a first pass that succeeds
+  allocates nothing for them, and the first such replay parses the items
+  before its change again.
 
 A replay is charged the tokens it parses, not those it takes as they were, and
 the bound of 64 replays applies to the replays of the whole pass and, apart, to
