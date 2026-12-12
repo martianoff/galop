@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## 0.12.0
+## Unreleased
 
 - **Changed:** galop's Python parsers start faster. Runtime prediction's
   closure now reads, for each state, what it reaches within its rule from a
@@ -14,6 +14,9 @@ lists every merged pull request.
   the GALA corpus 1.8 times as fast with the native flavor; the `antlr`
   flavor gains 1.5 to 1.8 times. Trees, syntax errors
   and error recovery are unchanged.
+
+## 0.12.0
+
 - **Changed:** the native parsers are faster on large inputs. When a large
   file needs the first pass's search (or, in Python, its LL retry), the
   search now replays only the top-level item that failed, and keeps the
