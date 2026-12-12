@@ -319,7 +319,9 @@ func (p *PARSER) predictLLUncached(d int) int {
 // generation's pool, which is never reset, so they keep their meaning. A
 // start state is keyed by the stack's context in that pool (its return
 // states interned as a chain of singletons, so stacks share their common
-// bottoms): three numbers however deep the stack.
+// bottoms): three numbers however deep the stack. As in the SLL DFA
+// (PFXDFAGen), the pool keeps only the contexts of the stacks and of the
+// states' configurations: each step's other contexts are temporary.
 type PFXFullGen struct {
 	starts map[PFXFullKey]*PFXDFAState
 	states map[string]*PFXDFAState
@@ -426,8 +428,10 @@ func (g *PFXFullGen) outer(stack []int32) (int32, bool) {
 	return outer, true
 }
 
-// intern returns g's state for the configurations in set.
+// intern returns g's state for the configurations in set, computed in a
+// step of g's pool, which it ends keeping their contexts.
 func (g *PFXFullGen) intern(set *PFXConfigSet) *PFXDFAState {
+	g.pr.pool.keep(set.list)
 	n := len(g.states)
 	st := PFXInternState(g.states, &g.pr, &g.key, -1, set, PFXMaxTokenType+2)
 	if len(g.states) > n {
@@ -473,6 +477,7 @@ func PFXFullStart(d int, stack []int32, prec int32) (*PFXFullGen, *PFXDFAState) 
 		return g, st
 	}
 	g.pr.prec = prec
+	g.pr.pool.begin()
 	g.pr.startLL(d, stack, &g.pr.sets[0])
 	st := g.intern(&g.pr.sets[0])
 	g.starts[key] = st
@@ -496,14 +501,17 @@ func (g *PFXFullGen) next(from *PFXDFAState, t int32) *PFXDFAState {
 	pr := &g.pr
 	cur, intermediate, next := &pr.sets[0], &pr.sets[1], &pr.sets[2]
 	cur.reset()
+	pr.pool.begin()
 	for _, c := range from.configs {
 		cur.add(c, &pr.pool)
 	}
 	var st *PFXDFAState
 	switch alt := pr.stepLL(cur, t, intermediate, next); {
 	case alt < 0:
+		pr.pool.keep(nil)
 		st = PFXDFAError
 	case alt > 0:
+		pr.pool.keep(nil)
 		st = &PFXDFAState{alt: alt}
 	default:
 		st = g.intern(next)

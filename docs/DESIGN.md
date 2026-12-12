@@ -652,7 +652,8 @@ empty context LL prediction ends with.
 For a decision and a call stack, full-context prediction depends only on the
 tokens ahead, so the predictor caches it like the SLL DFA, as a DFA per
 (decision, stack) with its contexts in its generation's pool, which is never
-reset. A start state is keyed by the decision, the precedence (for a
+reset and, as the SLL DFA's, keeps only the contexts of its states and start
+keys (see "The SLL DFA cache is bounded" below). A start state is keyed by the decision, the precedence (for a
 left-recursive rule's decision) and the stack's context in that pool: the
 stack's return states interned as a chain of singleton contexts, so stacks
 share their common bottoms and a key is three numbers however deep the stack.
@@ -1727,9 +1728,39 @@ one generation, so the cache keeps at most one full generation per goroutine
 that is predicting, and in practice the current one and, for a moment after
 a reset, the one before. Starting over changes no answer, only speed.
 
+A generation's context pool keeps only the contexts its states hold. Building
+a state makes many more: the closure interns a context at every rule call,
+and merging two configurations' contexts interns a new one at every level the
+two differ, while most of these belong to configurations a later merge
+replaces, or to a step that ends the prediction with an answer and caches no
+configurations at all. So each step that builds a state, a start state or an
+edge, works in the generation's pool with its new contexts marked temporary
+(`PFXCtxPool.begin`): they live past the pool's end and are found through
+hash maps of their own, so the step reads the states' contexts where they are
+and copies nothing in. When the step is done, `keep` walks the new state's
+configurations to the temporary contexts they reach, moves those down over
+the rest in the order they were made, renumbering their parents, and enters
+them in the pool's own maps; the rest are dropped, and so are the step's
+merge results. A kept context's content is unchanged but for its parents'
+new ids, and equal contexts still have equal ids, so a state's
+configurations, its key and every answer are what they were. The
+full-context cache does the same.
+
+Before, the pool kept every context it made. On a JLS-style grammar (Java 20
+from grammars-v4, its expression chain written without left recursion,
+galop#132) parsing one 4,000-token Java file built 6,382 states and 13.1
+million contexts, of which the states held 248,000 (1.9%). The pool reached
+its 2^21 bound every one or two thousand tokens, at a few hundred states, and
+the cache started over 122 times on 38 files, so later predictions rebuilt
+states or ran uncached; the full-context cache started over 18 times. Now
+neither starts over on those files, and they parse in 22 s instead of 157 s
+(one warm process, the same trees, predictions and passes). The performance
+gate's `chain` input reproduces it (see docs/FUZZ_AND_PERF.md).
+
 The bounds are three to four times what parsing the GALA corpus and the
 held-out code over tokens alone (`-Xno-brackets`) leaves in the cache (about
-16,000 states and 740,000 contexts, 100 MB); with bracketed groups, valid code
+16,000 states and, when the pool kept every context it made, 740,000 contexts,
+100 MB); with bracketed groups, valid code
 leaves a few hundred states. On a stream of 27,700 parses of distinct code
 (the GALA corpus, held-out code and generated sentences, each round with 200
 new deeply nested sentences and 1,000 new broken files), a whole process
