@@ -208,7 +208,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `item-replays` | the native search's replays of one item alone, in the middle of a pass (0 in the antlr flavor) |
 | `sll-states`, `full-context-states` | states the prediction caches built: the warm-up |
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
-| `allocs-per-pass` | allocations of a warm pass |
+| `allocs-per-pass` | allocations of a warm pass: the fewest of three, since the count is process-wide and the Go runtime adds a few at random |
 | `files`, `accepted` | the input's size and how much of it parses (reported, not judged: the parity tests check acceptance) |
 
 The generated parser counts its own work in plain fields (`PFXStats`), which cost no

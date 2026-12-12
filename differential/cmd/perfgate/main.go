@@ -42,6 +42,7 @@ import (
 	"flag"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -399,7 +400,7 @@ func runChild(srcs []string) {
 }
 
 // counters parses srcs once with a flavor, in a fresh process, and counts its
-// work; then one more pass on the warm caches counts the allocations.
+// work; then warm passes count the allocations (see warmAllocs).
 func counters(flavor string, srcs []string) map[string]int64 {
 	parse := func(src string) (nativegala.Stats, bool) {
 		_, s, err := nativegala.ParseWithStats(src)
@@ -437,17 +438,32 @@ func counters(flavor string, srcs []string) map[string]int64 {
 	c["sll-states"], c["full-context-states"] = int64(sll), int64(full)
 	peak, resets := sllCache()
 	c["sll-peak-states"], c["sll-resets"] = int64(peak), int64(resets)
-	c["allocs-per-pass"] = int64(measure.Once(func() {
+	c["allocs-per-pass"] = warmAllocs(func() {
 		for _, src := range srcs {
 			parse(src)
 		}
-	}).Allocs)
+	})
 	return c
 }
 
+// allocPasses is how many warm passes warmAllocs counts.
+const allocPasses = 3
+
+// warmAllocs counts the allocations of a warm pass: the fewest of
+// allocPasses passes. The count is process-wide, so the Go runtime's own
+// allocations during a pass add a few at random; they only ever add, while
+// a parser that allocates more does so in every pass.
+func warmAllocs(pass func()) int64 {
+	fewest := uint64(math.MaxUint64)
+	for range allocPasses {
+		fewest = min(fewest, measure.Once(pass).Allocs)
+	}
+	return int64(fewest)
+}
+
 // milvusCounters parses Milvus's expressions once with parse (a galop
-// flavor), in a fresh process, then counts the allocations of one more pass
-// on the warm caches. The expressions are short, so the antlr flavor's count
+// flavor), in a fresh process, then counts the allocations of a warm pass
+// (see warmAllocs). The expressions are short, so the antlr flavor's count
 // is mostly what setting up a parse allocates.
 func milvusCounters(qs []string, parse func(string) bool) map[string]int64 {
 	c := map[string]int64{"files": int64(len(qs))}
@@ -456,11 +472,11 @@ func milvusCounters(qs []string, parse func(string) bool) map[string]int64 {
 			c["accepted"]++
 		}
 	}
-	c["allocs-per-pass"] = int64(measure.Once(func() {
+	c["allocs-per-pass"] = warmAllocs(func() {
 		for _, q := range qs {
 			parse(q)
 		}
-	}).Allocs)
+	})
 	return c
 }
 
