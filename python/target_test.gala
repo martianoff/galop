@@ -183,6 +183,23 @@ func TestNativeParserSLLFirstPass(t T) T {
     IsTrue(t, strings.Contains(code, "_SLL_FIRST = (\n    1, 0,\n)\n"))
 }
 
+// TestNativeParserItems checks that the SLL first pass of an entry rule with
+// a loop over one rule call retries a failed item on its own, and that the
+// retry adds no call on the way that does not fail: the item collects its
+// children in a list of its own, and the node count it needs is the entry's
+// last child.
+func TestNativeParserItems(t T) T {
+    val src = "grammar I;\ns : h i* EOF ;\nh : 'h' ;\ni : ID ';' | ID ',' ;\nID : [a-z]+ ;\n"
+    val code = nativeFiles(src).Find(_.Name == "i_parser.py").Map(_.Content).GetOrElse("")
+    val t1 = IsTrue(t, strings.Contains(code, "        child, top = -1, not self.stack\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "            self.kids = []\n            try:\n                child = self._r2()\n            except _Stop:\n                child = self._retry_item(_Parser._r2, at, child + 1, top)\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "    def _retry_item(self, rule, at, nodes, top):\n"))
+    // h is called as before; an entry without EOF has no items.
+    val t4 = IsTrue(t3, strings.Contains(code, "        child = self._r1()\n"))
+    val noEOF = nativeFiles(strings.ReplaceAll(src, " EOF ;", " ;")).Find(_.Name == "i_parser.py").Map(_.Content).GetOrElse("")
+    IsFalse(t4, strings.Contains(noEOF, "_retry_item"))
+}
+
 // TestNativeParserNotSupported checks that a grammar with actions still gets
 // its lexer, and a parser module that says why it has no parser.
 func TestNativeParserNotSupported(t T) T {

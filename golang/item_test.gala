@@ -1,0 +1,45 @@
+package golang
+
+import (
+    "strings"
+
+    . "martianoff/gala/test"
+)
+
+// itemGrammar's entry s has a loop over items, i, whose decision is left to
+// runtime: n nests without bound and i's alternatives share a prefix.
+val itemGrammar = `grammar I;
+s : h i* EOF ;
+h : 'h' ;
+i : n ';' | n ',' ;
+n : '(' n ')' | B ;
+B : 'b' ;
+`
+
+func TestNativeEntryCallsItems(t T) T {
+    val code = nativeFiles(itemGrammar).Get("i_parser.go").GetOrElse("")
+    val t1 = IsTrue(t, strings.Contains(code, "child := p.item(") && strings.Contains(code, "(*IGalopParser).ruleI)"))
+    val t2 = IsTrue(t1, strings.Contains(code, "func (p *IGalopParser) item(follow int32, rule func(*IGalopParser) int32) int32 {"))
+    val t3 = IsTrue(t2, strings.Contains(code, "p.scoped, p.ss, p.items, p.itemAt = p.first && !IGalopItemsOff, IGalopSearch{}, p.items[:0], 0"))
+    // The search of the failed first pass goes item by item.
+    val t4 = IsTrue(t3, strings.Contains(code, "r, ok := p.searchItems(rule)"))
+    // Only the loop's call is an item: h is called as before.
+    IsTrue(t4, strings.Contains(code, "child := p.ruleH()"))
+}
+
+func TestItemsNeedARepairableEntry(t T) T {
+    // No EOF: the entry is never repaired, so no first pass goes item by item.
+    val noEOF = nativeFiles(strings.ReplaceAll(itemGrammar, " EOF ;", " ;")).Get("i_parser.go").GetOrElse("")
+    val t1 = IsFalse(t, strings.Contains(noEOF, "p.item("))
+    val t2 = IsFalse(t1, strings.Contains(noEOF, "searchItems"))
+    // A loop body that is not one rule call is no item.
+    val token = nativeFiles(strings.ReplaceAll(itemGrammar, "s : h i* EOF ;", "s : h (i 'h')* EOF ;")).Get("i_parser.go").GetOrElse("")
+    IsFalse(t2, strings.Contains(token, "p.item("))
+}
+
+func TestANTLRFlavorHasNoItems(t T) T {
+    val code = parserOf(generate(itemGrammar, antlrDefines))
+    val t1 = IsTrue(t, strings.Contains(code, "func (p *IGalopParser) search("))
+    val t2 = IsFalse(t1, strings.Contains(code, "p.item("))
+    IsTrue(t2, strings.Contains(code, "r, ok := p.search(rule)"))
+}

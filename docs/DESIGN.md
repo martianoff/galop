@@ -556,6 +556,40 @@ language (every sentence is balanced, see [Bracket abstraction](#bracket-abstrac
 it does not guess at all and costs exactly what it cost before. Stopping the
 search early is always exact, since what follows it is.
 
+**Searching item by item.** In the Go native flavor, the search no longer
+reads the input from its start for every replay when the entry rule is a list
+of items: a loop over one rule call among the entry rule's own steps, such as
+`topLevelDeclaration*` in `sourceFile : packageClause importDeclaration*
+topLevelDeclaration* EOF`. The entry must be one the first pass guesses in (it
+ends with EOF, nothing it calls can call it again, and the grammar has no
+predicates, actions or left recursion). Its first pass parses each iteration,
+an *item*, through one function that records where the item started and ended
+in the token list, the tree's arrays and the record of guess points. The
+search makes the same replays in the same order, but each parses only from
+the item where it changed a guess:
+
+- When an item fails, the replays that change only that item's own guess
+  points (the latest ones, so the first the search changes) replay that item
+  alone, from where it started, in the middle of the pass. One that parses it
+  lets the pass go on.
+- When none is left there, the pass fails and the search goes on as before,
+  with a replay from the first token. That replay takes each item of the
+  previous pass whose guess points all come before the one it changed as it
+  was: it made the same choices up to that item's end, so it would build the
+  same nodes, and those are still in the tree's arrays, which a pass only
+  appends to and takes back only to an item that has not ended.
+
+A replay is charged the tokens it parses, not those it takes as they were, and
+the bound of 64 replays applies to the replays of the whole pass and, apart, to
+those of each item: a large input has many items that may each need a few.
+The bounds on stalls and wide guess points are unchanged. On a large input
+whose items each need a guess or two, the search used to stop after a few
+passes over the whole input and leave it to the repair or the LL rerun, several
+passes more; now it settles each item where it is (see
+[Why a retry of one item is exact](#why-a-retry-of-one-item-is-exact) and
+[Performance](#performance)). The antlr flavor searches as before: its
+contexts cannot be taken back to an item.
+
 ### Repairing a failed SLL parse
 
 When the SLL pass fails, ANTLR parses the whole input again in LL mode, which
@@ -668,6 +702,51 @@ ANTLR does). Other entries predict over tokens, as without brackets, and pair
 no brackets. A grammar that is never repaired, or none of whose entry rules
 is, gets no bracket families at all: its `repair.Plan` decides that once, and
 `-report` and code generation both follow it.
+
+### Why a retry of one item is exact
+
+Both native flavors retry a failed item of an entry rule's loop over one rule
+call (see [Searching item by item](#guessing-first-pass-and-search)) rather
+than the whole input. The entry is one whose first pass is exact by the
+argument above: it ends with EOF, nothing it calls can call it again, and the
+grammar has no predicates, actions or left recursion. The entry rule's own
+steps then run with an empty call stack, so an item is called with the one
+return state of its call, wherever it is in the input. Two kinds of retry
+build on that.
+
+**The search, item by item (Go).** It makes the replays the search over the
+whole input makes, in the same order: the replays that change only the failing
+item's guess points come first in that order, and a replay of the whole pass
+that takes an earlier item as it was builds exactly what parsing it again
+would, since the replay makes the same choices up to that item's end. What a
+replay does after its first change is unchanged, so its test of success is the
+same: it reaches EOF. The first replay that succeeds is therefore the
+leftmost-choice derivation, ANTLR's tree, as for the whole input. Only the
+budget differs, counted in tokens parsed rather than tokens read from the
+start: it decides when the search gives up, and giving up is exact, since what
+follows it is.
+
+**LL mode for one item (Python).** The Python native flavor has no search: its
+first pass takes the smallest alternative at an SLL conflict and, if it fails,
+the whole parse runs again in LL mode. Now an item that fails in the first pass
+is parsed again, from where it started, in LL mode, with full-context
+prediction under the item's one return state, the call stack ANTLR's LL parse
+has there; the first pass then goes on. If that fails too, the whole parse
+runs again in LL mode, as before. A first pass that reaches EOF this way has
+built the LL tree. Take its choices in order and suppose some differs from
+LL's; at the first that does, the parser is in the state LL's parse is in. A
+choice made in LL mode is LL's own prediction from that state. A choice the
+SLL pass made is the smallest alternative SLL did not rule out; SLL
+over-approximates LL, so every smaller alternative is dead, and the one taken
+parsed the rest of the input, so LL, which takes the smallest alternative
+that can, takes it too. Either way the choice is LL's, a contradiction.
+
+In both, a parse that fails goes on exactly as without items (the Go parser
+after its search, the Python parser with its LL rerun), so syntax errors and
+recovery are unchanged. `//differential/nativegala:items_test` and
+`//differential/python:items_test` check the trees and errors against the
+parse without items on the GALA corpus, mutants of it and large inputs made
+from it.
 
 ### Reporting syntax errors as ANTLR does
 
@@ -1246,7 +1325,10 @@ that its lexer module is still written.
   predicting with full context, as ANTLR's SLL mode does. If that parses the
   whole input, it built the LL tree, by the property the Go target's first
   pass rests on (see [Why the first pass is exact](#why-the-first-pass-is-exact));
-  if it fails, the parse runs again in LL mode. **A full-context cache**:
+  if it fails, the parse runs again in LL mode. In an entry rule with a loop
+  over one rule call, an item of the loop that fails is first parsed again on
+  its own in LL mode, and the first pass goes on (see
+  [Why a retry of one item is exact](#why-a-retry-of-one-item-is-exact)). **A full-context cache**:
   full-context prediction is a function of the decision, the precedence, the
   call stack and the tokens it reads, so it is cached as an automaton per
   (decision, precedence, call stack), as the Go target caches it. A key gets
@@ -1921,9 +2003,9 @@ A fresh process used to pay for the runtime prediction cache: over tokens alone
 about 13,500 DFA states for the GALA corpus, mostly for decisions that scan whole
 operands, and with bracketed groups read as one symbol about a tenth of that.
 The [guessing first pass](#guessing-first-pass-and-search) builds no cache at
-all. A fresh process now builds 271 SLL DFA states for the whole GALA corpus,
-all in the two files the search does not settle (one of them is the file ANTLR
-rejects), and none for the held-out corpus.
+all. A fresh process now builds 55 SLL DFA states for the whole GALA corpus,
+all in the one file the search does not settle, the file ANTLR rejects, and none
+for the held-out corpus.
 
 Guesses read bracketed groups as one symbol, and where a group hides what
 decides an alternative the first pass guesses wrong, chiefly composite literals
@@ -1931,9 +2013,11 @@ decides an alternative the first pass guesses wrong, chiefly composite literals
 identifier followed by a block) and tuple patterns after `case`
 (`case (true, code) =>`, which reads like a lambda until the group's content).
 36 of the GALA corpus's 723 files and 9 of the 247 held-out files fail their
-first pass. The search settles 34 and 9 of them by replaying, without runtime
-prediction; the other two take the fallback (the first pass again, predicting,
-then repair).
+first pass. The search settles 35 and 9 of them by replaying, without runtime
+prediction, most of them one item at a time
+([Searching item by item](#guessing-first-pass-and-search)); the other one, the
+file ANTLR rejects, takes the fallback (the first pass again, predicting, then
+repair).
 
 ## Concurrency
 

@@ -143,7 +143,15 @@ func predictorFields(e env) string =
 // when the search finds no parse, the first pass runs again without guessing,
 // and what follows is exactly what follows a first pass without the search.
 func retryCode(e env, root string) string =
-    if (e.adaptive) s"\n\tif err != nil && p.first && p.gs.guessed() {\n\t\tr, ok := p.search(rule)\n\t\tp.first = false\n\t\tif ok {\n\t\t\t$root, err = r, nil\n\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}\n\tp.first = false\n\tif err != nil {\n\t\tgrouped := p.group\n\t\tp.group = false\n\t\tif grouped && p.rp.seen == 0 {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t\tif err != nil {\n\t\t\t$root, err = p.llParse(rule, repair, err)\n\t\t}\n\t}" else ""
+    if (e.adaptive) s"\n\tif err != nil && p.first && p.gs.guessed() {\n\t\tr, ok := ${searchCall(e)}\n\t\tp.first = false\n\t\tif ok {\n\t\t\t$root, err = r, nil\n\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}${itemsOff(e)}\n\tp.first = false\n\tif err != nil {\n\t\tgrouped := p.group\n\t\tp.group = false\n\t\tif grouped && p.rp.seen == 0 {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t\tif err != nil {\n\t\t\t$root, err = p.llParse(rule, repair, err)\n\t\t}\n\t}" else ""
+
+// itemsOff ends going item by item (see itemSource) after the first pass and
+// its search, in a parser that goes item by item.
+func itemsOff(e env) string = if (retriesItems(e)) "\n\tp.scoped = false" else ""
+
+// searchCall searches the failed first pass (see guessSource), item by item
+// in a parser that goes item by item (see itemSource).
+func searchCall(e env) string = if (retriesItems(e)) "p.searchItems(rule)" else "p.search(rule)"
 
 // errorsHook replaces the final parse's syntax error, with its result in
 // variable root, by the one ANTLR reports (see errorsSource); start is the
@@ -436,11 +444,17 @@ func ruleBody(e env, r atn.RuleIR, alt func(atn.AltIR, string) Array[string]) Ar
 // label numbering (a label's number is its position in Labels plus one).
 // A rewritten left-recursive rule's steps also need the rule's index (Rule)
 // and its alternative labels (AltLabels, numbered as Labels are).
+//
+// Items says the steps are an entry rule's own, in a native parser whose
+// first pass may retry one item (see itemSource): a loop over one rule call
+// there calls it through item (ItemCall).
 struct scope(
     CtxType string = "",
     Labels Array[string] = EmptyArray[string](),
     Rule int = -1,
     AltLabels Array[string] = EmptyArray[string](),
+    Items bool = false,
+    ItemCall bool = false,
 )
 
 // precedenceDecision says whether decision d picks by the precedence its rule
@@ -476,6 +490,15 @@ func stepScope(e env, s atn.Step, sc scope) scope = s match {
 func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
     case atn.MatchToken(t, label) => tokenStep(e, ind, "match", e.tokenRef(t), label, sc)
     case atn.MatchSet(set, label, _) => tokenStep(e, ind, "matchIf", setTest(e, set, "p.types[p.pos]"), label, sc)
+    case atn.CallRule(rule, follow, label, _, _) if sc.ItemCall => {
+        val store = label match {
+            case Some(l) => ArrayOf(ind + "\t" + ruleLabelStore(e, rule, l, sc))
+            case None() => EmptyArray[string]()
+        }
+        ArrayOf(s"$ind{", s"$ind\tchild := p.item($follow, ${nativeRuleRef(e, e.rules.Get(rule))})", s"$ind\tp.kids = append(p.kids, child)")
+            .AppendAll(store)
+            .Append(s"$ind}")
+    }
     case atn.CallRule(rule, follow, label, precedence, from) => {
         // Only runtime prediction reads the stack during a parse; the error
         // replay keeps its own.
@@ -503,10 +526,10 @@ func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
         ))
         .Append(s"$ind}")
     case atn.Loop(plus, d, cont, body) if plus => ArrayOf(s"${ind}for {")
-        .AppendAll(emitSteps(e, body, ind + "\t", sc))
+        .AppendAll(emitSteps(e, body, ind + "\t", loopScope(sc, body)))
         .AppendAll(ArrayOf(s"$ind\tif ${e.decideCall(d)} != $cont {", s"$ind\t\tbreak", s"$ind\t}", s"$ind}"))
     case atn.Loop(_, d, cont, body) => ArrayOf(s"${ind}for ${e.decideCall(d)} == $cont {")
-        .AppendAll(emitSteps(e, body, ind + "\t", sc))
+        .AppendAll(emitSteps(e, body, ind + "\t", loopScope(sc, body)))
         .Append(s"$ind}")
     case atn.RunAction(body) => ArrayOf(ind + strings.TrimSpace(body))
     case atn.CheckPredicate(body) => ArrayOf(s"${ind}if !(${strings.TrimSpace(body)}) {", s"$ind\tp.noViableAlt(-1)", s"$ind}")
@@ -523,6 +546,10 @@ func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
         case ANTLRFlavor() => ArrayOf(s"${ind}localctx = New${e.names.Context(label)}(p.${e.names.ParserType()}, localctx)")
     }
 }
+
+// loopScope is the scope of a loop's body: in an entry rule's own steps that
+// may retry items, a body of one rule call is an item (see repair.ItemLoop).
+func loopScope(sc scope, body Array[atn.Step]) scope = sc.Copy(ItemCall = sc.Items && repair.ItemLoop(body))
 
 // antlrRecursionStart starts an iteration of a rewritten rule's loop as
 // ANTLR's generated code does: a new context of the alternative's label (or

@@ -3,6 +3,7 @@ package repair
 import (
     . "martianoff/gala/test"
 
+    "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/grammartest"
 )
 
@@ -58,4 +59,32 @@ func TestBracketsOff(t T) T = RunCases(t, (sub, src, want) => Eq(sub, bracketsOf
     Case[string, string](Name = "an action", Input = "grammar B;\ns : X {} EOF ;\nX : 'x' ;\n", Expected = "the grammar has actions, predicates or left recursion, so it is never repaired"),
     Case[string, string](Name = "left recursion", Input = "grammar B;\ns : e EOF ;\ne : e X | X ;\nX : 'x' ;\n", Expected = "the grammar has actions, predicates or left recursion, so it is never repaired"),
     Case[string, string](Name = "no entry ends with EOF", Input = "grammar B;\ns : '(' s ')' | X ;\nX : 'x' ;\n", Expected = "no entry rule may be repaired: none ends with EOF without calling itself"),
+)
+
+func itemLoops(src string) int {
+    val (_, c) = grammartest.Compile(src)
+    c.Rules.Find((r) => r.Name == "s").Map((r) => r.Alts.FoldLeft(0, (n, a) => n + a.Steps.Count((st) => st match {
+        case atn.Loop(_, _, _, body) => ItemLoop(body)
+        case _ => false
+    }))).GetOrElse(-1)
+}
+
+func TestItemLoop(t T) T = RunCases(t, (sub, src, want) => Eq(sub, itemLoops(src), want),
+    Case[string, int](Name = "items", Input = "grammar I;\ns : h i* EOF ;\nh : X ;\ni : Y ;\nX : 'x' ; Y : 'y' ;\n", Expected = 1),
+    Case[string, int](Name = "two loops", Input = "grammar I;\ns : h* i+ EOF ;\nh : X ;\ni : Y ;\nX : 'x' ; Y : 'y' ;\n", Expected = 2),
+    Case[string, int](Name = "a token in the body", Input = "grammar I;\ns : (i ';')* EOF ;\ni : Y ;\nY : 'y' ;\n", Expected = 0),
+    Case[string, int](Name = "a choice in the body", Input = "grammar I;\ns : (h | i)* EOF ;\nh : X ;\ni : Y ;\nX : 'x' ; Y : 'y' ;\n", Expected = 0),
+    Case[string, int](Name = "tokens only", Input = "grammar I;\ns : Y* EOF ;\nY : 'y' ;\n", Expected = 0),
+)
+
+func scopesItems(src string) bool {
+    val (g, c) = grammartest.Compile(src)
+    c.Rules.Find((r) => r.Name == "s").Exists((r) => PlanFor(g, c).ScopesItems(r.Index))
+}
+
+func TestScopesItems(t T) T = RunCases(t, (sub, src, want) => Eq(sub, scopesItems(src), want),
+    Case[string, bool](Name = "a repairable entry", Input = "grammar S;\ns : i* EOF ;\ni : X ;\nX : 'x' ;\n", Expected = true),
+    Case[string, bool](Name = "no EOF", Input = "grammar S;\ns : i* ;\ni : X ;\nX : 'x' ;\n", Expected = false),
+    Case[string, bool](Name = "an action", Input = "grammar S;\ns : i* EOF ;\ni : X {} ;\nX : 'x' ;\n", Expected = false),
+    Case[string, bool](Name = "an entry called again", Input = "grammar S;\ns : i* EOF ;\ni : '(' s ')' | X ;\nX : 'x' ;\n", Expected = false),
 )

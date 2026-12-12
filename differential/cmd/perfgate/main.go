@@ -1,9 +1,11 @@
 // Command perfgate measures galop's generated parsers and judges the numbers
 // against a checked-in baseline (see docs/FUZZ_AND_PERF.md).
 //
-// It measures four inputs. Three are for gala.g4: a fixed subset of the GALA
-// corpus, sentences galop-sample generated (valid code no corpus has), and
-// mutated corpus files (mostly invalid code). The fourth, milvus, is Milvus's
+// It measures five inputs. Four are for gala.g4: a fixed subset of the GALA
+// corpus, sentences galop-sample generated (valid code no corpus has),
+// mutated corpus files (mostly invalid code), and one large file made of the
+// subset's top-level declarations, whose first pass the search settles item
+// by item (see largeInput). The fifth, milvus, is Milvus's
 // filter expressions with Milvus's Plan.g4, whose expression rule is
 // left-recursive (see //differential/milvus): its times have a third side,
 // Milvus's own driver around ANTLR's parser, and its counters are both
@@ -12,7 +14,8 @@
 //   - deterministic counters, each in a fresh process so the process-wide
 //     prediction caches start empty: runtime (adaptive) predictions,
 //     full-context predictions, files that needed more than one pass and
-//     their extra passes (median, max), the SLL DFA and full-context cache
+//     their extra passes (median, max), the native search's replays of one
+//     item alone (item-replays), the SLL DFA and full-context cache
 //     states built, and allocations per warm pass; for both flavors;
 //   - wall-clock times of the native flavor, ANTLR (the GALA compiler's
 //     SLL-then-LL strategy) and the native lexer alone: warm (median of
@@ -83,7 +86,7 @@ var (
 )
 
 // galaInputs are the inputs parsed with gala.g4's parsers.
-var galaInputs = []string{"corpus", "generated", "mutants"}
+var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 
 // inputNames are the measured inputs.
 var inputNames = append(slices.Clone(galaInputs), "milvus")
@@ -142,7 +145,9 @@ func run() int {
 			measureTimes(r, inputs[in], in, files[in])
 		}
 		for _, in := range galaInputs {
-			measureConversion(r, inputs[in], in)
+			if in != "large" {
+				measureConversion(r, inputs[in], in)
+			}
 		}
 		confirm(r, inputs, files)
 		if *galop != "" && *genGrammars != "" {
@@ -221,12 +226,27 @@ func measureCounters(files map[string]string) map[string]int64 {
 // timedPhases are the phases measureTimes times on an input, in the order of
 // each round. Every phase but native and lexer is a reference galop's time is
 // compared with: ANTLR as the GALA compiler runs it on gala.g4's inputs, and
-// on Milvus's ANTLR's default LL parse and Milvus's driver.
+// on Milvus's ANTLR's default LL parse and Milvus's driver. The large input
+// has none: ANTLR's SLL pass fails on it and its LL pass takes seconds, too
+// long to time in every round, so galop's time there is judged against the
+// lexer's.
 func timedPhases(input string) []string {
-	if input == "milvus" {
+	switch input {
+	case "milvus":
 		return []string{"native", "antlr", "driver", "lexer"}
+	case "large":
+		return []string{"native", "lexer"}
 	}
 	return []string{"native", "antlr", "lexer"}
+}
+
+// timedWorkers are the goroutine counts measureTimes times an input on. The
+// large input is one file, which one goroutine parses whatever the count.
+func timedWorkers(input string) []int {
+	if input == "large" {
+		return []int{1}
+	}
+	return []int{1, 32}
 }
 
 // measureTimes times srcs, the input called name (written to file for the
@@ -236,7 +256,7 @@ func timedPhases(input string) []string {
 // slows both sides alike.
 func measureTimes(r perf.Report, srcs []string, name, file string) {
 	timed, do := timedPhases(name), phasesOf(name)
-	for _, workers := range []int{1, 32} {
+	for _, workers := range timedWorkers(name) {
 		reps := map[string]int{}
 		for _, phase := range timed {
 			reps[phase] = calibrate(srcs, do[phase], workers)
@@ -402,6 +422,7 @@ func counters(flavor string, srcs []string) map[string]int64 {
 		}
 		c["predictions"] += int64(s.Predictions)
 		c["full-context"] += int64(s.FullContext)
+		c["item-replays"] += int64(s.ItemReplays)
 		if s.Passes > 1 {
 			replays = append(replays, s.Passes-1)
 		}
@@ -511,13 +532,36 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "milvus": exprs}
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "milvus": exprs}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
 			return nil, fmt.Errorf("input %s is empty: check -every and -mutants", in)
 		}
 	}
 	return inputs, nil
+}
+
+// largeInput is one large GALA file: a package clause, then the top-level
+// declarations of srcs in order, those of the corpus subset (about 400 KB).
+// Some of them need the first pass's search, as they do in their own files;
+// galop's parsers once settled such a file with several passes over all of
+// it, the repair and full-context predictions, and now settle it item by item
+// (see docs/DESIGN.md, "Searching item by item"). The declarations are cut
+// from the native parser's trees, which the parity tests hold to ANTLR's.
+func largeInput(srcs []string) string {
+	var b strings.Builder
+	b.WriteString("package large\n\n")
+	for _, src := range srcs {
+		n, err := nativegala.Parse(src)
+		if err != nil {
+			continue
+		}
+		for _, d := range n.AllTopLevelDeclaration() {
+			b.WriteString(d.SourceText())
+			b.WriteString("\n\n")
+		}
+	}
+	return b.String()
 }
 
 // mutants makes n mutants of the smaller sources with the diff tests'
