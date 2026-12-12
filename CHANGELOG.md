@@ -12,7 +12,7 @@ lists every merged pull request.
   every one or two thousand tokens and started over, and later predictions
   rebuilt their states. The caches now keep only their states' contexts. On
   Java 20 from grammars-v4 (expression rules written without left recursion),
-  38 files of OpenJDK's J2DBench parse in 22 s instead of 157 s in one warm
+  38 files of OpenJDK's J2DBench parse in 23.6 s instead of 157 s in one warm
   process, with no restart instead of 122, and the same trees. The bounds on
   the caches' memory are unchanged (martianoff/galop#132).
 - **Changed:** galop's Python parsers start faster. Runtime prediction's
