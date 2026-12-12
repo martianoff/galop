@@ -91,6 +91,18 @@ Python 3.12, same machine, best of three warm passes:
 | Grule rules (200 inputs, 91 KB) | 3.7 s | 616 ms | 177 ms (3.5×) | 60.8 ms (10.1×) |
 | CEL expressions (300 inputs, 138 KB) | 1.2 s | 1.1 s | 570 ms (1.9×) | 134 ms (8.0×) |
 
+A cold start is faster too. In a fresh process, importing the modules and
+parsing every input once, which fills the prediction caches, on the inputs of
+the Python performance gate (every third file of the GALA corpus), median of
+three runs, same machine:
+
+| Lex and parse, fresh process | ANTLR 4.13.1, LL (default) | ANTLR, SLL | galop, `antlr` flavor | galop, `native` |
+|---|---:|---:|---:|---:|
+| GALA compiler corpus (231 inputs) | | 8.81 s | 3.03 s (2.9×) | 1.69 s (5.2×) |
+| Milvus filter expressions (300 inputs) | 1.25 s | 690 ms | 470 ms (1.5×) | 350 ms (2.0×) |
+| Grule rules (200 inputs) | 5.02 s | 2.14 s | 1.74 s (1.2×) | 1.44 s (1.5×) |
+| CEL expressions (300 inputs) | 1.15 s | 1.11 s | 550 ms (2.0×) | 130 ms (8.5×) |
+
 The `antlr` flavor is a drop-in: galop's lexer and parser classes in place of
 ANTLR's, the rest of the program unchanged. In a real program the gain also
 depends on what it does with the tree: omegaconf's uncached parses, evaluation

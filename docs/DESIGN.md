@@ -1316,7 +1316,14 @@ that its lexer module is still written.
   conflict full-context prediction from the parser's call stack (the follow
   states of the rule calls being parsed), with ANTLR's closure, reach,
   conflict checks and prediction-context merging over ATN tables in the
-  module. Contexts are interned, so equal contexts are one id. Precedence
+  module. Contexts are interned, so equal contexts are one id. Within a
+  rule, what a state reaches without consuming a token does not depend on
+  the context, so the closure reads it from the state's static closure
+  (`_CLOS`, the Go target's tables), in the order ANTLR's closure meets it,
+  and follows only rule calls, rule ends, precedence predicates and loop
+  entries itself. A state met again on another path within the rule is
+  listed once: following it again adds nothing. This cuts the function calls
+  of a cold first pass by about a third on Grule's rules. Precedence
   predicates are evaluated while a start state is computed, as the Go target
   does, and a left-recursive rule's decisions keep a start state per
   precedence; a loop entry's SLL start state gets ANTLR's precedence filter.
