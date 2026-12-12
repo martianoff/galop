@@ -191,7 +191,37 @@ def _closure(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
 
 
 def _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
-    """ANTLR's closure_."""
+    """ANTLR's closure_. Within a rule, what a state reaches without consuming
+    a token is the same in every context, so it comes from the state's static
+    closure (_CLOS), as in the Go target, in the order ANTLR's closure meets
+    it: only rule calls, rule ends, precedence predicates and a left-recursive
+    rule's loop entry are followed here. A state the closure meets again
+    within the rule is listed once, as meeting it again adds nothing. A rule's
+    end, and a closure after EOF, where transitions that match EOF count as
+    epsilon, walk the ATN instead (_closure_walk)."""
+    if eof or _S_STOP[st]:
+        _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+        return
+    for kind, target, arg in _CLOS[st]:
+        if kind == 0:
+            out.add(target, alt, ctx, outer, sup)
+        elif kind == 1:
+            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+                     depth + 1 if depth >= 0 else depth, False)
+        elif kind == 2:
+            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+        elif kind == 3:
+            # A precedence predicate, precpred(_p, arg): see _closure_walk.
+            if collect and depth == 0 and arg < pr.prec:
+                continue
+            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+        else:
+            # A loop entry, whose first transition _can_drop may skip.
+            _closure_walk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+
+
+def _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+    """ANTLR's closure_ over the state's transitions themselves."""
     if not _S_EPS[st]:
         out.add(st, alt, ctx, outer, sup)
     if _S_STOP[st]:
