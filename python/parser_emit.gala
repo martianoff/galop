@@ -8,6 +8,7 @@ import (
 
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/lexgen"
     "github.com/martianoff/galop/repair"
 )
@@ -354,7 +355,9 @@ func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSe
 // whether it ends its rule and whether all its transitions are epsilon; its
 // transitions as (kind, target, arg) in ANTLR's order (kinds: 0 epsilon,
 // 1 rule call with the follow state, 2 token, 3 set, 4 precedence predicate
-// with its level); by rule the states after its calls, each with whether it
+// with its level); its static closure (codegen.StaticClosure) as (kind,
+// state, arg), kinds codegen.ClosAdd (0) to ClosLoop (4); by rule the states after
+// its calls, each with whether it
 // leaves an outermost call of a left-recursive rule (ANTLR's
 // outermostPrecedenceReturn); by decision its state and whether it is a
 // left-recursive rule's loop entry; and those loop entries, with the states
@@ -383,6 +386,8 @@ func atnTables(e penv) string {
         s"(${c.Follow}, ${pyBool(e.recursive(ci.V2) && a.CallPrecedence.Get(c.From) == 0)}),").MkString(" ") + "),")
     val loops = a.Decisions.Filter(_.Precedence).Map(_.State)
     val loopReturns = states.Collect({ case st if loopReturn(a, loops, st.Id, states.Size()) >= 0 => s"${st.Id}: ${loopReturn(a, loops, st.Id, states.Size())}" })
+    val loopSet = HashSetFromSlice(loops.ToGoSlice())
+    val closures = states.Map((st) => "(" + codegen.StaticClosure(a, loopSet, st.Id).Map((c) => s"(${c.Kind}, ${c.State}, ${c.Arg}),").MkString(" ") + "),")
     ArrayOf(
         "",
         "# The parser ATN, for runtime prediction (see atnTables in galop's python/parser_emit.gala).",
@@ -390,6 +395,7 @@ func atnTables(e penv) string {
         pyInts("_S_STOP", states.Map((st) => if (st.IsRuleStop()) 1 else 0)),
         pyInts("_S_EPS", epsOnly.Map((b) => if (b) 1 else 0)),
         "_TRANS = (\n" + trans.Grouped(4).Map((row) => "    " + row.MkString(" ")).MkString("\n") + "\n)\n",
+        "_CLOS = (\n" + closures.Map("    " + _).MkString("\n") + "\n)\n",
         "_TSETS = (\n" + sets.Map((set) => s"    frozenset((${set.Values().MkString(", ")},)),").MkString("\n") + "\n)\n",
         "_FOLLOW = (\n" + follows.Map("    " + _).MkString("\n") + "\n)\n",
         pyInts("_DEC_STATE", a.Decisions.Map(_.State)),
