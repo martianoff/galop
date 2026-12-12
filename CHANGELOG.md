@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.12.0
 
 - **Changed:** the native parsers are faster on large inputs. When a large
   file needs the first pass's search (or, in Python, its LL retry), the
