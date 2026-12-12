@@ -10,7 +10,8 @@ mode, as it did before. On every corpus file, mutants of every third, and a
 large file made of the top-level declarations of every third and mutants of
 it, the test checks that the parse with the retry gives what the parse
 without gives: the same tree or the same syntax error, and the same
-recovering parse.
+recovering parse. Sharded by Bazel, each shard checks its share of the
+inputs (parser_test.shard).
 """
 
 import importlib
@@ -20,7 +21,7 @@ import unittest
 
 from python.runfiles import runfiles
 
-from differential.python.parser_test import mutants
+from differential.python.parser_test import mutants, shard
 
 ARGS = []
 
@@ -69,6 +70,7 @@ class ItemsTest(unittest.TestCase):
         big = large(native, start, lexer, third)
         inputs.append(("the large file", big))
         inputs += [("mutant %d of the large file" % i, s) for i, s in enumerate(mutants([big, big], lexer, rnd))]
+        inputs = shard(inputs)
         try:
             for name, text in inputs:
                 native._ITEMS = False
