@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.13.0
 
 - **Fixed:** galop's prediction caches no longer start over on grammars whose
   prediction makes many temporary contexts. Building a cached state, the Go
