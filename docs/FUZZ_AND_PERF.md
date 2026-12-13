@@ -171,7 +171,7 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 ## The performance gate: `perfgate`
 
-`bazel run //differential/cmd/perfgate` measures five fixed inputs:
+`bazel run //differential/cmd/perfgate` measures six fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
 - **generated:** `//differential:samples`;
@@ -189,13 +189,35 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   ([`differential/milvus`](../differential/milvus), about 33 bytes each), parsed
   with Milvus's `Plan.g4`.
   `//differential/milvus:milvus_test` checks that galop builds ANTLR's tree for each.
+- **chain:** ten files of Java-like code, 20 statements each (about 35,000
+  tokens, seeds 1 to 10), parsed with `Chain.g4`
+  ([`differential/chain`](../differential/chain)): expressions as the Java
+  Language Specification writes them, a chain of one rule per precedence level
+  and names that are a type's, an expression's or a package's by where they
+  stand, each rule calling itself at every dot. Its entry rule does not end
+  with EOF, so each parse predicts as ANTLR's LL mode does, and prediction
+  reads whole statements through the chain, making many contexts no cached
+  state keeps. Before galop#132 the prediction caches kept them all, filled
+  their bounds with them and started over; on this input galop then took
+  1.6 s for every warm pass instead of 0.05 s. Its counters guard that:
+  `sll-resets` and `full-context-resets` would leave 0 (1 and 2 before the
+  fix), and a warm pass's allocations would rise many times, since every pass
+  would rebuild the states the caches dropped; `sll-contexts` and
+  `full-context-contexts` are the contexts the caches hold after one pass,
+  all of them reached from their states. It is not timed against ANTLR,
+  only galop and the lexer on one goroutine, and its time is judged against
+  the lexer's. `//differential/chain:chain_test` checks that galop builds
+  ANTLR's tree for each file, that the caches hold only the contexts their
+  states reach, and that bounded caches give the same trees.
 
 ### Counters
 
 Counters are deterministic, so they are gated exactly. Each is measured on one
 goroutine in a fresh process, so the process-wide caches start empty. They are taken
 for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files` and
-`accepted`, for both flavors. Milvus's expressions are short (about 33 bytes), so the
+`accepted`, for both flavors; on chain, for the native flavor: `predictions`,
+`full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
+`files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
 antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's
 generated parser is used out of the box, is mostly what setting up a parse costs.
 
@@ -208,6 +230,8 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `item-replays` | the native search's replays of one item alone, in the middle of a pass (0 in the antlr flavor) |
 | `sll-states`, `full-context-states` | states the prediction caches built: the warm-up |
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
+| `sll-contexts`, `full-context-contexts` | contexts the caches' current generations hold (chain only): the ones their states reach |
+| `full-context-resets` | how many times the full-context cache started over (chain only) |
 | `allocs-per-pass` | allocations of a warm pass: the fewest of three, since the count is process-wide and the Go runtime adds a few at random |
 | `files`, `accepted` | the input's size and how much of it parses (reported, not judged: the parity tests check acceptance) |
 

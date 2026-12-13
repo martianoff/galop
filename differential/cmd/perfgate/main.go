@@ -1,7 +1,7 @@
 // Command perfgate measures galop's generated parsers and judges the numbers
 // against a checked-in baseline (see docs/FUZZ_AND_PERF.md).
 //
-// It measures five inputs. Four are for gala.g4: a fixed subset of the GALA
+// It measures six inputs. Four are for gala.g4: a fixed subset of the GALA
 // corpus, sentences galop-sample generated (valid code no corpus has),
 // mutated corpus files (mostly invalid code), and one large file made of the
 // subset's top-level declarations, whose first pass the search settles item
@@ -9,7 +9,11 @@
 // filter expressions with Milvus's Plan.g4, whose expression rule is
 // left-recursive (see //differential/milvus): its times have a third side,
 // Milvus's own driver around ANTLR's parser, and its counters are both
-// flavors' allocations. For each input it records
+// flavors' allocations. The sixth, chain, is Java-like code for Chain.g4,
+// JLS-style expressions whose prediction makes many contexts no cached state
+// keeps (see //differential/chain): its counters are the prediction caches'
+// states, contexts and restarts, and its times only galop's and the lexer's.
+// For each input it records
 //
 //   - deterministic counters, each in a fresh process so the process-wide
 //     prediction caches start empty: runtime (adaptive) predictions,
@@ -57,6 +61,7 @@ import (
 	"github.com/antlr4-go/antlr/v4"
 
 	"github.com/martianoff/galop/differential/antlrgala"
+	"github.com/martianoff/galop/differential/chain"
 	"github.com/martianoff/galop/differential/corpus"
 	"github.com/martianoff/galop/differential/gala"
 	"github.com/martianoff/galop/differential/measure"
@@ -90,7 +95,7 @@ var (
 var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 
 // inputNames are the measured inputs.
-var inputNames = append(slices.Clone(galaInputs), "milvus")
+var inputNames = append(slices.Clone(galaInputs), "milvus", "chain")
 
 // flavors are galop's two output flavors, as the counters name them.
 var flavors = []string{"native", "antlrflavor"}
@@ -220,6 +225,7 @@ func measureCounters(files map[string]string) map[string]int64 {
 	}
 	add("milvus", "native", "milvus")
 	add("milvus", "antlrflavor", "milvus-antlr")
+	add("chain", "native", "chain")
 	wg.Wait()
 	return counters
 }
@@ -230,21 +236,23 @@ func measureCounters(files map[string]string) map[string]int64 {
 // on Milvus's ANTLR's default LL parse and Milvus's driver. The large input
 // has none: ANTLR's SLL pass fails on it and its LL pass takes seconds, too
 // long to time in every round, so galop's time there is judged against the
-// lexer's.
+// lexer's. So is chain's, which guards galop's caches rather than its pace
+// against ANTLR's.
 func timedPhases(input string) []string {
 	switch input {
 	case "milvus":
 		return []string{"native", "antlr", "driver", "lexer"}
-	case "large":
+	case "large", "chain":
 		return []string{"native", "lexer"}
 	}
 	return []string{"native", "antlr", "lexer"}
 }
 
 // timedWorkers are the goroutine counts measureTimes times an input on. The
-// large input is one file, which one goroutine parses whatever the count.
+// large input is one file, which one goroutine parses whatever the count;
+// chain's ten files would leave most of 32 goroutines idle.
 func timedWorkers(input string) []int {
-	if input == "large" {
+	if input == "large" || input == "chain" {
 		return []int{1}
 	}
 	return []int{1, 32}
@@ -359,12 +367,18 @@ func report(r perf.Report) int {
 
 // phasesOf are the operations timed on an input.
 func phasesOf(input string) map[string]func(string) {
-	if input == "milvus" {
+	switch input {
+	case "milvus":
 		return map[string]func(string){
 			"native": func(q string) { milvus.Native(q) },
 			"antlr":  func(q string) { milvus.LL(q) },
 			"driver": func(q string) { milvus.Driver(q) },
 			"lexer":  milvus.Lex,
+		}
+	case "chain":
+		return map[string]func(string){
+			"native": func(src string) { chain.ParseProg(chain.ChainLex(src)) },
+			"lexer":  func(src string) { chain.ChainLex(src) },
 		}
 	}
 	return map[string]func(string){
@@ -385,6 +399,9 @@ func runChild(srcs []string) {
 			return
 		case "milvus-antlr":
 			check(json.NewEncoder(os.Stdout).Encode(milvusCounters(srcs, milvus.Galop)))
+			return
+		case "chain":
+			check(json.NewEncoder(os.Stdout).Encode(chainCounters(srcs)))
 			return
 		}
 		check(json.NewEncoder(os.Stdout).Encode(counters(rest, srcs)))
@@ -480,6 +497,33 @@ func milvusCounters(qs []string, parse func(string) bool) map[string]int64 {
 	return c
 }
 
+// chainCounters parses srcs once with Chain.g4's parser, in a fresh process,
+// and counts its work and what the prediction caches hold after it: states,
+// contexts and restarts. Their contexts are the ones their states hold; a
+// cache that kept every context it made while building them would hold
+// several times as many, and start over (galop#132). Then warm passes count
+// the allocations (see warmAllocs).
+func chainCounters(srcs []string) map[string]int64 {
+	c := map[string]int64{"files": int64(len(srcs))}
+	for _, src := range srcs {
+		s, err := chain.Parse(src)
+		if err == nil {
+			c["accepted"]++
+		}
+		c["predictions"] += int64(s.Predictions)
+		c["full-context"] += int64(s.FullContext)
+	}
+	caches := chain.CachesNow()
+	c["sll-states"], c["sll-contexts"], c["sll-resets"] = int64(caches.SLLStates), int64(caches.SLLContexts), int64(caches.SLLResets)
+	c["full-context-states"], c["full-context-contexts"], c["full-context-resets"] = int64(caches.FullStates), int64(caches.FullContexts), int64(caches.FullResets)
+	c["allocs-per-pass"] = warmAllocs(func() {
+		for _, src := range srcs {
+			chain.ParseProg(chain.ChainLex(src))
+		}
+	})
+	return c
+}
+
 // minSample is the shortest warm sample: shorter ones are mostly timer and
 // scheduling noise.
 const minSample = 50 * time.Millisecond
@@ -522,7 +566,7 @@ func median(xs []float64) float64 {
 	return s[len(s)/2]
 }
 
-// loadInputs reads the four inputs. The corpus subset and the mutants are
+// loadInputs reads the inputs, and makes chain's. The corpus subset and the mutants are
 // fixed by -every, -mutants and the mutator's seed, so every run measures the
 // same text.
 func loadInputs() (map[string][]string, error) {
@@ -548,7 +592,7 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "milvus": exprs}
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
 			return nil, fmt.Errorf("input %s is empty: check -every and -mutants", in)

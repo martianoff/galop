@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** galop's prediction caches no longer start over on grammars whose
+  prediction makes many temporary contexts. Building a cached state, the Go
+  parsers kept every context they made, though the state holds only a few
+  percent of them; on a JLS-style grammar the SLL DFA cache filled its bound
+  every one or two thousand tokens and started over, and later predictions
+  rebuilt their states. The caches now keep only their states' contexts. On
+  Java 20 from grammars-v4 (expression rules written without left recursion),
+  38 files of OpenJDK's J2DBench parse in 23.6 s instead of 157 s in one warm
+  process, with no restart instead of 122, and the same trees. The bounds on
+  the caches' memory are unchanged (martianoff/galop#132).
 - **Changed:** galop's Python parsers start faster. Runtime prediction's
   closure now reads, for each state, what it reaches within its rule from a
   table the generator computes, as the Go parsers already did, instead of

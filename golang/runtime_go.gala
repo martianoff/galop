@@ -38,6 +38,9 @@ const PFXEmptyReturn = int32(0x7fffffff)
 // PFXCtxPool holds hash-consed prediction contexts. Context 0 is EMPTY; every
 // other context is a singleton (one return state and parent) or an array
 // (return states in ascending order, with parents). A parent of -1 is nil.
+//
+// Between begin and keep, the contexts it adds are temporary, and keep drops
+// all but those a list of configurations holds (see PFXDFAGen).
 type PFXCtxPool struct {
 	wildcard bool
 	kind     []uint8
@@ -49,6 +52,16 @@ type PFXCtxPool struct {
 	heads    PFXMap
 	singles  PFXMap
 	merges   PFXMap
+
+	// mark is the first temporary context's id during a step (see begin),
+	// whose temporary contexts are found through tempHeads and tempSingles.
+	mark        int32
+	tempHeads   PFXMap
+	tempSingles PFXMap
+	// moved and stack are keep's scratch: moved holds a temporary context's
+	// new id (-1 until it has one), or -2 when no configuration holds it.
+	moved []int32
+	stack []int32
 }
 
 const (
@@ -68,35 +81,145 @@ func (cp *PFXCtxPool) reset(wildcard bool) {
 	cp.heads.reset()
 	cp.singles.reset()
 	cp.merges.reset()
+	cp.mark = 0
+}
+
+// begin starts a step whose contexts are temporary until keep.
+func (cp *PFXCtxPool) begin() {
+	cp.mark = int32(len(cp.kind))
+	cp.tempHeads.reset()
+	cp.tempSingles.reset()
+	cp.merges.reset()
+}
+
+// keep ends the step begin started: of the contexts it added, it keeps those
+// the configurations in list hold (and their parents), with new ids that
+// list is updated to, and drops the rest. Kept contexts are numbered in the
+// order they were added, so a parent's id stays below its child's, and their
+// content is unchanged but for the parents' ids, so the pool stays
+// hash-consed.
+func (cp *PFXCtxPool) keep(list []PFXConfig) {
+	mark, n := cp.mark, int32(len(cp.kind))
+	cp.mark = 0
+	cp.merges.reset()
+	if mark == 0 || n == mark { // no step (begin sets mark past EMPTY), or nothing added
+		return
+	}
+	moved := cp.moved[:0]
+	for id := mark; id < n; id++ {
+		moved = append(moved, -2)
+	}
+	stack := cp.stack[:0]
+	for _, c := range list {
+		if c.ctx >= mark && moved[c.ctx-mark] == -2 {
+			moved[c.ctx-mark] = -1
+			stack = append(stack, c.ctx)
+		}
+		for len(stack) > 0 {
+			id := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for i := cp.start[id]; i < cp.start[id]+cp.length[id]; i++ {
+				if p := cp.parents[i]; p >= mark && moved[p-mark] == -2 {
+					moved[p-mark] = -1
+					stack = append(stack, p)
+				}
+			}
+		}
+	}
+	// Move the kept contexts down over the dropped ones, in order: each
+	// lands at or below where it was.
+	to, at := mark, cp.start[mark]
+	for id := mark; id < n; id++ {
+		if moved[id-mark] == -2 {
+			continue
+		}
+		moved[id-mark] = to
+		from, size := cp.start[id], cp.length[id]
+		for i := int32(0); i < size; i++ {
+			p := cp.parents[from+i]
+			if p >= mark {
+				p = moved[p-mark]
+			}
+			cp.rets[at+i], cp.parents[at+i] = cp.rets[from+i], p
+		}
+		cp.kind[to], cp.start[to], cp.length[to] = cp.kind[id], at, size
+		if cp.kind[to] == PFXCtxSingleton {
+			cp.next[to] = -1
+			cp.singles.set(uint64(uint32(cp.rets[at]))<<32|uint64(uint32(cp.parents[at])), to)
+		} else {
+			h := PFXCtxHash(cp.kind[to], cp.rets[at:at+size], cp.parents[at:at+size])
+			head, found := cp.heads.get(h)
+			if !found {
+				head = -1
+			}
+			cp.next[to] = head
+			cp.heads.set(h, to)
+		}
+		to++
+		at += size
+	}
+	cp.kind, cp.start, cp.length, cp.next = cp.kind[:to], cp.start[:to], cp.length[:to], cp.next[:to]
+	cp.rets, cp.parents = cp.rets[:at], cp.parents[:at]
+	for i := range list {
+		if c := list[i].ctx; c >= mark {
+			list[i].ctx = moved[c-mark]
+		}
+	}
+	cp.moved, cp.stack = moved, stack
+}
+
+// PFXCtxHash is the hash intern finds a context of kind with rets and
+// parents by.
+func PFXCtxHash(kind uint8, rets, parents []int32) uint64 {
+	h := uint64(kind) + 0x9e3779b97f4a7c15
+	for i := range rets {
+		h = PFXMix(h ^ (uint64(uint32(rets[i]))<<32 | uint64(uint32(parents[i]))))
+	}
+	return h
+}
+
+// find returns the context of kind with rets and parents on the chain from
+// head, or -1.
+func (cp *PFXCtxPool) find(head int32, kind uint8, rets, parents []int32) int32 {
+	for id := head; id >= 0; id = cp.next[id] {
+		if cp.kind[id] != kind || int(cp.length[id]) != len(rets) {
+			continue
+		}
+		s, same := cp.start[id], true
+		for i := range rets {
+			if cp.rets[s+int32(i)] != rets[i] || cp.parents[s+int32(i)] != parents[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return id
+		}
+	}
+	return -1
 }
 
 // intern returns the id of the context (kind, rets, parents), adding it if new.
 // Contexts are found through a hash of their contents and a chain of the ids
 // that share it. Singletons are interned by singleton instead.
 func (cp *PFXCtxPool) intern(kind uint8, rets, parents []int32) int32 {
-	h := uint64(kind) + 0x9e3779b97f4a7c15
-	for i := range rets {
-		h = PFXMix(h ^ (uint64(uint32(rets[i]))<<32 | uint64(uint32(parents[i]))))
-	}
+	h := PFXCtxHash(kind, rets, parents)
 	head, found := cp.heads.get(h)
 	if found {
-		for id := head; id >= 0; id = cp.next[id] {
-			if cp.kind[id] != kind || int(cp.length[id]) != len(rets) {
-				continue
-			}
-			s, same := cp.start[id], true
-			for i := range rets {
-				if cp.rets[s+int32(i)] != rets[i] || cp.parents[s+int32(i)] != parents[i] {
-					same = false
-					break
-				}
-			}
-			if same {
-				return id
-			}
+		if id := cp.find(head, kind, rets, parents); id >= 0 {
+			return id
 		}
 	} else {
 		head = -1
+	}
+	heads := &cp.heads
+	if cp.mark > 0 {
+		heads = &cp.tempHeads
+		if head, found = heads.get(h); !found {
+			head = -1
+		} else if id := cp.find(head, kind, rets, parents); id >= 0 {
+			return id
+		}
 	}
 	id := int32(len(cp.kind))
 	cp.kind = append(cp.kind, kind)
@@ -105,7 +228,7 @@ func (cp *PFXCtxPool) intern(kind uint8, rets, parents []int32) int32 {
 	cp.rets = append(cp.rets, rets...)
 	cp.parents = append(cp.parents, parents...)
 	cp.next = append(cp.next, head)
-	cp.heads.set(h, id)
+	heads.set(h, id)
 	return id
 }
 
@@ -120,6 +243,13 @@ func (cp *PFXCtxPool) singleton(parent, ret int32) int32 {
 	if id, ok := cp.singles.get(k); ok {
 		return id
 	}
+	singles := &cp.singles
+	if cp.mark > 0 {
+		singles = &cp.tempSingles
+		if id, ok := singles.get(k); ok {
+			return id
+		}
+	}
 	id := int32(len(cp.kind))
 	cp.kind = append(cp.kind, PFXCtxSingleton)
 	cp.start = append(cp.start, int32(len(cp.rets)))
@@ -127,7 +257,7 @@ func (cp *PFXCtxPool) singleton(parent, ret int32) int32 {
 	cp.rets = append(cp.rets, ret)
 	cp.parents = append(cp.parents, parent)
 	cp.next = append(cp.next, -1)
-	cp.singles.set(k, id)
+	singles.set(k, id)
 	return id
 }
 
@@ -826,6 +956,17 @@ type PFXDFAState struct {
 // gives the configurations' contexts their meaning. Its pool is never reset,
 // so cached configurations keep meaning the same contexts; the cache starts
 // over by replacing the whole generation.
+//
+// The pool keeps only the contexts of cached states. Computing a state makes
+// many more: the closure interns a context at every rule call and a merge at
+// every configuration it meets again, and most of them belong to
+// configurations a later merge replaces, or to a step that ends the
+// prediction and caches no configurations at all. So each step that computes
+// a state makes its contexts temporary (begin), and keeps only those of the
+// state's configurations (keep). Without that, a grammar whose prediction
+// makes many contexts (a JLS-style expression chain: galop#132) filled the
+// pool's bound with contexts no state held, and the cache started over every
+// few thousand tokens.
 type PFXDFAGen struct {
 	starts []atomic.Pointer[PFXDFAState]
 	// precStarts are the start states of the decisions of left-recursive
@@ -838,7 +979,8 @@ type PFXDFAGen struct {
 }
 
 // PFXDFA is the process's SLL DFA cache. Only the current generation grows.
-// Once it holds PFXDFAMaxStates states or PFXDFAMaxContexts contexts, it is
+// Once it holds PFXDFAMaxStates states or PFXDFAMaxContexts contexts (those
+// of its states: see PFXDFAGen), it is
 // replaced by an empty one, and from then on it only serves the predictions
 // already walking it: one that needs a state it lacks finishes uncached
 // (predictSLLUncached). So no generation passes the bound (its contexts by at
@@ -867,7 +1009,8 @@ var PFXDFA struct {
 // cache. They are read under PFXDFA.mu; set them before parsing starts, if at
 // all. The defaults are three to four times what parsing the GALA compiler's
 // sources and other GALA code over tokens alone (-Xno-brackets) leaves in the
-// cache: about 16,000 states and 740,000 contexts, some 100 MB.
+// cache: about 16,000 states and, when the pool kept every context it made,
+// 740,000 contexts, some 100 MB.
 var (
 	PFXDFAMaxStates   = 1 << 16
 	PFXDFAMaxContexts = 1 << 21
@@ -914,8 +1057,10 @@ func (g *PFXDFAGen) checkFull() {
 	PFXDFA.gen.Store(PFXNewDFAGen())
 }
 
-// intern returns decision d's state in g for the configurations in set.
+// intern returns decision d's state in g for the configurations in set,
+// computed in a step of g's pool, which it ends keeping their contexts.
 func (g *PFXDFAGen) intern(d int, set *PFXConfigSet) *PFXDFAState {
+	g.pr.pool.keep(set.list)
 	return PFXInternState(g.states, &g.pr, &g.key, d, set, PFXEdges)
 }
 
@@ -1057,6 +1202,7 @@ func (g *PFXDFAGen) start(d int) *PFXDFAState {
 		return nil
 	}
 	cur := &g.pr.sets[0]
+	g.pr.pool.begin()
 	g.pr.startSLL(d, cur)
 	st := g.intern(d, cur)
 	g.starts[d].Store(st)
@@ -1082,6 +1228,7 @@ func (g *PFXDFAGen) startAt(d int, prec int32) *PFXDFAState {
 	}
 	cur := &g.pr.sets[0]
 	g.pr.prec = prec
+	g.pr.pool.begin()
 	g.pr.startSLL(d, cur)
 	st := g.intern(d, cur)
 	at.Store(st)
@@ -1105,12 +1252,15 @@ func (g *PFXDFAGen) next(d int, from *PFXDFAState, sym int, t int32, group bool)
 	pr.full = false
 	cur, intermediate, next := &pr.sets[0], &pr.sets[1], &pr.sets[2]
 	cur.reset()
+	pr.pool.begin()
 	for _, c := range from.configs {
 		cur.add(c, &pr.pool)
 	}
 	st := pr.stepSLL(cur, t, group, intermediate, next)
 	if st == nil {
 		st = g.intern(d, next)
+	} else {
+		pr.pool.keep(nil)
 	}
 	from.edges[sym].Store(st)
 	g.checkFull()
