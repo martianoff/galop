@@ -232,7 +232,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
 | `sll-contexts`, `full-context-contexts` | contexts the caches' current generations hold (chain only): the ones their states reach |
 | `full-context-resets` | how many times the full-context cache started over (chain only) |
-| `allocs-per-pass` | allocations of a warm pass: the fewest of three, since the count is process-wide and the Go runtime adds a few at random |
+| `allocs-per-pass` | allocations of a warm pass: the fewest of three, on one P (the parsers reuse themselves through a `sync.Pool`, which on several Ps makes a new parser at random), since the count is process-wide and the Go runtime adds a few at random |
 | `files`, `accepted` | the input's size and how much of it parses (reported, not judged: the parity tests check acceptance) |
 
 The generated parser counts its own work in plain fields (`PFXStats`), which cost no
