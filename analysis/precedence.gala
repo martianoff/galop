@@ -2,6 +2,7 @@ package analysis
 
 import (
     . "martianoff/gala/collection_immutable"
+    "martianoff/gala/concurrent"
     m "martianoff/gala/collection_mutable"
 
     "github.com/martianoff/galop/atn"
@@ -30,14 +31,19 @@ func (g grammarInfo) precedenceLevels(dec atn.Decision) Array[int] =
 // lookahead, the plan is that one lookahead.
 func (g grammarInfo) planByPrecedence(dec atn.Decision, maxK int, levels Array[int]) DecisionPlan {
     val ranges = levels.Append(levels.Last() + 1)
-    val trees = ranges.Map((p) => {
-        val (tree, _) = g.lookaheadTree(dec, maxK, Some(p))
-        val resolved = if (dec.Precedence) g.continueOnOperators(dec, tree) else tree
-        if (NeedsRuntime(resolved)) deferUnexpected(resolved) else resolved
-    })
+    // The ranges are independent, and a rule of many levels makes them many.
+    val trees = concurrent.Traverse(ranges, (p) => concurrent.Future(g.treeAtPrecedence(dec, maxK, p))).Get()
     val first = render(trees.Head())
     val l = if (trees.ForAll((t) => render(t) == first)) trees.Head() else ByPrecedence(levels, trees)
     DecisionPlan(dec, classify(l), l, conflictsOf(l, EmptyArray[int]()))
+}
+
+// treeAtPrecedence is the lookahead of dec, a decision of a rewritten rule,
+// when the rule was called with precedence p (see planByPrecedence).
+func (g grammarInfo) treeAtPrecedence(dec atn.Decision, maxK int, p int) Lookahead {
+    val (tree, _) = g.lookaheadTree(dec, maxK, Some(p))
+    val resolved = if (dec.Precedence) g.continueOnOperators(dec, tree) else tree
+    if (NeedsRuntime(resolved)) deferUnexpected(resolved) else resolved
 }
 
 // continueOnOperators resolves, at a left-recursive rule's loop entry, each

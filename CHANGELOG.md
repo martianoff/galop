@@ -21,6 +21,18 @@ lists every merged pull request.
   does: the same as `(a | b)`. It used to be a syntax error. Block options and
   actions before the `:` (`(options {...} : ...)`, `(@init {...} : ...)`) are
   now reported as not supported yet, instead of as a syntax error.
+- **Changed:** galop generates much faster, in far less memory, from grammars
+  whose static lookahead meets rules under very many call stacks: ambiguous
+  expression rules, rules that follow each other freely, long chains of
+  precedence levels. The closure of a configuration is now worked out once
+  per ATN state, up to the end of its rule invocation, and the call stack is
+  attached when it is used, instead of once per state and stack; deciding at
+  the depth limit stops at the first token that settles it; rules rewritten
+  for left recursion plan their precedence levels concurrently. From
+  grammars-v4, Java 20 generates in 28 s, Icon in 8 s and HyperTalk in about
+  a minute, where each ran out of memory (past 20 GB); BLISS takes 7 s instead
+  of 86 s and Erlang 6 s instead of 128 s. The generated code is unchanged,
+  byte for byte.
 
 ## 0.13.0
 

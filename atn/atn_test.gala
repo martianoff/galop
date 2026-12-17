@@ -262,3 +262,30 @@ func TestLiteralNamesFollowANTLR(t T) T = RunCases(t, (sub, lit, want) => Eq(sub
     Case[string, string](Name = `\u{1F600}`, Input = `\u{1F600}`, Expected = `'\u{1F600}'`),
     Case[string, string](Name = `a\-b`, Input = `a\-b`, Expected = `'a-b'`),
 )
+
+// consumingStatesOwned reports whether every consuming transition of a is
+// the only transition of the state it leaves and the only consuming
+// transition into the state it enters.
+func consumingStatesOwned(a ATN) bool {
+    val edges = a.States.ZipWithIndex().FlatMap((p) => p.V1.Out.Collect({
+        case Atom(target, _) => (p.V2, target)
+        case SetMatch(target, _) => (p.V2, target)
+    }))
+    val alone = edges.ForAll((e) => a.State(e.V1).Out.Size() == 1)
+    alone && edges.Map(_.V2).Distinct().Size() == edges.Size()
+}
+
+// TestConsumingTransitionsOwnTheirStates checks what the static lookahead
+// relies on (analysis.decider.walk): a consuming transition has a state of its
+// own to start from and one to go to, so where a move goes determines where it
+// came from. Every construct that matches a token is here, left recursion too.
+func TestConsumingTransitionsOwnTheirStates(t T) T {
+    val c = compiled(t, `grammar O;
+s : (a | b | e)* EOF ;
+a : X Y? | ~(X | Y) | . | 'k' | ('p' | 'q') | (X | 'k') Z+ | X* | (Y Z)+? ;
+b : {true}? X | {p}? Y ;
+e : e '*' e | e '+' e | '-' e | e '!' | '(' e ')' | Z | a ;
+X : 'x' ; Y : 'y' ; Z : 'z' ;
+`)
+    IsTrue(t, consumingStatesOwned(c.Parser.Get()))
+}
