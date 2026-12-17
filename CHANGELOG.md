@@ -17,6 +17,10 @@ lists every merged pull request.
   rule's call of itself at the start or end of an alternative, where they
   change how ANTLR's rewrite reads the alternative, are reported as not
   supported yet.
+- **Fixed:** galop reads a block with an empty prefix, `(: a | b)`, as ANTLR
+  does: the same as `(a | b)`. It used to be a syntax error. Block options and
+  actions before the `:` (`(options {...} : ...)`, `(@init {...} : ...)`) are
+  now reported as not supported yet, instead of as a syntax error.
 
 ## 0.13.0
 
