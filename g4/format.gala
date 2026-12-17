@@ -46,28 +46,41 @@ func printNamedAction(a NamedAction) string {
 }
 
 // FormatRule renders one rule. A rule with one alternative goes on one line;
-// otherwise each alternative gets its own line.
+// otherwise each alternative gets its own line. Element options follow the
+// element they are written on.
 func FormatRule(r Rule) string {
     val prefix = if (r.Fragment) "fragment " else ""
-    r.Alts match {
-        case Array(only) => s"$prefix${r.Name}: ${printAlt(only)};\n"
+    val opts = (i int) => r.OptionsOf(i).Map((o) => printOptionList(o.Options)).GetOrElse("")
+    val alts = r.Alts.Zip(AltStarts(r.Alts, 0))
+    alts match {
+        case Array((only, base)) => s"$prefix${r.Name}: ${printAlt(only, base, opts)};\n"
         case _ => {
-            val body = r.Alts.ZipWithIndex().Map((pair) => {
-                val (alt, i) = pair
+            val body = alts.ZipWithIndex().Map((pair) => {
+                val (ab, i) = pair
+                val (alt, base) = ab
                 val lead = if (i == 0) ":" else "|"
-                s"    $lead ${printAlt(alt)}\n"
+                s"    $lead ${printAlt(alt, base, opts)}\n"
             }).MkString("")
             s"$prefix${r.Name}\n$body    ;\n"
         }
     }
 }
 
-func printAlt(a Alt) string {
+// printOptionList renders options as `<a, b=c>`.
+func printOptionList(options Array[OptionEntry]) string =
+    "<" + options.Map((o) => if (o.Value == "") o.Name else s"${o.Name}=${o.Value}").MkString(", ") + ">"
+
+// noOptions gives no element options for any node.
+func noOptions(i int) string = ""
+
+// printAlt renders alternative a, whose first element is node base of its
+// rule; opts renders the element options of a node.
+func printAlt(a Alt, base int, opts func(int) string) string {
     val options = a.Options match {
         case Array() => EmptyArray[string]()
-        case opts => ArrayOf("<" + opts.Map((o) => if (o.Value == "") o.Name else s"${o.Name}=${o.Value}").MkString(", ") + ">")
+        case opts => ArrayOf(printOptionList(opts))
     }
-    val parts = options.AppendAll(a.Elements.Map(FormatElement))
+    val parts = options.AppendAll(a.Elements.Zip(NodeStarts(a.Elements, base)).Map((ei) => formatAt(ei.V1, ei.V2, opts)))
     val withLabel = a.Label match {
         case Some(l) => parts.Append("# " + l)
         case None() => parts
@@ -83,21 +96,26 @@ func printCommand(c LexerCommand) string = c.Arg match {
     case None() => c.Name
 }
 
-// FormatElement renders one element in .g4 syntax.
-func FormatElement(e Element) string = e match {
-    case RuleRef(name) => name
-    case TokenRef(name) => name
-    case Literal(v) => s"'$v'"
+// FormatElement renders one element in .g4 syntax, without element options
+// (they belong to the rule: see FormatRule).
+func FormatElement(e Element) string = formatAt(e, 0, noOptions)
+
+// formatAt renders e, node at of its rule, with the element options opts
+// gives for it and for the elements inside it.
+func formatAt(e Element, at int, opts func(int) string) string = e match {
+    case RuleRef(name) => name + opts(at)
+    case TokenRef(name) => name + opts(at)
+    case Literal(v) => s"'$v'" + opts(at)
     case CharSet(body) => s"[$body]"
     case Range(from, to) => s"'$from'..'$to'"
-    case Wildcard() => "."
-    case Not(inner) => "~" + formatOperand(inner)
-    case Block(alts) => "(" + alts.Map(printAlt).MkString(" | ") + ")"
-    case Repeat(inner, q) if inner.isRepeat() => "(" + FormatElement(inner) + ")" + quantifierText(q)
-    case Repeat(inner, q) => FormatElement(inner) + quantifierText(q)
-    case Labeled(label, appendTo, inner) => label + (if (appendTo) "+=" else "=") + formatOperand(inner)
-    case Action(body) => s"{$body}"
-    case Predicate(body) => s"{$body}?"
+    case Wildcard() => "." + opts(at)
+    case Not(inner) => "~" + formatOperand(inner, at + 1, opts)
+    case Block(alts) => "(" + alts.Zip(AltStarts(alts, at + 1)).Map((ab) => printAlt(ab.V1, ab.V2, opts)).MkString(" | ") + ")"
+    case Repeat(inner, q) if inner.isRepeat() => "(" + formatAt(inner, at + 1, opts) + ")" + quantifierText(q)
+    case Repeat(inner, q) => formatAt(inner, at + 1, opts) + quantifierText(q)
+    case Labeled(label, appendTo, inner) => label + (if (appendTo) "+=" else "=") + formatOperand(inner, at + 1, opts)
+    case Action(body) => s"{$body}" + opts(at)
+    case Predicate(body) => s"{$body}?" + opts(at)
 }
 
 // formatOperand renders the operand of `~` or a label. A quantified or labeled
@@ -106,9 +124,9 @@ func FormatElement(e Element) string = e match {
 // FormatElement: written bare, `b*` under `?` would read back as the
 // non-greedy `b*?`.) The parser never builds these nestings, so this only
 // matters for models built in code.
-func formatOperand(e Element) string = e match {
-    case Repeat(_, _) | Labeled(_, _, _) => "(" + FormatElement(e) + ")"
-    case _ => FormatElement(e)
+func formatOperand(e Element, at int, opts func(int) string) string = e match {
+    case Repeat(_, _) | Labeled(_, _, _) => "(" + formatAt(e, at, opts) + ")"
+    case _ => formatAt(e, at, opts)
 }
 
 func quantifierText(q Quantifier) string = q match {

@@ -441,14 +441,19 @@ sources for a `go_library`.
 - `?` `*` `+` and their non-greedy forms `??` `*?` `+?`
 - element labels `x=e` and `xs+=e`
 - embedded actions `{...}` and predicates `{...}?`
+- element options on terminals, rule references, `.`, actions and predicates
+  (`ID<x>`, `e<p=2>`, `{...}?<fail='msg'>`), with ANTLR's warnings 83 and 157;
+  as in ANTLR, they do not change what the grammar matches
 - lexer commands: `-> skip`, `-> channel(HIDDEN)`, `-> pushMode(X)`, ...
 - `EOF` in lexer rules, matching the end of the input (`LINE : '//' ~[\n]* ('\n' | EOF) ;`)
 - lexer modes: `mode NAME;` sections and the `mode(X)`, `pushMode(X)` and `popMode`
   commands, in the Go and Python lexers of both flavors
 
 Not supported yet, and reported as errors rather than ignored: rule arguments,
-`returns`/`locals`, rule-level options and actions, element options other than
-`<assoc=left|right>` on an alternative, the `caseInsensitive` option, Unicode
+`returns`/`locals`, rule-level options and actions, options at the start of an
+alternative other than `<assoc=left|right>`, element options on a
+left-recursive rule's call of itself at the start or end of an alternative
+(where they change how ANTLR's rewrite reads it), the `caseInsensitive` option, Unicode
 property escapes (`\p{...}`), embedded actions and predicates in lexer rules,
 and in the Go target, semantic predicates in parser rules.
 

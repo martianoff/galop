@@ -171,6 +171,11 @@ what that rewrite means:
   ends with a call of the rule, optionally labeled), *suffix* (`e op…`), *prefix*
   (`op… e`: ends with a call of the rule) or *other*. Alternative *i* of *n*
   (from 1) has precedence *n − i + 1*: earlier alternatives bind tighter.
+  ANTLR's rewrite reads a call of the rule only when it has no element
+  options: `e<x> '+' e` is no binary alternative to ANTLR, and `'-' e<x>` no
+  prefix one. galop reports element options on a call of the rule at the start
+  or end of an outer alternative of a rule that starts with itself as
+  unsupported (error 500), rather than read the alternative either way.
 - **Rewrite.**
   `e[_p] : ( {} prefix-and-other alts ) ( {precpred(_ctx, prec)}?<p=prec> op-alt )* ;`
   The loop's alternatives are the binary and suffix ones in their original order,

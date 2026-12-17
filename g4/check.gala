@@ -14,7 +14,7 @@ import (
 // (and the reverse), references to undefined rules, lexer rules that
 // reference parser rules, parser rules that reference fragments, and (a
 // warning) tokens a parser rule uses that nothing defines, which ANTLR then
-// defines implicitly. The result is in source order and empty for a valid
+// defines implicitly, and (warnings) element options ANTLR ignores. The result is in source order and empty for a valid
 // grammar. Diagnostics carry the position of the offending name (none for a
 // grammar built in code) and no file.
 func Check(g Grammar) Array[diag.Diagnostic] {
@@ -33,6 +33,7 @@ func Check(g Grammar) Array[diag.Diagnostic] {
         r.Located().Collect((l) => refProblem(g, r, l.Element).Map((d) => At(d, l.Pos)))
     )
     val all = noRules.AppendAll(redefinitions).AppendAll(kindErrors).AppendAll(refErrors).AppendAll(assocProblems(g))
+        .AppendAll(elementOptionProblems(g))
         .AppendAll(repeatedSections(g)).AppendAll(actionRedefinitions(g)).AppendAll(modeProblems(g))
     diag.InSourceOrder(all.AppendAll(tokenRedefinitions(g)).AppendAll(implicitTokens(g)))
 }
@@ -138,6 +139,34 @@ func assocProblems(g Grammar) Array[diag.Diagnostic] = g.Rules.FlatMap((r) => r.
         case o if o.Name == "assoc" && o.Value != "left" && o.Value != "right" => At(diag.IllegalOptionValue.New(o.Name, o.Value), o.Pos)
     })
 ))
+
+// elementOptionProblems are ANTLR's warnings about element options
+// (BasicSemanticChecks.checkElementOptions): 157 for an `assoc` option on an
+// element, and 83 for an option with a value that the element does not take.
+// A bare option (`<x>`) is never reported but as `assoc`.
+func elementOptionProblems(g Grammar) Array[diag.Diagnostic] = g.Rules.FlatMap((r) => {
+    val nodes = r.Nodes()
+    r.ElementOptions.FlatMap((n) => nodes.GetOption(n.Node) match {
+        case Some(e) => n.Options.FlatMap((o) => elementOptionProblem(r.Name, e, o))
+        case None() => EmptyArray[diag.Diagnostic]()
+    })
+})
+
+// elementOptionProblem checks option o on element e of rule rule. A token
+// reference, a literal and `.` take `assoc` and `tokenIndex`, a rule
+// reference `p` and `tokenIndex`, a predicate `p` and `fail`; ANTLR checks
+// no names on an action.
+func elementOptionProblem(rule string, e Element, o OptionEntry) Array[diag.Diagnostic] {
+    val assoc = if (o.Name == "assoc") ArrayOf(At(diag.UnrecognizedAssocOption.New(rule), o.Pos)) else EmptyArray[diag.Diagnostic]()
+    val legal = e match {
+        case TokenRef(_) | Literal(_) | Wildcard() => Some(ArrayOf("assoc", "tokenIndex"))
+        case RuleRef(_) => Some(ArrayOf("p", "tokenIndex"))
+        case Predicate(_) => Some(ArrayOf("p", "fail"))
+        case _ => None[Array[string]]()
+    }
+    val illegal = legal.Exists((names) => o.Value != "" && !names.Contains(o.Name))
+    if (illegal) assoc.Append(At(diag.IllegalOption.New(o.Name), o.Pos)) else assoc
+}
 
 // At places d at p, in p's file when p has one (a position in an imported
 // grammar).

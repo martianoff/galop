@@ -174,7 +174,45 @@ struct Rule(
     // Mode is the 1-based index in Grammar.Modes of the `mode` declaration
     // the rule follows, 0 for none (DefaultMode).
     Mode int = 0,
+    // ElementOptions are the element options written on the rule's elements
+    // (`'a'<x>`), in Nodes order. They are kept beside the elements rather
+    // than in them: they do not change what the rule matches.
+    ElementOptions Array[NodeOptions] = EmptyArray[NodeOptions](),
 )
+
+// NodeOptions are the element options written after one element of a rule,
+// `ID<x>`, `e<p=2, tokenIndex=7>` or `{...}?<fail='msg'>`: Node is the
+// element's index in Rule.Nodes, Options the options in source order (Value
+// is "" for a bare `<x>`, and a dotted name stays one name, `<a.b>`), Pos
+// where the `<` is. ANTLR accepts them on token references, literals, rule
+// references, `.`, actions and predicates. None of them changes the language:
+// ANTLR reads `assoc` only at the start of an alternative (Alt.Options), and
+// `p`, `tokenIndex` and `fail` serve its own rewrite and error messages.
+struct NodeOptions(Node int, Options Array[OptionEntry], Pos Pos = NoPos)
+
+// OptionsOf is the element options written on node i of r (in Nodes order),
+// if any were.
+func (r Rule) OptionsOf(i int) Option[NodeOptions] = r.ElementOptions.Find(_.Node == i)
+
+// NodeStarts is the Nodes index of each of elements, an alternative's or a
+// block's, when the first of them is node base.
+func NodeStarts(elements Array[Element], base int) Array[int] {
+    val (_, starts) = elements.FoldLeft((base, EmptyArray[int]()), (acc, e) => {
+        val (next, out) = acc
+        (next + ElementNodes(e).Size(), out.Append(next))
+    })
+    starts
+}
+
+// AltStarts is the Nodes index of the first element of each of alts when the
+// first alternative's first element is node base.
+func AltStarts(alts Array[Alt], base int) Array[int] {
+    val (_, starts) = alts.FoldLeft((base, EmptyArray[int]()), (acc, a) => {
+        val (next, out) = acc
+        (next + altNodes(a).Size(), out.Append(next))
+    })
+    starts
+}
 
 // IsLexer reports whether r is a lexer rule: its name starts with an uppercase letter.
 func (r Rule) IsLexer() bool = IsTokenName(r.Name)
@@ -238,6 +276,10 @@ func InFile(g Grammar, file string) Grammar {
         Rules = g.Rules.Map((r) => r.Copy(
             Pos = inFile(r.Pos),
             NodePos = r.NodePos.Map(inFile),
+            ElementOptions = r.ElementOptions.Map((n) => n.Copy(
+                Pos = inFile(n.Pos),
+                Options = n.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
+            )),
             Alts = r.Alts.Map((a) => a.Copy(
                 Options = a.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
                 Commands = a.Commands.Map((c) => c.Copy(ArgPos = inFile(c.ArgPos))),
@@ -249,10 +291,11 @@ func InFile(g Grammar, file string) Grammar {
 }
 
 // StripRulePositions returns r with its positions cleared, those of its
-// alternatives' options included.
+// alternatives' and elements' options included.
 func StripRulePositions(r Rule) Rule = r.Copy(
     Pos = NoPos,
     NodePos = EmptyArray[Pos](),
+    ElementOptions = r.ElementOptions.Map((n) => n.Copy(Pos = NoPos, Options = n.Options.Map(_.Copy(Pos = NoPos)))),
     Alts = r.Alts.Map((a) => a.Copy(
         Options = a.Options.Map(_.Copy(Pos = NoPos)),
         Commands = a.Commands.Map(_.Copy(ArgPos = NoPos)),

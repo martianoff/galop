@@ -140,6 +140,112 @@ func TestParsePrintsElements(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "nested blocks", Input = "a: (b (c | d)+)?;", Expected = "a: (b (c | d)+)?;\n"),
 )
 
+// TestElementOptions checks element options on each element that takes
+// them, as ANTLR 4.13.1 reads them: each form parses, prints after its
+// element (before a quantifier) and round-trips.
+func TestElementOptions(t T) T = RunCases[string, string](t,
+    (sub, in, want) => {
+        val printed = ruleText(in)
+        val t1 = Eq(sub, printed, want)
+        Parse("grammar t;\n" + in) match {
+            case Right(g) => Eq(t1, RoundTrip(g), None[string]())
+            case Left(d) => Fail(t1, d.String())
+        }
+    },
+    Case[string, string](Name = "literal", Input = "s : 'a'<x> EOF ;", Expected = "s: 'a'<x> EOF;\n"),
+    Case[string, string](Name = "space before", Input = "s : 'a' <x> EOF ;", Expected = "s: 'a'<x> EOF;\n"),
+    Case[string, string](Name = "space inside", Input = "s : 'a' < x > EOF ;", Expected = "s: 'a'<x> EOF;\n"),
+    Case[string, string](Name = "token ref", Input = "s : A<x> ;", Expected = "s: A<x>;\n"),
+    Case[string, string](Name = "rule ref", Input = "s : r<p=2> ;", Expected = "s: r<p=2>;\n"),
+    Case[string, string](Name = "wildcard", Input = "s : .<x> ;", Expected = "s: .<x>;\n"),
+    Case[string, string](Name = "empty", Input = "s : A<> ;", Expected = "s: A<>;\n"),
+    Case[string, string](Name = "dotted name", Input = "s : A<a.b.c> ;", Expected = "s: A<a.b.c>;\n"),
+    Case[string, string](Name = "several", Input = "s : A<x, y=z,tokenIndex=3> ;", Expected = "s: A<x, y=z, tokenIndex=3>;\n"),
+    Case[string, string](Name = "values", Input = "s : A<a=b.c, d='e', f=1> ;", Expected = "s: A<a=b.c, d='e', f=1>;\n"),
+    Case[string, string](Name = "assoc", Input = "s : 'a'<assoc=right> ;", Expected = "s: 'a'<assoc=right>;\n"),
+    Case[string, string](Name = "quantifier after", Input = "s : 'a'<x>* B<y>+? ;", Expected = "s: 'a'<x>* B<y>+?;\n"),
+    Case[string, string](Name = "labeled", Input = "s : l='a'<x> ls+=r<p=1>* ;", Expected = "s: l='a'<x> ls+=r<p=1>*;\n"),
+    Case[string, string](Name = "in a block and a set", Input = "s : (A<x> | ~('b'<y> | C)) ;", Expected = "s: (A<x> | ~('b'<y> | C));\n"),
+    Case[string, string](Name = "not", Input = "s : ~'a'<x> ;", Expected = "s: ~'a'<x>;\n"),
+    Case[string, string](Name = "predicate", Input = "s : {ok()}?<fail='no'> A ;", Expected = "s: {ok()}?<fail='no'> A;\n"),
+    Case[string, string](Name = "action", Input = "s : A {act();}<x> ;", Expected = "s: A {act();}<x>;\n"),
+    Case[string, string](
+        Name = "after an alternative's options",
+        Input = "e : <assoc=right> e '^'<x> e | A ;",
+        Expected = "e\n    : <assoc=right> e '^'<x> e\n    | A\n    ;\n",
+    ),
+    Case[string, string](Name = "lexer literal", Input = "A : 'a'<x> 'b'..'c' ;", Expected = "A: 'a'<x> 'b'..'c';\n"),
+    Case[string, string](Name = "lexer token ref and wildcard", Input = "A : B<x> .<y> ;", Expected = "A: B<x> .<y>;\n"),
+    // grammars-v4's esolang/lolcode.g4.
+    Case[string, string](Name = "lolcode", Input = "d : 'I HAS A' LABEL 'ITZ' < value> ;", Expected = "d: 'I HAS A' LABEL 'ITZ'<value>;\n"),
+)
+
+// TestElementOptionsModel checks where element options go: beside the
+// element, keyed by its index in Rule.Nodes, with their positions, which
+// StripPositions clears and InFile marks; the elements are the same as
+// without them.
+func TestElementOptionsModel(t T) T {
+    val (t1, g) = parseOrFail(t, "grammar g;\ns : x='a'<y>* (B | C<p=1, q>) ;\n")
+    val r = g.Rules.Get(0)
+    val want = ArrayOf(
+        NodeOptions(2, ArrayOf(OptionEntry("y", "", Pos(2, 11))), Pos(2, 10)),
+        NodeOptions(5, ArrayOf(OptionEntry("p", "1", Pos(2, 22)), OptionEntry("q", "", Pos(2, 27))), Pos(2, 21)),
+    )
+    val t2 = Eq(t1, r.ElementOptions, want)
+    val t3 = Eq(t2, r.Nodes().Map(FormatElement), ArrayOf("x='a'*", "x='a'", "'a'", "(B | C)", "B", "C"))
+    val (t4, plain) = parseOrFail(t3, "grammar g;\ns : x='a'* (B | C) ;\n")
+    val t5 = Eq(t4, r.Alts, plain.Rules.Get(0).Alts)
+    val stripped = StripPositions(g).Rules.Get(0).ElementOptions
+    val t6 = Eq(t5, stripped, ArrayOf(
+        NodeOptions(2, ArrayOf(OptionEntry("y", ""))),
+        NodeOptions(5, ArrayOf(OptionEntry("p", "1"), OptionEntry("q", ""))),
+    ))
+    val in = InFile(g, "lib/G.g4").Rules.Get(0).ElementOptions
+    IsTrue(t6, in.ForAll((n) => n.Pos.File == "lib/G.g4" && n.Options.ForAll(_.Pos.File == "lib/G.g4")))
+}
+
+// TestElementOptionErrors checks the element option forms ANTLR rejects, and
+// the options on a left-recursive rule's call of itself that change how
+// ANTLR's rewrite reads the alternative, which galop reports as unsupported.
+func TestElementOptionErrors(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, errorOf("grammar g;\n" + in), want),
+    Case[string, string](Name = "on a set", Input = "A : [a-z]<x> ;", Expected = "2:10: syntax error: expected ';', found '<'"),
+    Case[string, string](Name = "on a range", Input = "A : 'a'..'z'<x> ;", Expected = "2:13: syntax error: expected ';', found '<'"),
+    Case[string, string](Name = "on a block", Input = "s : (A)<x> ;", Expected = "2:8: syntax error: expected ';', found '<'"),
+    Case[string, string](Name = "dotted name with a value", Input = "s : A<a.b=c> ;", Expected = "2:10: syntax error: expected '>', found '='"),
+    Case[string, string](Name = "unclosed", Input = "s : A<x ;", Expected = "2:9: syntax error: expected '>', found ';'"),
+    Case[string, string](
+        Name = "leading call",
+        Input = "e : e<x> '+' e | A ;",
+        Expected = "2:6: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
+    ),
+    Case[string, string](
+        Name = "labeled leading call",
+        Input = "e : l=e<> '+' e | A ;",
+        Expected = "2:8: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
+    ),
+    Case[string, string](
+        Name = "trailing call, before a predicate",
+        Input = "e : e '+' e<p=1> {ok()}? | '-' e | A ;",
+        Expected = "2:12: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
+    ),
+    Case[string, string](
+        Name = "trailing call of a prefix alternative",
+        Input = "e : e '+' e | '-' e<x> | A ;",
+        Expected = "2:20: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
+    ),
+)
+
+// TestElementOptionsLeftRecursionAccepted checks the element options a
+// left-recursive rule may have: on a call of itself inside an alternative, on
+// its operators, and anywhere in a rule that is not left-recursive.
+func TestElementOptionsLeftRecursionAccepted(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, errorOf("grammar g;\n" + in), want),
+    Case[string, string](Name = "middle call", Input = "e : e '?' e<x> ':' e | A ;", Expected = ""),
+    Case[string, string](Name = "operator", Input = "e : e '+'<assoc=right> e | A<x> ;", Expected = ""),
+    Case[string, string](Name = "not left-recursive", Input = "e : '(' e<x> ')' | '-' e<x> | A ;", Expected = ""),
+)
+
 func TestParseErrors(t T) T = RunCases[string, string](t,
     (sub, in, want) => Eq(sub, errorOf(in), want),
     Case[string, string](Name = "no header", Input = "a: b;", Expected = "1:1: syntax error: expected 'grammar', found 'a'"),
@@ -296,6 +402,30 @@ func TestCheck(t T) T = RunCases[string, string](t,
         Expected = "108 2:13: token name X is already defined; 108 2:16: token name EOF is already defined",
     ),
     Case[string, string](Name = "a lexer grammar's tokens are not checked", Input = "lexer grammar L;\ntokens { X, X, A, EOF }\nA: 'a';", Expected = ""),
+    // Element options, with ANTLR 4.13.1's warnings: 157 for any assoc on
+    // an element, 83 for an option with a value the element does not take.
+    Case[string, string](
+        Name = "element options ANTLR accepts",
+        Input = "grammar g;\ns: A<x, tokenIndex=1, a.b> r<p=2, tokenIndex=3, y> .<tokenIndex=4> {ok()}?<p=1, fail='no'> {a}<z=1>;\nr: 'r'<q> EOF;\nA: 'a'<tokenIndex=5> B<x>;\nB: 'b';",
+        Expected = "",
+    ),
+    Case[string, string](
+        Name = "assoc on an element",
+        Input = "grammar g;\ns: A<assoc=right> r<assoc> {ok()}?<assoc=left> {a}<assoc=x>;\nr: 'r';\nA: 'a';",
+        Expected = "157 2:6: rule s contains an assoc terminal option in an unrecognized location; " +
+            "157 2:21: rule s contains an assoc terminal option in an unrecognized location; " +
+            "157 2:36: rule s contains an assoc terminal option in an unrecognized location; " +
+            "83 2:36: unsupported option assoc; " +
+            "157 2:52: rule s contains an assoc terminal option in an unrecognized location",
+    ),
+    Case[string, string](
+        Name = "options an element does not take",
+        Input = "grammar g;\ns: A<p=1> 'x'<fail='f'> r<tokenIndex=1, assoc=right, fail=x> .<p=2> {ok()}?<tokenIndex=3>;\nr: 'r';\nA: 'a'<x=y>;",
+        Expected = "83 2:6: unsupported option p; 83 2:15: unsupported option fail; " +
+            "157 2:41: rule s contains an assoc terminal option in an unrecognized location; 83 2:41: unsupported option assoc; " +
+            "83 2:54: unsupported option fail; 83 2:64: unsupported option p; 83 2:77: unsupported option tokenIndex; " +
+            "83 4:8: unsupported option x",
+    ),
     Case[string, string](Name = "results in source order", Input = "grammar g;\nb: y;\na: x;\nb: 'z';", Expected = "56 2:4: reference to undefined rule: y; 56 3:4: reference to undefined rule: x; 51 4:1: rule b redefinition; previous at line 2"),
 )
 
