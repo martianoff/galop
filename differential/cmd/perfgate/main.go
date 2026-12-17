@@ -470,7 +470,14 @@ const allocPasses = 3
 // allocPasses passes. The count is process-wide, so the Go runtime's own
 // allocations during a pass add a few at random; they only ever add, while
 // a parser that allocates more does so in every pass.
+//
+// The passes run on one P. The generated parsers reuse themselves through a
+// sync.Pool, whose last object only the P that put it there can get back: on
+// more than one P, a goroutine that moves between Ps mid-pass makes a new
+// parser, about 200 allocations more, at random. The counters run in a
+// process of their own, so this changes nothing else.
 func warmAllocs(pass func()) int64 {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	fewest := uint64(math.MaxUint64)
 	for range allocPasses {
 		fewest = min(fewest, measure.Once(pass).Allocs)
