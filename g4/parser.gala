@@ -9,11 +9,13 @@ import (
 // Parse reads a .g4 grammar into the grammar model, with source positions.
 // It stops at the first error: a syntax error (diag.SyntaxError,
 // diag.UnterminatedStringLiteral) or a construct outside the supported subset
-// (rule arguments, `returns`, rule-level options, `catch`, element options,
-// lexer modes), reported as diag.Unsupported rather than ignored. The diagnostic has a position but no file.
+// (rule arguments, `returns`, rule-level options, `catch`, alternative
+// options other than `assoc`, element options on a left-recursive rule's call
+// of itself where they change ANTLR's rewrite), reported as diag.Unsupported
+// rather than ignored. The diagnostic has a position but no file.
 func Parse(src string) Either[diag.Diagnostic, Grammar] =
     Lex(src).FlatMap((toks) => {
-        val p = &parser{toks: toks, pos: 0, err: None[diag.Diagnostic](), nodePos: EmptyArray[Pos]()}
+        val p = &parser{toks: toks, pos: 0, err: None[diag.Diagnostic](), nodePos: EmptyArray[Pos](), nodeOpts: EmptyArray[Option[NodeOptions]]()}
         val g = p.grammar()
         p.err match {
             case Some(d) => Left[diag.Diagnostic, Grammar](d)
@@ -27,6 +29,9 @@ type parser struct {
     var err Option[diag.Diagnostic]
     // nodePos collects the positions of the current rule's elements in Rule.Nodes order.
     var nodePos Array[Pos]
+    // nodeOpts holds, beside nodePos, the element options written on each
+    // element (their Node is set when the rule ends).
+    var nodeOpts Array[Option[NodeOptions]]
 }
 
 // --- token helpers ---
@@ -55,6 +60,13 @@ func (p Ptr[parser]) reportAt(t Token, d diag.Diagnostic) {
     }
 }
 
+// reportAtPos records d at position at, unless an error is already recorded.
+func (p Ptr[parser]) reportAtPos(at Pos, d diag.Diagnostic) {
+    if p.err.IsEmpty() {
+        p.err = Some(d.At(at.Line, at.Col))
+    }
+}
+
 // failAt records a syntax error at token t.
 func (p Ptr[parser]) failAt(t Token, msg string) = p.reportAt(t, diag.SyntaxError.New(msg))
 
@@ -72,6 +84,7 @@ func (p Ptr[parser]) mark() int = p.nodePos.Size()
 // record notes that an element starts at token t; its nested elements follow.
 func (p Ptr[parser]) record(t Token) {
     p.nodePos = p.nodePos.Append(posOf(t))
+    p.nodeOpts = p.nodeOpts.Append(None[NodeOptions]())
 }
 
 // recordAround notes that an element starting at token t wraps the elements
@@ -79,6 +92,7 @@ func (p Ptr[parser]) record(t Token) {
 // before them.
 func (p Ptr[parser]) recordAround(mark int, t Token) {
     p.nodePos = p.nodePos.Take(mark).Append(posOf(t)).AppendAll(p.nodePos.Drop(mark))
+    p.nodeOpts = p.nodeOpts.Take(mark).Append(None[NodeOptions]()).AppendAll(p.nodeOpts.Drop(mark))
 }
 
 func describe(t Token) string = t.Kind match {
@@ -329,9 +343,47 @@ func (p Ptr[parser]) rule() Rule {
     p.rejectRulePrequel()
     p.expectPunct(":")
     p.nodePos = EmptyArray[Pos]()
+    p.nodeOpts = EmptyArray[Option[NodeOptions]]()
     val alts = p.alternatives()
     p.expectPunct(";")
-    Rule(name, isFragment, alts, posOf(nameTok), p.nodePos)
+    val options = p.nodeOpts.ZipWithIndex().Collect({ case (Some(o), i) => o.Copy(Node = i) })
+    val r = Rule(name, isFragment, alts, posOf(nameTok), p.nodePos, ElementOptions = options)
+    if p.ok() {
+        leftRecursiveCallOptions(r).ForEach((o) =>
+            p.reportAtPos(o.Pos, diag.Unsupported.New(s"element options on rule ${r.Name}'s call of itself at the start or end of its alternative")))
+    }
+    r
+}
+
+// leftRecursiveCallOptions are the element options on r's calls of itself
+// where ANTLR's left-recursion rewrite reads only a call without options
+// (LeftRecursiveRuleWalker's recurse): the first element of an outer
+// alternative, labeled or not, and the last one before any trailing actions
+// and predicates, in a rule that starts with a call of itself. There ANTLR
+// reads the call as an ordinary element, which changes how it classifies the
+// alternative, so galop reports them rather than parse differently.
+func leftRecursiveCallOptions(r Rule) Array[NodeOptions] {
+    if r.IsLexer() || r.ElementOptions.IsEmpty() {
+        return EmptyArray[NodeOptions]()
+    }
+    val callAt = (e Element, at int) => e match {
+        case RuleRef(name) if name == r.Name => Some(at)
+        case Labeled(_, _, RuleRef(name)) if name == r.Name => Some(at + 1)
+        case _ => None[int]()
+    }
+    val ends = r.Alts.Zip(AltStarts(r.Alts, 0)).FlatMap((ab) => {
+        val (a, base) = ab
+        val trailing = a.Elements.Reverse().TakeWhile((e) => e match {
+            case Action(_) | Predicate(_) => true
+            case _ => false
+        }).Size()
+        val first = a.Elements.HeadOption().FlatMap((e) => callAt(e, base))
+        val last = a.Elements.Zip(NodeStarts(a.Elements, base)).Take(a.Elements.Size() - trailing).LastOption().FlatMap((ei) => callAt(ei.V1, ei.V2))
+        ArrayOf(first, last).Collect({ case Some(i) => i })
+    })
+    val startsWithItself = r.Alts.Exists((a) => a.Elements.HeadOption().Exists((e) => callAt(e, 0).IsDefined()))
+    if (!startsWithItself) EmptyArray[NodeOptions]()
+    else r.ElementOptions.Filter((o) => ends.Contains(o.Node))
 }
 
 // atModeDeclaration says whether a lexer mode starts here (`mode NAME;`),
@@ -437,11 +489,13 @@ func (p Ptr[parser]) element() Element {
     if t.Kind.isTokAction() {
         p.advance()
         p.record(t)
+        p.elementOptions()
         return Action(t.Text)
     }
     if t.Kind.isTokPredicate() {
         p.advance()
         p.record(t)
+        p.elementOptions()
         return Predicate(t.Text)
     }
     val next = p.peekAt(1)
@@ -482,6 +536,7 @@ func (p Ptr[parser]) atom() Element {
         case TokId() => {
             p.advance()
             p.record(t)
+            p.elementOptions()
             if (IsTokenName(t.Text)) TokenRef(t.Text) else RuleRef(t.Text)
         }
         case TokString() => {
@@ -495,6 +550,7 @@ func (p Ptr[parser]) atom() Element {
                 p.advance()
                 Range(t.Text, to.Text)
             } else {
+                p.elementOptions()
                 Literal(t.Text)
             }
         }
@@ -515,6 +571,7 @@ func (p Ptr[parser]) punctAtom(t Token) Element = t.Text match {
     case "." => {
         p.advance()
         p.record(t)
+        p.elementOptions()
         Wildcard()
     }
     case "~" => {
@@ -533,4 +590,29 @@ func (p Ptr[parser]) punctAtom(t Token) Element = t.Text match {
         p.fail(s"expected a grammar element, found ${describe(t)}")
         Wildcard()
     }
+}
+
+// elementOptions reads the options after the element just recorded, if a
+// `<` follows: `'<' (option (',' option)*)? '>'`, each option a name, dotted
+// or not (`<x>`, `<a.b>`), or `name '=' value`. They go beside the element
+// (Rule.ElementOptions); Check reports those ANTLR warns about.
+func (p Ptr[parser]) elementOptions() {
+    if !p.isPunct("<") {
+        return
+    }
+    val open = p.advance()
+    val options = if (p.isPunct(">")) EmptyArray[OptionEntry]() else sepBy1(p, ",", p.elementOption)
+    p.expectPunct(">")
+    p.nodeOpts = p.nodeOpts.Updated(p.nodeOpts.Size() - 1, Some(NodeOptions(0, options, posOf(open))))
+}
+
+// elementOption reads `name ('.' name)*` or `name '=' value`.
+func (p Ptr[parser]) elementOption() OptionEntry {
+    val nameTok = p.peek()
+    if nameTok.Kind.isTokId() && p.peekAt(1).IsPunct("=") {
+        p.advance()
+        p.advance()
+        return OptionEntry(nameTok.Text, p.optionValue(), posOf(nameTok))
+    }
+    OptionEntry(sepBy1(p, ".", () => p.expectId("an option name")).MkString("."), "", posOf(nameTok))
 }

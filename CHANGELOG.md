@@ -3,6 +3,21 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** galop reads element options on terminals, rule references,
+  wildcards, actions and predicates, as ANTLR does: `'a'<x>`, `ID<assoc=right>`,
+  `e<p=2>`, `.<x>`, `{...}?<fail='msg'>`, with dotted names (`<a.b>`), values
+  and an empty `<>`. Before, `s : 'a'<x> EOF ;` was a syntax error
+  (`expected ';', found '<'`), and so was grammars-v4's `lolcode.g4`. The
+  options change neither the language nor the generated code; the formatter
+  prints them back, and galop gives ANTLR's warnings about them: 157 for
+  `assoc` on an element, which ANTLR ignores there, and 83 for an option with
+  a value the element does not take. Element options on a left-recursive
+  rule's call of itself at the start or end of an alternative, where they
+  change how ANTLR's rewrite reads the alternative, are reported as not
+  supported yet.
+
 ## 0.13.0
 
 - **Fixed:** galop's prediction caches no longer start over on grammars whose

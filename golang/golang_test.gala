@@ -641,3 +641,27 @@ func TestParserGrammarTokens(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "the same prefix", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = "none"),
     Case[string, string](Name = "another prefix", Input = "parser grammar P;\noptions { tokenVocab = L; }\ns : A EOF ;\n", Expected = "aliases"),
 )
+
+// withElementOptions writes element options on terminals, rule references,
+// `.` and a lexer literal, a left-recursive rule's included; withoutElementOptions is
+// the same grammar without them.
+val withElementOptions = "grammar Opts;\ns : e<x> (',' e<tokenIndex=3>)* '.'<assoc=right> EOF | '#' .<y> EOF ;\n" +
+    "e : e '*'<x> e | <assoc=right> e '^' e | e '?' e<p=2> ':' e | '-' e | '(' e<> ')' | ID<a.b, c='d'> ;\n" +
+    "ID : 'a'<x> [a-z]* ;\nWS : ' '+ -> skip ;\n"
+
+val withoutElementOptions = "grammar Opts;\ns : e (',' e)* '.' EOF | '#' . EOF ;\n" +
+    "e : e '*' e | <assoc=right> e '^' e | e '?' e ':' e | '-' e | '(' e ')' | ID ;\n" +
+    "ID : 'a' [a-z]* ;\nWS : ' '+ -> skip ;\n"
+
+// TestElementOptionsChangeNothing checks that element options do not change
+// the generated code in either flavor: ANTLR reads none of them as part of
+// the language.
+func TestElementOptionsChangeNothing(t T) T {
+    val contents = (src string, defines Array[g4.OptionEntry]) => generate(src, defines) match {
+        case Right(files) => files.Map((f) => f.Name + "\n" + f.Content)
+        case Left(errs) => ArrayOf("error: " + errs.MkString("; "))
+    }
+    val t1 = IsFalse(t, strings.HasPrefix(contents(withoutElementOptions, antlrDefines).Head(), "error"))
+    val t2 = Eq(t1, contents(withElementOptions, antlrDefines), contents(withoutElementOptions, antlrDefines))
+    Eq(t2, contents(withElementOptions, EmptyArray[g4.OptionEntry]()), contents(withoutElementOptions, EmptyArray[g4.OptionEntry]()))
+}
