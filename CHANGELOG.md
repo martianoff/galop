@@ -13,6 +13,12 @@ lists every merged pull request.
   died with `fatal error: out of memory` before. The limit never makes galop
   fail, and with no cap there is none. `GOMEMLIMIT` overrides it
   (`GOMEMLIMIT=off` for no limit). The generated code is unchanged.
+- **Changed:** galop is built with GALA 0.109.0 (was 0.106.0). GALA's mutable
+  `HashSet` and `HashMap` no longer allocate on every insert and keep their
+  capacity across `Clear`, and its immutable `Array.Slice` copies only the
+  range it returns. From grammars-v4, Kotlin generates in about 80 s instead
+  of about 9.5 minutes, in the same memory (about 1.5 GB). The generated code
+  does not depend on the GALA version.
 - **Changed:** galop generates in far less memory from large grammars. What a
   rule leads to once it is left with an empty call stack (its global FOLLOW)
   is now worked out once per decision instead of again on every walk past the

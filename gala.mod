@@ -1,3 +1,3 @@
 module github.com/martianoff/galop
 
-gala 0.106.0
+gala 0.109.0
