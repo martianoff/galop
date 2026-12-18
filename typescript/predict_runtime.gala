@@ -1,0 +1,771 @@
+package typescript
+
+// predictTemplate is the runtime predictor of the native TypeScript parser,
+// the Python target's in TypeScript. It reproduces the prediction of ANTLR's
+// JavaScript runtime 4.13 in its default LL mode
+// (ParserATNSimulator.adaptivePredict: execATN over an SLL DFA cached across
+// parses; execATNWithFullContext with the parser's call stack when SLL meets
+// a conflict; closure, computeReachSet, the conflict checks of
+// PredictionMode, and PredictionContext merging) over the ATN tables the
+// module carries.
+//
+// Precedence predicates of a left-recursive rule are evaluated while a start
+// state is computed, in the decision's own rule invocation, as the Go target
+// does: a path whose predicate fails stops there, and the start states of
+// that rule's decisions are cached per precedence.
+val predictTemplate = `
+const _EMPTY_RET = 0x7fffffff;
+
+// Prediction contexts are graph-structured stacks, interned so that equal
+// contexts have equal ids: _CTX_RET[id] and _CTX_PAR[id] are a context's
+// return states, ascending, and their parents' ids. Context 0 is EMPTY, whose
+// only pair is (_EMPTY_RET, -1). They are shared by every parse, as the
+// cached DFA states are, so that those keep their meaning.
+const _CTX_RET: number[][] = [[_EMPTY_RET]];
+const _CTX_PAR: number[][] = [[-1]];
+const _CTX_ID = new Map<string, number>([[_EMPTY_RET + ":-1,", 0]]);
+// _MERGED caches merges: _MERGED[wildcard][a] maps b to the merge of a and b.
+const _MERGED: Map<number, number>[][] = [[], []];
+
+function _intern(rets: number[], pars: number[]): number {
+  let key = "";
+  for (let i = 0; i < rets.length; i++) {
+    key += rets[i] + ":" + pars[i] + ",";
+  }
+  let id = _CTX_ID.get(key);
+  if (id === undefined) {
+    id = _CTX_RET.length;
+    _CTX_RET.push(rets);
+    _CTX_PAR.push(pars);
+    _CTX_ID.set(key, id);
+  }
+  return id;
+}
+
+function _singleton(parent: number, ret: number): number {
+  if (parent === -1 && ret === _EMPTY_RET) {
+    return 0;
+  }
+  return _intern([ret], [parent]);
+}
+
+function _hasEmptyPath(ctx: number): boolean {
+  const rets = _CTX_RET[ctx];
+  return rets[rets.length - 1] === _EMPTY_RET;
+}
+
+// _merge is ANTLR's PredictionContext.merge; wildcard is rootIsWildcard (SLL).
+function _merge(a: number, b: number, wildcard: boolean): number {
+  if (a === b) {
+    return a;
+  }
+  const rows = _MERGED[wildcard ? 1 : 0];
+  let row = rows[a];
+  if (row === undefined) {
+    row = new Map<number, number>();
+    rows[a] = row;
+  }
+  let m = row.get(b);
+  if (m === undefined) {
+    m = _mergeUncached(a, b, wildcard);
+    row.set(b, m);
+  }
+  return m;
+}
+
+function _mergeUncached(a: number, b: number, wildcard: boolean): number {
+  if (_CTX_RET[a].length === 1 && _CTX_RET[b].length === 1) {
+    return _mergeSingletons(a, b, wildcard);
+  }
+  if (wildcard) {
+    if (a === 0) {
+      return a;
+    }
+    if (b === 0) {
+      return b;
+    }
+  }
+  return _mergeArrays(a, b, wildcard);
+}
+
+function _mergeSingletons(a: number, b: number, wildcard: boolean): number {
+  let ra = _CTX_RET[a][0];
+  let pa = _CTX_PAR[a][0];
+  let rb = _CTX_RET[b][0];
+  let pb = _CTX_PAR[b][0];
+  if (wildcard) {
+    if (a === 0 || b === 0) {
+      return 0;
+    }
+  } else {
+    if (a === 0) {
+      return _intern([rb, _EMPTY_RET], [pb, -1]);
+    }
+    if (b === 0) {
+      return _intern([ra, _EMPTY_RET], [pa, -1]);
+    }
+  }
+  if (ra === rb) {
+    const parent = _merge(pa, pb, wildcard);
+    if (parent === pa) {
+      return a;
+    }
+    if (parent === pb) {
+      return b;
+    }
+    return _singleton(parent, ra);
+  }
+  if (ra > rb) {
+    const r = ra;
+    ra = rb;
+    rb = r;
+    const p = pa;
+    pa = pb;
+    pb = p;
+  }
+  return _intern([ra, rb], [pa, pb]);
+}
+
+function _mergeArrays(a: number, b: number, wildcard: boolean): number {
+  const ra = _CTX_RET[a];
+  const pa = _CTX_PAR[a];
+  const rb = _CTX_RET[b];
+  const pb = _CTX_PAR[b];
+  let i = 0;
+  let j = 0;
+  const rets: number[] = [];
+  const pars: number[] = [];
+  while (i < ra.length && j < rb.length) {
+    if (ra[i] === rb[j]) {
+      rets.push(ra[i]);
+      pars.push(pa[i] === pb[j] ? pa[i] : _merge(pa[i], pb[j], wildcard));
+      i++;
+      j++;
+    } else if (ra[i] < rb[j]) {
+      rets.push(ra[i]);
+      pars.push(pa[i]);
+      i++;
+    } else {
+      rets.push(rb[j]);
+      pars.push(pb[j]);
+      j++;
+    }
+  }
+  for (; i < ra.length; i++) {
+    rets.push(ra[i]);
+    pars.push(pa[i]);
+  }
+  for (; j < rb.length; j++) {
+    rets.push(rb[j]);
+    pars.push(pb[j]);
+  }
+  if (rets.length === 1) {
+    return _singleton(pars[0], rets[0]);
+  }
+  return _intern(rets, pars);
+}
+
+// _Config is an ATN configuration: state, alternative, context,
+// reachesIntoOuterContext and precedenceFilterSuppressed.
+class _Config {
+  state: number;
+  alt: number;
+  ctx: number;
+  outer: number;
+  sup: boolean;
+
+  constructor(state: number, alt: number, ctx: number, outer: number, sup: boolean) {
+    this.state = state;
+    this.alt = alt;
+    this.ctx = ctx;
+    this.outer = outer;
+    this.sup = sup;
+  }
+}
+
+// _Configs is an ATN configuration set (ANTLR's ATNConfigSet): one
+// configuration per (state, alt), their contexts merged.
+class _Configs {
+  readonly items: _Config[] = [];
+  readonly index = new Map<number, number>();
+  readonly full: boolean;
+
+  constructor(full: boolean) {
+    this.full = full;
+  }
+
+  add(state: number, alt: number, ctx: number, outer: number, sup: boolean): void {
+    const key = state * 65536 + alt;
+    const i = this.index.get(key);
+    if (i === undefined) {
+      this.index.set(key, this.items.length);
+      this.items.push(new _Config(state, alt, ctx, outer, sup));
+      return;
+    }
+    const c = this.items[i];
+    c.ctx = _merge(c.ctx, ctx, !this.full);
+    if (outer > c.outer) {
+      c.outer = outer;
+    }
+    if (sup) {
+      c.sup = true;
+    }
+  }
+
+  addConfig(c: _Config): void {
+    this.add(c.state, c.alt, c.ctx, c.outer, c.sup);
+  }
+}
+
+// _Prediction is one prediction's fixed facts: the decision, the precedence
+// its rule was called with, whether its DFA is a precedence DFA (a
+// left-recursive rule's loop entry) and the decision's rule.
+class _Prediction {
+  readonly decision: number;
+  readonly prec: number;
+  readonly loopEntry: boolean;
+  readonly rule: number;
+
+  constructor(decision: number, prec: number) {
+    this.decision = decision;
+    this.prec = prec;
+    this.loopEntry = _DEC_LOOP_ENTRY[decision] !== 0;
+    this.rule = _S_RULE[_DEC_STATE[decision]];
+  }
+}
+
+// _closure is ANTLR's closureCheckingStopState.
+function _closure(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+  busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
+  if (_S_STOP[st] !== 0) {
+    if (ctx !== 0) {
+      const rets = _CTX_RET[ctx];
+      const pars = _CTX_PAR[ctx];
+      for (let i = 0; i < rets.length; i++) {
+        if (rets[i] === _EMPTY_RET) {
+          if (full) {
+            out.add(st, alt, 0, outer, sup);
+          } else {
+            _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+          }
+          continue;
+        }
+        _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
+      }
+      return;
+    }
+    if (full) {
+      out.add(st, alt, ctx, outer, sup);
+      return;
+    }
+  }
+  _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+}
+
+// _closureWork is ANTLR's closure_. Within a rule, what a state reaches
+// without consuming a token is the same in every context, so it comes from
+// the state's static closure (_CLOS), as in the Go target, in the order
+// ANTLR's closure meets it: only rule calls, rule ends, precedence predicates
+// and a left-recursive rule's loop entry are followed here. A rule's end,
+// and a closure after EOF, where transitions that match EOF count as
+// epsilon, walk the ATN instead (_closureWalk).
+function _closureWork(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+  busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
+  if (eof || _S_STOP[st] !== 0) {
+    _closureWalk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+    return;
+  }
+  const end = _CLOS_START[st + 1];
+  for (let i = _CLOS_START[st]; i < end; i++) {
+    const kind = _CLOS[3 * i];
+    const target = _CLOS[3 * i + 1];
+    const arg = _CLOS[3 * i + 2];
+    if (kind === 0) {
+      out.add(target, alt, ctx, outer, sup);
+    } else if (kind === 1) {
+      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+        depth >= 0 ? depth + 1 : depth, false);
+    } else if (kind === 2) {
+      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+    } else if (kind === 3) {
+      // A precedence predicate, precpred(_p, arg): see _closureWalk.
+      if (collect && depth === 0 && arg < pr.prec) {
+        continue;
+      }
+      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+    } else {
+      // A loop entry, whose first transition _canDrop may skip.
+      _closureWalk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+    }
+  }
+}
+
+// _closureWalk is ANTLR's closure_ over the state's transitions themselves.
+function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+  busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
+  if (_S_EPS[st] === 0) {
+    out.add(st, alt, ctx, outer, sup);
+  }
+  if (_S_STOP[st] !== 0) {
+    // A rule's end goes on after every call of the rule (ANTLR's rule stop
+    // state's follow links), into the outer context.
+    const rule = _S_RULE[st];
+    const end = _FOLLOW_START[rule + 1];
+    for (let i = _FOLLOW_START[rule]; i < end; i++) {
+      const follow = _FOLLOW[2 * i];
+      const s = sup || (_FOLLOW[2 * i + 1] !== 0 && pr.loopEntry && rule === pr.rule);
+      const key = follow + "," + alt + "," + ctx + "," + (s ? 1 : 0);
+      if (busy.has(key)) {
+        continue;
+      }
+      busy.add(key);
+      _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof);
+    }
+    return;
+  }
+  const end = _TRANS_START[st + 1];
+  for (let i = _TRANS_START[st]; i < end; i++) {
+    if (i === _TRANS_START[st] && _S_PREC_LOOP[st] !== 0 && _canDrop(st, ctx)) {
+      continue;
+    }
+    const kind = _TRANS[3 * i];
+    const target = _TRANS[3 * i + 1];
+    const arg = _TRANS[3 * i + 2];
+    if (kind === 0) {
+      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+    } else if (kind === 1) {
+      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+        depth >= 0 ? depth + 1 : depth, eof);
+    } else if (kind === 4) {
+      // A precedence predicate, precpred(_p, arg): evaluated while a start
+      // state is computed, in the decision's own invocation.
+      if (collect && depth === 0 && arg < pr.prec) {
+        continue;
+      }
+      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+    } else if (eof && (kind === 2 ? arg === -1 : _TSETS[arg].has(-1))) {
+      const key = target + "," + alt + "," + ctx + "," + (sup ? 1 : 0);
+      if (busy.has(key)) {
+        continue;
+      }
+      busy.add(key);
+      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+    }
+  }
+}
+
+// _canDrop is ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule: every return
+// state of ctx leads straight back to the loop entry st.
+function _canDrop(st: number, ctx: number): boolean {
+  if (ctx === 0 || _hasEmptyPath(ctx)) {
+    return false;
+  }
+  for (const ret of _CTX_RET[ctx]) {
+    if (_LOOP_RETURN[ret] !== st) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// _start is ANTLR's computeStartState, with applyPrecedenceFilter for an SLL
+// start state of a precedence DFA.
+function _start(pr: _Prediction, ctx: number, full: boolean): _Configs {
+  const out = new _Configs(full);
+  const st = _DEC_STATE[pr.decision];
+  const first = _TRANS_START[st];
+  for (let i = first; i < _TRANS_START[st + 1]; i++) {
+    _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new Set<string>(), true, full, 0, false);
+  }
+  if (full || !pr.loopEntry) {
+    return out;
+  }
+  const alt1 = new Map<number, number>();
+  const kept = new _Configs(false);
+  for (const c of out.items) {
+    if (c.alt === 1) {
+      alt1.set(c.state, c.ctx);
+      kept.addConfig(c);
+    }
+  }
+  for (const c of out.items) {
+    if (c.alt !== 1) {
+      const ctx1 = alt1.get(c.state);
+      if (c.sup || ctx1 === undefined || ctx1 !== c.ctx) {
+        kept.addConfig(c);
+      }
+    }
+  }
+  return kept;
+}
+
+// _reach is ANTLR's computeReachSet: the configurations after token t, or
+// null.
+function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _Configs | null {
+  const intermediate = new _Configs(full);
+  const skipped: _Config[] = [];
+  for (const c of configs.items) {
+    const st = c.state;
+    if (_S_STOP[st] !== 0) {
+      if (full || t === EOF) {
+        skipped.push(c);
+      }
+      continue;
+    }
+    const end = _TRANS_START[st + 1];
+    for (let i = _TRANS_START[st]; i < end; i++) {
+      const kind = _TRANS[3 * i];
+      if ((kind === 2 && _TRANS[3 * i + 2] === t) || (kind === 3 && _TSETS[_TRANS[3 * i + 2]].has(t))) {
+        intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
+      }
+    }
+  }
+  let reach: _Configs | null = null;
+  if (skipped.length === 0 && t !== EOF && intermediate.items.length > 0) {
+    if (intermediate.items.length === 1 || _uniqueAlt(intermediate.items) !== 0) {
+      reach = intermediate;
+    }
+  }
+  if (reach === null) {
+    reach = new _Configs(full);
+    const busy = new Set<string>();
+    for (const c of intermediate.items) {
+      _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t === EOF);
+    }
+  }
+  if (t === EOF) {
+    // After EOF only configurations at the end of a rule matter.
+    if (!reach.items.every((c) => _S_STOP[c.state] !== 0)) {
+      const kept = new _Configs(full);
+      for (const c of reach.items) {
+        if (_S_STOP[c.state] !== 0) {
+          kept.addConfig(c);
+        }
+      }
+      reach = kept;
+    }
+  }
+  if (skipped.length > 0 && (!full || !reach.items.some((c) => _S_STOP[c.state] !== 0))) {
+    for (const c of skipped) {
+      reach.addConfig(c);
+    }
+  }
+  return reach.items.length > 0 ? reach : null;
+}
+
+function _uniqueAlt(items: readonly _Config[]): number {
+  const alt = items[0].alt;
+  for (const c of items) {
+    if (c.alt !== alt) {
+      return 0;
+    }
+  }
+  return alt;
+}
+
+// _altSubsets is PredictionMode.getConflictingAltSubsets: the alternatives of
+// each (state, context).
+function _altSubsets(items: readonly _Config[]): Set<number>[] {
+  const groups = new Map<string, Set<number>>();
+  for (const c of items) {
+    const key = c.state + "," + c.ctx;
+    let g = groups.get(key);
+    if (g === undefined) {
+      g = new Set<number>();
+      groups.set(key, g);
+    }
+    g.add(c.alt);
+  }
+  return Array.from(groups.values());
+}
+
+// _sllConflict is PredictionMode.hasSLLConflictTerminatingPrediction in LL
+// mode.
+function _sllConflict(items: readonly _Config[]): boolean {
+  if (items.every((c) => _S_STOP[c.state] !== 0)) {
+    return true;
+  }
+  if (!_altSubsets(items).some((alts) => alts.size > 1)) {
+    return false;
+  }
+  const byState = new Map<number, Set<number>>();
+  for (const c of items) {
+    let g = byState.get(c.state);
+    if (g === undefined) {
+      g = new Set<number>();
+      byState.set(c.state, g);
+    }
+    g.add(c.alt);
+  }
+  for (const alts of byState.values()) {
+    if (alts.size === 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function _minOf(alts: Iterable<number>): number {
+  let m = Infinity;
+  for (const a of alts) {
+    if (a < m) {
+      m = a;
+    }
+  }
+  return m;
+}
+
+// _singleViable is PredictionMode.resolvesToJustOneViableAlt: the
+// alternative every conflict subset's lowest is, or 0.
+function _singleViable(items: readonly _Config[]): number {
+  const viable = new Set<number>();
+  for (const alts of _altSubsets(items)) {
+    viable.add(_minOf(alts));
+  }
+  return viable.size === 1 ? _minOf(viable) : 0;
+}
+
+// _finishedEntryRule is getAltThatFinishedDecisionEntryRule: ANTLR's
+// fallback where no alternative is viable, the lowest one that left the
+// decision's rule.
+function _finishedEntryRule(items: readonly _Config[]): number {
+  let alt = 0;
+  for (const c of items) {
+    if (c.outer > 0 || (_S_STOP[c.state] !== 0 && _hasEmptyPath(c.ctx))) {
+      if (alt === 0 || c.alt < alt) {
+        alt = c.alt;
+      }
+    }
+  }
+  return alt;
+}
+
+// _DFAState is a state of a decision's SLL DFA: its configurations, its
+// edges by token type + 1, and its answer: alt when one alternative is left,
+// or full on an SLL conflict, where minAlt is the smallest alternative left
+// (what an SLL first pass takes, see _Predictor).
+class _DFAState {
+  readonly configs: _Configs;
+  readonly edges: (_DFAState | undefined)[] = [];
+  alt = 0;
+  full = false;
+  minAlt = 0;
+
+  constructor(configs: _Configs) {
+    this.configs = configs;
+  }
+}
+
+const _ERROR = new _DFAState(new _Configs(false));
+
+// _DFA is a decision's SLL DFA, cached across parses as ANTLR caches it: its
+// start states (one per precedence for a left-recursive rule's decision) and
+// its states by configurations.
+class _DFA {
+  readonly starts = new Map<number, _DFAState>();
+  readonly states = new Map<string, _DFAState>();
+
+  state(configs: _Configs): _DFAState {
+    const keys = configs.items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0));
+    keys.sort();
+    const key = keys.join(";");
+    let st = this.states.get(key);
+    if (st === undefined) {
+      st = new _DFAState(configs);
+      const items = configs.items;
+      const alt = _uniqueAlt(items);
+      if (alt !== 0) {
+        st.alt = alt;
+      } else if (_sllConflict(items)) {
+        st.full = true;
+        st.minAlt = _minOf(items.map((c) => c.alt));
+      }
+      this.states.set(key, st);
+    }
+    return st;
+  }
+}
+
+const _DFAS: _DFA[] = Array.from(_DEC_STATE, () => new _DFA());
+
+// _FullState is a state of full-context prediction: its configurations, and
+// by token type the next state, or the answer (an alternative; 0 where
+// prediction fails with no alternative to fall back on).
+class _FullState {
+  readonly configs: _Configs;
+  readonly edges = new Map<number, _FullState | number>();
+
+  constructor(configs: _Configs) {
+    this.configs = configs;
+  }
+}
+
+// Full-context prediction is a function of the decision, the precedence its
+// rule was called with, the call stack and the tokens it reads, and ANTLR
+// keeps none of it in its DFA. _FULL caches it as an automaton per
+// (decision, precedence, call stack), so prediction that repeats an earlier
+// one reads its answer instead of computing closures. A key gets its
+// automaton the second time it is predicted (_FULL_SEEN holds the keys seen
+// once). _FULL holds at most _FULL_MAX start states, and both are emptied
+// when it is full.
+const _FULL = new Map<string, _FullState>();
+const _FULL_SEEN = new Set<string>();
+const _FULL_MAX = 4096;
+
+// _Predictor is runtime prediction for a parser: what _Parser, _Replay and
+// _Recovery share. dfas are the decisions' SLL DFAs it predicts over: _DFAS,
+// shared by every parse, or a set of its own (see _Replay).
+//
+// With sll set (a first pass, see _parse), an SLL conflict takes the smallest
+// alternative left instead of predicting with full context, as ANTLR's SLL
+// mode does; see the Python target's _Predictor for why a first pass that
+// parses the whole input that way has built the LL tree.
+abstract class _Predictor {
+  readonly ts: Tokens;
+  readonly types: number[];
+  pos = 0;
+  stack: number[] = [];
+  // peek is the furthest token prediction read.
+  peek = 0;
+  readonly dfas: _DFA[];
+  sll = false;
+
+  constructor(ts: Tokens, dfas: _DFA[]) {
+    this.ts = ts;
+    this.types = ts.types;
+    this.dfas = dfas;
+  }
+
+  abstract _deadEnd(decision: number, at: number): number;
+
+  _outerCtx(): number {
+    let ctx = 0;
+    for (const follow of this.stack) {
+      ctx = _singleton(ctx, follow);
+    }
+    return ctx;
+  }
+
+  // _adaptive is ANTLR's adaptivePredict in LL mode for decision d, whose
+  // rule was called with precedence prec.
+  _adaptive(d: number, prec: number): number {
+    const dfa = this.dfas[d];
+    let start = dfa.starts.get(prec);
+    if (start === undefined) {
+      // A start state only gives the configurations to move from: as in
+      // ANTLR, it is never an answer itself.
+      start = new _DFAState(_start(new _Prediction(d, prec), 0, false));
+      dfa.starts.set(prec, start);
+    }
+    let s: _DFAState = start;
+    const types = this.types;
+    let i = this.pos;
+    let pr: _Prediction | null = null;
+    for (;;) {
+      const t = types[i];
+      let nxt: _DFAState | undefined = s.edges[t + 1];
+      if (nxt === undefined) {
+        if (pr === null) {
+          pr = new _Prediction(d, prec);
+        }
+        const reach = _reach(pr, s.configs, t, false);
+        nxt = reach === null ? _ERROR : dfa.state(reach);
+        s.edges[t + 1] = nxt;
+      }
+      if (i > this.peek) {
+        this.peek = i;
+      }
+      if (nxt === _ERROR) {
+        const alt = _finishedEntryRule(s.configs.items);
+        return alt !== 0 ? alt : this._deadEnd(d, i);
+      }
+      if (nxt.full) {
+        return this.sll ? nxt.minAlt : this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
+      }
+      if (nxt.alt !== 0) {
+        return nxt.alt;
+      }
+      s = nxt;
+      if (t !== EOF) {
+        i++;
+      }
+    }
+  }
+
+  // _predictFull is ANTLR's execATNWithFullContext, from the parser's call
+  // stack, through the automaton _FULL caches.
+  _predictFull(pr: _Prediction): number {
+    const key = pr.decision + "," + pr.prec + ":" + this.stack.join(",");
+    let cached = _FULL.get(key);
+    if (cached === undefined) {
+      if (!_FULL_SEEN.has(key)) {
+        if (_FULL_SEEN.size >= _FULL_MAX) {
+          _FULL_SEEN.clear();
+        }
+        _FULL_SEEN.add(key);
+        return this._predictFullStack(pr);
+      }
+      if (_FULL.size >= _FULL_MAX) {
+        _FULL.clear();
+        _FULL_SEEN.clear();
+      }
+      cached = new _FullState(_start(pr, this._outerCtx(), true));
+      _FULL.set(key, cached);
+    }
+    let st: _FullState = cached;
+    const types = this.types;
+    let i = this.pos;
+    for (;;) {
+      const t = types[i];
+      let nxt: _FullState | number | undefined = st.edges.get(t);
+      if (nxt === undefined) {
+        const reach = _reach(pr, st.configs, t, true);
+        if (reach === null) {
+          nxt = _finishedEntryRule(st.configs.items);
+        } else {
+          const alt = _uniqueAlt(reach.items) || _singleViable(reach.items);
+          nxt = alt !== 0 ? alt : new _FullState(reach);
+        }
+        st.edges.set(t, nxt);
+      }
+      if (i > this.peek) {
+        this.peek = i;
+      }
+      if (typeof nxt === "number") {
+        return nxt !== 0 ? nxt : this._deadEnd(pr.decision, i);
+      }
+      st = nxt;
+      if (t !== EOF) {
+        i++;
+      }
+    }
+  }
+
+  // _predictFullStack is execATNWithFullContext from the call stack,
+  // uncached.
+  _predictFullStack(pr: _Prediction): number {
+    let prev = _start(pr, this._outerCtx(), true);
+    const types = this.types;
+    let i = this.pos;
+    for (;;) {
+      const t = types[i];
+      const reach = _reach(pr, prev, t, true);
+      if (i > this.peek) {
+        this.peek = i;
+      }
+      if (reach === null) {
+        const alt = _finishedEntryRule(prev.items);
+        return alt !== 0 ? alt : this._deadEnd(pr.decision, i);
+      }
+      const alt = _uniqueAlt(reach.items) || _singleViable(reach.items);
+      if (alt !== 0) {
+        return alt;
+      }
+      prev = reach;
+      if (t !== EOF) {
+        i++;
+      }
+    }
+  }
+}
+`

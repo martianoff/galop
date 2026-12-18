@@ -12,6 +12,7 @@ Each file's license and copyright notice, as its license requires, is in
 | `gala.g4` | [martianoff/gala](https://github.com/martianoff/gala) `internal/parser/grammar/gala.g4` | `master` at `911cc059` (GALA 0.92.1) | Apache-2.0 |
 | `CEL.g4` | [cel-expr/cel-go](https://github.com/cel-expr/cel-go) `parser/gen/CEL.g4` | `master` at `0ef120e6` | Apache-2.0 |
 | `HavingExpression.g4` | [SigNoz/signoz](https://github.com/SigNoz/signoz) `grammar/HavingExpression.g4` | `main` at `f7220ae7` | MIT |
+| `FilterQuery.g4` | [SigNoz/signoz](https://github.com/SigNoz/signoz) `grammar/FilterQuery.g4` | `main` at `0bc53d55` | MIT |
 | `Plan.g4` | [milvus-io/milvus](https://github.com/milvus-io/milvus) `internal/parser/planparserv2/Plan.g4` | `master` at `301f3bf5` | Apache-2.0 |
 | `grulev3.g4` | [hyperjumptech/grule-rule-engine](https://github.com/hyperjumptech/grule-rule-engine) `antlr/grulev3.g4` | `master` at `f23b4a27` | Apache-2.0 |
 | `fileseq.g4` | [justinfx/gofileseq](https://github.com/justinfx/gofileseq) `grammar/fileseq.g4` | `master` at `2014c3fe` | MIT |

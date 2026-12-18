@@ -29,6 +29,8 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `convert/` | For each test grammar and each corpus grammar with left-recursive rules: ANTLR's parser, both flavors and the converter, checked against each other (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
 | `lexdiff/` | galop's generated lexers (both flavors) against ANTLR's, token by token over the corpus; lexer benchmarks |
 | `python/` | galop's Python lexers and parsers, both flavors, against ANTLR's Python runtime (hermetic Python 3.12, `antlr4-python3-runtime` 4.13.1): the corpus and test grammars, `Commands.g4` for lexer commands, the GALA corpus, `bench`, the Python timing table, and `perfgate`, the Python performance gate (against `perf/python_baseline.json`) |
+| `typescript/` | galop's native TypeScript lexers and parsers against ANTLR's TypeScript target on the `antlr4` runtime (4.13.2), with a hermetic Node.js (`rules_nodejs`) and the TypeScript compiler fetched from npm: SigNoz's filter grammar, the corpus and test grammars, the lexer grammars `Commands.g4` and `Modes.g4` (`lexer_test.mjs`), `Neg.g4` (the known `~` set difference, see DESIGN) and `Globals.g4` (tokens named like JavaScript globals), the GALA corpus; `bench`, the TypeScript timing table, against `antlr4` and antlr4ng |
+| `signoz/` | SigNoz's filter expressions (`exprs.json`, below), the TypeScript benchmark's input for `FilterQuery.g4` |
 | `cmd/treedump` | Print each file's tree (ANTLR's `ToStringTree`) |
 | `cmd/difftest` | Compare two parsers over a corpus; exit 1 on any mismatch |
 | `cmd/bench` | Lexer and parser timings, warm and in a fresh process |
@@ -62,6 +64,7 @@ bazel run //differential/cmd/difftest -- -a antlr-sll -b antlr-ll
 bazel run //differential/cmd/treedump -- -parser antlr-ll path/to/file.gala
 bazel run -c opt //differential/cmd/bench           # timing table (Markdown)
 bazel run -c opt //differential/python:bench       # Python timing table (Markdown)
+bazel run -c opt //differential/typescript:bench   # TypeScript timing table (Markdown)
 bazel run //differential/cmd/perfgate               # the performance gate (report only)
 bazel run //differential/python:perfgate            # the Python performance gate (report only)
 bazel run -c opt //differential/diff:diff_test -- -test.run='^$' -test.bench=. -test.benchmem
@@ -145,6 +148,18 @@ the string literals of Milvus's plan parser tests
 that looks like an expression and that ANTLR's LL parse of Milvus's `Plan.g4`
 accepts, sorted and without duplicates. They are test data, not edited by hand; to
 refresh them, extract them again from a newer Milvus.
+
+## SigNoz's filter expressions
+
+[`signoz/exprs.json`](signoz/exprs.json) holds 845 filter expressions taken from
+the string literals of SigNoz's Go tests
+([SigNoz/signoz](https://github.com/SigNoz/signoz) `pkg/querybuilder`,
+`pkg/parser`, `pkg/querier`, `pkg/contextlinks`, `pkg/variables`,
+`pkg/telemetrymetadata` and `pkg/telemetryschema`, `*_test.go` at `0bc53d55`,
+MIT): every literal that ANTLR's parse of SigNoz's `FilterQuery.g4` accepts
+without an error and that holds a comparison or function token, sorted and
+without duplicates. They are test data, not edited by hand; to refresh them,
+extract them again from a newer SigNoz.
 
 ## Plugging in a parser
 

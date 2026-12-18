@@ -1525,6 +1525,84 @@ sees in a valid parse:
 - As with the native parser, errors are those ANTLR reports in a fresh
   process (see above).
 
+### The TypeScript target
+
+`-Dlanguage=TypeScript` (`typescript/`, and `lexgen/native_typescript.gala`
+for the lexer) writes the native flavor only: `<base>_lexer.ts` and, for a
+combined grammar or a parser grammar with `tokenVocab`, `<base>_parser.ts`,
+ES modules with no dependency that pass `tsc --strict`. It is a port of the
+native Python target, module for module, and its tables and runtime follow
+the Python ones; what differs is below. An `antlr` flavor, API-compatible
+with the parsers ANTLR generates for its TypeScript target, is not written
+yet.
+
+```mermaid
+flowchart LR
+    G[grammar .g4] --> L[lexgen: DFA and lexer ATN]
+    G --> A[analysis: decisions, repair plan]
+    L --> LX["&lt;base&gt;_lexer.ts: lex(src) → Tokens"]
+    A --> PX["&lt;base&gt;_parser.ts: parse&lt;Rule&gt;(tokens) → Node"]
+    LX --> PX
+```
+
+- `lex(src, line, column, mode, stopAtError)` returns `Tokens`: the
+  default-channel tokens' types, starts, ends, lines and columns as arrays,
+  the off-channel tokens, and the token recognition errors with the index of
+  the token a parser reads when ANTLR reports each. The tables are
+  `Int32Array`s (the DFA's edges flat, by state and input class).
+- `parse<Rule>(tokens)` returns the rule's `Node`, and throws `ParseError`
+  with ANTLR's first error; `parse<Rule>WithRecovery(tokens)` returns ANTLR's
+  error-recovered tree and its errors, and `mergeErrors` adds the lexer's.
+  The tree keeps its nodes in parallel arrays, and every node's children in
+  one flat array, with an offset per node.
+- Runtime prediction, the SLL first pass with its retry of one item, the
+  replay that reports ANTLR's first error and error recovery are those of
+  the Python parser (see [the native Python
+  parser](#the-native-python-parser)). JavaScript runs one parse at a time
+  in a thread, so the caches shared across parses take no lock.
+- A grammar with an action or a predicate gets a parser module that throws
+  an `Error`, with the reasons, when imported.
+
+It is checked against ANTLR 4.13.1's TypeScript target on the `antlr4` npm
+package (4.13.2) by `//differential/typescript`, with a hermetic Node.js
+(see the [differential README](../differential/README.md)). ANTLR's
+JavaScript runtime differs from its Python one in places, and galop's
+TypeScript output follows the JavaScript runtime where it does:
+
+- A loop's sync copies the expected set; it does not add to the set ANTLR's
+  Python runtime caches (the Python target reproduces that leak, the
+  TypeScript target has no leak to reproduce).
+- A token recognition error shows the text as it is: `token recognition
+  error at: '\n'` holds a real newline, where Python's escapes it.
+- A token conjured by recovery is named from the parser's `literalNames`
+  only: `<missing null>` for a type up to the last one with a literal and
+  none of its own, `<missing undefined>` past it.
+- A failed precedence predicate reads `rule e failed predicate:
+  {this.precpred(this._ctx, 2)}?`.
+- ANTLR's JavaScript lexer reads code points (`CharStreams.fromString`), as
+  galop's does for columns and for the lexer's matching; a token's start and
+  end in `Tokens` are UTF-16 offsets into the string, so that
+  `src.slice(start, end)` is its text.
+
+One known exception: the JavaScript runtime's `IntervalSet.removeRange`
+drops the whole complement of a `~` set in the parser when the excluded
+types start with a run from type 1 that spans two types or more (`~(';' |
+'x')` with `';'` type 1 and `'x'` type 2). Its sync, expected sets and
+recovery then lose the set: for `stat : ~(';' | 'x')+ '!' | ';' ;` and the
+input `a !`, ANTLR reports `mismatched input 'a' expecting {<EOF>, ';'}`
+where galop parses `(stat a !)`. galop keeps the correct set. The test
+grammar `differential/typescript/Neg.g4` has such sets; its test compares
+galop with ANTLR's runtime with `removeRange` corrected, and checks that the
+runtime as it is still differs on some inputs, so the exception stays
+covered.
+
+A token, channel or mode named like a name the modules declare, a global
+they use (`Error`, `Map`, `Math`, `Int32Array`; `lexgen.TsGlobals`) or a
+reserved word gets a trailing underscore (`Error_`). Rule `x`'s entry
+functions are `parseX` and `parseXWithRecovery`, so rules `x` and
+`xWithRecovery` would declare one function twice: galop reports that as an
+error and writes no parser module.
+
 ## Code generation (`codegen`, `golang`)
 
 `codegen.Target` (in `codegen/target.gala`) is the extension point for languages:

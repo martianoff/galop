@@ -1,0 +1,925 @@
+package lexgen
+
+import (
+    "strconv"
+    gostrings "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+)
+
+// The TypeScript target's `native` flavor lexer: a module with no dependency
+// that turns a string into token arrays, as the Python native lexer does. It
+// runs the scanner the other targets run, from tables written as TypeScript
+// arrays, and reports token recognition errors as ANTLR's JavaScript runtime
+// words them.
+
+// NativeTypeScriptLexerFile generates the native TypeScript lexer of in's
+// grammar as file name.
+func NativeTypeScriptLexerFile(in codegen.Input, opts codegen.Options, name string) Either[Array[string], codegen.OutputFile] =
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeTypeScript(d, in.Grammar.Name, in.Grammar.Channels)))
+
+// tsNativeNames are the names the native lexer module exports itself, and
+// those of the parser module, which re-exports the lexer's: a declaration
+// there would hide a lexer constant of the same name. A token, channel or
+// mode named like one of them (`Tokens`) gets a trailing underscore.
+val tsNativeNames = ArrayOf(
+    "EOF", "Token", "Tokens", "HiddenToken", "LexError", "LexerModeError", "lex", "tokenName",
+    "LITERAL_NAMES", "SYMBOLIC_NAMES", "DEFAULT_CHANNEL", "HIDDEN_CHANNEL",
+    "Node", "Tree", "Terminal", "ParseError", "NO_VIABLE_ALT", "INPUT_MISMATCH", "FAILED_PREDICATE",
+    "RULE_NAMES", "mergeErrors",
+)
+
+// tsReserved are the words a TypeScript module cannot declare as a constant:
+// JavaScript's reserved words and TypeScript's strict-mode ones. Token names
+// start with an upper-case letter, so only channel and mode names can be one.
+val tsReserved = ArrayOf(
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+    "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in",
+    "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof",
+    "var", "void", "while", "with", "implements", "interface", "let", "package", "private", "protected",
+    "public", "static", "yield", "await", "arguments", "eval",
+)
+
+// TsGlobals are the globals the native lexer and parser modules use:
+// JavaScript's built-ins and TypeScript's library types. A constant named like
+// one would hide it from the module's own code (`export const Error = 5`
+// breaks `class LexError extends Error`). A test (typescript/target_test.gala)
+// checks that the generated modules use no other.
+val TsGlobals = ArrayOf(
+    "Array", "Error", "Infinity", "Int32Array", "Iterable", "Map", "Math", "ReadonlyMap", "ReadonlySet",
+    "Set", "Uint8Array", "undefined",
+)
+
+// NativeTsName is a token, channel or mode name's constant in the native
+// TypeScript modules: with a trailing underscore when the module declares
+// the name itself, uses it as a global, or the language reserves it.
+func NativeTsName(name string) string =
+    if (tsNativeNames.Contains(name) || TsGlobals.Contains(name) || tsReserved.Contains(name)) name + "_" else name
+
+// EmitNativeTypeScript renders d as the native flavor's TypeScript lexer
+// module for the grammar named grammar, with its `channels {}` names. Like
+// the Python native lexer, it knows every token type of the grammar, the
+// parser's `tokens {}` included, and its name lists are indexed by type.
+func EmitNativeTypeScript(d DFA, grammar string, channels Array[string]) string {
+    val vocab = d.Model.ATN.Vocab
+    val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
+        val lit = vocab.LiteralName(t).Map((l) => " // " + l).GetOrElse("")
+        s"export const ${NativeTsName(vocab.Names.Get(t))} = $t;$lit"
+    })
+    val chans = ArrayOf("export const DEFAULT_CHANNEL = 0;", "export const HIDDEN_CHANNEL = 1;")
+        .AppendAll(channels.ZipWithIndex().Map((ci) => s"export const ${NativeTsName(ci.V1)} = ${ci.V2 + 2};"))
+        // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
+        .AppendAll(modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => s"export const ${NativeTsName(mi.V1)} = ${mi.V2};"))
+    val names = ArrayOf(
+        tsStringList("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
+        tsStringList("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
+    ).MkString("\n")
+    fill(
+        tsNativeLexerTemplate,
+        "@GRAMMAR@", grammar,
+        "@GRAMMARFILE@", grammar + ".g4",
+        "@STATS@", dfaStats(d),
+        "@TYPES@", types.MkString("\n"),
+        "@CHANNELS@", chans.MkString("\n"),
+        "@NAMES@", names,
+        "@MAXTYPE@", strconv.Itoa(vocab.MaxType()),
+    ) + tsTables(d)
+}
+
+// tsStringList renders an exported, documented array of strings, eight to a line.
+func tsStringList(name string, values Array[string], doc string) string =
+    s"/** $name $doc */\nexport const $name: readonly string[] = [\n" +
+        values.Grouped(8).Map((row) => "  " + row.Map((v) => strconv.Quote(v)).MkString(", ") + ",").MkString("\n") + "\n];\n"
+
+// TsInts renders a module-level constant array of numbers, twenty to a line,
+// as an Int32Array, with its comment ("// <name> <doc>"; none when doc is
+// empty).
+func TsInts(name string, values Array[int], doc string) string =
+    (if (doc == "") "" else s"// $name $doc\n") + s"const $name = new Int32Array([\n" +
+        values.Grouped(20).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n]);\n"
+
+// tsTables renders the DFA and, when it has dynamic edges, the lexer ATN and
+// its simulator.
+func tsTables(d DFA) string {
+    val m = d.Model
+    val numClasses = m.Classes.Size()
+    val accepts = d.States.Map((st) => st.Accept match {
+        case Some(acc) => {
+            val effect = m.EffectOf(acc.Actions)
+            Tuple(effect.Type.GetOrElse(acc.Prediction), effect.Channel.GetOrElse(-1))
+        }
+        case None() => Tuple(TypeInvalid, -1)
+    })
+    val ranges = m.ClassRanges()
+    val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
+    val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
+    val (opLists, accModes) = modeOpLists(d)
+    val tables = ArrayOf(
+        s"\n// _NUM_CLASSES is the number of input classes: code points every\n// transition treats alike.\nconst _NUM_CLASSES = $numClasses;\n",
+        s"// _DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n// keeps; the token is then matched on the ATN.\nconst _DYNAMIC = $DynamicEdge;\n",
+        s"// _EOF_CLASS is the input class of the end of the input, -1 when no rule\n// matches EOF.\nconst _EOF_CLASS = ${m.EOFClass()};\n",
+        TsInts("_ASCII", ascii, "is the class of each ASCII code point."),
+        TsInts("_RANGE_LO", high.Map(_.Lo), "holds the first code point of each run of one class above ASCII."),
+        TsInts("_RANGE_CLASS", high.Map(_.Class), "is the class of each run in _RANGE_LO."),
+        TsInts("_EDGES", d.Edges.FlatMap((row) => row),
+            s"is the DFA, ${d.States.Size()} states by $numClasses classes: _EDGES[s * _NUM_CLASSES + c]\n// is the next state, -1 to stop, or _DYNAMIC."),
+        TsInts("_ACC_TYPE", accepts.Map(_.V1), "is the token type each DFA state accepts (0: none); skip and more\n// are ANTLR's Lexer.SKIP and Lexer.MORE."),
+        TsInts("_ACC_CHANNEL", accepts.Map(_.V2), "is the channel each accepting state sets, or -1."),
+        TsInts("_MODE_STARTS", d.Starts, "is each lexer mode's start state."),
+        TsInts("_ACC_MODES", accModes, "indexes each accepting state's mode operations in _MODE_OPS."),
+        "// _MODE_OPS are the mode operations a token's commands run, in order, as\n" +
+            "// kind, mode pairs: 1 mode(m), 2 pushMode(m), 3 popMode.\nconst _MODE_OPS: readonly (readonly number[])[] = [\n" +
+            opLists.Map((ops) => "  [" + ops.MkString(", ") + "],").MkString("\n") + "\n];\n",
+    )
+    val sim = if (d.HasDynamicEdges()) tsATNTables(m) + tsSimTemplate else tsNoSimTemplate
+    tables.MkString("\n") + tsMatchTemplate + sim
+}
+
+// tsATNTables renders the lexer ATN for the runtime simulator.
+func tsATNTables(m Model) string {
+    val sets = m.Out.FlatMap((out) => out.Collect({ case Consume(_, _, in) => bitString(in) })).Distinct()
+    val actLists = m.Out.FlatMap((out) => out.Collect({ case Act(_, acts) => acts.MkString(",") })).Distinct()
+    val trans = m.Out.Map((out) => out.Map((e) => e match {
+        case Eps(target) => s"0, $target, 0"
+        case Call(target, follow) => s"1, $target, $follow"
+        case Consume(target, _, in) => s"2, $target, ${sets.IndexOf(bitString(in))}"
+        case Act(target, acts) => s"3, $target, ${actLists.IndexOf(acts.MkString(","))}"
+    }))
+    val flags = ArrayTabulate(m.Out.Size(), (s) =>
+        (if (m.IsStop.Get(s)) 1 else 0) + (if (m.NonGreedy.Get(s)) 2 else 0) + (if (m.EpsilonOnly.Get(s)) 4 else 0)
+    )
+    val stateType = ArrayTabulate(m.Out.Size(), (s) => if (m.IsStop.Get(s)) m.TokenType(s) else 0)
+    val actType = m.Actions.Map((a) => a match {
+        case SkipAction() => TypeSkip
+        case MoreAction() => TypeMore
+        case TypeAction(t) => t
+        case _ => 0
+    })
+    val actChannel = m.Actions.Map((a) => a match {
+        case ChannelAction(c) => c
+        case _ => -1
+    })
+    val actMode = m.Actions.ZipWithIndex().Map((ai) => m.ModeOps(ArrayOf(ai.V2)))
+    val classSets = sets.Map((b) => ArrayFromSlice(gostrings.Split(b, "")).ZipWithIndex().Collect({ case (bit, c) if bit == "1" => c }))
+    ArrayOf(
+        "",
+        TsInts("_STATE_FLAGS", flags, "holds each ATN state's flags: 1 rule stop, 2 non-greedy decision, 4\n// epsilon only."),
+        TsInts("_STATE_TYPE", stateType, "is the token type of each rule stop state's rule (0 for fragments)."),
+        TsInts("_TRANS_START", codegen.Offsets(trans.Map(_.Size())), "indexes each ATN state's first transition in _TRANS, in threes."),
+        "// _TRANS holds the ATN's transitions, three numbers each: kind (0 epsilon,\n" +
+            "// 1 rule call, 2 consume, 3 actions), target state, and the follow state,\n// set or action list.\nconst _TRANS = new Int32Array([\n" +
+            trans.FlatMap((out) => out).Grouped(6).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n]);\n",
+        "// _SETS are the classes each consuming transition's set matches.\nconst _SETS: readonly ReadonlySet<number>[] = [\n" +
+            classSets.Map((cs) => "  new Set([" + cs.MkString(", ") + "]),").MkString("\n") + "\n];\n",
+        "// _ACT_LISTS are the action ids each actions transition appends.\nconst _ACT_LISTS: readonly (readonly number[])[] = [\n" +
+            actLists.Map((l) => "  [" + gostrings.ReplaceAll(l, ",", ", ") + "],").MkString("\n") + "\n];\n",
+        TsInts("_ACT_TYPE", actType, "is the type each action sets (0: none)."),
+        TsInts("_ACT_CHANNEL", actChannel, "is the channel each action sets (-1: none)."),
+        "// _MODE_TARGETS are each mode's token rules' start states, in priority order.\nconst _MODE_TARGETS: readonly (readonly number[])[] = [\n" +
+            m.ModeTargets.Map((ts) => "  [" + ts.MkString(", ") + "],").MkString("\n") + "\n];\n",
+        TsInts("_ACT_MODE_KIND", actMode.Map(_.HeadOption().GetOrElse(0)), "is the mode operation each action runs (0: none), as in _MODE_OPS."),
+        TsInts("_ACT_MODE_ARG", actMode.Map(_.LastOption().GetOrElse(0)), "is the mode each action's mode operation names."),
+    ).MkString("\n")
+}
+
+// tsNativeLexerTemplate is the native lexer module before its scanner tables.
+val tsNativeLexerTemplate = `// Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
+/**
+ * The lexer of the @GRAMMAR@ grammar, generated by galop.
+ *
+ * lex(src) gives the tokens ANTLR 4.13's JavaScript lexer gives for src, with
+ * their types, channels, lines and columns, as parallel arrays: skipped tokens
+ * are dropped and off-channel ones go to Tokens.hidden. Where no token matches
+ * it records ANTLR's token recognition error and skips what ANTLR's lexer
+ * skips, so it always reaches the end of the input. It needs no runtime.
+ *
+ * Matching runs a DFA computed when the code was generated (@STATS@).
+ */
+
+// EOF and the constants below are the token types of the @GRAMMAR@ grammar,
+// numbered as ANTLR numbers them.
+export const EOF = -1;
+@TYPES@
+
+// Token channels: a parser reads the tokens on the default channel; the others
+// hold off-channel tokens such as comments.
+@CHANNELS@
+
+@NAMES@
+/**
+ * tokenName is how ANTLR names token type t in messages: its literal, its
+ * symbolic name, or <EOF>.
+ */
+export function tokenName(t: number): string {
+  if (t === EOF) {
+    return "<EOF>";
+  }
+  if (t <= 0 || t > @MAXTYPE@) {
+    return "<" + t + ">";
+  }
+  return LITERAL_NAMES[t] || SYMBOLIC_NAMES[t];
+}
+
+/**
+ * Token is one token: its type, the span [start, end) of its text in the
+ * source, as JavaScript string indexes, and the line (from 1) and column (in
+ * code points, from 0) where it starts, as ANTLR counts them. The EOF token is
+ * empty and sits at the end of the input.
+ */
+export interface Token {
+  readonly type: number;
+  readonly start: number;
+  readonly end: number;
+  readonly line: number;
+  readonly column: number;
+}
+
+/**
+ * HiddenToken is a token on a channel other than the default one, such as a
+ * comment. next is the index in Tokens of the first default-channel token
+ * after it.
+ */
+export interface HiddenToken extends Token {
+  readonly channel: number;
+  readonly next: number;
+}
+
+/**
+ * LexError is a token recognition error at a line (from 1) and column (in
+ * code points, from 0), with ANTLR's message.
+ */
+export class LexError {
+  readonly line: number;
+  readonly column: number;
+  readonly msg: string;
+
+  constructor(line: number, column: number, msg: string) {
+    this.line = line;
+    this.column = column;
+    this.msg = msg;
+  }
+
+  toString(): string {
+    return "line " + this.line + ":" + this.column + " " + this.msg;
+  }
+}
+
+/**
+ * LexerModeError says lexing stopped because a token's popMode found no saved
+ * mode (ANTLR's runtime throws "Empty Stack" there). errors holds the token
+ * recognition errors lexing met before it, then the mode error itself, a
+ * LexError at the start of the token that popped, all in input order; line,
+ * column and msg are the mode error's.
+ */
+export class LexerModeError extends Error {
+  readonly errors: readonly LexError[];
+  readonly line: number;
+  readonly column: number;
+  readonly msg: string;
+
+  constructor(errors: readonly LexError[]) {
+    const last = errors[errors.length - 1];
+    super(last.toString());
+    this.name = "LexerModeError";
+    this.errors = errors;
+    this.line = last.line;
+    this.column = last.column;
+    this.msg = last.msg;
+  }
+}
+
+/**
+ * Tokens is a lexed input: the default-channel tokens a parser reads, ending
+ * with EOF, as parallel arrays (types, starts, ends, lines, columns); the
+ * other channels' tokens, in input order (hidden); and the token recognition
+ * errors, after each of which lexing went on. stopped is true when lex was
+ * asked to stop at the first error and met one: the tokens then end with an
+ * EOF where the error starts, and errors holds that error alone.
+ *
+ * errorAt is, for each of errors, the index of the first default-channel
+ * token after it. ANTLR's lexer runs as its token stream is read, so it
+ * reports errors[i] when a parser first reads token errorAt[i].
+ *
+ * A program may change token types before parsing, as long as it keeps the
+ * arrays' lengths and the EOF token; a parser reads only the types.
+ */
+export class Tokens {
+  readonly src: string;
+  readonly types: number[];
+  readonly starts: number[];
+  readonly ends: number[];
+  readonly lines: number[];
+  readonly columns: number[];
+  readonly hidden: HiddenToken[];
+  readonly errors: LexError[];
+  readonly errorAt: number[];
+  readonly stopped: boolean;
+
+  constructor(src: string, types: number[], starts: number[], ends: number[], lines: number[], columns: number[],
+    hidden: HiddenToken[], errors: LexError[], errorAt: number[], stopped: boolean) {
+    this.src = src;
+    this.types = types;
+    this.starts = starts;
+    this.ends = ends;
+    this.lines = lines;
+    this.columns = columns;
+    this.hidden = hidden;
+    this.errors = errors;
+    this.errorAt = errorAt;
+    this.stopped = stopped;
+  }
+
+  /** length is the number of tokens, EOF included. */
+  get length(): number {
+    return this.types.length;
+  }
+
+  /** token is token i as a Token. */
+  token(i: number): Token {
+    return { type: this.types[i], start: this.starts[i], end: this.ends[i], line: this.lines[i], column: this.columns[i] };
+  }
+
+  /** text is the text of token i: its slice of src, or "<EOF>" for EOF. */
+  text(i: number): string {
+    if (this.types[i] === EOF) {
+      return "<EOF>";
+    }
+    return this.src.slice(this.starts[i], this.ends[i]);
+  }
+
+  /** hiddenText is the text of off-channel token i. */
+  hiddenText(i: number): string {
+    const h = this.hidden[i];
+    return this.src.slice(h.start, h.end);
+  }
+
+  /**
+   * hiddenBefore lists the off-channel tokens between token i-1 and token i
+   * (all those before token 0 for i == 0): the comments in front of token i.
+   */
+  hiddenBefore(i: number): HiddenToken[] {
+    const hidden = this.hidden;
+    let lo = 0;
+    let hi = hidden.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (hidden[mid].next < i) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let end = lo;
+    while (end < hidden.length && hidden[end].next === i) {
+      end++;
+    }
+    return hidden.slice(lo, end);
+  }
+}
+
+const _SKIP = -3;
+const _MORE = -2;
+
+// _display is s as ANTLR's JavaScript runtime shows it in a token recognition
+// error: as it is (its Lexer.getErrorDisplay escapes nothing).
+function _display(s: string): string {
+  return s;
+}
+
+/**
+ * lex lexes src with the @GRAMMAR@ grammar's lexer, counting lines from line
+ * and the first line's columns from column (for text cut from a larger
+ * input), starting in lexer mode mode (one of the mode constants), as ANTLR's
+ * lexer does after Lexer.mode(mode).
+ *
+ * Where no token matches, it records ANTLR's token recognition error and goes
+ * on, as ANTLR's lexer does. With stopAtError it stops at the first one
+ * instead: the tokens before it, then EOF where it starts, with stopped set
+ * (see Tokens). A token whose popMode finds no saved mode throws
+ * LexerModeError.
+ */
+export function lex(src: string, line: number = 1, column: number = 0, mode: number = 0, stopAtError: boolean = false): Tokens {
+  const classes = _classes(src);
+  const off = _off;
+  const n = _count;
+  // The code points of src's newlines, in order, and the next one past at.
+  const newlines = _newlines;
+  const nls = _newlineCount;
+  let nl = 0;
+  const types: number[] = [];
+  const starts: number[] = [];
+  const ends: number[] = [];
+  const lines: number[] = [];
+  const columns: number[] = [];
+  const hidden: HiddenToken[] = [];
+  const errors: LexError[] = [];
+  const errorAt: number[] = [];
+  let at = 0;
+  // The modes pushMode saved.
+  const saved: number[] = [];
+  while (at < n) {
+    const start = at;
+    const startLine = line;
+    const startColumn = column;
+    let channel = DEFAULT_CHANNEL;
+    let ttype = _MORE;
+    while (ttype === _MORE) {
+      _match(classes, at, n, mode);
+      let end = _mEnd;
+      ttype = _mType;
+      if (end >= 0) {
+        if (_mChannel >= 0) {
+          channel = _mChannel;
+        }
+        // The token's mode commands, in order. popMode with no saved mode
+        // ends lexing, as in ANTLR, but located, with the errors met before it.
+        const ops = _mOps;
+        for (let k = 0; k < ops.length; k += 2) {
+          const kind = ops[k];
+          if (kind === 1) {
+            mode = ops[k + 1];
+          } else if (kind === 2) {
+            saved.push(mode);
+            mode = ops[k + 1];
+          } else if (saved.length > 0) {
+            mode = saved.pop()!;
+          } else {
+            errors.push(new LexError(startLine, startColumn,
+              "popMode with no saved mode at: '" + _escape(_slice(src, off, start, end)) + "'"));
+            throw new LexerModeError(errors);
+          }
+        }
+      } else if (_mStop >= n && _mStop === at) {
+        // A "more" token ran into the end of the input: ANTLR emits EOF from
+        // where that token started.
+        const o = _offset(off, start);
+        types.push(EOF);
+        starts.push(o);
+        ends.push(_offset(off, at));
+        lines.push(startLine);
+        columns.push(startColumn);
+        return new Tokens(src, types, starts, ends, lines, columns, hidden, errors, errorAt, false);
+      } else {
+        // ANTLR reports the text from the token's start through the code
+        // point the scan stopped at, then skips that one.
+        const stop = _mStop;
+        errors.push(new LexError(startLine, startColumn,
+          "token recognition error at: '" + _display(_slice(src, off, start, Math.min(stop + 1, n))) + "'"));
+        errorAt.push(types.length);
+        if (stopAtError) {
+          const o = _offset(off, start);
+          types.push(EOF);
+          starts.push(o);
+          ends.push(o);
+          lines.push(startLine);
+          columns.push(startColumn);
+          return new Tokens(src, types, starts, ends, lines, columns, hidden, [errors[errors.length - 1]], errorAt, true);
+        }
+        end = stop < n ? stop + 1 : stop;
+        ttype = _SKIP;
+      }
+      // Count lines as ANTLR's lexer does: one after each "\n".
+      let last = -1;
+      while (nl < nls && newlines[nl] < end) {
+        line++;
+        last = newlines[nl++];
+      }
+      if (last >= 0) {
+        column = end - last - 1;
+      } else {
+        column += end - at;
+      }
+      at = end;
+    }
+    if (ttype === _SKIP) {
+      continue;
+    }
+    if (channel === DEFAULT_CHANNEL) {
+      types.push(ttype);
+      starts.push(_offset(off, start));
+      ends.push(_offset(off, at));
+      lines.push(startLine);
+      columns.push(startColumn);
+    } else {
+      hidden.push({ type: ttype, start: _offset(off, start), end: _offset(off, at), line: startLine, column: startColumn, channel: channel, next: types.length });
+    }
+  }
+  const o = _offset(off, at);
+  types.push(EOF);
+  starts.push(o);
+  ends.push(o);
+  lines.push(line);
+  columns.push(column);
+  return new Tokens(src, types, starts, ends, lines, columns, hidden, errors, errorAt, false);
+}
+
+// _escape is s with newlines, carriage returns and tabs escaped, for galop's
+// own messages.
+function _escape(s: string): string {
+  return s.replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r");
+}
+
+// _offset is the string index of code point i, given the code points'
+// offsets (null when every code point is one UTF-16 unit).
+function _offset(off: Int32Array | null, i: number): number {
+  return off === null ? i : off[i];
+}
+
+// _slice is the text of code points [i, j) of src.
+function _slice(src: string, off: Int32Array | null, i: number, j: number): string {
+  return src.slice(_offset(off, i), _offset(off, j));
+}
+`
+
+// tsMatchTemplate is the DFA scan: input classes and one longest match.
+val tsMatchTemplate = `
+// _classMap caches the input class of code points above ASCII.
+const _classMap = new Map<number, number>();
+
+// _classOf is the input class of code point c.
+function _classOf(c: number): number {
+  if (c < 128) {
+    return _ASCII[c];
+  }
+  let k = _classMap.get(c);
+  if (k === undefined) {
+    let lo = 0;
+    let hi = _RANGE_LO.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (_RANGE_LO[mid] <= c) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    k = _RANGE_CLASS[lo - 1];
+    _classMap.set(c, k);
+  }
+  return k;
+}
+
+// _off is what the last _classes call found: each code point's string index
+// and, last, the string's length; null when every code point is one UTF-16
+// unit, so that the two count alike. _count is the number of code points.
+let _off: Int32Array | null = null;
+let _count = 0;
+
+// _buf holds the classes _classes computes, and _newlines the indexes of the
+// first _newlineCount code points that are newlines; lex reads them before
+// the next call, so one buffer of each serves every call.
+let _buf = new Int32Array(1024);
+let _newlines = new Int32Array(256);
+let _newlineCount = 0;
+
+// _classes is the input class of each code point of text, by index (the
+// first _count entries). ANTLR's JavaScript lexer reads code points, as its
+// CharStreams.fromString decodes them; a lone surrogate is a code point of its
+// own.
+function _classes(text: string): Int32Array {
+  const len = text.length;
+  if (_buf.length < len) {
+    _buf = new Int32Array(Math.max(len, 2 * _buf.length));
+  }
+  const out = _buf;
+  const ascii = _ASCII;
+  let off: Int32Array | null = null;
+  let n = 0;
+  let nls = 0;
+  for (let i = 0; i < len; i++) {
+    let c = text.charCodeAt(i);
+    if (c < 128) {
+      if (off !== null) {
+        off[n] = i;
+      }
+      if (c === 10) {
+        if (nls === _newlines.length) {
+          const grown = new Int32Array(2 * nls);
+          grown.set(_newlines);
+          _newlines = grown;
+        }
+        _newlines[nls++] = n;
+      }
+      out[n++] = ascii[c];
+      continue;
+    }
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const d = text.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) {
+        if (off === null) {
+          off = new Int32Array(len + 1);
+          for (let j = 0; j < n; j++) {
+            off[j] = j;
+          }
+        }
+        off[n] = i;
+        out[n++] = _classOf(((c - 0xd800) << 10) + (d - 0xdc00) + 0x10000);
+        i++;
+        continue;
+      }
+    }
+    if (off !== null) {
+      off[n] = i;
+    }
+    out[n++] = _classOf(c);
+  }
+  if (off !== null) {
+    off[n] = len;
+    off = off.subarray(0, n + 1);
+  }
+  _off = off;
+  _count = n;
+  _newlineCount = nls;
+  return out;
+}
+
+// What _match found: where the longest match ends (-1 for none), its token
+// type, channel and mode operations, and where the scan stopped.
+let _mEnd = -1;
+let _mType = 0;
+let _mChannel = -1;
+let _mStop = 0;
+let _mOps: readonly number[] = _MODE_OPS[0];
+
+// _match runs the DFA from index i in lexer mode mode: ANTLR's
+// LexerATNSimulator.execATN. It leaves its result in _mEnd, _mType,
+// _mChannel, _mStop and _mOps.
+function _match(classes: Int32Array, i: number, n: number, mode: number): void {
+  const start = i;
+  const edges = _EDGES;
+  const acc = _ACC_TYPE;
+  let s = _MODE_STARTS[mode];
+  let best = acc[s] !== 0 ? s : -1;
+  let end = i;
+  for (;;) {
+    if (i >= n) {
+      // Once the input runs out, ANTLR's lexer tries EOF, which consumes
+      // nothing, until a state accepts or none follows. A cycle of states
+      // that do not accept would make ANTLR's lexer loop forever; this stops
+      // it.
+      if (_EOF_CLASS >= 0) {
+        for (let k = 0; k < acc.length; k++) {
+          s = edges[s * _NUM_CLASSES + _EOF_CLASS];
+          if (s < 0) {
+            if (s === _DYNAMIC) {
+              _matchATN(classes, start, n, mode);
+              return;
+            }
+            break;
+          }
+          if (acc[s] !== 0) {
+            best = s;
+            end = i;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    s = edges[s * _NUM_CLASSES + classes[i]];
+    if (s < 0) {
+      if (s === _DYNAMIC) {
+        _matchATN(classes, start, n, mode);
+        return;
+      }
+      break;
+    }
+    i++;
+    if (acc[s] !== 0) {
+      best = s;
+      end = i;
+    }
+  }
+  _mStop = i;
+  if (best < 0) {
+    _mEnd = -1;
+    _mType = 0;
+    _mChannel = -1;
+    _mOps = _MODE_OPS[0];
+    return;
+  }
+  _mEnd = end;
+  _mType = acc[best];
+  _mChannel = _ACC_CHANNEL[best];
+  _mOps = _MODE_OPS[_ACC_MODES[best]];
+}
+`
+
+// tsNoSimTemplate stands in for the simulator when the DFA has no dynamic edge.
+val tsNoSimTemplate = `
+// _matchATN is never called: this DFA has no dynamic edges.
+function _matchATN(_classes: Int32Array, _i: number, _n: number, _mode: number): void {
+  throw new Error("galop: dynamic DFA edge without an ATN");
+}
+`
+
+// tsSimTemplate is the runtime lexer ATN simulator: ANTLR's closure and reach
+// with unbounded rule-call stacks, used only past the DFA's depth. A stack is
+// a linked list of return states, and an action list one of action ids,
+// latest first.
+val tsSimTemplate = `
+interface _Frame {
+  readonly ret: number;
+  readonly next: _Frame | null;
+}
+
+interface _Acts {
+  readonly id: number;
+  readonly next: _Acts | null;
+}
+
+interface _Config {
+  readonly state: number;
+  readonly alt: number;
+  readonly nonGreedy: boolean;
+  readonly stack: _Frame | null;
+  readonly acts: _Acts | null;
+}
+
+function _moved(c: _Config, target: number, stack: _Frame | null, acts: _Acts | null): _Config {
+  return { state: target, alt: c.alt, nonGreedy: c.nonGreedy || (_STATE_FLAGS[target] & 2) !== 0, stack: stack, acts: acts };
+}
+
+function _configKey(c: _Config): string {
+  let key = c.state + "," + c.alt + "," + (c.nonGreedy ? 1 : 0) + ";";
+  for (let f = c.stack; f !== null; f = f.next) {
+    key += f.ret + ",";
+  }
+  key += ";";
+  for (let a = c.acts; a !== null; a = a.next) {
+    key += a.id + ",";
+  }
+  return key;
+}
+
+function _add(configs: _Config[], seen: Set<string>, c: _Config): void {
+  const key = _configKey(c);
+  if (!seen.has(key)) {
+    seen.add(key);
+    configs.push(c);
+  }
+}
+
+// _closure is ANTLR's LexerATNSimulator.closure; it reports whether the
+// configuration's alternative has reached its rule's stop state. On the
+// end-of-input step (eof) it takes transitions on EOF too, which consume
+// nothing (ANTLR's treatEofAsEpsilon).
+function _closure(configs: _Config[], seen: Set<string>, c: _Config, reached: boolean, eof: boolean): boolean {
+  const flags = _STATE_FLAGS[c.state];
+  if ((flags & 1) !== 0) {
+    if (c.stack === null) {
+      _add(configs, seen, c);
+      return true;
+    }
+    return _closure(configs, seen, _moved(c, c.stack.ret, c.stack.next, c.acts), reached, eof);
+  }
+  if ((flags & 4) === 0 && (!reached || !c.nonGreedy)) {
+    _add(configs, seen, c);
+  }
+  for (let i = _TRANS_START[c.state]; i < _TRANS_START[c.state + 1]; i++) {
+    const kind = _TRANS[3 * i];
+    const target = _TRANS[3 * i + 1];
+    const arg = _TRANS[3 * i + 2];
+    if (kind === 0) {
+      reached = _closure(configs, seen, _moved(c, target, c.stack, c.acts), reached, eof);
+    } else if (kind === 1) {
+      reached = _closure(configs, seen, _moved(c, target, { ret: arg, next: c.stack }, c.acts), reached, eof);
+    } else if (kind === 3) {
+      let acts = c.acts;
+      if (c.stack === null) {
+        for (const a of _ACT_LISTS[arg]) {
+          acts = { id: a, next: acts };
+        }
+      }
+      reached = _closure(configs, seen, _moved(c, target, c.stack, acts), reached, eof);
+    } else if (kind === 2 && eof && _SETS[arg].has(_EOF_CLASS)) {
+      reached = _closure(configs, seen, _moved(c, target, c.stack, c.acts), reached, eof);
+    }
+  }
+  return reached;
+}
+
+// _reach is ANTLR's getReachableConfigSet: the configurations after a code
+// point of class k.
+function _reach(configs: _Config[], k: number): _Config[] {
+  const out: _Config[] = [];
+  const seen = new Set<string>();
+  let skipAlt = 0;
+  const eof = k === _EOF_CLASS;
+  for (const c of configs) {
+    const reached = c.alt === skipAlt;
+    if (reached && c.nonGreedy) {
+      continue;
+    }
+    for (let i = _TRANS_START[c.state]; i < _TRANS_START[c.state + 1]; i++) {
+      if (_TRANS[3 * i] === 2 && _SETS[_TRANS[3 * i + 2]].has(k)) {
+        if (_closure(out, seen, _moved(c, _TRANS[3 * i + 1], c.stack, c.acts), reached, eof)) {
+          skipAlt = c.alt;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// _accept sets _mType, _mChannel and _mOps to what configs accept: the type,
+// channel and mode operations of the first configuration at a rule stop
+// state, after its actions; it reports whether one is.
+function _accept(configs: _Config[]): boolean {
+  for (const c of configs) {
+    if ((_STATE_FLAGS[c.state] & 1) === 0) {
+      continue;
+    }
+    const ids: number[] = [];
+    for (let a = c.acts; a !== null; a = a.next) {
+      ids.push(a.id);
+    }
+    let ttype = _STATE_TYPE[c.state];
+    let channel = -1;
+    const ops: number[] = [];
+    for (let j = ids.length - 1; j >= 0; j--) {
+      const a = ids[j];
+      if (_ACT_TYPE[a] !== 0) {
+        ttype = _ACT_TYPE[a];
+      }
+      if (_ACT_CHANNEL[a] >= 0) {
+        channel = _ACT_CHANNEL[a];
+      }
+      if (_ACT_MODE_KIND[a] !== 0) {
+        ops.push(_ACT_MODE_KIND[a], _ACT_MODE_ARG[a]);
+      }
+    }
+    _mType = ttype;
+    _mChannel = channel;
+    _mOps = ops;
+    return true;
+  }
+  return false;
+}
+
+// _matchATN matches one token on the ATN in lexer mode mode, with no limit
+// on rule-call depth: ANTLR's execATN without a DFA cache. It leaves what
+// _match leaves.
+function _matchATN(classes: Int32Array, i: number, n: number, mode: number): void {
+  let configs: _Config[] = [];
+  const seen = new Set<string>();
+  _MODE_TARGETS[mode].forEach((target, k) => {
+    _closure(configs, seen, { state: target, alt: k + 1, nonGreedy: false, stack: null, acts: null }, false, false);
+  });
+  _mEnd = -1;
+  _mType = 0;
+  _mChannel = -1;
+  _mOps = _MODE_OPS[0];
+  let type = 0;
+  let channel = -1;
+  let ops: readonly number[] = _MODE_OPS[0];
+  if (_accept(configs)) {
+    _mEnd = i;
+    type = _mType;
+    channel = _mChannel;
+    ops = _mOps;
+  }
+  let end = _mEnd;
+  for (;;) {
+    if (i >= n) {
+      // The end-of-input step, as in _match.
+      if (_EOF_CLASS >= 0) {
+        for (let k = 0; k <= _STATE_FLAGS.length; k++) {
+          const reach = _reach(configs, _EOF_CLASS);
+          if (reach.length === 0) {
+            break;
+          }
+          configs = reach;
+          if (_accept(configs)) {
+            end = i;
+            type = _mType;
+            channel = _mChannel;
+            ops = _mOps;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    const reach = _reach(configs, classes[i]);
+    if (reach.length === 0) {
+      break;
+    }
+    i++;
+    configs = reach;
+    if (_accept(configs)) {
+      end = i;
+      type = _mType;
+      channel = _mChannel;
+      ops = _mOps;
+    }
+  }
+  _mEnd = end;
+  _mType = type;
+  _mChannel = channel;
+  _mOps = ops;
+  _mStop = i;
+}
+`

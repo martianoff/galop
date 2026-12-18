@@ -1,0 +1,228 @@
+package typescript
+
+import (
+    "regexp"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/analysis"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/grammartest"
+    "github.com/martianoff/galop/lexgen"
+    "github.com/martianoff/galop/repair"
+)
+
+// generate runs the TypeScript target on grammar src, with the grammar's
+// analysis: the names it lists and the files it writes.
+func generate(src string) Tuple[Array[string], Either[Array[string], Array[codegen.OutputFile]]] {
+    val (g, c) = grammartest.Compile(src)
+    val analyzed = c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))
+    (Target().FileNames(g, c, codegen.Options()), Target().Generate(codegen.Input(g, c, analyzed), codegen.Options()))
+}
+
+// fileOf is the content of the file named name that the target writes for
+// src, or "" when it writes none.
+func fileOf(src string, name string) string = generate(src).V2.Fold(
+    (_) => "",
+    (files) => files.Find(_.Name == name).Map(_.Content).GetOrElse(""),
+)
+
+// TestFileNames checks the modules each kind of grammar gets: the base name
+// in lower case, without the trailing Lexer or Parser of a lexer or parser
+// grammar, as the Python target's native modules are named.
+func TestFileNames(t T) T = RunCases(t, (sub, src, want) => Eq(sub, generate(src).V1, want),
+    Case[string, Array[string]](Name = "combined", Input = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = ArrayOf("expr_lexer.ts", "expr_parser.ts")),
+    Case[string, Array[string]](Name = "lexer", Input = "lexer grammar CalcLexer;\nINT : [0-9]+ ;\n", Expected = ArrayOf("calc_lexer.ts")),
+    Case[string, Array[string]](Name = "parser with tokenVocab", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = ArrayOf("expr_parser.ts")),
+    Case[string, Array[string]](Name = "parser without tokenVocab", Input = "parser grammar P;\ns : A EOF ;\n", Expected = EmptyArray[string]()),
+)
+
+// TestFlavors checks that the target writes only the native flavor, which is
+// its default.
+func TestFlavors(t T) T {
+    val t1 = Eq(t, Target().Flavors(), ArrayOf("native"))
+    Eq(t1, Target().Language(), "TypeScript")
+}
+
+// TestParserGrammarNeedsTokenVocab checks the message for a parser grammar
+// without the tokenVocab option: its parser has no lexer to read.
+func TestParserGrammarNeedsTokenVocab(t T) T =
+    Eq(t, generate("parser grammar P;\ns : A EOF ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
+        "TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads")
+
+// TestParserGrammarImportsItsLexer checks that a parser grammar's module
+// imports the native lexer module of the lexer grammar its tokenVocab option
+// names, and re-exports it.
+func TestParserGrammarImportsItsLexer(t T) T {
+    val code = fileOf("parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", "expr_parser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "import { EOF, Tokens, lex } from \"./expr_lexer.js\";\n"))
+    IsTrue(t1, strings.Contains(code, "export * from \"./expr_lexer.js\";\n"))
+}
+
+// TestLexerModule checks the lexer module's token constants, those of the
+// lexer's rules, implicit literals and the parser's tokens {}, its literal
+// names, and its entry function.
+func TestLexerModule(t T) T {
+    val code = fileOf("grammar Expr;\ntokens { EXTRA }\ns : a=ID '=' ID # set | ID EXTRA? # get ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n", "expr_lexer.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "export const EOF = -1;\nexport const T__0 = 1; // '='\nexport const ID = 2;\nexport const WS = 3;\nexport const EXTRA = 4;\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "export function lex(src: string, line: number = 1, column: number = 0, mode: number = 0, stopAtError: boolean = false): Tokens {"))
+    IsTrue(t2, strings.Contains(code, "export class Tokens {"))
+}
+
+// TestLexerReservesItsNames checks that a token named like something the
+// lexer module declares, or the parser module that re-exports its constants,
+// or like a global the modules use, gets a trailing underscore, so that
+// neither hides the other.
+func TestLexerReservesItsNames(t T) T = RunCases(t, (sub, name, want) => IsTrue(sub, strings.Contains(fileOf(s"lexer grammar R;\n$name : 'x' ;\n", "r_lexer.ts"), want)),
+    Case[string, string](Name = "LexerModeError", Input = "LexerModeError", Expected = "export const LexerModeError_ = 1;"),
+    Case[string, string](Name = "Tokens", Input = "Tokens", Expected = "export const Tokens_ = 1;"),
+    Case[string, string](Name = "Node", Input = "Node", Expected = "export const Node_ = 1;"),
+    Case[string, string](Name = "Error", Input = "Error", Expected = "export const Error_ = 1;"),
+    Case[string, string](Name = "Map", Input = "Map", Expected = "export const Map_ = 1;"),
+    Case[string, string](Name = "Int32Array", Input = "Int32Array", Expected = "export const Int32Array_ = 1;"),
+)
+
+// TestNativeTsName checks the names the lexer module escapes: its own
+// declarations and JavaScript's reserved words; others are kept.
+func TestNativeTsName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, lexgen.NativeTsName(name), want),
+    Case[string, string](Name = "ID", Input = "ID", Expected = "ID"),
+    Case[string, string](Name = "Tokens", Input = "Tokens", Expected = "Tokens_"),
+    Case[string, string](Name = "lex", Input = "lex", Expected = "lex_"),
+    Case[string, string](Name = "class", Input = "class", Expected = "class_"),
+    Case[string, string](Name = "delete", Input = "delete", Expected = "delete_"),
+    Case[string, string](Name = "Class", Input = "Class", Expected = "Class"),
+)
+
+// TestEntryName checks the name of a rule's entry function.
+func TestEntryName(t T) T = RunCases(t, (sub, rule, want) => Eq(sub, EntryName(rule), want),
+    Case[string, string](Name = "query", Input = "query", Expected = "parseQuery"),
+    Case[string, string](Name = "sourceFile", Input = "sourceFile", Expected = "parseSourceFile"),
+    Case[string, string](Name = "s", Input = "s", Expected = "parseS"),
+)
+
+// TestParserRules checks a rule method: a labeled alternative records its
+// number, a token label its number, the children are counted from the mark,
+// and the entry functions of each rule are exported.
+func TestParserRules(t T) T {
+    val code = fileOf("grammar Expr;\ntokens { EXTRA }\ns : a=ID '=' ID # set | ID EXTRA? # get ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n", "expr_parser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "  _r0(): number {\n    // s\n    const mark = this.nk;\n    const start = this.pos;\n    const labs = this.labs.length;\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "      alt = 1;\n      this.labs.push(1, this._match(2 /* ID */));\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "      const t2 = this._la(2);\n"))
+    val t4 = IsTrue(t3, strings.Contains(code, "export function parseS(tokens: Tokens | string): Node {"))
+    IsTrue(t4, strings.Contains(code, "export function parseSWithRecovery(tokens: Tokens | string): [Node, ParseError[]] {"))
+}
+
+// TestParserLeftRecursion checks a left-recursive rule's method: it takes
+// the precedence it is called with, and a loop iteration makes the node so
+// far the next one's first child.
+func TestParserLeftRecursion(t T) T {
+    val code = fileOf("grammar E;\ns : e EOF ;\ne : e '*' e | e '+' e | ID ;\nID : [a-z]+ ;\n", "e_parser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "  _r1(_p: number): number {"))
+    val t2 = IsTrue(t1, strings.Contains(code, "prev = this._finish(1, 0, start, mark, labs);\n"))
+    IsTrue(t2, strings.Contains(code, "child = this._r1(0);"))
+}
+
+// TestParserErrors checks that a failed parse reports ANTLR's error: the
+// parse stops, _parse replays ANTLR's parser over the error tables, and the
+// tables name a token as ANTLR's JavaScript parser does: for a missing token,
+// its literal name, or "null" or "undefined" where it has none.
+func TestParserErrors(t T) T {
+    val code = fileOf("grammar E;\ns : ID '=' INT ';' EOF ;\nID : [a-z]+ ;\nINT : [0-9]+ ;\n", "e_parser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "    throw _syntaxError(ts, rule);\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "class _Replay extends _Predictor {"))
+    val t3 = IsTrue(t2, strings.Contains(code, "class _Recovery extends _Replay {"))
+    val t4 = IsTrue(t3, strings.Contains(code, "const _DISPLAY: readonly string[] = [\n  \"<INVALID>\", \"'='\", \"';'\", \"ID\", \"INT\",\n];\n"))
+    IsTrue(t4, strings.Contains(code, "const _MISSING_NAME: readonly string[] = [\n  \"null\", \"'='\", \"';'\", \"undefined\", \"undefined\",\n];\n"))
+}
+
+// TestParserQuotedLiteral checks that a literal holding double quotes is
+// named with its quotes escaped, so the module stays valid TypeScript.
+func TestParserQuotedLiteral(t T) T {
+    val code = fileOf("grammar Q;\ns : KEY ':' NUM EOF ;\nKEY : '\"Comment\"' ;\nNUM : [0-9]+ ;\n", "q_parser.ts")
+    IsTrue(t, strings.Contains(code, "const _DISPLAY: readonly string[] = [\n  \"<INVALID>\", \"':'\", \"'\\\"Comment\\\"'\", \"NUM\",\n];\n"))
+}
+
+// TestParserItems checks the SLL first pass of an entry rule that ends with
+// EOF: it may run one, and it retries a failed item of its loop over one rule
+// call on its own, the item collecting its children in a list of its own; an
+// entry without EOF has no items.
+func TestParserItems(t T) T {
+    val src = "grammar I;\ns : h i* EOF ;\nh : 'h' ;\ni : ID ';' | ID ',' ;\nID : [a-z]+ ;\n"
+    val code = fileOf(src, "i_parser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "const _SLL_FIRST = new Int32Array([\n  1, 0, 0,\n]);\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "        this.kids = [];\n        this.nk = 0;\n        try {\n          child = this._r2();\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "          child = this._retryItem((p) => p._r2(), at, child + 1, top);\n"))
+    val noEOF = fileOf(strings.ReplaceAll(src, " EOF ;", " ;"), "i_parser.ts")
+    IsFalse(t3, strings.Contains(noEOF, "_retryItem"))
+}
+
+// TestUnsupportedModule checks the module written for a grammar whose parser
+// cannot be generated: it throws when imported, saying why, and is still a
+// module.
+func TestUnsupportedModule(t T) T {
+    val code = unsupportedModule("G", ArrayOf("rule r: a problem"))
+    val t1 = IsTrue(t, strings.Contains(code, "// galop cannot generate the native TypeScript parser of the G grammar:\n// rule r: a problem\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "throw new Error(\n  \"rule r: a problem; \"\n);\n"))
+    IsTrue(t2, strings.HasSuffix(code, "export {};\n"))
+}
+
+// nativeOptions pick the native flavor explicitly.
+val nativeOptions = codegen.Options(Defines = ArrayOf(g4.OptionEntry("flavor", "native")))
+
+// TestNativeFlavorOption checks that naming the native flavor writes what
+// the default does.
+func TestNativeFlavorOption(t T) T {
+    val src = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n"
+    val (g, c) = grammartest.Compile(src)
+    Eq(t, Target().FileNames(g, c, nativeOptions), generate(src).V1)
+}
+
+// jsGlobals are the globals of JavaScript (ECMAScript's and Node.js's) and
+// TypeScript's library types a generated module could use.
+val jsGlobals = ArrayOf(
+    "Object", "Function", "Array", "Number", "Infinity", "NaN", "Boolean", "String", "Symbol", "Date",
+    "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError",
+    "SyntaxError", "TypeError", "URIError", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array",
+    "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
+    "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap",
+    "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "Iterator", "SharedArrayBuffer",
+    "Buffer", "URL", "TextEncoder", "TextDecoder", "Performance", "performance", "console", "process",
+    "globalThis", "undefined", "parseInt", "parseFloat", "isNaN", "isFinite", "queueMicrotask",
+    "structuredClone", "setTimeout", "ReadonlyArray", "ReadonlyMap", "ReadonlySet", "Iterable",
+    "IterableIterator", "Record", "Readonly", "Partial", "Required", "Pick", "Omit", "Exclude",
+    "Extract", "NonNullable", "ReturnType", "PropertyKey",
+)
+
+// TestModulesUseOnlyTheirGlobals checks that the generated lexer and parser
+// modules use no global besides lexgen.TsGlobals, the names a token may not
+// take: a lexer with modes, more and a recursive rule matched on the ATN, and
+// a parser with left recursion, a `~` set, labels and recovery. Comments and
+// strings are left out.
+func TestModulesUseOnlyTheirGlobals(t T) T {
+    val depth = codegen.Options(Defines = ArrayOf(g4.OptionEntry("lexerDepth", "1")))
+    val lexer = "lexer grammar M;\nNEST : '(' (NEST | ~[()])* ')' ;\nOPEN : '\"' -> more, pushMode(S) ;\nWS : ' '+ -> skip ;\nmode S;\nCLOSE : '\"' -> popMode ;\nCH : . -> more ;\n"
+    val parser = "grammar E;\ns : e (',' e)* EOF ;\ne : e '*' e | e '+' e | x=ID | '(' e ')' | ~(',' | ID)+ ;\nID : [a-z]+ ;\n"
+    val code = filesOf(lexer, depth).AppendAll(filesOf(parser, codegen.Options())).Map(_.Content).MkString("\n")
+    val t1 = IsTrue(t, strings.Contains(code, "_DYNAMIC"))
+    val bare = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`).ReplaceAllString(
+        regexp.MustCompile(`//[^\n]*`).ReplaceAllString(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(code, ""), ""), "")
+    val used = ArrayFromSlice(regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`).FindAllString(bare, -1))
+        .Filter((w) => jsGlobals.Contains(w)).Distinct().Sorted()
+    Eq(t1, used.Filter((w) => !lexgen.TsGlobals.Contains(w)), EmptyArray[string]())
+}
+
+// filesOf generates src's files with opts, with the grammar's analysis.
+func filesOf(src string, opts codegen.Options) Array[codegen.OutputFile] {
+    val (g, c) = grammartest.Compile(src)
+    val analyzed = c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))
+    Target().Generate(codegen.Input(g, c, analyzed), opts).Fold((_) => EmptyArray[codegen.OutputFile](), (files) => files)
+}
+
+// TestEntryNameClash checks that rules whose entry functions would have the
+// same name are an error: the module would declare one function twice.
+func TestEntryNameClash(t T) T =
+    Eq(t, generate("grammar C;\ns : x xWithRecovery EOF ;\nx : ID ;\nxWithRecovery : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
+        "TypeScript target: rules x and xWithRecovery both get the entry function parseXWithRecovery; rename one of them")
