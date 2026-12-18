@@ -520,6 +520,6 @@ bazel run //differential/typescript:perfgate -- --update=differential/perf/types
 
 Both kinds of number are set from CI runs (ubuntu-latest), as the baseline's note
 says: allocation depends on the V8 version, so a local Node.js measures its own.
-The first baseline takes the worse of two CI runs, a conservative bar until more
-runs give a median. On those runs galop took 0.15 to 0.16 of the faster ANTLR
-runtime's time on the GALA corpus, and 0.32 to 0.36 on SigNoz's expressions.
+The baseline is the median of three CI runs. On those runs galop took 0.15 to
+0.16 of the faster ANTLR runtime's time on the GALA corpus, and 0.31 to 0.36 on
+SigNoz's expressions.
