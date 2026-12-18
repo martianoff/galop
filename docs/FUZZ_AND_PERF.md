@@ -307,7 +307,7 @@ ANTLR's recovered one where it does not). It is only reported.
 ### Generation time
 
 A grammar galop takes minutes to generate is a regression too, so the gate times galop
-generating every corpus grammar and two guard grammars, for both targets and both
+generating every corpus grammar and three guard grammars, for both targets and both
 flavors (`-Dflavor=native` and `-Dflavor=antlr`, in Go and in Python): the best of
 three runs of each, summed per grammar as `generate/<grammar>/w1/seconds` and over
 the corpus grammars as `generate/corpus/w1/seconds`. A parser grammar with a
@@ -321,12 +321,13 @@ judge one by one against a baseline, so the baseline's rules judge:
 - every grammar by a fixed bar of 40 seconds.
 
 The guard grammars in [`differential/perf/grammars`](../differential/perf/grammars)
-reproduce two generation times galop once regressed on:
+reproduce three generation times galop once regressed on:
 
 | Grammar | Shape | Before the fix | Now (all four targets) | Bar |
 |---|---|---:|---:|---:|
 | `Letters.g4` | rules made of hundreds of single-range alternatives (Unicode letters and digits, written by `letters.py`) | 13 s for one target | under 1 s | 5 s |
 | `Nested.g4` | a recursive fragment that several tokens reach through another fragment | 36 s for one target | about 3 to 4 s | 20 s |
+| `Stacks.g4` | an expression of many precedence levels whose factors start with chunks, chunks that hold whole expressions and follow each other: lookahead meets each rule under a great many call stacks, like HyperTalk's | 25 s and 7 GB of memory for one target | about 10 s | 40 s |
 
 `-times=false` skips them with the other times.
 
@@ -397,6 +398,7 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "generate/corpus/w1/seconds", "tolerance": 1},
   {"pattern": "generate/Letters/w1/seconds", "tolerance": 0, "max": 5},
   {"pattern": "generate/Nested/w1/seconds", "tolerance": 0, "max": 20},
+  {"pattern": "generate/Stacks/w1/seconds", "tolerance": 0, "max": 40},
   {"pattern": "generate/*/w1/seconds", "tolerance": 0, "max": 40},
   {"pattern": "*/*/*/*", "tolerance": 0.4}
 ]
