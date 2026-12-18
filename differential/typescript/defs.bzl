@@ -189,12 +189,73 @@ def ts_bench(name, workloads):
     Args:
       name: the binary's name.
       workloads: (label, ts_parsers name, grammar name, start rule, inputs)
-        tuples, where inputs is bench.mjs's inputs with a label in place of
-        the file: "json:<label>", "join:<bytes>:<n>:<label>",
-        "samples:<label>" or "manifest:<corpus_manifest label>".
+        tuples; see _workloads.
     """
+    _node_binary(name, "bench.mjs", [], [], workloads)
+
+def ts_perfgate(name, baseline, workloads):
+    """`bazel run :<name>` is the TypeScript performance gate (perfgate.mjs).
+
+    Args:
+      name: the binary's name.
+      baseline: the baseline file perfjudge judges the numbers against.
+      workloads: (name, ts_parsers name, grammar name, start rule, inputs)
+        tuples; see _workloads.
+    """
+    _node_binary(
+        name,
+        "perfgate.mjs",
+        [
+            "--judge=rloc:$(rlocationpath //differential/cmd/perfjudge)",
+            "--baseline=rloc:$(rlocationpath " + baseline + ")",
+        ],
+        ["//differential/cmd/perfjudge", baseline],
+        workloads,
+    )
+
+def _node_binary(name, script, script_args, script_data, workloads):
+    """A py_binary that runs script with node_run.py over workloads."""
     args = ["$(rlocationpath " + _NODE + ")"] + _package("antlr4", "@npm_antlr4") + _package("antlr4ng", "@npm_antlr4ng")
-    data = [_NODE, ":bench.mjs", "@npm_antlr4//:files", "@npm_antlr4//:package.json", "@npm_antlr4ng//:files", "@npm_antlr4ng//:package.json"]
+    data = [
+        _NODE,
+        ":" + script,
+        ":engines.mjs",
+        "@npm_antlr4//:files",
+        "@npm_antlr4//:package.json",
+        "@npm_antlr4ng//:files",
+        "@npm_antlr4ng//:package.json",
+    ] + script_data
+    run, more_args, more_data = _workloads(workloads)
+    for d in more_data:
+        if d not in data:
+            data.append(d)
+    py_binary(
+        name = name,
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = args + more_args + [
+            "--file",
+            script + "=$(rlocationpath :" + script + ")",
+            "--file",
+            "engines.mjs=$(rlocationpath :engines.mjs)",
+            "--",
+            script,
+        ] + script_args + run,
+        data = data,
+        deps = ["@rules_python//python/runfiles"],
+    )
+
+def _workloads(workloads):
+    """The script arguments, node_run.py arguments and data of workloads.
+
+    Each workload is (label, ts_parsers name, grammar name, start rule,
+    inputs), inputs being bench.mjs's inputs with a label in place of the
+    file: "json:<label>", "join:<bytes>:<n>:<label>", "samples:<label>",
+    "manifest:<corpus_manifest label>" (every file it lists) or
+    "nth:<n>:<corpus_manifest label>" (every nth).
+    """
+    args = []
+    data = []
     seen = {}
     run = []
     for label, parsers, grammar_name, start, inputs in workloads:
@@ -207,6 +268,9 @@ def ts_bench(name, workloads):
         if kind == "join":
             size, count, target = rest.split(":", 2)
             spec = "join:" + size + ":" + count + ":rloc:"
+        elif kind == "nth":
+            every, target = rest.split(":", 1)
+            spec = "nth:" + every + ":manifest:"
         elif kind == "manifest":
             target = rest
             spec = "files:manifest:"
@@ -216,11 +280,4 @@ def ts_bench(name, workloads):
         if target not in data:
             data.append(target)
         run += ["'" + label + "'", grammar_name, grammar_name.lower(), start, "dir:" + parsers + "/antlr", "dir:" + parsers + "/antlr4ng", "dir:" + parsers + "/galop", spec + "$(rlocationpath " + target + ")"]
-    py_binary(
-        name = name,
-        srcs = ["node_run.py"],
-        main = "node_run.py",
-        args = args + ["--file", "bench.mjs=$(rlocationpath :bench.mjs)", "--", "bench.mjs"] + run,
-        data = data,
-        deps = ["@rules_python//python/runfiles"],
-    )
+    return run, args, data

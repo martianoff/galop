@@ -527,6 +527,7 @@ bazel test //...                                 # the same suite under Bazel
 bazel run //differential/cmd/perfgate            # the performance gate (docs/FUZZ_AND_PERF.md)
 bazel run //differential/python:perfgate         # the same gate on the Python parsers
 bazel run -c opt //differential/typescript:bench  # the TypeScript timing table
+bazel run //differential/typescript:perfgate     # the same gate on the TypeScript parsers
 ```
 
 ## License

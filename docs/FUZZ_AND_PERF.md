@@ -8,8 +8,9 @@ Two harnesses guard the generated parsers.
 
 Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
-whose expression rule is left-recursive). The [Python gate](#the-python-gate) holds
-galop's Python parsers to the same rules. The input generator works for any grammar
+whose expression rule is left-recursive). The [Python gate](#the-python-gate) and the
+[TypeScript gate](#the-typescript-gate) hold galop's Python and TypeScript
+parsers to the same rules. The input generator works for any grammar
 galop accepts.
 
 ```mermaid
@@ -474,3 +475,49 @@ bazel run //differential/python:perfgate -- --update=differential/perf/python_ba
 
 The baseline is updated as the Go gate's is: counters from any machine, ratios as the
 median of CI runs (see [Updating the baseline](#updating-the-baseline)).
+
+## The TypeScript gate
+
+`bazel run //differential/typescript:perfgate` measures galop's native
+TypeScript parsers against ANTLR's TypeScript target at its fastest: on each of
+its two runtimes, the `antlr4` package (4.13.2) and antlr4ng (3.1.0), in two
+stages, SLL prediction with `BailErrorStrategy` and LL again where that fails.
+Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
+
+- **signoz:** SigNoz's filter expressions
+  ([`differential/signoz/exprs.json`](../differential/signoz/exprs.json)), with
+  SigNoz's `FilterQuery.g4`;
+- **signoz-1k:** the same expressions joined with `OR` into 100 queries of
+  about 1 KB;
+- **gala:** every third file of the GALA corpus.
+
+It keeps the inputs every timed engine parses without a syntax error, writes a
+report in the Go gate's format, and `//differential/cmd/perfjudge` judges it
+against
+[`differential/perf/typescript_baseline.json`](../differential/perf/typescript_baseline.json)
+with the [rules](#the-baselines-rules) the other gates use.
+
+- **Ratios, within 40%:** `<input>/w1/warm/native-vs-fastest`, galop's warm time
+  over the faster ANTLR runtime's in the same round (the median over five rounds
+  of each round's ratio, each sample at least 50 ms). An input with a ratio
+  worse than its baseline is timed again, and judged on the better of the two.
+- **Counters, within 20%:** `native/<input>/bytes-per-pass`, the bytes galop's
+  parser allocates on the JavaScript heap in one warm pass (lexing included),
+  the median of seven passes. V8 does not count allocations, so the gate adds up
+  how much the heap grew between garbage collections (`v8.GCProfiler`); the
+  median is stable to well under 1% from run to run, and does not depend on the
+  machine's speed. It rises with any extra object per token or per node.
+
+CI runs it in the `performance gate` job after the Python gate, enforcing, under
+its own time budget (10 minutes): a cold cache skips it with a notice. Its numbers
+are in the `perf` artifact (`perf-typescript.json`).
+
+```sh
+bazel run //differential/typescript:perfgate                   # report against the baseline
+bazel run //differential/typescript:perfgate -- --enforce=true # exit 1 on a regression
+bazel run //differential/typescript:perfgate -- --update=differential/perf/typescript_baseline.json
+```
+
+Both kinds of number are set from CI runs (ubuntu-latest), the median of several,
+as the baseline's note says: allocation depends on the V8 version, so a local
+Node.js measures its own.

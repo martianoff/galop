@@ -1,0 +1,148 @@
+// The TypeScript performance gate: measures galop's native TypeScript parsers
+// against ANTLR's at their fastest and has perfjudge judge the numbers against
+// differential/perf/typescript_baseline.json, with the rules of the Go and
+// Python gates (see docs/FUZZ_AND_PERF.md).
+//
+// Usage: node perfgate.mjs --judge=<perfjudge> --baseline=<file> [--json=<file>]
+// [--update=<path>] [--enforce=true] [--passes=N] <workload>..., each workload
+// eight arguments, as bench.mjs takes them: <name> <grammar name> <native base>
+// <start rule> <ANTLR dir> <antlr4ng dir> <galop dir> <inputs>. The inputs are
+// those every timed engine parses without a syntax error.
+//
+// Engines: ANTLR's TypeScript parsers on the antlr4 and antlr4ng runtimes, each
+// in two stages (SLL with BailErrorStrategy, then LL where that fails), its
+// fastest; and galop's native parser.
+//
+// - Ratio, "<name>/w1/warm/native-vs-fastest": galop's warm time over the
+//   faster of the two ANTLR runtimes' in the same round, the median over
+//   rounds; a sample lasts at least 50 ms. A workload whose ratio is worse
+//   than the baseline is timed again, and judged on the better of the two.
+// - Counter, "native/<name>/bytes-per-pass": the bytes galop's native parser
+//   allocates on the JavaScript heap in one warm pass, the median of seven
+//   (V8's heap statistics around each garbage collection, from
+//   v8.GCProfiler). It does not depend on the machine's speed or load.
+
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import v8 from "node:v8";
+import { engines, inputsOf } from "./engines.mjs";
+
+const SAMPLE_MS = 50;
+const ALLOC_SAMPLES = 7;
+
+const median = (xs) => {
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+const pass = (run, texts) => {
+  for (const t of texts) {
+    run(t);
+  }
+};
+
+// warm times one pass of each of runs (an object of engines), one sample per
+// round, after two passes to warm up.
+function warm(runs, texts, rounds) {
+  const names = Object.keys(runs);
+  for (const n of names) {
+    pass(runs[n], texts);
+    pass(runs[n], texts);
+  }
+  const reps = {};
+  for (const n of names) {
+    const t0 = performance.now();
+    pass(runs[n], texts);
+    reps[n] = Math.max(1, Math.ceil(SAMPLE_MS / Math.max(performance.now() - t0, 1e-6)));
+  }
+  const out = Object.fromEntries(names.map((n) => [n, []]));
+  for (let r = 0; r < rounds; r++) {
+    for (const n of names) {
+      const t0 = performance.now();
+      for (let k = 0; k < reps[n]; k++) {
+        pass(runs[n], texts);
+      }
+      out[n].push((performance.now() - t0) / reps[n]);
+    }
+  }
+  return out;
+}
+
+// measureTimes adds workload name's ratio and times to report r.
+function measureTimes(name, runs, texts, rounds, r) {
+  const t = warm(runs, texts, rounds);
+  const ratios = t.native.map((g, k) => g / Math.min(t.antlr4[k], t.antlr4ng[k]));
+  r.ratios[name + "/w1/warm/native-vs-fastest"] = median(ratios);
+  for (const [n, ts] of Object.entries(t)) {
+    r.info[name + "/w1/warm/" + n + "-ms"] = median(ts);
+  }
+}
+
+// allocated is the bytes f allocates on the JavaScript heap: what the heap
+// grew by between garbage collections, and after the last.
+function allocated(f) {
+  const profiler = new v8.GCProfiler();
+  const before = v8.getHeapStatistics().used_heap_size;
+  profiler.start();
+  f();
+  const after = v8.getHeapStatistics().used_heap_size;
+  const { statistics } = profiler.stop();
+  let total = 0;
+  let last = before;
+  for (const s of statistics) {
+    total += s.beforeGC.heapStatistics.usedHeapSize - last;
+    last = s.afterGC.heapStatistics.usedHeapSize;
+  }
+  return total + after - last;
+}
+
+const flags = {};
+const workloads = [];
+for (const a of process.argv.slice(2)) {
+  const m = /^--(\w+)=(.*)$/.exec(a);
+  if (m) {
+    flags[m[1]] = m[2];
+  } else {
+    workloads.push(a);
+  }
+}
+const rounds = Number(flags.passes || 5);
+const baseline = JSON.parse(readFileSync(flags.baseline, "utf8"));
+const r = { counters: {}, ratios: {}, info: {} };
+
+for (let i = 0; i + 8 <= workloads.length; i += 8) {
+  const [name, grammar, base, start, antlrDir, ngDir, galopDir, spec] = workloads.slice(i, i + 8);
+  const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir);
+  const runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1] };
+  const texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => run(t) === 0));
+  r.counters["native/" + name + "/files"] = texts.length;
+
+  measureTimes(name, runs, texts, rounds, r);
+  const key = name + "/w1/warm/native-vs-fastest";
+  if (r.ratios[key] > (baseline.ratios?.[key] ?? Infinity)) {
+    const again = { ratios: {}, info: {} };
+    measureTimes(name, runs, texts, rounds, again);
+    r.ratios[key] = Math.min(r.ratios[key], again.ratios[key]);
+    r.info[name + "/timed-again"] = 1;
+  }
+
+  const bytes = [];
+  for (let k = 0; k < ALLOC_SAMPLES; k++) {
+    bytes.push(allocated(() => pass(runs.native, texts)));
+  }
+  r.counters["native/" + name + "/bytes-per-pass"] = Math.round(median(bytes));
+}
+
+const out = flags.json || join(mkdtempSync(join(tmpdir(), "perfgate-ts-")), "report.json");
+writeFileSync(out, JSON.stringify(r, null, 2) + "\n");
+const note = "measured by the TypeScript perfgate on " + process.platform + ", Node " + process.version;
+const cmd = ["-report=" + out, "-baseline=" + flags.baseline, "-title=galop TypeScript performance gate",
+  "-note=" + note, "-enforce=" + (flags.enforce || "false")];
+if (flags.update) {
+  cmd.push("-update=" + flags.update);
+}
+const res = spawnSync(flags.judge, cmd, { stdio: "inherit" });
+process.exit(res.status ?? 1);
