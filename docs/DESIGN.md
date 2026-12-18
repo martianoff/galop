@@ -29,6 +29,7 @@ flowchart LR
 | `golang` | The Go target |
 | `diag` | Diagnostics: ANTLR's error numbers and message formats, galop's own codes |
 | `tool` | The command line: argument parsing, output layout, the per-file pipeline |
+| `memlimit` | The soft memory limit `main` sets under a detected memory cap |
 | `cmd/galop` | `main`: wires the targets and the file system into `tool` |
 
 Each stage is a pure function of the previous stage's output, so stages that do
@@ -1899,6 +1900,50 @@ registry. For each grammar file the front end (read, parse, check, compile,
 analyze) runs in its own `Future`; generation and writes then run in
 command-line order, so output and diagnostics are deterministic and an error
 in one grammar does not stop the others.
+
+### Memory limit
+
+Static analysis of a large grammar can need gigabytes. With GOGC alone, Go's
+collector lets the heap grow to about twice what is live before it collects,
+so under a memory cap a process can die with `fatal error: out of memory`
+although a collection would have freed enough; on Windows the dying process
+can then hang for minutes writing its crash report. Before `tool.Run`, `main`
+calls `memlimit.Apply`, which sets a soft limit (`runtime/debug.SetMemoryLimit`)
+when it finds a cap:
+
+- **Linux:** the lowest memory limit of the process's cgroup and of its
+  ancestors the cgroup mounts show. `/proc/self/mountinfo` gives the cgroup v2
+  mount and the v1 memory controller's mount, `/proc/self/cgroup` the path in
+  each, and the limit files are v2's `memory.max` (`max` is no limit) and
+  v1's `memory.limit_in_bytes` (a number near the largest int64 is no limit).
+- **Windows:** the process memory limit and the job memory limit of the job
+  object the process is in (`QueryInformationJobObject` with
+  `JobObjectExtendedLimitInformation`), the lower one when both are set.
+  When jobs nest, Windows reports the innermost, so a lower limit on an outer
+  job is not seen. The call is in `memlimit/job_windows.go`, through the
+  standard library's `syscall`, so galop takes no dependency on
+  `golang.org/x/sys`; it is built for 64-bit Windows only, where Go lays the
+  structure out as Windows does.
+
+The limit is 85% of the cap. The rest is headroom: the collector runs
+alongside the program, which keeps allocating while a cycle runs, and the cap
+also counts memory Go's limit does not (the executable's code, the operating
+system's thread stacks). Java 20 from grammars-v4 peaks at 2.1 GB with no limit;
+under a 2 GB Windows job it ran out of memory, and with the limit it generates
+in a peak of 1.7 GB.
+
+With no cap, galop sets no limit. A limit taken from physical memory would
+guard against nothing the operating system does not: without a cap, galop
+fails only when the machine as a whole runs out, and how much of it galop may
+take depends on what else runs. It would only make the collector work harder.
+
+A soft limit never makes galop fail where it succeeded before. GOGC is
+unchanged, the heap may still grow past the limit when that much is live, and
+Go keeps the collector to at most about half the CPU near the limit, so a
+grammar that needs more than the limit runs slower, not out of memory. A
+`GOMEMLIMIT` environment variable, which Go applies itself, overrides the
+default: `memlimit` then does nothing (`GOMEMLIMIT=off` means no limit). An
+empty `GOMEMLIMIT` counts as not set, as it does for Go.
 
 ### Grammar imports
 

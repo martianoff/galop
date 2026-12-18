@@ -304,6 +304,18 @@ imports `expr_lexer.py` (see
 Grammar files are processed concurrently and independently: an error in one
 does not stop the others, and output is reported in command-line order.
 
+**Memory.** galop's analysis of a large grammar can take gigabytes. Under a
+memory cap galop can see, it sets Go's soft memory limit to 85% of the cap, so
+the garbage collector works harder near the cap instead of letting the heap
+run into it: the caps it sees are a Linux cgroup's memory limit (v1 or v2, as
+in a container or a CI job) and a Windows job object's process or job memory
+limit. Java 20 from grammars-v4 then generates under a 2 GB cap, where it ran
+out of memory before. The limit is soft: galop never fails for it, the
+collector only runs more often. With no cap, galop sets no limit. A
+`GOMEMLIMIT` environment variable overrides all this: `GOMEMLIMIT=1500MiB`
+sets the limit, `GOMEMLIMIT=off` turns it off (see
+[design](docs/DESIGN.md#memory-limit)).
+
 ### Flavors
 
 The Go target writes one of two kinds of parser, picked with `-Dflavor`:
