@@ -1,0 +1,118 @@
+package memlimit
+
+import (
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+)
+
+val gib int64 = 1024 * 1024 * 1024
+
+func TestDefault(t T) T {
+    val detected = () => Some(2 * gib)
+    val noCap = () => None[int64]()
+    var detectCalls = 0
+    val counted = () => {
+        detectCalls = detectCalls + 1
+        return Some(2 * gib)
+    }
+    val t1 = Eq(t, Default("", detected), Some(2 * gib / 100 * 85))
+    val t2 = Eq(t1, Default("", noCap), None[int64]())
+    // A cap too small to leave a limit is no cap.
+    val t2b = Eq(t2, Default("", () => Some(int64(50))), None[int64]())
+    // GOMEMLIMIT set, to a size or to off, is Go's to apply: nothing changes,
+    // and no cap is looked for.
+    val t3 = Eq(t2b, Default("1700MiB", counted), None[int64]())
+    val t4 = Eq(t3, Default("off", counted), None[int64]())
+    Eq(t4, detectCalls, 0)
+}
+
+func TestParseLimit(t T) T = RunCases[string, Option[int64]](t,
+    (sub, in, want) => Eq(sub, ParseLimit(in), want),
+    Case[string, Option[int64]](Name = "v2 limit", Input = "2147483648\n", Expected = Some(2 * gib)),
+    Case[string, Option[int64]](Name = "v2 no limit", Input = "max\n", Expected = None[int64]()),
+    Case[string, Option[int64]](Name = "v1 no limit", Input = "9223372036854771712\n", Expected = None[int64]()),
+    Case[string, Option[int64]](Name = "zero", Input = "0\n", Expected = None[int64]()),
+    Case[string, Option[int64]](Name = "not a number", Input = "", Expected = None[int64]()),
+)
+
+// The mount lines are from /proc/self/mountinfo of a Docker container with
+// cgroup v2, of a cgroup v1 host, and of a v1 container without a cgroup
+// namespace.
+val v2Mount = "35 26 0:30 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate\n"
+val v1Mounts = "24 23 0:21 / /sys/fs/cgroup ro,nosuid - tmpfs tmpfs ro,mode=755\n" +
+    "30 24 0:26 / /sys/fs/cgroup/cpu,cpuacct rw,nosuid shared:11 - cgroup cgroup rw,cpu,cpuacct\n" +
+    "33 24 0:29 / /sys/fs/cgroup/memory rw,nosuid shared:14 - cgroup cgroup rw,memory\n"
+val v1ContainerMount = "40 30 0:29 /docker/abc /sys/fs/cgroup/memory ro,nosuid master:14 - cgroup cgroup rw,memory\n"
+
+func TestMounts(t T) T {
+    val t1 = Eq(t, Mounts(v2Mount), ArrayOf(Mount("/", "/sys/fs/cgroup", true)))
+    val t2 = Eq(t1, Mounts(v1Mounts), ArrayOf(Mount("/", "/sys/fs/cgroup/memory", false)))
+    val t3 = Eq(t2, Mounts(v1ContainerMount), ArrayOf(Mount("/docker/abc", "/sys/fs/cgroup/memory", false)))
+    val t4 = Eq(t3, Mounts("36 35 0:30 / /mnt/cg\\040roup rw - cgroup2 cgroup2 rw\n"), ArrayOf(Mount("/", "/mnt/cg roup", true)))
+    Eq(t4, Mounts("1 0 8:1 / / rw - ext4 /dev/sda1 rw\nshort - line\n"), EmptyArray[Mount]())
+}
+
+func TestCgroupPath(t T) T {
+    val v1 = "12:pids:/user.slice\n4:memory:/user.slice/session-2.scope\n0::/user.slice/session-2.scope\n"
+    val t1 = Eq(t, CgroupPath("0::/\n", true), Some("/"))
+    val t2 = Eq(t1, CgroupPath(v1, false), Some("/user.slice/session-2.scope"))
+    val t3 = Eq(t2, CgroupPath("7:cpu,memory:/a\n", false), Some("/a"))
+    Eq(t3, CgroupPath("12:pids:/x\n", false), None[string]())
+}
+
+func TestLimitFiles(t T) T {
+    val t1 = Eq(t, LimitFiles(Mount("/", "/sys/fs/cgroup", true), "/"), ArrayOf("/sys/fs/cgroup/memory.max"))
+    val t2 = Eq(t1, LimitFiles(Mount("/", "/sys/fs/cgroup", true), "/user.slice/a.scope"),
+        ArrayOf("/sys/fs/cgroup/user.slice/a.scope/memory.max", "/sys/fs/cgroup/user.slice/memory.max", "/sys/fs/cgroup/memory.max"))
+    val t3 = Eq(t2, LimitFiles(Mount("/docker/abc", "/sys/fs/cgroup/memory", false), "/docker/abc"),
+        ArrayOf("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+    // Cgroups the mount does not show: another branch, and one above the
+    // root of a cgroup namespace.
+    val t4 = Eq(t3, LimitFiles(Mount("/docker/abc", "/sys/fs/cgroup/memory", false), "/docker/other"), EmptyArray[string]())
+    Eq(t4, LimitFiles(Mount("/", "/sys/fs/cgroup", true), "/../../x"), EmptyArray[string]())
+}
+
+// reader reads files from an in-memory list of paths and contents.
+func reader(files Array[Tuple[string, string]]) func(string) Option[string] =
+    (name) => files.Find((f) => f.V1 == name).Map((f) => f.V2)
+
+func TestCgroupLimit(t T) T = RunCases[Array[Tuple[string, string]], Option[int64]](t,
+    (sub, in, want) => Eq(sub, CgroupLimit(reader(in)), want),
+    Case[Array[Tuple[string, string]], Option[int64]](
+        Name = "v2 container",
+        Input = ArrayOf(("/proc/self/mountinfo", v2Mount), ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "2147483648\n")),
+        Expected = Some(2 * gib),
+    ),
+    Case[Array[Tuple[string, string]], Option[int64]](
+        Name = "v2 container without a limit",
+        Input = ArrayOf(("/proc/self/mountinfo", v2Mount), ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "max\n")),
+        Expected = None[int64](),
+    ),
+    Case[Array[Tuple[string, string]], Option[int64]](
+        Name = "v2 limit on an ancestor, lower than the cgroup's own",
+        Input = ArrayOf(("/proc/self/mountinfo", v2Mount), ("/proc/self/cgroup", "0::/ci.slice/job.scope\n"),
+            ("/sys/fs/cgroup/ci.slice/job.scope/memory.max", "max\n"),
+            ("/sys/fs/cgroup/ci.slice/memory.max", "1073741824\n")),
+        Expected = Some(gib),
+    ),
+    Case[Array[Tuple[string, string]], Option[int64]](
+        Name = "v1 host",
+        Input = ArrayOf(("/proc/self/mountinfo", v1Mounts), ("/proc/self/cgroup", "4:memory:/build\n0::/build\n"),
+            ("/sys/fs/cgroup/memory/build/memory.limit_in_bytes", "4294967296\n"),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "9223372036854771712\n")),
+        Expected = Some(4 * gib),
+    ),
+    Case[Array[Tuple[string, string]], Option[int64]](
+        Name = "v1 container without a cgroup namespace",
+        Input = ArrayOf(("/proc/self/mountinfo", v1ContainerMount), ("/proc/self/cgroup", "4:memory:/docker/abc\n"),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "2147483648\n")),
+        Expected = Some(2 * gib),
+    ),
+    Case[Array[Tuple[string, string]], Option[int64]](
+        Name = "no cgroup files",
+        Input = EmptyArray[Tuple[string, string]](),
+        Expected = None[int64](),
+    ),
+)

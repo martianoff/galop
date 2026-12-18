@@ -1,0 +1,160 @@
+// Package memlimit gives galop a soft memory limit when the process runs under
+// a memory cap it can detect and GOMEMLIMIT is not set.
+//
+// galop's static analysis can need a lot of memory on large grammars. Go's
+// garbage collector, left to GOGC alone, lets the heap grow to twice what is
+// live before it collects; under a cap (a container's cgroup, a CI runner, a
+// Windows job object) the process then dies with "fatal error: out of
+// memory" although a collection would have freed enough. A soft limit
+// (runtime/debug.SetMemoryLimit) makes the collector run harder as the heap
+// nears it. It never makes galop fail: GOGC is unchanged, the heap may still
+// grow past the limit, and Go caps the CPU the collector takes near it.
+package memlimit
+
+import (
+    "os"
+    "path"
+    "runtime"
+    "runtime/debug"
+    "strconv"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    "martianoff/gala/fs"
+)
+
+// Percent is the share of a detected memory cap galop sets as its soft limit.
+// The rest is headroom for what the limit does not hold back: the collector
+// runs alongside the program, which keeps allocating during a cycle, and the
+// cap also counts memory Go's limit does not (the executable's code, the
+// operating system's thread stacks). 85% keeps Java 20 from grammars-v4,
+// which peaks at 2.1 GB with no limit, within a 2 GB cap (peak 1.7 GB) at
+// about the same speed.
+val Percent int64 = 85
+
+// Default is the soft memory limit, in bytes, galop sets: Percent of the
+// memory cap detect finds, or None when gomemlimit (the GOMEMLIMIT
+// environment variable) is set, which Go applies itself, or when there is no
+// cap. detect is not called when GOMEMLIMIT is set.
+//
+// With no cap there is no limit, rather than one taken from physical memory:
+// the process then fails only when the machine as a whole runs out, which a
+// limit cannot prevent, and the share of memory galop may take depends on
+// what else runs. A limit there would only make the collector work harder.
+func Default(gomemlimit string, detect func() Option[int64]) Option[int64] =
+    if (gomemlimit != "") None()
+    else detect().Map((c) => c / 100 * Percent).Filter((l) => l > 0)
+
+// Apply sets the soft memory limit Default picks for this process, if it picks
+// one, and returns it. Go reads GOMEMLIMIT itself; an empty value counts as
+// not set, as it does for Go.
+func Apply() Option[int64] {
+    val limit = Default(os.Getenv("GOMEMLIMIT"), Detect)
+    limit.ForEach((l) => { debug.SetMemoryLimit(l) })
+    limit
+}
+
+// Detect is the memory cap of this process: the lowest limit of its cgroups
+// on Linux, its Windows job object's process or job memory limit on Windows,
+// None elsewhere or when there is none.
+func Detect() Option[int64] = runtime.GOOS match {
+    case "linux" => CgroupLimit(readFile)
+    case "windows" => {
+        val (limit, ok) = jobMemoryLimit()
+        When(ok, limit)
+    }
+    case _ => None()
+}
+
+// readFile is a file's text, or None if it cannot be read.
+func readFile(name string) Option[string] = fs.ReadFileString(name).ToOption()
+
+// Mount is a cgroup file system as /proc/self/mountinfo lists it: Root is the
+// directory of the cgroup hierarchy it shows, Point where it is mounted, and
+// V2 whether it is the unified (v2) hierarchy rather than v1's memory
+// controller.
+struct Mount(Root string, Point string, V2 bool)
+
+// Mounts are the cgroup v2 mounts and the cgroup v1 mounts of the memory
+// controller in mountinfo, the text of /proc/self/mountinfo.
+func Mounts(mountinfo string) Array[Mount] = lines(mountinfo).Collect(mountOf)
+
+// mountOf is the cgroup mount a line of mountinfo describes, if it is one. A
+// line is `id parent major:minor root point options [optional...] - type
+// source superoptions`.
+func mountOf(line string) Option[Mount] {
+    val fields = ArrayOf(strings.Fields(line)...)
+    val dash = fields.IndexOf("-")
+    if (dash < 6 || dash + 1 >= fields.Size()) None()
+    else {
+        val superOptions = ArrayOf(strings.Split(fields.GetOption(dash + 3).GetOrElse(""), ",")...)
+        fields.Get(dash + 1) match {
+            case "cgroup2" => Some(Mount(unescape(fields.Get(3)), unescape(fields.Get(4)), true))
+            case "cgroup" if superOptions.Contains("memory") => Some(Mount(unescape(fields.Get(3)), unescape(fields.Get(4)), false))
+            case _ => None()
+        }
+    }
+}
+
+// unescape undoes mountinfo's octal escapes of a path's space, tab, newline
+// and backslash.
+func unescape(field string) string =
+    strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(field)
+
+// CgroupPath is the path of this process's cgroup in the v2 hierarchy, or in
+// the v1 hierarchy of the memory controller, from cgroups, the text of
+// /proc/self/cgroup. A line is `id:controllers:path`; v2's is `0::path`.
+func CgroupPath(cgroups string, v2 bool) Option[string] =
+    lines(cgroups).Collect((line) => cgroupEntry(line, v2)).HeadOption()
+
+// cgroupEntry is the path a line of /proc/self/cgroup gives, if the line is
+// for the v2 hierarchy (v2) or for v1's memory controller (not v2).
+func cgroupEntry(line string, v2 bool) Option[string] {
+    val parts = ArrayOf(strings.SplitN(line, ":", 3)...)
+    parts.GetOption(2).Filter((_) =>
+        if (v2) parts.Get(0) == "0" && parts.Get(1) == ""
+        else ArrayOf(strings.Split(parts.Get(1), ",")...).Contains("memory"))
+}
+
+// ParseLimit reads a cgroup memory limit file: memory.max (v2), where `max`
+// means none, or memory.limit_in_bytes (v1), where none is a number near the
+// largest int64. Any limit of 4 EiB or more counts as none.
+func ParseLimit(text string) Option[int64] =
+    strconv.ParseInt(strings.TrimSpace(text), 10, 64).ToOption().Filter((n) => n > 0 && n < int64(1) << 62)
+
+// CgroupLimit is the lowest memory limit of this process's cgroup and of its
+// ancestors that the cgroup mounts show, read through read, which gives a
+// file's text or None. A limit of an ancestor applies to the cgroup too.
+func CgroupLimit(read func(string) Option[string]) Option[int64] =
+    read("/proc/self/mountinfo").FlatMap((mountinfo) => read("/proc/self/cgroup").FlatMap((cgroups) =>
+        Mounts(mountinfo)
+            .FlatMap((m) => CgroupPath(cgroups, m.V2).Map((p) => LimitFiles(m, p)).GetOrElse(EmptyArray[string]()))
+            .Collect((file) => read(file).FlatMap(ParseLimit))
+            .ReduceOption((a, b) => if (a < b) a else b)))
+
+// LimitFiles are the memory limit files of cgroup (a path in the hierarchy)
+// and of its ancestors up to the top of mount, deepest first. A cgroup outside
+// what the mount shows has none: one in another branch of the hierarchy, or
+// one above a cgroup namespace's root (`/..`).
+func LimitFiles(mount Mount, cgroup string) Array[string] {
+    val name = if (mount.V2) "memory.max" else "memory.limit_in_bytes"
+    val top = path.Clean(mount.Point)
+    val relative =
+        if (mount.Root == "/") Some(cgroup)
+        else When(cgroup == mount.Root || strings.HasPrefix(cgroup, mount.Root + "/"), strings.TrimPrefix(cgroup, mount.Root))
+    relative.Map((rel) => path.Join(top, rel)).Filter((dir) => within(dir, top)) match {
+        case Some(dir) => dirsUp(dir, top).Map((d) => path.Join(d, name))
+        case None() => EmptyArray[string]()
+    }
+}
+
+// within reports whether dir is top or below it.
+func within(dir string, top string) bool = dir == top || strings.HasPrefix(dir, strings.TrimSuffix(top, "/") + "/")
+
+// dirsUp is dir and each of its parents up to top; dir is within top.
+func dirsUp(dir string, top string) Array[string] =
+    if (dir == top || !within(dir, top)) ArrayOf(dir)
+    else dirsUp(path.Dir(dir), top).Prepend(dir)
+
+// lines are the non-empty lines of text.
+func lines(text string) Array[string] = ArrayOf(strings.Split(text, "\n")...).Filter((l) => strings.TrimSpace(l) != "")
