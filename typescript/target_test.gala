@@ -1,6 +1,7 @@
 package typescript
 
 import (
+    "regexp"
     "strings"
 
     . "martianoff/gala/collection_immutable"
@@ -73,11 +74,15 @@ func TestLexerModule(t T) T {
 
 // TestLexerReservesItsNames checks that a token named like something the
 // lexer module declares, or the parser module that re-exports its constants,
-// gets a trailing underscore, so that neither hides the other.
+// or like a global the modules use, gets a trailing underscore, so that
+// neither hides the other.
 func TestLexerReservesItsNames(t T) T = RunCases(t, (sub, name, want) => IsTrue(sub, strings.Contains(fileOf(s"lexer grammar R;\n$name : 'x' ;\n", "r_lexer.ts"), want)),
     Case[string, string](Name = "LexerModeError", Input = "LexerModeError", Expected = "export const LexerModeError_ = 1;"),
     Case[string, string](Name = "Tokens", Input = "Tokens", Expected = "export const Tokens_ = 1;"),
     Case[string, string](Name = "Node", Input = "Node", Expected = "export const Node_ = 1;"),
+    Case[string, string](Name = "Error", Input = "Error", Expected = "export const Error_ = 1;"),
+    Case[string, string](Name = "Map", Input = "Map", Expected = "export const Map_ = 1;"),
+    Case[string, string](Name = "Int32Array", Input = "Int32Array", Expected = "export const Int32Array_ = 1;"),
 )
 
 // TestNativeTsName checks the names the lexer module escapes: its own
@@ -174,3 +179,50 @@ func TestNativeFlavorOption(t T) T {
     val (g, c) = grammartest.Compile(src)
     Eq(t, Target().FileNames(g, c, nativeOptions), generate(src).V1)
 }
+
+// jsGlobals are the globals of JavaScript (ECMAScript's and Node.js's) and
+// TypeScript's library types a generated module could use.
+val jsGlobals = ArrayOf(
+    "Object", "Function", "Array", "Number", "Infinity", "NaN", "Boolean", "String", "Symbol", "Date",
+    "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError",
+    "SyntaxError", "TypeError", "URIError", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array",
+    "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
+    "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set", "WeakMap",
+    "WeakSet", "Proxy", "Reflect", "FinalizationRegistry", "WeakRef", "Iterator", "SharedArrayBuffer",
+    "Buffer", "URL", "TextEncoder", "TextDecoder", "Performance", "performance", "console", "process",
+    "globalThis", "undefined", "parseInt", "parseFloat", "isNaN", "isFinite", "queueMicrotask",
+    "structuredClone", "setTimeout", "ReadonlyArray", "ReadonlyMap", "ReadonlySet", "Iterable",
+    "IterableIterator", "Record", "Readonly", "Partial", "Required", "Pick", "Omit", "Exclude",
+    "Extract", "NonNullable", "ReturnType", "PropertyKey",
+)
+
+// TestModulesUseOnlyTheirGlobals checks that the generated lexer and parser
+// modules use no global besides lexgen.TsGlobals, the names a token may not
+// take: a lexer with modes, more and a recursive rule matched on the ATN, and
+// a parser with left recursion, a `~` set, labels and recovery. Comments and
+// strings are left out.
+func TestModulesUseOnlyTheirGlobals(t T) T {
+    val depth = codegen.Options(Defines = ArrayOf(g4.OptionEntry("lexerDepth", "1")))
+    val lexer = "lexer grammar M;\nNEST : '(' (NEST | ~[()])* ')' ;\nOPEN : '\"' -> more, pushMode(S) ;\nWS : ' '+ -> skip ;\nmode S;\nCLOSE : '\"' -> popMode ;\nCH : . -> more ;\n"
+    val parser = "grammar E;\ns : e (',' e)* EOF ;\ne : e '*' e | e '+' e | x=ID | '(' e ')' | ~(',' | ID)+ ;\nID : [a-z]+ ;\n"
+    val code = filesOf(lexer, depth).AppendAll(filesOf(parser, codegen.Options())).Map(_.Content).MkString("\n")
+    val t1 = IsTrue(t, strings.Contains(code, "_DYNAMIC"))
+    val bare = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`).ReplaceAllString(
+        regexp.MustCompile(`//[^\n]*`).ReplaceAllString(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(code, ""), ""), "")
+    val used = ArrayFromSlice(regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`).FindAllString(bare, -1))
+        .Filter((w) => jsGlobals.Contains(w)).Distinct().Sorted()
+    Eq(t1, used.Filter((w) => !lexgen.TsGlobals.Contains(w)), EmptyArray[string]())
+}
+
+// filesOf generates src's files with opts, with the grammar's analysis.
+func filesOf(src string, opts codegen.Options) Array[codegen.OutputFile] {
+    val (g, c) = grammartest.Compile(src)
+    val analyzed = c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))
+    Target().Generate(codegen.Input(g, c, analyzed), opts).Fold((_) => EmptyArray[codegen.OutputFile](), (files) => files)
+}
+
+// TestEntryNameClash checks that rules whose entry functions would have the
+// same name are an error: the module would declare one function twice.
+func TestEntryNameClash(t T) T =
+    Eq(t, generate("grammar C;\ns : x xWithRecovery EOF ;\nx : ID ;\nxWithRecovery : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
+        "TypeScript target: rules x and xWithRecovery both get the entry function parseXWithRecovery; rename one of them")

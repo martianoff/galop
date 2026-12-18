@@ -16,7 +16,10 @@ lists every merged pull request.
   fastest (SLL, then LL where SLL fails) on SigNoz's filter queries and CEL,
   6.6× on the GALA corpus, and 55× to 110× faster on SigNoz's queries than
   ANTLR's default LL mode. Grammars with actions or predicates, and an
-  `antlr` flavor that builds ANTLR's contexts, are not supported yet.
+  `antlr` flavor that builds ANTLR's contexts, are not supported yet. One
+  known difference: galop keeps a parser's `~` set whose excluded types
+  start with a run from type 1, which ANTLR's JavaScript runtime gets wrong
+  (see DESIGN).
 - **Changed:** under a memory cap it can detect, a Linux cgroup's memory
   limit or a Windows job object's process or job memory limit, galop sets
   Go's soft memory limit to 85% of the cap, so the garbage collector works

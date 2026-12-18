@@ -88,10 +88,12 @@ func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Eithe
 // nativeParserFile is the parser module of a grammar with parser rules, which
 // imports the lexer module lexerModule; none otherwise. A grammar it cannot
 // parse (see unsupported) gets a module that says why when imported, so that
-// its lexer module is still written.
+// its lexer module is still written. Rules whose entry functions would have
+// the same name are an error (see entryClashes).
 func nativeParserFile(in codegen.Input, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
-    (in.Compiled.Parser, in.Analysis) match {
-        case (Some(p), Some(an)) => {
+    (in.Compiled.Parser, in.Analysis, entryClashes(in.Compiled.Rules)) match {
+        case (Some(_), _, clashes) if clashes.NonEmpty() => Left(clashes)
+        case (Some(p), Some(an), _) => {
             val code = unsupported(in.Compiled.Rules) match {
                 case Array() => nativeParser(penv(
                     grammar = in.Grammar.Name,
@@ -108,6 +110,17 @@ func nativeParserFile(in codegen.Input, lexerModule string) Either[Array[string]
         }
         case _ => Right(EmptyArray[codegen.OutputFile]())
     }
+
+// entryClashes says which rules would get entry functions of the same name:
+// rule x's are parseX and parseXWithRecovery, so rules x and xWithRecovery
+// both get parseXWithRecovery, and the module would not load.
+func entryClashes(rules Array[atn.RuleIR]) Array[string] {
+    val entries = rules.FlatMap((r) => ArrayOf((EntryName(r.Name), r.Name), (EntryName(r.Name) + "WithRecovery", r.Name)))
+    entries.ZipWithIndex().FlatMap((e) => entries.Take(e.V2).Find(_.V1 == e.V1.V1) match {
+        case Some(first) => ArrayOf(s"TypeScript target: rules ${first.V2} and ${e.V1.V2} both get the entry function ${e.V1.V1}; rename one of them")
+        case None() => EmptyArray[string]()
+    })
+}
 
 // unsupportedModule is a parser module that throws an Error, with problems,
 // when imported.

@@ -1584,6 +1584,25 @@ TypeScript output follows the JavaScript runtime where it does:
   end in `Tokens` are UTF-16 offsets into the string, so that
   `src.slice(start, end)` is its text.
 
+One known exception: the JavaScript runtime's `IntervalSet.removeRange`
+drops the whole complement of a `~` set in the parser when the excluded
+types start with a run from type 1 that spans two types or more (`~(';' |
+'x')` with `';'` type 1 and `'x'` type 2). Its sync, expected sets and
+recovery then lose the set: for `stat : ~(';' | 'x')+ '!' | ';' ;` and the
+input `a !`, ANTLR reports `mismatched input 'a' expecting {<EOF>, ';'}`
+where galop parses `(stat a !)`. galop keeps the correct set. The test
+grammar `differential/typescript/Neg.g4` has such sets; its test compares
+galop with ANTLR's runtime with `removeRange` corrected, and checks that the
+runtime as it is still differs on some inputs, so the exception stays
+covered.
+
+A token, channel or mode named like a name the modules declare, a global
+they use (`Error`, `Map`, `Math`, `Int32Array`; `lexgen.TsGlobals`) or a
+reserved word gets a trailing underscore (`Error_`). Rule `x`'s entry
+functions are `parseX` and `parseXWithRecovery`, so rules `x` and
+`xWithRecovery` would declare one function twice: galop reports that as an
+error and writes no parser module.
+
 ## Code generation (`codegen`, `golang`)
 
 `codegen.Target` (in `codegen/target.gala`) is the extension point for languages:

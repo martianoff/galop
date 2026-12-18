@@ -123,7 +123,7 @@ def _files(name, grammar_name, antlr4ng, prefix = ""):
 def _package(name, repo):
     return ["--package", name + "=$(rlocationpath " + repo + "//:package.json)"]
 
-def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None):
+def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, flags = []):
     """Checks galop's native TypeScript lexer and parser against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
@@ -141,6 +141,7 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
       lexer: see ts_parsers.
       samples: a file of sentences in galop-sample's format, used instead of
         sampling.
+      flags: parser_test.mjs's flags (--negated-sets).
     """
     ts_parsers(name, grammar, grammar_name, lexer, imports)
     if samples:
@@ -172,7 +173,7 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
                ["--file", "parser_test.mjs=$(rlocationpath :parser_test.mjs)", "--",
                 "parser_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start,
                 "rloc:$(rlocationpath :" + name + "_samples)"] +
-               (["@manifest:$(rlocationpath " + corpus + ")"] if corpus else []),
+               (["@manifest:$(rlocationpath " + corpus + ")"] if corpus else []) + flags,
         data = data + [
             _NODE,
             ":parser_test.mjs",
@@ -180,6 +181,73 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
             "@npm_antlr4//:files",
             "@npm_antlr4//:package.json",
         ] + ([corpus] if corpus else []),
+        deps = ["@rules_python//python/runfiles"],
+    )
+
+def ts_lexer_test(name, grammar, grammar_name, inputs, defines = []):
+    """Checks galop's native TypeScript lexer of a lexer grammar against ANTLR's.
+
+    It generates and compiles ANTLR 4.13.1's TypeScript lexer and galop's,
+    and runs lexer_test.mjs over inputs with the antlr4 runtime as
+    `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the lexer grammar's label.
+      grammar_name: the name the grammar declares (`lexer grammar Modes;`).
+      inputs: a file of inputs, one a line, with backslash escapes.
+      defines: -D options for galop (`lexerDepth=2`).
+    """
+    base = grammar_name[:-len("Lexer")] if grammar_name.endswith("Lexer") and grammar_name != "Lexer" else grammar_name
+    galop_module = base.lower() + "_lexer"
+    native.genrule(
+        name = name + "_antlr_ts",
+        srcs = [grammar],
+        outs = [name + "/antlr_ts/" + grammar_name + ".ts"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -no-listener \
+                -Xexact-output-dir -o "$$out" $(location {grammar})
+            cp "$$out"/{module}.ts $@
+            rm -rf "$$out"
+        """.format(name = name, grammar = grammar, module = grammar_name),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    _compile(name + "_antlr_js", [":" + name + "_antlr_ts"], [name + "/antlr/" + grammar_name + ".js"], _ANTLR_TSC)
+    native.genrule(
+        name = name + "_galop_ts",
+        srcs = ["//cmd/galop", grammar],
+        outs = [name + "/galop_ts/" + galop_module + ".ts"],
+        cmd = "$(location //cmd/galop) -Dlanguage=TypeScript {defines} -Xexact-output-dir -o $(RULEDIR)/{name}/galop_ts $(location {grammar})".format(
+            defines = " ".join(["-D" + d for d in defines]),
+            name = name,
+            grammar = grammar,
+        ),
+    )
+    _compile(name + "_galop_js", [":" + name + "_galop_ts"], [name + "/galop/" + galop_module + ".js"], _GALOP_TSC)
+
+    modules = [":" + name + "/antlr/" + grammar_name + ".js", ":" + name + "/galop/" + galop_module + ".js"]
+    py_test(
+        name = name + "_test",
+        size = "medium",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] +
+               ["--file", "antlr/" + grammar_name + ".js=$(rlocationpath " + modules[0] + ")"] +
+               ["--file", "galop/" + galop_module + ".js=$(rlocationpath " + modules[1] + ")"] +
+               _package("antlr4", "@npm_antlr4") +
+               ["--file", "lexer_test.mjs=$(rlocationpath :lexer_test.mjs)", "--",
+                "lexer_test.mjs", "dir:antlr", "dir:galop", grammar_name, galop_module,
+                "rloc:$(rlocationpath " + inputs + ")"],
+        data = modules + [
+            _NODE,
+            ":lexer_test.mjs",
+            inputs,
+            "@npm_antlr4//:files",
+            "@npm_antlr4//:package.json",
+        ],
         deps = ["@rules_python//python/runfiles"],
     )
 

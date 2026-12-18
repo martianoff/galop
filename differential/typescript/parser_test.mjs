@@ -28,17 +28,56 @@
 //     ANTLR reports, in order.
 //
 // It exits 1 on any mismatch, or when no input is valid.
+//
+// With --negated-sets, ANTLR's runtime is compared with IntervalSet.removeRange
+// corrected. The JavaScript runtime's drops the whole complement of a `~` set
+// whose first run starts at token type 1 and spans two types or more, so its
+// sync, expected sets and recovery lose the set; galop keeps the correct set
+// (the known difference in docs/DESIGN.md, "The TypeScript target"). The test
+// then also parses every input with the runtime as it is, and fails unless
+// some input shows the difference, so that it stays covered.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CharStreams, CommonTokenStream, DFA, ErrorListener } from "antlr4";
+import { CharStreams, CommonTokenStream, DFA, ErrorListener, Interval, IntervalSet } from "antlr4";
 
-const [antlrDir, galopDir, grammar, base, start, samplePath, ...files] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const negatedSets = argv.includes("--negated-sets");
+const [antlrDir, galopDir, grammar, base, start, samplePath, ...files] = argv.filter((a) => a !== "--negated-sets");
 
-const load = async (dir, name) => import(pathToFileURL(join(dir, name + ".js")).href);
+const load = async (dir, name, query = "") => import(pathToFileURL(join(dir, name + ".js")).href + query);
 const Lexer = (await load(antlrDir, grammar + "Lexer")).default;
 const Parser = (await load(antlrDir, grammar + "Parser")).default;
+// RawParser is a second instance of ANTLR's parser module, with an ATN of its
+// own: the sets it caches are those of the runtime as it is.
+const RawParser = negatedSets ? (await load(antlrDir, grammar + "Parser", "?raw")).default : null;
+
+// removeRange is IntervalSet.removeRange corrected: it removes the interval v
+// (its stop exclusive) from each interval it overlaps.
+const rawRemoveRange = IntervalSet.prototype.removeRange;
+function removeRange(v) {
+  if (this.intervals === null) {
+    return;
+  }
+  const out = [];
+  for (const i of this.intervals) {
+    if (v.stop <= i.start || v.start >= i.stop) {
+      out.push(i);
+      continue;
+    }
+    if (i.start < v.start) {
+      out.push(new Interval(i.start, v.start));
+    }
+    if (v.stop < i.stop) {
+      out.push(new Interval(v.stop, i.stop));
+    }
+  }
+  this.intervals = out;
+}
+if (negatedSets) {
+  IntervalSet.prototype.removeRange = removeRange;
+}
 const native = await load(galopDir, base + "_lexer");
 const parser = await load(galopDir, base + "_parser");
 const entry = "parse" + start[0].toUpperCase() + start.slice(1);
@@ -163,12 +202,12 @@ function galopTokens(text) {
 
 // antlrParse is ANTLR's parse of text: its tree, the parser's errors (a
 // Counter) and every error, the lexer's and the parser's (a Recorder).
-function antlrParse(text) {
+function antlrParse(text, P = Parser) {
   const lexer = new Lexer(CharStreams.fromString(text));
   lexer.removeErrorListeners();
   const recorder = new Recorder();
   lexer.addErrorListener(recorder);
-  const p = new Parser(new CommonTokenStream(lexer));
+  const p = new P(new CommonTokenStream(lexer));
   p.removeErrorListeners();
   const counter = new Counter();
   p.addErrorListener(counter);
@@ -180,13 +219,26 @@ function antlrParse(text) {
 
 // freshParse is antlrParse as in a fresh process: with empty DFAs, which are
 // put back after.
-function freshParse(text) {
-  const saved = Parser.DecisionsToDFA;
-  Parser.DecisionsToDFA = Parser._ATN.decisionToState.map((ds, i) => new DFA(ds, i));
+function freshParse(text, P = Parser) {
+  const saved = P.DecisionsToDFA;
+  P.DecisionsToDFA = P._ATN.decisionToState.map((ds, i) => new DFA(ds, i));
   try {
-    return antlrParse(text);
+    return antlrParse(text, P);
   } finally {
-    Parser.DecisionsToDFA = saved;
+    P.DecisionsToDFA = saved;
+  }
+}
+
+// rawDiffers reports whether the runtime as it is, with its removeRange,
+// gives another tree or other errors for text than the corrected one.
+function rawDiffers(text) {
+  const [tree, , recorder] = freshParse(text);
+  IntervalSet.prototype.removeRange = rawRemoveRange;
+  try {
+    const [rawTree, , rawRecorder] = freshParse(text, RawParser);
+    return rawTree !== tree || show(rawRecorder.errors) !== show(recorder.errors);
+  } finally {
+    IntervalSet.prototype.removeRange = removeRange;
   }
 }
 
@@ -209,7 +261,11 @@ for (const arg of files) {
 const problems = [];
 const times = [0, 0];
 let valid = 0;
+let known = 0;
 for (const [name, text] of inputs) {
+  if (negatedSets && rawDiffers(text)) {
+    known++;
+  }
   const brief = show(text.slice(0, 80));
   const want = antlrTokens(text);
   const got = galopTokens(text);
@@ -260,6 +316,12 @@ for (const [name, text] of inputs) {
 }
 console.log(inputs.length + " inputs (" + valid + " valid), " + problems.length + " problems; ANTLR " +
   (times[0] / 1000).toFixed(2) + "s, galop " + (times[1] / 1000).toFixed(2) + "s");
+if (negatedSets) {
+  console.log(known + " inputs where ANTLR's runtime as it is differs, the known difference of its removeRange");
+  if (known === 0) {
+    problems.push("no input shows the known difference of ANTLR's removeRange: is the test still needed?");
+  }
+}
 for (const p of problems.slice(0, 10)) {
   console.log(p);
 }
