@@ -1,0 +1,118 @@
+package typescript
+
+import (
+    "strconv"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// typescriptTarget generates TypeScript (`-Dlanguage=TypeScript`, ANTLR's
+// name for it).
+struct typescriptTarget()
+
+// Target is the TypeScript code generator: lexers and parsers in the native
+// flavor (see TypeScriptFlavors).
+func Target() codegen.Target = typescriptTarget()
+
+func (t typescriptTarget) Language() string = "TypeScript"
+
+// TypeScriptFlavors are the values of the TypeScript target's `flavor`
+// option; the first is the default.
+//
+//   - `native`: `<base>_lexer.ts` and `<base>_parser.ts`, galop's own token
+//     arrays and tree, with no dependency.
+//
+// An `antlr` flavor, API-compatible with ANTLR's generated TypeScript
+// parsers, is not written yet.
+val TypeScriptFlavors = ArrayOf("native")
+
+func (t typescriptTarget) Flavors() Array[string] = TypeScriptFlavors
+
+// baseName is the grammar name without the trailing `Lexer` of a lexer
+// grammar or `Parser` of a parser grammar: `ExprLexer` gives the module
+// `expr_lexer.ts`, and `ExprParser` the module `expr_parser.ts`.
+func baseName(g g4.Grammar) string = g.Kind match {
+    case g4.LexerOnly() if g.Name != "Lexer" => strings.TrimSuffix(g.Name, "Lexer")
+    case g4.ParserOnly() if g.Name != "Parser" => strings.TrimSuffix(g.Name, "Parser")
+    case _ => g.Name
+}
+
+// vocabLexerModule is the native lexer module of the lexer grammar a parser
+// grammar's tokenVocab option names (`ExprLexer` gives `expr_lexer`).
+func vocabLexerModule(g g4.Grammar) Option[string] = g4.TokenVocabName(g).Map((name) =>
+    strings.ToLower(if (name != "Lexer") strings.TrimSuffix(name, "Lexer") else name) + "_lexer")
+
+// lexerFileName names the lexer's module: the base name lowercased, as the
+// Python target names it (`expr_lexer.ts`).
+func lexerFileName(g g4.Grammar) string = strings.ToLower(baseName(g)) + "_lexer.ts"
+
+// parserFileName names the parser's module (`expr_parser.ts`).
+func parserFileName(g g4.Grammar) string = strings.ToLower(baseName(g)) + "_parser.ts"
+
+// FileNames lists the lexer's module, for a grammar with lexer rules, and
+// the parser's, for a combined grammar or a parser grammar with the
+// tokenVocab option.
+func (t typescriptTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = ArrayOf(
+    c.Lexer.Map((_) => lexerFileName(g)),
+    c.Parser.Filter((_) => c.Lexer.IsDefined() || vocabLexerModule(g).IsDefined()).Map((_) => parserFileName(g)),
+).Collect((n) => n)
+
+// Generate writes the lexer of a lexer or combined grammar and the parser of
+// a combined or parser grammar: the parser reads the native lexer's tokens (a
+// parser grammar's, those of the lexer grammar its tokenVocab option names).
+func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
+    in.Compiled.Lexer match {
+        case Some(_) => {
+            val name = lexerFileName(in.Grammar)
+            val lexer = lexgen.NativeTypeScriptLexerFile(in, opts, name)
+            val parser = nativeParserFile(in, strings.TrimSuffix(name, ".ts"))
+            lexer match {
+                case Right(l) => parser.Map((p) => ArrayOf(l).AppendAll(p))
+                case Left(le) => Left(le.AppendAll(parser.Fold((pe) => pe, (_) => EmptyArray[string]())))
+            }
+        }
+        // A parser grammar's parser imports the native lexer of the lexer
+        // grammar its tokenVocab option names.
+        case None() => vocabLexerModule(in.Grammar) match {
+            case Some(module) => nativeParserFile(in, module)
+            case None() => Left(ArrayOf("TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"))
+        }
+    }
+
+// nativeParserFile is the parser module of a grammar with parser rules, which
+// imports the lexer module lexerModule; none otherwise. A grammar it cannot
+// parse (see unsupported) gets a module that says why when imported, so that
+// its lexer module is still written.
+func nativeParserFile(in codegen.Input, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
+    (in.Compiled.Parser, in.Analysis) match {
+        case (Some(p), Some(an)) => {
+            val code = unsupported(in.Compiled.Rules) match {
+                case Array() => nativeParser(penv(
+                    grammar = in.Grammar.Name,
+                    lexerModule = lexerModule,
+                    vocab = in.Compiled.Vocab,
+                    parser = p,
+                    rules = in.Compiled.Rules,
+                    plans = an.Plans,
+                    analysis = an,
+                ))
+                case problems => unsupportedModule(in.Grammar.Name, problems)
+            }
+            Right(ArrayOf(codegen.OutputFile(parserFileName(in.Grammar), code)))
+        }
+        case _ => Right(EmptyArray[codegen.OutputFile]())
+    }
+
+// unsupportedModule is a parser module that throws an Error, with problems,
+// when imported.
+func unsupportedModule(grammar string, problems Array[string]) string =
+    s"// Generated by galop from $grammar.g4. DO NOT EDIT.\n" +
+        s"// galop cannot generate the native TypeScript parser of the $grammar grammar:\n" +
+        problems.Map((m) => "// " + m + "\n").MkString("") + "\n" +
+        "throw new Error(\n" + problems.Map((m) => "  " + strconv.Quote(m + "; ")).MkString(" +\n") + "\n);\n\nexport {};\n"

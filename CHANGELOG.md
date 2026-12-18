@@ -5,6 +5,18 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** a TypeScript target, `-Dlanguage=TypeScript`, in the native
+  flavor: `<base>_lexer.ts` and `<base>_parser.ts`, ES modules with no
+  dependency, whose `lex(src)` and `parse<Rule>(tokens)` give the tokens and
+  tree ANTLR's TypeScript target gives on its `antlr4` runtime, ANTLR's first
+  syntax error (`ParseError`), and with `parse<Rule>WithRecovery` its
+  error-recovered tree and every error it reports. Checked against ANTLR on
+  SigNoz's filter grammar (`FilterQuery.g4`, now in the corpus), the corpus
+  and test grammars and the GALA corpus; 1.5× to 3.3× faster than ANTLR at its
+  fastest (SLL, then LL where SLL fails) on SigNoz's filter queries and CEL,
+  6.6× on the GALA corpus, and 55× to 110× faster on SigNoz's queries than
+  ANTLR's default LL mode. Grammars with actions or predicates, and an
+  `antlr` flavor that builds ANTLR's contexts, are not supported yet.
 - **Changed:** under a memory cap it can detect, a Linux cgroup's memory
   limit or a Windows job object's process or job memory limit, galop sets
   Go's soft memory limit to 85% of the cap, so the garbage collector works

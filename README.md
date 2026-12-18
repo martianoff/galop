@@ -19,10 +19,11 @@ needs no grammar file at runtime and no deserialization.
 ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
-> **Status: early development.** galop generates Go and Python lexers and
-> parsers that produce exactly ANTLR's tokens and trees, checked against ANTLR's
-> Go and Python runtimes on the whole GALA source corpus (722 of 722 files ANTLR
-> accepts), on code it was not tuned on and on the test grammars, in two flavors:
+> **Status: early development.** galop generates Go, Python and TypeScript
+> lexers and parsers that produce exactly ANTLR's tokens and trees, checked
+> against ANTLR's Go, Python and JavaScript runtimes on the whole GALA source
+> corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
+> the test grammars, in two flavors (TypeScript: the native one so far):
 > its own compact tree (the default in Go, 11× to 290× faster than ANTLR) or
 > ANTLR's tree types (3× to 54×). Other grammars work as far as their features
 > are supported (see below); see the [roadmap](docs/ROADMAP.md).
@@ -102,6 +103,29 @@ three runs, same machine:
 | Milvus filter expressions (300 inputs) | 1.25 s | 690 ms | 470 ms (1.5×) | 350 ms (2.0×) |
 | Grule rules (200 inputs) | 5.02 s | 2.14 s | 1.74 s (1.2×) | 1.44 s (1.5×) |
 | CEL expressions (300 inputs) | 1.15 s | 1.11 s | 550 ms (2.0×) | 130 ms (8.5×) |
+
+In TypeScript, against ANTLR's TypeScript target on its two runtimes, the
+`antlr4` package (ANTLR's own) and antlr4ng, each as it runs by default (LL
+prediction) and in two stages, its fastest: SLL prediction with
+`BailErrorStrategy`, and LL again where that fails. Inputs: filter
+expressions from SigNoz's tests, alone and joined with `OR` into larger
+queries; CEL sentences from galop-sample; the GALA corpus; each keeping what
+every engine parses without an error. Speed-ups are against the fastest ANTLR
+column. From `bazel run -c opt //differential/typescript:bench`, Node.js
+22.23, same machine, best of five warm passes:
+
+| Lex and parse, warm | `antlr4` 4.13.2, LL (default) | `antlr4`, SLL then LL | antlr4ng 3.1.0, LL (default) | antlr4ng, SLL then LL | galop, `native` |
+|---|---:|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 93 ms | 2.5 ms | 54 ms | 3.3 ms | 1.7 ms (1.5×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 242 ms | 6.9 ms | 155 ms | 8.7 ms | 2.5 ms (2.8×) |
+| SigNoz, 10 KB queries (10 inputs, 100 KB) | 247 ms | 6.6 ms | 159 ms | 8.4 ms | 2.3 ms (2.9×) |
+| SigNoz, one 100 KB query | 249 ms | 7.3 ms | 161 ms | 11 ms | 4.1 ms (1.8×) |
+| CEL expressions (300 inputs, 141 KB) | 41 ms | 30 ms | 55 ms | 43 ms | 9.3 ms (3.3×) |
+| GALA compiler corpus (721 inputs, 1.8 MB) | 21.0 s | 909 ms | 15.7 s | 826 ms | 125 ms (6.6×) |
+
+ANTLR's TypeScript parsers run in LL mode unless the program switches them to
+SLL, as SigNoz's front end does not: against that default, galop is 55× to
+110× faster on SigNoz's queries.
 
 The `antlr` flavor is a drop-in: galop's lexer and parser classes in place of
 ANTLR's, the rest of the program unchanged. In a real program the gain also
@@ -262,6 +286,17 @@ galop options:
   Threads may parse with one module at once: the prediction caches it shares
   are safe for concurrent use, and a warm parse takes no lock (see
   [design](docs/DESIGN.md#the-native-python-parser)).
+- **TypeScript.** `-Dlanguage=TypeScript` writes the native flavor:
+  `<grammar>_lexer.ts`, an ES module with no dependency whose `lex(src)`
+  returns ANTLR's tokens as arrays, and for a combined grammar or a parser
+  grammar with `tokenVocab`, `<grammar>_parser.ts`, whose
+  `parse<Rule>(tokens)` builds the tree ANTLR's TypeScript target builds on
+  its `antlr4` runtime, and throws `ParseError` with ANTLR's first syntax
+  error; `parse<Rule>WithRecovery(tokens)` returns ANTLR's error-recovered
+  tree and every error it reports (`mergeErrors` adds the lexer's). Both pass
+  `tsc --strict`. It does not read grammars with actions or predicates, and
+  has no `antlr` flavor yet (see
+  [design](docs/DESIGN.md#the-typescript-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
@@ -491,6 +526,7 @@ gala build -o galop ./cmd/galop                  # the CLI
 bazel test //...                                 # the same suite under Bazel
 bazel run //differential/cmd/perfgate            # the performance gate (docs/FUZZ_AND_PERF.md)
 bazel run //differential/python:perfgate         # the same gate on the Python parsers
+bazel run -c opt //differential/typescript:bench  # the TypeScript timing table
 ```
 
 ## License

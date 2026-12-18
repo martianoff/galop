@@ -1,0 +1,512 @@
+package typescript
+
+// recoveryTemplate is the native TypeScript parser's error recovery:
+// parse<Rule>WithRecovery parses as ANTLR 4.13's JavaScript parser does with
+// its default error strategy, and returns the tree ANTLR's recovery builds
+// and every syntax error ANTLR reports. It is the Python target's _Recovery
+// (see python/recover_runtime.gala) in TypeScript: errorsTemplate's replay
+// carried past the first error, with what ANTLR's runtime does next (single
+// token deletion and insertion, a raised error ending the rule being parsed
+// and recover skipping to what can follow, sync at a loop back skipping to
+// what can follow, errors reported only outside error recovery mode), and
+// the tree built as the runtime builds its contexts.
+//
+// The JavaScript runtime recovers as the Python one does, but for the sync
+// at a loop back, which leaves the ATN's cached sets as they were (see
+// errorsTemplate), and the token single-token insertion makes up, which it
+// names from the parser's literal names alone (see recoveryTables).
+val recoveryTemplate = `
+// _Frame is a rule being parsed: its rule, invoking state, first token, the
+// start of its kids and of its labels, its serial (its node's index in
+// nodeOf), its alternative, and the iteration of its loop begun without a
+// new context yet (kids, errors, lexer points), or null.
+class _Frame {
+  readonly rule: number;
+  readonly invoking: number;
+  readonly start: number;
+  readonly kids: number;
+  readonly labs: number;
+  serial: number;
+  alt: number;
+  iter: readonly [number, number, number] | null = null;
+
+  constructor(rule: number, invoking: number, start: number, kids: number, labs: number, serial: number, alt: number) {
+    this.rule = rule;
+    this.invoking = invoking;
+    this.start = start;
+    this.kids = kids;
+    this.labs = labs;
+    this.serial = serial;
+    this.alt = alt;
+  }
+}
+
+// _Err is a reported syntax error, as ParseError has it, with its node's
+// serial.
+interface _Err {
+  readonly at: number;
+  readonly msg: string;
+  readonly serial: number;
+  readonly kids: number;
+  readonly read: number;
+  readonly expected: readonly number[];
+  readonly start: number;
+  readonly lexed: number;
+}
+
+// _Recovery is a parse that recovers from syntax errors as ANTLR's
+// JavaScript runtime does; see recoveryTemplate in galop's
+// typescript/recover_runtime.gala.
+class _Recovery extends _Replay {
+  state = -1;
+  recovering = false;
+  lastIndex = -1;
+  lastStates: number[] = [];
+  frames: _Frame[] = [];
+  kids: number[] = [];
+  kidErr: boolean[] = [];
+  // labs are labeled children, three numbers each: label, node (-1 for a
+  // token) and token.
+  labs: number[] = [];
+  errs: _Err[] = [];
+  nodeOf: number[] = [];
+  root = -1;
+  rule: number[] = [];
+  alt: number[] = [];
+  start: number[] = [];
+  stop: number[] = [];
+  kidStart: number[] = [0];
+  kidList: number[] = [];
+  nodeLabel: number[] = [];
+  tokenLabels: [number, number, number][] = [];
+  errorKids = new Set<string>();
+  conjured: [number, string, number, number][] = [];
+  // excs are the errors that ended a rule: serial, token, kind, start.
+  excs: [number, number, number, number][] = [];
+  // lexPoints are where the walk first read the token after each of the
+  // lexer's errors (see Tree.lexerPoints): serial, kids, how; lexI is the
+  // next error.
+  lexAt: readonly number[];
+  lexI = 0;
+  lexPoints: [number, number, number][] = [];
+  // iters are the iterations of a left-recursive rule's loop that an error
+  // ended before they made a context (see Tree.openIterations).
+  iters: [number, number, number, number][] = [];
+
+  constructor(ts: Tokens) {
+    super(ts);
+    this.lexAt = ts.errorAt;
+  }
+
+  _la(i: number): number {
+    const j = this.pos + i - 1;
+    const types = this.types;
+    if (j > this.peek) {
+      this.peek = j;
+      if (this.lexI < this.lexAt.length) {
+        this._reachLex(j, 0);
+      }
+    }
+    return j < types.length ? types[j] : types[types.length - 1];
+  }
+
+  _adaptive(d: number, prec: number): number {
+    // Prediction reads ahead without _la.
+    try {
+      return super._adaptive(d, prec);
+    } finally {
+      if (this.lexI < this.lexAt.length) {
+        this._reachLex(this.peek, 0);
+      }
+    }
+  }
+
+  // _reachLex records the lexer's errors before token j, which the walk has
+  // just read: by looking ahead (how 0) or consuming the token before it (1).
+  _reachLex(j: number, how: number): void {
+    const at = this.lexAt;
+    while (this.lexI < at.length && at[this.lexI] <= j) {
+      if (this.frames.length > 0) {
+        const f = this.frames[this.frames.length - 1];
+        this.lexPoints.push([f.serial, this.kids.length - f.kids - how, how]);
+      } else {
+        this.lexPoints.push([-1, 0, 0]);
+      }
+      this.lexI++;
+    }
+  }
+
+  // read is how far ANTLR's token stream has read: the current token, or
+  // one prediction or single-token deletion looked ahead to.
+  read(): number {
+    return Math.min(Math.max(this.pos, this.peek), this.types.length - 1);
+  }
+
+  _reportMatch(): void {
+    this.recovering = false;
+    this.lastIndex = -1;
+    this.lastStates = [];
+  }
+
+  // _take adds the current token to the rule being parsed (an error node
+  // when isErr) and moves past it, not past EOF; it returns its index.
+  _take(isErr: boolean): number {
+    const i = this.pos;
+    this.kids.push(-1 - i);
+    this.kidErr.push(isErr);
+    if (this.types[i] !== EOF) {
+      this.pos = i + 1;
+      if (this.lexI < this.lexAt.length) {
+        this._reachLex(i + 1, 1);
+      }
+    }
+    return i;
+  }
+
+  // _reportErr reports err unless in error recovery mode, which it starts.
+  _reportErr(err: _Report): void {
+    if (this.recovering) {
+      return;
+    }
+    this.recovering = true;
+    if (err.fills) {
+      this.peek = this.types.length - 1;
+      this._reachLex(this.peek, 0);
+    }
+    const f = this.frames[this.frames.length - 1];
+    this.errs.push({
+      at: err.at, msg: err.msg, serial: f.serial, kids: this.kids.length - f.kids, read: this.read(),
+      expected: Array.from(this._expected(this.state)).sort((a, b) => a - b), start: err.start, lexed: this.lexPoints.length,
+    });
+  }
+
+  // _conjure makes up the token ANTLR's getMissingSymbol makes, of the first
+  // type of exp, adds it as an error node when add, and returns its index.
+  _conjure(exp: Set<number>, add: boolean): number {
+    const typ = exp.size > 0 ? _minOf(exp) : 0;
+    const text = typ === EOF ? "<missing EOF>" : "<missing " + (typ >= 0 && typ < _MISSING_NAME.length ? _MISSING_NAME[typ] : "undefined") + ">";
+    const ts = this.ts;
+    let at = this.pos;
+    if (ts.types[at] === EOF && at > 0) {
+      at--;
+    }
+    this.conjured.push([typ, text, ts.lines[at], ts.columns[at]]);
+    const ref = ts.types.length + this.conjured.length - 1;
+    if (add) {
+      this.kids.push(-1 - ref);
+      this.kidErr.push(true);
+    }
+    return ref;
+  }
+
+  // _recoverInline is recoverInline at match state s, whose transition leads
+  // to nxt: the token single-token deletion consumes, or the made-up one
+  // (added when add), or a thrown mismatch. It returns the token's index.
+  _recoverInline(s: number, nxt: number, add: boolean = false): number {
+    const exp = this._expected(s);
+    if (exp.has(this._la(2))) {
+      this._reportErr(this._report("extraneous", exp));
+      this._take(true);
+      this._reportMatch();
+      return this._take(false);
+    }
+    if (this._expected(nxt).has(this.types[this.pos])) {
+      this._reportErr(new _Report(this.pos, "missing " + _setStr(exp) + " at " + _quote(this.ts.text(this.pos))));
+      return this._conjure(exp, add);
+    }
+    throw this._report("mismatched", exp);
+  }
+
+  // _sync is sync at s, a block start or a loop back.
+  _sync(s: number, blockStart: boolean): void {
+    if (this.recovering) {
+      return;
+    }
+    const t = this.types[this.pos];
+    if (_S_END[s] !== 0 || _ESETS[_S_NEXT[s]].has(t)) {
+      return;
+    }
+    const exp = this._expected(s);
+    if (blockStart) {
+      if (!exp.has(this._la(2))) {
+        throw this._report("mismatched", exp);
+      }
+      this._reportErr(this._report("extraneous", exp));
+      this._take(true);
+      this._reportMatch();
+      return;
+    }
+    this._reportErr(this._report("extraneous", exp));
+    for (const x of this._recoverySet()) {
+      exp.add(x);
+    }
+    this._consumeUntil(exp);
+  }
+
+  // _recoverySet is getErrorRecoverySet: what can follow each rule being
+  // parsed but the entry rule.
+  _recoverySet(): Set<number> {
+    const x = new Set<number>();
+    for (const f of this.stack) {
+      for (const t of _ESETS[_S_NEXT[f]].vals) {
+        x.add(t);
+      }
+    }
+    return x;
+  }
+
+  _consumeUntil(stop: Set<number>): void {
+    const types = this.types;
+    while (types[this.pos] !== EOF && !stop.has(types[this.pos])) {
+      this._take(this.recovering);
+    }
+  }
+
+  _decide(d: number, s: number, fromBack: boolean): number {
+    // A star loop's next iteration decides at its loop back's state.
+    if (!(_DEC_KIND[d] === 2 && fromBack)) {
+      this.state = s;
+    }
+    return super._decide(d, s, fromBack);
+  }
+
+  _enter(rule: number, invoking: number): void {
+    this.frames.push(new _Frame(rule, invoking, this.pos, this.kids.length, this.labs.length, this.nodeOf.length, _RULE_ALT[rule]));
+    this.nodeOf.push(-1);
+  }
+
+  // _finishFrame adds the node of frame f, ending at the token before the
+  // current one, with its children and labels; it returns its index.
+  _finishFrame(f: _Frame): number {
+    const node = this.rule.length;
+    const mark = f.kids;
+    const kids = this.kids;
+    this.rule.push(f.rule);
+    this.alt.push(f.alt);
+    this.start.push(f.start);
+    this.stop.push(this.pos - 1);
+    const list = this.kidList;
+    for (let j = mark; j < kids.length; j++) {
+      list.push(kids[j]);
+      if (this.kidErr[j]) {
+        this.errorKids.add(node + ":" + (j - mark));
+      }
+    }
+    this.kidStart.push(list.length);
+    kids.length = mark;
+    this.kidErr.length = mark;
+    this.nodeLabel.push(0);
+    const labs = this.labs;
+    for (let i = f.labs; i < labs.length; i += 3) {
+      if (labs[i + 1] >= 0) {
+        this.nodeLabel[labs[i + 1]] = labs[i];
+      } else {
+        this.tokenLabels.push([node, labs[i + 2], labs[i]]);
+      }
+    }
+    labs.length = f.labs;
+    this.nodeOf[f.serial] = node;
+    return node;
+  }
+
+  // _exit ends the rule being parsed; it returns the state its caller goes on
+  // at, or -1 after the entry rule, whose node is root.
+  _exit(): number {
+    const f = this.frames.pop()!;
+    const node = this._finishFrame(f);
+    if (this.frames.length === 0) {
+      this.root = node;
+      return -1;
+    }
+    this.kids.push(node);
+    this.kidErr.push(false);
+    const label = _S_LABEL[f.invoking];
+    if (label !== 0) {
+      this.labs.push(label, node, -1);
+    }
+    this.state = f.invoking;
+    this.precs.pop();
+    return this.stack.pop()!;
+  }
+
+  // _errorExit is the generated code's catch clause: the context's
+  // exception, reportError, then recover.
+  _errorExit(err: _Report): void {
+    const f = this.frames[this.frames.length - 1];
+    this.excs.push([f.serial, err.at, _exceptionKind(err.msg), err.start]);
+    if (f.iter !== null) {
+      this.iters.push([f.serial, f.iter[0], f.iter[1], f.iter[2]]);
+    }
+    this._reportErr(err);
+    if (this.lastIndex === this.pos && this.lastStates.includes(this.state)) {
+      this._take(this.recovering);
+    }
+    this.lastIndex = this.pos;
+    this.lastStates.push(this.state);
+    this._consumeUntil(this._recoverySet());
+  }
+
+  _contextStep(step: readonly [boolean, number, number]): void {
+    const [push, alt, left] = step;
+    const f = this.frames[this.frames.length - 1];
+    if (!push) {
+      // copyFrom keeps the error nodes, the only children the rule has yet.
+      f.alt = alt;
+      return;
+    }
+    // pushNewRecursionContext: the node so far is the new one's first child.
+    f.iter = null;
+    const node = this._finishFrame(f);
+    this.kids.push(node);
+    this.kidErr.push(false);
+    if (left !== 0) {
+      this.labs.push(left, node, -1);
+    }
+    f.serial = this.nodeOf.length;
+    this.nodeOf.push(-1);
+    f.alt = alt;
+  }
+
+  // recover parses from the first token as rule; it returns the root's index.
+  recover(rule: number): number {
+    this._reachLex(0, 0);
+    this._enter(rule, -1);
+    let s = _RULE_START[rule];
+    let back = false;
+    const types = this.types;
+    for (;;) {
+      const fromBack = back;
+      back = false;
+      try {
+        if (_S_STOP[s] !== 0) {
+          s = this._exit();
+          if (s < 0) {
+            return this.root;
+          }
+          continue;
+        }
+        const d = _S_DEC[s];
+        if (d >= 0) {
+          const after = _DEC_SET_AFTER[d];
+          if (after >= 0) {
+            this.state = s;
+            if (this._ll1Alt(d) !== 0) {
+              this._reportMatch();
+              this._take(false);
+            } else {
+              this._recoverInline(s, after, false);
+            }
+            s = after;
+            continue;
+          }
+          const alt = this._decide(d, s, fromBack);
+          if (alt === 1 && _DEC_LOOP_ENTRY[d] !== 0) {
+            // The generated code tells the listeners the context so far ends
+            // as the iteration begins.
+            const f = this.frames[this.frames.length - 1];
+            f.iter = [this.kids.length - f.kids, this.errs.length, this.lexPoints.length];
+          }
+          const outer = _DEC_OUTER[d];
+          if (outer !== null) {
+            this.frames[this.frames.length - 1].alt = outer[alt - 1];
+          }
+          back = _DEC_KIND[d] === 3 && alt === _DEC_LOOP_ALT[d];
+          s = _TRANS[3 * (_TRANS_START[s] + alt - 1) + 1];
+          continue;
+        }
+        const sync = _S_SYNC[s];
+        if (sync === 2) {
+          this.state = s;
+          this._sync(s, false);
+          back = true;
+        } else if (sync === 1 && !fromBack) {
+          this.state = s;
+          this._sync(s, true);
+        }
+        const step = _S_CONTEXT.get(s);
+        if (step !== undefined) {
+          this._contextStep(step);
+        }
+        const i = _TRANS_START[s];
+        const kind = _TRANS[3 * i];
+        const target = _TRANS[3 * i + 1];
+        const arg = _TRANS[3 * i + 2];
+        if (kind === 1) {
+          this.state = s;
+          this.stack.push(arg);
+          this.precs.push(_S_CALL_PREC[s]);
+          this._enter(_S_RULE[target], s);
+        } else if (kind === 4) {
+          if (arg < this._prec()) {
+            this.state = s;
+            throw new _Report(this.pos, "rule " + RULE_NAMES[_S_RULE[s]] + " failed predicate: {this.precpred(this._ctx, " + arg + ")}?");
+          }
+        } else if (kind === 2 || kind === 3) {
+          this.state = s;
+          const t = types[this.pos];
+          const wildcard = _S_WILDCARD[s] !== 0;
+          let tok: number;
+          if (wildcard ? t !== EOF : (kind === 2 ? t === arg : _TSETS[arg].has(t))) {
+            this._reportMatch();
+            tok = this._take(false);
+          } else if (kind === 3 && !wildcard && _S_LABEL[s] !== 0) {
+            // A set match's label is set to the current token first: it
+            // keeps it if the match throws (as -label).
+            try {
+              tok = this._recoverInline(s, target, false);
+            } catch (e) {
+              if (e instanceof _Report) {
+                this.labs.push(-_S_LABEL[s], -1, this.pos);
+              }
+              throw e;
+            }
+          } else {
+            // match and matchWildcard add the token they make up; a set
+            // match does not.
+            tok = this._recoverInline(s, target, kind === 2 || wildcard);
+          }
+          const label = _S_LABEL[s];
+          if (label !== 0 && tok >= 0) {
+            this.labs.push(label, -1, tok);
+          }
+        }
+        s = target;
+      } catch (e) {
+        if (!(e instanceof _Report)) {
+          throw e;
+        }
+        this._errorExit(e);
+        s = this._exit();
+        if (s < 0) {
+          return this.root;
+        }
+      }
+    }
+  }
+
+  tree(): Tree {
+    const tree = new Tree(this.ts);
+    tree.rule = this.rule;
+    tree.alt = this.alt;
+    tree.start = this.start;
+    tree.stop = this.stop;
+    tree.kidStart = this.kidStart;
+    tree.kidList = this.kidList;
+    tree.nodeLabel = this.nodeLabel;
+    tree.tokenLabels = this.tokenLabels;
+    tree.errorKids = this.errorKids;
+    tree.conjured = this.conjured;
+    tree.read = this.read();
+    tree.exceptions = this.excs.map(([serial, at, kind, start]) => [this.nodeOf[serial], at, kind, start] as [number, number, number, number]);
+    tree.lexerPoints = this.lexPoints.map(([serial, kids, how]) => [serial >= 0 ? this.nodeOf[serial] : -1, kids, how] as [number, number, number]);
+    tree.openIterations = this.iters.map(([serial, kids, errs, lexed]) => [this.nodeOf[serial], kids, errs, lexed] as [number, number, number, number]);
+    return tree;
+  }
+
+  errors(): ParseError[] {
+    const ts = this.ts;
+    return this.errs.map((e) => new ParseError(ts.lines[e.at], ts.columns[e.at], e.msg, e.at, this.nodeOf[e.serial],
+      e.kids, e.read, e.expected, e.start, e.lexed));
+  }
+}
+`

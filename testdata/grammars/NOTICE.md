@@ -130,10 +130,10 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## `HavingExpression.g4`, from [SigNoz/signoz](https://github.com/SigNoz/signoz)
+## `HavingExpression.g4` and `FilterQuery.g4`, from [SigNoz/signoz](https://github.com/SigNoz/signoz)
 
-The file is in `grammar/`, outside the directories SigNoz licenses
-differently, so it is under the MIT Expat license of the repository's LICENSE:
+The files are in `grammar/`, outside the directories SigNoz licenses
+differently, so they are under the MIT Expat license of the repository's LICENSE:
 
 ```
 Copyright (c) 2020-present SigNoz Inc.
