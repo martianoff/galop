@@ -338,6 +338,14 @@ every caller's follow state (global FOLLOW). EOF is token -1 and is in FOLLOW of
 the start rule(s) (rules no other rule calls). Decisions are independent of each
 other and are analyzed concurrently.
 
+Each walk is built from per-state templates: what a state reaches within its own
+rule (the consuming transitions, the rules it calls, whether it ends the rule),
+computed once per decision, so that a template holds no more than one rule. The
+walk pushes return states on the configuration's stack as it enters the rules
+called. What a rule left with an empty stack leads to, global FOLLOW, does not
+depend on the walk: a decision computes it once per rule and Exit and every
+walk that gets there takes it whole.
+
 On input it parses, ANTLR's LL prediction picks the smallest alternative that can
 parse the rest of the input; it stops as soon as every group of configurations
 with the same state and full stack has the same smallest alternative. The
@@ -2074,8 +2082,10 @@ galop is written in GALA and uses `concurrent.Future`:
   data-race check never lets an interface or a function value (an injected
   target or file system) cross into a `Future`;
 - the lexer DFA computes the rows of each frontier of new states concurrently;
-- decisions are analyzed concurrently; rules are emitted concurrently and joined
-  in rule order, so output is deterministic.
+- decisions are analyzed concurrently, as many at a time as `GOMAXPROCS` (a
+  decision's analysis holds its tables until it ends), and the precedence
+  levels of a left-recursive rule's decision concurrently too; rules are
+  emitted concurrently and joined in rule order, so output is deterministic.
 
 Generated lexers have no shared mutable state, and generated parsers share only
 the prediction caches (the abstract and SLL DFAs), which are safe for concurrent use; callers can parse files in

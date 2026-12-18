@@ -50,13 +50,14 @@ func sourceOf(mv move) source =
     else source(int(mv.Group % stateSpan) - 1, int(mv.Group / (stateSpan * altSpan * exitSpan)))
 
 // dfaFrontier is the content of a DFA state: the moves of its configurations
-// after minimization, keyed canonically.
-struct dfaFrontier(Key string, Moves Array[move])
+// after minimization, known by the sorted keys of its configurations.
+struct dfaFrontier(Keys Array[int64], Moves Array[move])
 
 // automatonBuilder holds one decision's DFA under construction.
 struct automatonBuilder(
     d decider,
-    index Ptr[m.HashMap[string, int]],
+    // index holds the non-final states by memoHash of their keys.
+    index Ptr[m.HashMap[int64, Ptr[m.Array[Tuple[Array[int64], int]]]]],
     edges Ptr[m.Array[Array[DFAEdge]]],
     finals Ptr[m.Array[Option[int]]],
     pending Ptr[m.Array[Array[move]]],
@@ -77,7 +78,7 @@ func (g grammarInfo) buildAutomaton(dec atn.Decision) Option[Lookahead] {
     }
     val b = automatonBuilder(
         d,
-        m.EmptyHashMap[string, int](),
+        m.EmptyHashMap[int64, Ptr[m.Array[Tuple[Array[int64], int]]]](),
         m.EmptyArray[Array[DFAEdge]](),
         m.EmptyArray[Option[int]](),
         m.EmptyArray[Array[move]](),
@@ -127,18 +128,24 @@ func (b automatonBuilder) frontier(moves Array[move]) dfaFrontier {
     })
     // A merged configuration is its group plus its alternative; moves straight
     // out of the decision state have a negative group per alternative.
-    val key = merged.Map((mv) => if (mv.Group < 0) mv.Group else mv.Group + int64(mv.Next.Alt) * stateSpan)
-        .Sorted().MkString(",")
-    dfaFrontier(key, merged)
+    val keys = merged.Map((mv) => if (mv.Group < 0) mv.Group else mv.Group + int64(mv.Next.Alt) * stateSpan).Sorted()
+    dfaFrontier(keys, merged)
 }
 
+// known is the non-final DFA state for f, if there is one.
+func (b automatonBuilder) known(f dfaFrontier) Option[int] =
+    b.index.Get(memoHash(f.Keys, 0, false)).FlatMap((bucket) => bucket.Find((e) => sameKeys(e.V1, f.Keys)).Map(_.V2))
+
 // state returns the non-final DFA state for f, creating it when it is new.
-func (b automatonBuilder) state(f dfaFrontier) int {
-    if b.index.Contains(f.Key) {
-        return b.index.Get(f.Key).Get()
-    }
+func (b automatonBuilder) state(f dfaFrontier) int = b.known(f) match {
+    case Some(id) => id
+    case None() => b.newState(f)
+}
+
+// newState adds the non-final DFA state for f.
+func (b automatonBuilder) newState(f dfaFrontier) int {
     val id = b.edges.Size()
-    b.index.Put(f.Key, id)
+    b.index.GetOrElseUpdate(memoHash(f.Keys, 0, false), () => m.EmptyArray[Tuple[Array[int64], int]]()).Append((f.Keys, id))
     b.edges.Append(EmptyArray[DFAEdge]())
     b.finals.Append(None[int]())
     b.pending.Append(f.Moves)
@@ -207,6 +214,8 @@ func sllConflict(moves Array[move]) bool {
 // expandState computes the edges of state id.
 func (b automatonBuilder) expandState(id int) {
     val moves = b.pending.Get(id)
+    // Only this expansion reads them.
+    b.pending.Set(id, EmptyArray[move]())
     if b.finals.Get(id).IsDefined() || moves.IsEmpty() {
         return
     }
@@ -246,7 +255,7 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
         case sllPredicts(alt) => Some(b.final(alt))
         case sllConflicts() => b.giveUp("SLL conflict")
         case sllGoesOn() =>
-            if (!b.index.Contains(f.Key) && b.edges.Size() >= dfaStateLimit) b.giveUp("state budget")
+            if (b.known(f).IsEmpty() && b.edges.Size() >= dfaStateLimit) b.giveUp("state budget")
             else Some(b.state(f))
     }
 }

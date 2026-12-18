@@ -5,6 +5,17 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Changed:** galop generates in far less memory from large grammars. What a
+  rule leads to once it is left with an empty call stack (its global FOLLOW)
+  is now worked out once per decision instead of again on every walk past the
+  rule's end; the closure of a state holds only its own rule; contexts of one
+  entry are kept as two ints; DFA states and token classes are looked up by
+  hash rather than by string key; and decisions are analyzed as many at a time
+  as Go runs in parallel, not all at once. From grammars-v4, Java 20 peaks at
+  2.1 GB instead of 5.5 GB, and Icon (8 s), Ruby (23 s) and SystemVerilog
+  (21 s) now generate within 2 GB, where they ran out of it; Kotlin finishes
+  in about six minutes in 2.1 GB. The generated code is unchanged, byte for
+  byte.
 - **Fixed:** galop reads element options on terminals, rule references,
   wildcards, actions and predicates, as ANTLR does: `'a'<x>`, `ID<assoc=right>`,
   `e<p=2>`, `.<x>`, `{...}?<fail='msg'>`, with dotted names (`<a.b>`), values

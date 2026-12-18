@@ -78,42 +78,79 @@ val exitSpan = int64(1) << 6
 // configurations with the same state and alternative shares their common
 // structure instead of listing every stack. Equal contexts get equal ids, so
 // a configuration is four ints and its key one int64.
+//
+// Most contexts are plain stacks, so a context of one entry is stored as two
+// ints, its return state in tops and its parent in parents; parents holds
+// noParent for the empty context and, for a context of several entries,
+// manyEntries minus its index in many.
 struct contextTable(
     // ids holds the contexts of several entries by their text, pushes those
     // of one entry (a return state pushed on a context) by that entry.
     ids Ptr[m.HashMap[string, int]],
-    entries Ptr[m.Array[Array[Tuple[int, int]]]],
+    tops Ptr[m.Array[int]],
+    parents Ptr[m.Array[int]],
+    many Ptr[m.Array[Array[Tuple[int, int]]]],
     depths Ptr[m.Array[int]],
     merges Ptr[m.HashMap[int64, int]],
     pushes Ptr[m.HashMap[int64, int]],
 )
 
+val noParent = -1
+val manyEntries = -2
+
 func newContextTable() contextTable =
     contextTable(
         m.EmptyHashMap[string, int](),
-        m.ArrayOf(EmptyArray[Tuple[int, int]]()),
+        m.ArrayOf(0),
+        m.ArrayOf(noParent),
+        m.EmptyArray[Array[Tuple[int, int]]](),
         m.ArrayOf(0),
         m.EmptyHashMap[int64, int](),
         m.EmptyHashMap[int64, int](),
     )
 
+// entries lists the entries of context ctx, sorted by return state.
+func (t contextTable) entries(ctx int) Array[Tuple[int, int]] = t.parents.Get(ctx) match {
+    case p if p >= 0 => ArrayOf((t.tops.Get(ctx), p))
+    case p if p == noParent => EmptyArray[Tuple[int, int]]()
+    case p => t.many.Get(manyEntries - p)
+}
+
+// eachEntry calls f with the return state and parent of each entry of ctx.
+func (t contextTable) eachEntry(ctx int, f func(int, int)) {
+    val p = t.parents.Get(ctx)
+    if p >= 0 {
+        f(t.tops.Get(ctx), p)
+    } else if p != noParent {
+        t.many.Get(manyEntries - p).ForEach((e) => f(e.V1, e.V2))
+    }
+}
+
 // intern is the id of the context with these entries (sorted by return state).
 // A context of one entry is known by that entry, any other by its text.
 func (t contextTable) intern(es Array[Tuple[int, int]]) int = es match {
-    case Array(e) => t.pushes.GetOrElseUpdate((int64(e.V1) << 32) + int64(e.V2), () => t.add(es))
+    case Array(e) => t.push(e.V1, e.V2)
     case _ => t.ids.GetOrElseUpdate(es.Map((e) => s"${e.V1}/${e.V2}").MkString(","), () => t.add(es))
 }
 
-// add gives the context with entries es the next id.
+// add gives the context of several entries es the next id.
 func (t contextTable) add(es Array[Tuple[int, int]]) int {
-    val id = t.entries.Size()
-    t.entries.Append(es)
+    val id = t.parents.Size()
+    t.tops.Append(0)
+    t.parents.Append(manyEntries - t.many.Size())
+    t.many.Append(es)
     t.depths.Append(1 + es.FoldLeft(0, (acc, e) => atn.MaxInt(acc, t.depths.Get(e.V2))))
     id
 }
 
 // push is the context with return state ret on top of ctx.
-func (t contextTable) push(ret int, ctx int) int = t.intern(ArrayOf((ret, ctx)))
+func (t contextTable) push(ret int, ctx int) int = t.pushes.GetOrElseUpdate((int64(ret) << 32) + int64(ctx), () => {
+    val id = t.parents.Size()
+    t.tops.Append(ret)
+    t.parents.Append(ctx)
+    t.depths.Append(1 + t.depths.Get(ctx))
+    id
+})
 
 // merge is the union of two contexts. The empty context is a wildcard (the
 // caller's context is unknown), so it absorbs whatever it is merged with, at
@@ -129,8 +166,8 @@ func (t contextTable) merge(a int, b int) int {
     t.merges.Get(k) match {
         case Some(known) => known
         case None() => {
-            val ea = t.entries.Get(a)
-            val eb = t.entries.Get(b)
+            val ea = t.entries(a)
+            val eb = t.entries(b)
             val rets = unique(ea.Map(_.V1).AppendAll(eb.Map(_.V1))).Sorted()
             val merged = rets.Map((r) => {
                 val pa = ea.Find(_.V1 == r).Map(_.V2)
@@ -167,39 +204,49 @@ struct move(Symbols atn.IntervalSet, Group int64, Next config)
 // whether it passed a predicate or gave up on a runaway call stack.
 struct closureResult(Moves Array[move], Predicated bool, Overflow bool)
 
-// A closure is built from templates. The closure of a configuration up to
-// the end of the rule invocation it is in depends on its stack only as the
-// bottom of the stacks it reaches: rule calls push return states on it, and
-// the ends of the rules called pop them again. So it is computed once per ATN
-// state, relative to a hole where the stack goes (a template), and a walk
-// through a closure fills the hole of each template it goes through with the
-// configuration's stack (graft). At the end of the rule invocation the closure
-// goes on in the templates of the return states on the stack, or of every
-// call site of the rule (global FOLLOW) when the stack is empty.
+// A closure is built from templates. The closure of a configuration within
+// the rule invocation it is in does not depend on its stack: it is computed
+// once per ATN state (a template), as the consuming transitions it reaches
+// in the rule, the rules it calls and whether it reaches the end of the rule.
+// A walk through a closure goes through the template of each configuration
+// with the configuration's stack: into the rules called, with their return
+// states pushed, and at the end of the rule invocation into the return states
+// on the stack, or into every call site of the rule (global FOLLOW) when the
+// stack is empty.
 //
 // A configuration is reached under as many stacks as the paths that lead to
 // it, so in a grammar whose rules call each other in many ways (expressions
 // within expressions) a closure built per configuration is built again for
-// each of them.
+// each of them; a template is built once, and holds no more than its rule.
 
 // tmplStep is one step of a template, in the order its traversal met it: a
-// consuming transition Symbols from state Source to Target, with the return
-// states Rel pushed on the hole (a context of the decider's relative table),
-// or the end of the rule invocation the template starts in, a stop state of
-// Rule reached with nothing pushed.
+// consuming transition Symbols from state Source to Target, a call of the
+// rule that starts at Entry returning to Follow, or the end of the rule, a
+// stop state of Rule.
 sealed type tmplStep {
-    case relMove(Symbols atn.IntervalSet, Source int, Target int, Rel int)
-    case baseEnd(Rule int)
+    case consume(Symbols atn.IntervalSet, Source int, Target int)
+    case call(Entry int, Follow int)
+    case ruleEnd(Rule int)
 }
 
-// template is the closure of an ATN state up to the end of its rule
-// invocation, relative to the stack below it (see tmplStep). Predicated says
-// it passes a predicate; Calls is the most return states pushed where it meets
-// a rule call, -1 when it meets none (see overflows).
-struct template(Steps Array[tmplStep], Predicated bool, Calls int)
+// template is the closure of an ATN state within its rule invocation (see
+// tmplStep). Predicated says it passes a predicate; Calls says it calls a
+// rule (see overflows).
+struct template(Steps Array[tmplStep], Predicated bool, Calls bool)
 
 // noTemplate stands for the template of endOfInput, which has no closure.
-val noTemplate = template(EmptyArray[tmplStep](), false, -1)
+val noTemplate = template(EmptyArray[tmplStep](), false, false)
+
+// follows is the closure past the end of a rule left with an empty stack
+// (global FOLLOW): from every call site of the rule and, past a start rule,
+// the end of the input, with a given Exit. It does not depend on the
+// configuration that left the rule, so a decider builds it once and every
+// walk that leaves the rule that way takes it whole (see walk). Moves and
+// Groups are what it reaches up to the rules it leaves the same way in turn,
+// Inner (other follows, by id). Predicated says it passes a predicate,
+// Overflow that it gives up on a runaway call stack; Moves and Groups are
+// then incomplete, and every walk that takes it gives up too.
+struct follows(Moves Array[move], Groups Array[int64], Inner Array[int], Predicated bool, Overflow bool)
 
 // grammarInfo is what every decision's analysis shares: the ATN and, per rule,
 // the return states of its call sites, whether it is a start rule, and its
@@ -246,13 +293,16 @@ struct decider(
     stacks contextTable,
     // memo holds the subtrees decided so far by memoHash (see after).
     memo Ptr[m.HashMap[int64, Ptr[m.Array[memoEntry]]]],
-    // relative holds the return states templates push on the hole (id 0);
-    // grafts memoizes graft.
-    relative contextTable,
-    grafts Ptr[m.HashMap[int64, int]],
     templates Ptr[m.HashMap[int64, template]],
     // atomSets holds the one-token set of each token type met, built once.
     atomSets Ptr[m.HashMap[int, atn.IntervalSet]],
+    // followIds numbers the follows met by rule and Exit (see followsOf),
+    // followKeys holds the rule and Exit of each, followBodies those built,
+    // and holders, per group, the follows whose Groups hold it.
+    followIds Ptr[m.HashMap[int64, int]],
+    followKeys Ptr[m.Array[Tuple[int, int]]],
+    followBodies Ptr[m.HashMap[int, follows]],
+    holders Ptr[m.HashMap[int64, Ptr[m.Array[int]]]],
     // trackExit records Exit on configurations leaving the decision's rule;
     // the SLL automaton does not need it.
     trackExit bool,
@@ -275,10 +325,12 @@ func newDecider(
         maxK,
         newContextTable(),
         m.EmptyHashMap[int64, Ptr[m.Array[memoEntry]]](),
-        newContextTable(),
-        m.EmptyHashMap[int64, int](),
         m.EmptyHashMap[int64, template](),
         m.EmptyHashMap[int, atn.IntervalSet](),
+        m.EmptyHashMap[int64, int](),
+        m.EmptyArray[Tuple[int, int]](),
+        m.EmptyHashMap[int, follows](),
+        m.EmptyHashMap[int64, Ptr[m.Array[int]]](),
         trackExit,
         precedence,
     )
@@ -295,19 +347,28 @@ func (d decider) closure(start Array[config], consumed int) closureResult {
     var predicated = false
     // A closure that gives up on a runaway call stack stops there: what it
     // reached does not matter then.
+    // The follows taken before for the same alternative, by id and
+    // alternative.
+    val taken = m.EmptyHashSet[int64]()
     val complete = start.ForAll((c) => {
         val enter = (at config, t template) bool => {
             val fresh = walked.Add(at.key() + int64(c.Alt) * stateSpan)
             predicated = predicated || (fresh && t.Predicated)
             fresh
         }
-        d.walk(config(c.State, c.Stack, c.Exit, 0), consumed, enter, (mv) => {
+        val add = (mv move) bool => {
             val next = config(mv.Next.State, mv.Next.Stack, mv.Next.Exit, c.Alt)
             if seen.Add(next.key()) {
                 moves.Append(move(mv.Symbols, mv.Group, next))
             }
             true
-        }) != overflowed()
+        }
+        val follow = (id int) => d.eachFollows(id, (f) => taken.Add(int64(f) * altSpan + int64(c.Alt)), (f) walkEnd => {
+            predicated = predicated || f.Predicated
+            f.Moves.ForEach((mv) => add(mv))
+            walkedAll()
+        })
+        d.walk(config(c.State, c.Stack, c.Exit, 0), consumed, enter, add, follow) != overflowed()
     })
     closureResult(ArrayFromSlice(moves.ToGoSlice()), predicated, !complete)
 }
@@ -321,16 +382,18 @@ sealed type walkEnd {
 }
 
 // walk goes through the closure of configuration c (alternative 0), reached
-// after consumed tokens, a configuration at a time: the moves of its template
-// in order, with its stack grafted in, then the configurations it returns to
-// at the end of its rule invocation, in the order they were found. enter sees
-// each configuration with its template and says whether to go into it
-// (callers skip those they went into before, which also ends cycles); visit
-// sees each move (of alternative 0) and returns false to stop the walk. A walk
-// stops too at a configuration whose closure gives up on a runaway call stack
-// (overflows): every caller then decides without the closure. The moves near
-// c come first, so a walk that looks for a
-// move it does not expect (settle) meets it before the stacks below, which
+// after consumed tokens, a configuration at a time, breadth first: the moves
+// of its template in order, with its stack, then the configurations it goes
+// on to, the rules it calls and those it returns to at the end of its rule
+// invocation, in the order they were found; past the end of a rule left with
+// an empty stack, follow takes the follows instead (see followsOf) and says
+// how to go on. enter sees each configuration with its template and says
+// whether to go into it (callers skip those they went into before, which also
+// ends cycles); visit sees each move (of alternative 0) and returns false to
+// stop the walk. A walk stops too at a configuration whose closure gives up
+// on a runaway call stack (overflows): every caller then decides without the
+// closure. The moves near c come first, so a walk that looks for a move it
+// does not expect (settle) meets it before the stacks below, which
 // configurations share more.
 //
 // Moves come in a different order than a traversal of whole configurations
@@ -338,13 +401,19 @@ sealed type walkEnd {
 // consuming transition a state of its own to start from and one to go to,
 // so a move's Next determines its Group, and every use of the moves takes
 // them as a set (TestConsumingTransitionsOwnTheirStates).
-func (d decider) walk(c config, consumed int, enter func(config, template) bool, visit func(move) bool) walkEnd {
+func (d decider) walk(
+    c config,
+    consumed int,
+    enter func(config, template) bool,
+    visit func(move) bool,
+    follow func(int) walkEnd,
+) walkEnd {
     val queue = m.ArrayOf(c)
     var next = 0
     var end walkEnd = walkedAll()
     // A worklist: each step may queue more configurations.
     for next < queue.Size() {
-        end = d.walkOne(queue.Get(next), consumed, enter, visit, queue)
+        end = d.walkOne(queue.Get(next), consumed, enter, visit, follow, queue)
         if end != walkedAll() {
             break
         }
@@ -355,7 +424,14 @@ func (d decider) walk(c config, consumed int, enter func(config, template) bool,
 
 // walkOne is walk's step for configuration c: its moves, and where it returns
 // to queued.
-func (d decider) walkOne(c config, consumed int, enter func(config, template) bool, visit func(move) bool, queue Ptr[m.Array[config]]) walkEnd {
+func (d decider) walkOne(
+    c config,
+    consumed int,
+    enter func(config, template) bool,
+    visit func(move) bool,
+    follow func(int) walkEnd,
+    queue Ptr[m.Array[config]],
+) walkEnd {
     if c.State == endOfInput {
         return if (!enter(c, noTemplate) || visit(move(eofSet, c.group(), c))) walkedAll() else stopped()
     }
@@ -366,56 +442,111 @@ func (d decider) walkOne(c config, consumed int, enter func(config, template) bo
     if !enter(c, t) {
         return walkedAll()
     }
-    val all = t.Steps.ForAll((st) => st match {
-        case relMove(symbols, source, target, rel) => {
-            val stack = d.graft(rel, c.Stack)
-            visit(move(symbols, config(source, stack, c.Exit, 0).group(), config(target, stack, c.Exit, 0)))
+    var end walkEnd = walkedAll()
+    t.Steps.ForAll((st) => {
+        end = st match {
+            case consume(symbols, source, target) =>
+                if (visit(move(symbols, config(source, c.Stack, c.Exit, 0).group(), config(target, c.Stack, c.Exit, 0)))) walkedAll() else stopped()
+            case call(entry, ret) => {
+                queue.Append(config(entry, d.stacks.push(ret, c.Stack), c.Exit, 0))
+                walkedAll()
+            }
+            case ruleEnd(rule) => d.leave(c, rule, consumed, follow, queue)
         }
-        case baseEnd(rule) => {
-            d.leave(c, rule, consumed, queue)
-            true
-        }
+        end == walkedAll()
     })
-    if (all) walkedAll() else stopped()
+    end
 }
 
-// leave queues where the closure goes on from the end of rule, the rule
-// invocation of c: the return states on c's stack, or with an empty stack
-// every call site of the rule and, past a start rule, the end of the input.
-func (d decider) leave(c config, rule int, consumed int, queue Ptr[m.Array[config]]) {
+// leave goes on from the end of rule, the rule invocation of c: it queues the
+// return states on c's stack, or with an empty stack hands follow the follows
+// of the rule.
+func (d decider) leave(c config, rule int, consumed int, follow func(int) walkEnd, queue Ptr[m.Array[config]]) walkEnd {
     if c.Stack != emptyStack {
-        d.stacks.entries.Get(c.Stack).ForEach((e) => queue.Append(config(e.V1, e.V2, c.Exit, 0)))
-    } else {
-        val exit = if (d.trackExit) exitAfter(c.Exit, consumed) else inside
-        d.g.callerFollows.Get(rule).ForEach((ret) => queue.Append(config(ret, emptyStack, exit, 0)))
-        if d.g.startRule.Get(rule) {
-            queue.Append(config(endOfInput, emptyStack, exit, 0))
+        d.stacks.eachEntry(c.Stack, (ret, parent) => queue.Append(config(ret, parent, c.Exit, 0)))
+        return walkedAll()
+    }
+    follow(d.followsOf(rule, if (d.trackExit) exitAfter(c.Exit, consumed) else inside))
+}
+
+// followsOf is the id of the follows of rule with exit (see follows).
+func (d decider) followsOf(rule int, exit int) int =
+    d.followIds.GetOrElseUpdate(int64(rule) * exitSpan + int64(exit + 1), () => {
+        d.followKeys.Append((rule, exit))
+        d.followKeys.Size() - 1
+    })
+
+// followsBody is the follows with id, built the first time it is asked for.
+func (d decider) followsBody(id int) follows = d.followBodies.GetOrElseUpdate(id, () => {
+    val (rule, exit) = d.followKeys.Get(id)
+    val f = d.newFollows(rule, exit)
+    f.Groups.ForEach((g) => d.holders.GetOrElseUpdate(g, () => m.EmptyArray[int]()).Append(id))
+    f
+})
+
+// newFollows walks the follows of rule with exit (see follows). Its
+// configurations all have Exit exit, so where it leaves a rule with an empty
+// stack in turn does not depend on how many tokens were consumed.
+func (d decider) newFollows(rule int, exit int) follows {
+    val walked = m.EmptyHashSet[int64]()
+    val seen = m.EmptyHashSet[int64]()
+    val groups = m.EmptyHashSet[int64]()
+    val moves = m.EmptyArray[move]()
+    val inner = m.EmptyHashSet[int]()
+    var predicated = false
+    val enter = (at config, t template) bool => {
+        val fresh = walked.Add(at.key())
+        predicated = predicated || (fresh && t.Predicated)
+        fresh
+    }
+    val visit = (mv move) bool => {
+        if seen.Add(mv.Next.key()) {
+            moves.Append(mv)
+            groups.Add(mv.Group)
+        }
+        true
+    }
+    val follow = (id int) walkEnd => {
+        inner.Add(id)
+        walkedAll()
+    }
+    val starts = d.g.callerFollows.Get(rule).Map((ret) => config(ret, emptyStack, exit, 0))
+    val all = if (d.g.startRule.Get(rule)) starts.Append(config(endOfInput, emptyStack, exit, 0)) else starts
+    val complete = all.ForAll((c) => d.walk(c, 0, enter, visit, follow) == walkedAll())
+    follows(
+        ArrayFromSlice(moves.ToGoSlice()),
+        ArrayFromSlice(groups.ToArray().ToGoSlice()).Sorted(),
+        ArrayFromSlice(inner.ToArray().ToGoSlice()).Sorted(),
+        predicated,
+        !complete,
+    )
+}
+
+// eachFollows goes through the follows with id and those inner to it, depth
+// first, each once fresh says it is new: each sees it and says how to go on.
+// A follows that gives up on a runaway call stack ends it (overflowed).
+func (d decider) eachFollows(id int, fresh func(int) bool, each func(follows) walkEnd) walkEnd {
+    val todo = m.ArrayOf(id)
+    var end walkEnd = walkedAll()
+    for todo.NonEmpty() {
+        val f = todo.Last()
+        todo.RemoveLast()
+        if fresh(f) {
+            val body = d.followsBody(f)
+            end = if (body.Overflow) overflowed() else each(body)
+            if end != walkedAll() {
+                break
+            }
+            body.Inner.ForEach((i) => todo.Append(i))
         }
     }
+    end
 }
 
-// overflows says whether the closure gives up on a runaway call stack in
+// overflows says whether the closure gives up on a runaway call stack at
 // template t with stack below it: a rule call met with maxStack return states
 // on the stack.
-func (d decider) overflows(t template, stack int) bool = t.Calls >= 0 && t.Calls + d.stacks.depths.Get(stack) >= maxStack
-
-// graft is the context of the relative context rel with stack in its hole.
-func (d decider) graft(rel int, stack int) int {
-    if rel == emptyStack {
-        return stack
-    }
-    val k = (int64(rel) << 32) + int64(stack)
-    d.grafts.Get(k) match {
-        case Some(known) => known
-        case None() => {
-            // A relative context is a plain stack: one entry.
-            val top = d.relative.entries.Get(rel).Head()
-            val id = d.stacks.push(top.V1, d.graft(top.V2, stack))
-            d.grafts.Put(k, id)
-            id
-        }
-    }
-}
+func (d decider) overflows(t template, stack int) bool = t.Calls && d.stacks.depths.Get(stack) >= maxStack
 
 // atomSet is the set of the one token type label.
 func (d decider) atomSet(label int) atn.IntervalSet = d.atomSets.GetOrElseUpdate(label, () => atn.SetOf(label))
@@ -423,75 +554,62 @@ func (d decider) atomSet(label int) atn.IntervalSet = d.atomSets.GetOrElseUpdate
 // template is the template of ATN state from, memoized. atBase says the
 // stack under it is empty while the configuration is inside the decision's
 // rule: the decision rule's own invocation, where precedence predicates count.
-// The traversal follows a rule call only while fewer than maxStack return
-// states are pushed; a stack under it makes that bound lower (overflows).
 func (d decider) template(from int, atBase bool) template =
     d.templates.GetOrElseUpdate(int64(from) * 2 + (if (atBase) int64(1) else int64(0)), () => d.newTemplate(from, atBase))
 
 // newTemplate computes the template of ATN state from (see template).
 func (d decider) newTemplate(from int, atBase bool) template {
-    // Positions are (state, relative context) pairs.
-    val busy = m.EmptyHashSet[int64]()
+    val busy = m.EmptyHashSet[int]()
     val steps = m.EmptyArray[tmplStep]()
-    var work = EmptyList[Tuple[int, int]]()
+    var work = EmptyList[int]()
     var predicated = false
-    var calls = -1
-    val visit = (state int, rel int) => {
-        if busy.Add(int64(rel) * stateSpan + int64(state)) {
-            work = work.Prepend((state, rel))
+    var calls = false
+    val visit = (state int) => {
+        if busy.Add(state) {
+            work = work.Prepend(state)
         }
     }
-    visit(from, emptyStack)
-    // A worklist: visiting a position queues its successors, so the traversal
-    // itself decides when it ends. It is the analysis's hot path.
+    visit(from)
+    // A worklist: visiting a state queues its successors, so the traversal
+    // itself decides when it ends.
     for work.NonEmpty() {
-        val (state, rel) = work.Head()
+        val state = work.Head()
         work = work.Tail()
         val s = d.g.a.State(state)
-        // In the decision rule's own invocation (nothing pushed on an empty
-        // stack inside the rule) precedence predicates are evaluated.
-        val own = atBase && rel == emptyStack
         if s.IsRuleStop() {
-            if rel == emptyStack {
-                steps.Append(baseEnd(s.Rule))
-            } else {
-                d.relative.entries.Get(rel).ForEach((e) => visit(e.V1, e.V2))
-            }
+            steps.Append(ruleEnd(s.Rule))
         }
         s.Out.ForEach((t) => t match {
-            case atn.Epsilon(target) => visit(target, rel)
+            case atn.Epsilon(target) => visit(target)
             case atn.RuleCall(target, _, follow) => {
-                val depth = d.relative.depths.Get(rel)
-                calls = atn.MaxInt(calls, depth)
-                if depth < maxStack {
-                    visit(target, d.relative.push(follow, rel))
-                }
+                calls = true
+                steps.Append(call(target, follow))
             }
-            case atn.Atom(target, label) => steps.Append(relMove(d.atomSet(label), state, target, rel))
-            case atn.SetMatch(target, set) => steps.Append(relMove(set, state, target, rel))
-            case atn.LexerActions(target, _) => visit(target, rel)
+            case atn.Atom(target, label) => steps.Append(consume(d.atomSet(label), state, target))
+            case atn.SetMatch(target, set) => steps.Append(consume(set, state, target))
+            case atn.LexerActions(target, _) => visit(target)
             case atn.Predicate(target, _, _) => {
                 predicated = true
-                visit(target, rel)
+                visit(target)
             }
-            // In the decision rule's own invocation a precedence predicate
-            // passes or fails against the decider's precedence; elsewhere
-            // ANTLR's prediction does not evaluate it.
+            // In the decision rule's own invocation (atBase) a precedence
+            // predicate passes or fails against the decider's precedence;
+            // elsewhere ANTLR's prediction does not evaluate it.
             case atn.PrecedencePredicate(target, _, level) => d.precedence match {
-                case Some(p) if own => {
+                case Some(p) if atBase => {
                     if level >= p {
-                        visit(target, rel)
+                        visit(target)
                     }
                 }
-                case Some(_) => visit(target, rel)
+                case Some(_) => visit(target)
                 case None() => {
-                    if own {
+                    if atBase {
                         predicated = true
                     }
-                    visit(target, rel)
+                    visit(target)
                 }
             }
-            case atn.Action(target, _, _) => visit(target, rel)
+            case atn.Action(target, _, _) => visit(target)
         })
     }
     template(ArrayFromSlice(steps.ToGoSlice()), predicated, calls)
@@ -550,17 +668,27 @@ func tokenClasses(moves Array[move]) Array[tokenClass] {
     }))
     // Pieces with the same members make a class, numbered in order of their
     // first piece; classesOf lists the classes each set takes part in.
-    val classIndex = m.EmptyHashMap[string, int]()
+    // classIndex holds the classes by an FNV-1a hash of their members, and
+    // firstPiece the piece each class was numbered at.
+    val classIndex = m.EmptyHashMap[int64, Ptr[m.Array[int]]]()
+    val firstPiece = m.EmptyArray[int]()
     val ranges = m.EmptyArray[Ptr[m.Array[atn.Interval]]]()
     val classesOf = m.ArrayTabulate(sets.Size(), (_) => m.EmptyArray[int]())
     members.ZipWithIndex().ForEach((pm) => {
         val (ms, piece) = pm
         if ms.NonEmpty() {
-            val cls = classIndex.GetOrElseUpdate(ms.MkString(","), () => {
-                ranges.Append(m.EmptyArray[atn.Interval]())
-                ms.ForEach((set) => classesOf.Get(set).Append(ranges.Size() - 1))
-                ranges.Size() - 1
-            })
+            val bucket = classIndex.GetOrElseUpdate(ms.FoldLeft(fnvOffset, (h, x) => (h ^ int64(x)) * fnvPrime), () => m.EmptyArray[int]())
+            val cls = bucket.Find((c) => sameMembers(members.Get(firstPiece.Get(c)), ms)) match {
+                case Some(known) => known
+                case None() => {
+                    val c = ranges.Size()
+                    ranges.Append(m.EmptyArray[atn.Interval]())
+                    firstPiece.Append(piece)
+                    ms.ForEach((set) => classesOf.Get(set).Append(c))
+                    bucket.Append(c)
+                    c
+                }
+            }
             val rs = ranges.Get(cls)
             val lo = points.Get(piece)
             val hi = points.Get(piece + 1) - 1
@@ -577,6 +705,10 @@ func tokenClasses(moves Array[move]) Array[tokenClass] {
         ArrayFromSlice(classMoves.Get(cls).ToGoSlice()),
     ))
 }
+
+// sameMembers says whether two pieces lie in the same sets (see tokenClasses).
+func sameMembers(a Ptr[m.Array[int]], b Ptr[m.Array[int]]) bool =
+    a.Size() == b.Size() && a.ZipWithIndex().ForAll((p) => p.V1 == b.Get(p.V2))
 
 // transitionOf identifies the transition a move takes by the state it leaves
 // (endOfInput's is 0), or by the alternative for a move straight out of the
@@ -605,9 +737,13 @@ func (d decider) decide(moves Array[move], depth int) Lookahead {
 // sorted keys of the configurations it starts from.
 struct memoEntry(Depth int, AtEOF bool, Keys Array[int64], Result Lookahead)
 
+// fnvOffset and fnvPrime are the 64-bit FNV-1a offset basis and prime.
+val fnvOffset = int64(-3750763034362895579)
+val fnvPrime = int64(1099511628211)
+
 // memoHash hashes what a memoEntry is known by (FNV-1a over the keys).
 func memoHash(keys Array[int64], depth int, atEOF bool) int64 =
-    keys.FoldLeft(int64(depth) * 2 + (if (atEOF) int64(1) else int64(0)), (h, k) => (h ^ k) * 1099511628211)
+    keys.FoldLeft(int64(depth) * 2 + (if (atEOF) int64(1) else int64(0)), (h, k) => (h ^ k) * fnvPrime)
 
 // sameKeys says whether two sorted key lists are equal.
 func sameKeys(a Array[int64], b Array[int64]) bool =
@@ -646,20 +782,31 @@ func (d decider) after(next Array[config], depth int, atEOF bool) Lookahead {
 // it, and the rest of the closure is not walked.
 func (d decider) settle(next Array[config], consumed int, alts Array[int]) Lookahead {
     val y = alts.HeadOption().GetOrElse(0)
+    // Y's groups are groups, and those of the follows in ys.
     val groups = m.EmptyHashSet[int64]()
+    val ys = m.EmptyHashSet[int]()
+    var followGroups = false
     // A configuration walked before reaches only groups of Y, or the walk
     // would have stopped there.
     val walked = m.EmptyHashSet[int64]()
     val enter = (at config, t template) bool => walked.Add(at.key())
     val start = (c config) => config(c.State, c.Stack, c.Exit, 0)
-    val complete = next.Filter(_.Alt == y).ForAll((c) => d.walk(start(c), consumed, enter, (mv) => groups.Add(mv.Group) || true) == walkedAll())
+    val ysFollow = (id int) => d.eachFollows(id, (f) => ys.Add(f), (f) walkEnd => {
+        followGroups = followGroups || f.Groups.NonEmpty()
+        walkedAll()
+    })
+    val complete = next.Filter(_.Alt == y).ForAll((c) => d.walk(start(c), consumed, enter, (mv) => groups.Add(mv.Group) || true, ysFollow) == walkedAll())
     if !complete {
         return Adaptive(alts)
     }
-    if groups.IsEmpty() {
+    if groups.IsEmpty() && !followGroups {
         return d.settleByGroups(next, consumed, alts)
     }
-    val covered = next.Filter(_.Alt != y).ForAll((c) => d.walk(start(c), consumed, enter, (mv) => groups.Contains(mv.Group)) == walkedAll())
+    val ysGroup = (g int64) => groups.Contains(g) || d.holders.Get(g).Exists((fs) => fs.Exists((f) => ys.Contains(f)))
+    // The follows checked before hold only groups of Y.
+    val checked = m.EmptyHashSet[int]()
+    val othersFollow = (id int) => d.eachFollows(id, (f) => !ys.Contains(f) && checked.Add(f), (f) => if (f.Groups.ForAll(ysGroup)) walkedAll() else stopped())
+    val covered = next.Filter(_.Alt != y).ForAll((c) => d.walk(start(c), consumed, enter, (mv) => ysGroup(mv.Group), othersFollow) == walkedAll())
     if (covered) Predict(y) else Adaptive(alts)
 }
 
@@ -667,28 +814,35 @@ func (d decider) settle(next Array[config], consumed int, alts Array[int]) Looka
 // next, the smallest alternative reaching it.
 func (d decider) settleByGroups(next Array[config], consumed int, alts Array[int]) Lookahead {
     val smallest = m.EmptyHashMap[int64, int]()
-    // The smallest alternative each configuration was walked with: walking it
-    // again with that or a larger one changes nothing.
+    // The smallest alternative each configuration and follows was walked
+    // with: walking it again with that or a larger one changes nothing.
     val walkedWith = m.EmptyHashMap[int64, int]()
+    val followedWith = m.EmptyHashMap[int, int]()
     val complete = next.ForAll((c) => {
-        val enter = (at config, t template) bool => {
-            val fresh = walkedWith.GetOrElse(at.key(), c.Alt + 1) > c.Alt
-            if fresh {
-                walkedWith.Put(at.key(), c.Alt)
-            }
-            fresh
-        }
-        d.walk(config(c.State, c.Stack, c.Exit, 0), consumed, enter, (mv) => {
-            if smallest.GetOrElse(mv.Group, c.Alt + 1) > c.Alt {
-                smallest.Put(mv.Group, c.Alt)
-            }
+        val follow = (id int) => d.eachFollows(id, (f) => lowered(followedWith, f, c.Alt), (f) walkEnd => {
+            f.Groups.ForEach((g) => lowered(smallest, g, c.Alt))
+            walkedAll()
+        })
+        val reach = (mv move) bool => {
+            lowered(smallest, mv.Group, c.Alt)
             true
-        }) == walkedAll()
+        }
+        d.walk(config(c.State, c.Stack, c.Exit, 0), consumed, (at, _) => lowered(walkedWith, at.key(), c.Alt), reach, follow) == walkedAll()
     })
     agreed(smallest.ValueArray()) match {
         case Some(alt) if complete => Predict(alt)
         case _ => Adaptive(alts)
     }
+}
+
+// lowered records alt for k when it is smaller than the alternative recorded
+// for k before, if any, and says whether it was.
+func lowered[K comparable](recorded Ptr[m.HashMap[K, int]], k K, alt int) bool {
+    val smaller = recorded.GetOrElse(k, alt + 1) > alt
+    if smaller {
+        recorded.Put(k, alt)
+    }
+    smaller
 }
 
 // mergeCases joins the cases that continue the same way and orders them by
