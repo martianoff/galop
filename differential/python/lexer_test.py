@@ -53,13 +53,14 @@ def lex(cls, text):
 
 def split(lexed):
     """ANTLR's tokens as the native lexer gives them: default-channel tokens
-    with [start, end) spans, hidden ones with the index of the next
+    with [start, end) spans and their text (the EOF token's is "<EOF>", or the
+    text a more command left pending), hidden ones with the index of the next
     default-channel token, the errors, and where each error falls."""
     tokens, errors, error_at = lexed
     default, hidden = [], []
     for t in tokens:
         if t[1] == 0 or t[0] == -1:
-            default.append((t[0], t[2], t[3] + 1, t[4], t[5]))
+            default.append((t[0], t[2], t[3] + 1, t[4], t[5], t[6]))
         else:
             hidden.append((t[0], t[2], t[3] + 1, t[4], t[5], t[1], len(default)))
     return default, hidden, errors, error_at
@@ -67,7 +68,7 @@ def split(lexed):
 
 def lex_native(module, text):
     ts = module.lex(text)
-    default = list(zip(ts.types, ts.starts, ts.ends, ts.lines, ts.columns))
+    default = list(zip(ts.types, ts.starts, ts.ends, ts.lines, ts.columns, [ts.text(i) for i in range(len(ts.types))]))
     return default, [tuple(h) for h in ts.hidden], [(e.line, e.column, e.msg) for e in ts.errors], ts.error_at
 
 

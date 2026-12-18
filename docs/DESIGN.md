@@ -1188,6 +1188,11 @@ so several grammars can share a package:
 - Token recognition errors go to `Errors` with ANTLR's message, line and column,
   and lexing goes on past them exactly as ANTLR's lexer does, so it always
   reaches EOF. Skipped tokens are dropped; `more` and `type(...)` behave as in ANTLR.
+  A `more` token that runs into the end of the input (an unterminated string)
+  becomes ANTLR's EOF token: it starts where that token started, and its text
+  (`Text`, in trees and error messages) is the token's text, not `<EOF>`. All
+  three targets' lexers, native and antlr flavor, do the same
+  (`differential/more`).
 - `GalaLexStopAtError(src, line, column)` stops at the first token recognition
   error instead: `Tokens` are those before it, then an EOF where it starts,
   `Errors` holds it alone, and `Stopped` is set. A caller that needs only the
@@ -1601,7 +1606,7 @@ they use (`Error`, `Map`, `Math`, `Int32Array`; `lexgen.TsGlobals`) or a
 reserved word gets a trailing underscore (`Error_`). Rule `x`'s entry
 functions are `parseX` and `parseXWithRecovery`, so rules `x` and
 `xWithRecovery` would declare one function twice: galop reports that as an
-error and writes no parser module.
+error and writes no parser module (see [Code generation](#code-generation-codegen-golang)).
 
 ## Code generation (`codegen`, `golang`)
 
@@ -1633,6 +1638,13 @@ error. Both flavors can also recover from errors as ANTLR does (see
 [Recovering from syntax errors as ANTLR does](#recovering-from-syntax-errors-as-antlr-does)):
 the native flavor's `Parse<Rule>WithRecovery`, and the antlr flavor's rule
 methods, which do as ANTLR's do.
+
+Rules whose generated entry points would have the same name are an error
+(`codegen.NameClashes`), not code that fails to compile or, in Python,
+silently keeps the second definition: in Go's native flavor rules `x` and
+`xWithRecovery` (both give `ParseXWithRecovery`), in its antlr flavor `x` and
+`parseX` (`ParseX`), in Python `x` and `x_with_recovery`
+(`parse_x_with_recovery`), in TypeScript `x` and `xWithRecovery`.
 
 ### The native tree
 

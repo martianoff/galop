@@ -44,7 +44,7 @@ function antlrTokens(text) {
   try {
     for (;;) {
       const t = lexer.nextToken();
-      tokens.push([t.type, t.channel, t.type === -1 ? "<EOF>" : t.text, t.line, t.column]);
+      tokens.push([t.type, t.channel, t.text, t.line, t.column]);
       if (t.type === -1) {
         return { tokens, errors, errorAt };
       }

@@ -200,6 +200,17 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
     if crowded.NonEmpty() {
         return Left(ArrayOf(s"Go target: a rule may have at most $maxRuleLabels labels: ${crowded.MkString(", ")}"))
     }
+    // Rule x's native entry functions are ParseX and ParseXWithRecovery, so
+    // rules x and xWithRecovery clash; the antlr flavor's parser has methods
+    // X and ParseX, so rules x and parseX do.
+    val names = Names(Grammar = in.Grammar.Name, Combined = isCombined(in.Grammar))
+    val clashes = codegen.NameClashes("Go target", compiled.Rules.Map(_.Name), (r) => f match {
+        case NativeFlavor(_) => ArrayOf("Parse" + names.RuleMethod(r), "Parse" + names.RuleMethod(r) + "WithRecovery")
+        case ANTLRFlavor() => ArrayOf(names.RuleMethod(r), "Parse" + names.RuleMethod(r))
+    })
+    if clashes.NonEmpty() {
+        return Left(clashes)
+    }
     (compiled.Parser, in.Analysis) match {
         case (Some(parser), Some(an)) => {
             // Directly left-recursive rules arrive rewritten into precedence
