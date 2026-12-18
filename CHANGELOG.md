@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** a `more` token that runs into the end of the input (an
+  unterminated string) leaves its text on ANTLR's EOF token; the native
+  lexers (Go, Python, TypeScript) and the Python antlr flavor's token adapter
+  gave `<EOF>` instead, so trees and error messages differed from ANTLR's.
+  The differential tests no longer mask the EOF token's text.
+- **Fixed:** rules whose entry points get the same name (`x` and
+  `xWithRecovery` in Go's native flavor and TypeScript, `x` and `parseX` in
+  Go's antlr flavor, `x` and `x_with_recovery` in Python) are a generation
+  error. Go output failed to compile, and Python's second function silently
+  replaced the first.
 - **Added:** a TypeScript target, `-Dlanguage=TypeScript`, in the native
   flavor: `<base>_lexer.ts` and `<base>_parser.ts`, ES modules with no
   dependency, whose `lex(src)` and `parse<Rule>(tokens)` give the tokens and

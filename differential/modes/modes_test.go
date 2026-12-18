@@ -123,13 +123,7 @@ func native(src string) (tokens, errors []string) {
 			ht := ts.Hidden[h]
 			tokens = append(tokens, fmt.Sprintf("%d/%d %d:%d %q", ht.Type, ht.Channel, ht.Line, ht.Column, ts.HiddenText(h)))
 		}
-		text := ts.Text(i)
-		if t.Type == mn.ModesEOF {
-			// The native EOF token's text is always "<EOF>"; ANTLR's is the
-			// text a more command left pending, if any (see short).
-			text = ""
-		}
-		tokens = append(tokens, fmt.Sprintf("%d/0 %d:%d %q", t.Type, t.Line, t.Column, text))
+		tokens = append(tokens, fmt.Sprintf("%d/0 %d:%d %q", t.Type, t.Line, t.Column, ts.Text(i)))
 	}
 	for _, e := range ts.Errors {
 		errors = append(errors, fmt.Sprintf("%d:%d %s", e.Line, e.Column, e.Msg))
@@ -137,21 +131,16 @@ func native(src string) (tokens, errors []string) {
 	return tokens, errors
 }
 
-// short is tokens without their start and stop, as native shows them, and
-// the EOF token without its text: ANTLR's EOF token holds the text a more
-// command left pending when the input ends inside a token (`'it` in Modes.g4's
-// QUOTED mode), where the native lexer's is always "<EOF>".
+// short is tokens without their start and stop, as native shows them. The
+// EOF token's text is "<EOF>", or the text a more command left pending when
+// the input ends inside a token (`'it` in Modes.g4's QUOTED mode).
 func short(l antlr.Lexer) (tokens, errors []string) {
 	rec := &recorder{}
 	l.RemoveErrorListeners()
 	l.AddErrorListener(rec)
 	for {
 		t := l.NextToken()
-		text := t.GetText()
-		if t.GetTokenType() == antlr.TokenEOF {
-			text = ""
-		}
-		tokens = append(tokens, fmt.Sprintf("%d/%d %d:%d %q", t.GetTokenType(), t.GetChannel(), t.GetLine(), t.GetColumn(), text))
+		tokens = append(tokens, fmt.Sprintf("%d/%d %d:%d %q", t.GetTokenType(), t.GetChannel(), t.GetLine(), t.GetColumn(), t.GetText()))
 		if t.GetTokenType() == antlr.TokenEOF {
 			return tokens, rec.errors
 		}
