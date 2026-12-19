@@ -2066,7 +2066,7 @@ problems only galop has use codes from 500 up:
 | 502 | `-check -roundtrip`: the formatter does not preserve the grammar |
 | 503 | an element that cannot appear in this kind of rule (a `[set]` in a parser rule) |
 | 504 | a set that matches nothing |
-| 505 | the target rejected the grammar |
+| 505 | the target rejected the grammar (`-check` asks the target too, so it reports what generation would reject before analysis) |
 | 506 | a command line galop cannot act on (missing value, conflicting actions, no files) |
 | 507 | a reversed range in a lexer set (`[z-a]`) |
 | 508 | a `flavor` option the target does not have |

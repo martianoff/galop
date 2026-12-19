@@ -677,3 +677,53 @@ func TestEntryNameClash(t T) T {
     Eq(t1, messages("grammar C;\ns : x parseX EOF ;\nx : ID ;\nparseX : ID ;\nID : [a-z]+ ;\n", antlrDefines),
         "Go target: rules x and parseX both get the name ParseX; rename one of them")
 }
+
+// CheckCase is a grammar and its -D options for TestCheckListsGenerateErrors.
+struct CheckCase(Src string, Defines Array[g4.OptionEntry] = EmptyArray[g4.OptionEntry]())
+
+// TestCheckListsGenerateErrors checks that Check, what -check reports, lists
+// exactly the errors Generate reports for grammars it rejects before
+// analyzing them, and nothing for one it generates.
+func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
+    (sub, in, want) => {
+        val (g, c) = grammartest.Compile(in.Src)
+        val got = Target("test").Check(g, c, codegen.Options(Package = "expr", Defines = in.Defines))
+        Eq(Eq(sub, got, want), generate(in.Src, in.Defines).Fold((msgs) => msgs, (_) => EmptyArray[string]()), want)
+    },
+    Case[CheckCase, Array[string]](Name = "valid", Input = CheckCase(exprGrammar), Expected = EmptyArray[string]()),
+    Case[CheckCase, Array[string]](
+        Name = "lexer action and predicate",
+        Input = CheckCase("lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\n"),
+        Expected = ArrayOf("rule A: embedded actions in lexer rules are not supported", "rule B: semantic predicates in lexer rules are not supported"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "parser predicate and lexer action",
+        Input = CheckCase("grammar P;\ns : {p}? A EOF ;\nA : 'a' {n++;} ;\n"),
+        Expected = ArrayOf("Go target: semantic predicates are not supported yet", "rule A: embedded actions in lexer rules are not supported"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "unknown lexer command",
+        Input = CheckCase("lexer grammar L;\nA : 'a' -> more, pushback ;\n"),
+        Expected = ArrayOf("lexer command pushback: not supported"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "entry names clash",
+        Input = CheckCase("grammar C;\ns : x parseX EOF ;\nx : ID ;\nparseX : ID ;\nID : [a-z]+ ;\n", antlrDefines),
+        Expected = ArrayOf("Go target: rules x and parseX both get the name ParseX; rename one of them"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "bad lexerDepth",
+        Input = CheckCase(exprGrammar, ArrayOf(g4.OptionEntry("lexerDepth", "0"))),
+        Expected = ArrayOf("lexerDepth must be a positive number, not '0'"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "nativePackage without the antlr flavor",
+        Input = CheckCase(exprGrammar, ArrayOf(g4.OptionEntry("nativePackage", "example.com/x"))),
+        Expected = ArrayOf("nativePackage=example.com/x needs flavor=antlr: it adds a converter to the antlr flavor's output"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "unknown flavor",
+        Input = CheckCase(exprGrammar, ArrayOf(g4.OptionEntry("flavor", "x"))),
+        Expected = ArrayOf("Go target: unknown flavor 'x' (supported: native, antlr)"),
+    ),
+)

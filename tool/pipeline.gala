@@ -198,7 +198,12 @@ func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab
             leftRecursionProblem(plan.LeftRecursion, c, path) match {
                 case Some(d) => done(problemsOnly(ArrayOf(d)))
                 case None() => stage.Action match {
-                    case Validate(roundTrip) => done(validated(path, root, g, roundTrip))
+                    // -check goes on to the target, which lists what it
+                    // would reject (see checkedFor).
+                    case Validate(roundTrip) => roundTripProblem(root, roundTrip) match {
+                        case Some(d) => done(problemsOnly(ArrayOf(d)))
+                        case None() => FrontEnd(printed(""), Some(Analyzed(g, c, None())))
+                    }
                     // -depend only needs the file names, which come from the compiled grammar.
                     case Depend() => FrontEnd(printed(""), Some(Analyzed(g, c, None())))
                     case PrintReport() => done(report(path, c, plan, stage.NoBrackets))
@@ -240,19 +245,29 @@ func optionProblems(g g4.Grammar) Array[diag.Diagnostic] = g.Options.Collect((o)
     case _ => None[diag.Diagnostic]()
 })
 
-// validated is -check: everything up to compilation passed; with -roundtrip
-// the grammar as written, root, must also survive the formatter. The counts
-// are of g, root with its imports merged.
-func validated(path string, root g4.Grammar, g g4.Grammar, roundTrip bool) FileResult {
-    val trip = if (roundTrip) g4.RoundTrip(root) else None()
-    trip match {
-        case Some(msg) => problemsOnly(ArrayOf(diag.RoundTripFailed.New(msg).At(root.Pos.Line, root.Pos.Col)))
-        case None() => {
+// roundTripProblem is -check -roundtrip's error when the grammar as written,
+// root, does not survive the formatter.
+func roundTripProblem(root g4.Grammar, roundTrip bool) Option[diag.Diagnostic] =
+    (if (roundTrip) g4.RoundTrip(root) else None()).Map((msg) => diag.RoundTripFailed.New(msg).At(root.Pos.Line, root.Pos.Col))
+
+// checkedFor is -check once the front end passed: what target t would reject
+// in the grammar, before analyzing it, as generation reports it (error 505
+// at the grammar's name), or "ok" with the counts of g, the grammar with its
+// imports merged.
+func checkedFor(t codegen.Target, opts codegen.Options, path string, a Analyzed) FileResult {
+    val g = a.Grammar
+    t.Check(g, a.Compiled, opts) match {
+        case Array() => {
             val lexer = g.Rules.Count(_.IsLexer())
             printed(s"$path: ok (grammar ${g.Name}: ${g.Rules.Size() - lexer} parser rules, $lexer lexer rules)\n")
         }
+        case msgs => problemsOnly(rejected(t, g, path, msgs))
     }
 }
+
+// rejected are the target's messages as error 505, at the grammar's name.
+func rejected(t codegen.Target, g g4.Grammar, path string, msgs Array[string]) Array[diag.Diagnostic] =
+    msgs.Map((m) => diag.CodeGenerationFailed.New(t.Language(), m).At(g.Pos.Line, g.Pos.Col).In(path))
 
 // report is -report: the decision report of the parser network, if any.
 func report(path string, c atn.Compiled, plan repair.Plan, noBrackets bool) FileResult = c.Parser match {
@@ -274,7 +289,8 @@ func unquote(value string) string =
     else value
 
 // backEnd generates code for an analyzed grammar and writes it (with the
-// -atn diagrams), or lists the files for -depend.
+// -atn diagrams), lists the files for -depend, or for -check reports what
+// the target would reject (see checkedFor).
 func backEnd(cfg Config, kit Toolkit, path string, a Analyzed) FileResult {
     val g = a.Grammar
     val opts = codegen.Options(
@@ -294,10 +310,9 @@ func backEnd(cfg Config, kit Toolkit, path string, a Analyzed) FileResult {
                     val names = t.FileNames(g, a.Compiled, opts).AppendAll(diagrams.Map(_.Name))
                     printed(names.Map((name) => s"${OutputPath(cfg, path, name)} : $path\n").MkString(""))
                 }
+                case Validate(_) => checkedFor(t, opts, path, a)
                 case _ => t.Generate(codegen.Input(g, a.Compiled, a.Analysis), opts) match {
-                    case Left(msgs) => problemsOnly(
-                        msgs.Map((m) => diag.CodeGenerationFailed.New(language, m).At(g.Pos.Line, g.Pos.Col).In(path)),
-                    )
+                    case Left(msgs) => problemsOnly(rejected(t, g, path, msgs))
                     case Right(files) => problemsOnly(writeAll(
                         kit.Files,
                         files.AppendAll(diagrams).Map((f) => (OutputPath(cfg, path, f.Name), f.Content)),
