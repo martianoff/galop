@@ -19,6 +19,15 @@ lists every merged pull request.
   test grammar, `Stops.g4`, and a new check of every test grammar's mutants
   and sentence pairs against ANTLR (`TestVerdictsMatchANTLR`) cover it for
   both Go flavors, and Python and TypeScript parse `Stops.g4` too.
+- **Fixed:** `-check` printed "ok" for grammars that generation then
+  rejected with error 505: lexer actions and predicates, semantic
+  predicates in the Go target, rules whose generated names clash, a bad
+  `lexerDepth` or `nativePackage` option. `-check` now asks the target
+  that `-Dlanguage` (Go by default) selects what it would reject before
+  analysis, and reports it as generation does: the same error 505, message
+  and position. It also reports an unknown target (31) or flavor (508), as
+  generation does. A target's new `Check` method lists these problems, and
+  `Generate` reports the same messages.
 - **Added:** the TypeScript and native Python trees have a typed API for
   porting code written against ANTLR's contexts, as the Go native flavor
   has: a class per rule and labeled alternative (`AssignNode`, extending

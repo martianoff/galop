@@ -375,3 +375,39 @@ func TestGetterNameClash(t T) T {
     Eq(t, Target().Generate(in, nativeOptions).Fold((msgs) => msgs.MkString("; "), (_) => ""),
         "Python3 target: rule class in SNode and rule class_ in SNode both get the name class_; rename one of them")
 }
+
+// CheckCase is a grammar and the options of TestCheckListsGenerateErrors.
+struct CheckCase(Src string, Opts codegen.Options = codegen.Options())
+
+// TestCheckListsGenerateErrors checks that Check, what -check reports, lists
+// exactly the errors Generate reports for grammars it rejects before
+// analyzing them, in either flavor, and nothing for one it generates.
+func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
+    (sub, in, want) => {
+        val (g, c) = grammartest.Compile(in.Src)
+        val analyzed = c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))
+        val generated = Target().Generate(codegen.Input(g, c, analyzed), in.Opts).Fold((msgs) => msgs, (_) => EmptyArray[string]())
+        Eq(Eq(sub, Target().Check(g, c, in.Opts), want), generated, want)
+    },
+    Case[CheckCase, Array[string]](Name = "valid", Input = CheckCase("grammar E;\ns : ID EOF ;\nID : [a-z]+ ;\n", nativeOptions), Expected = EmptyArray[string]()),
+    Case[CheckCase, Array[string]](
+        Name = "lexer action and predicate",
+        Input = CheckCase("lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\n"),
+        Expected = ArrayOf("rule A: embedded actions in lexer rules are not supported", "rule B: semantic predicates in lexer rules are not supported"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "native lexer action",
+        Input = CheckCase("grammar P;\ns : A EOF ;\nA : 'a' {n++;} ;\n", nativeOptions),
+        Expected = ArrayOf("rule A: embedded actions in lexer rules are not supported"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "native parser grammar without tokenVocab",
+        Input = CheckCase("parser grammar P;\ns : A EOF ;\n", nativeOptions),
+        Expected = ArrayOf("Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "entry names clash",
+        Input = CheckCase("grammar C;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n"),
+        Expected = ArrayOf("Python3 target: rules x and x_with_recovery both get the name parse_x_with_recovery; rename one of them"),
+    ),
+)

@@ -323,7 +323,14 @@ galop options:
 - **`-check`** parses, checks and compiles each grammar: syntax errors,
   undefined or redefined rules, lexer rules that reference parser rules,
   parser rules that reference fragments, undecodable literals and sets, and
-  (a warning, as in ANTLR) tokens used but never defined.
+  (a warning, as in ANTLR) tokens used but never defined. It also reports
+  what code generation for the chosen target (`-Dlanguage`, Go by default)
+  and flavor would reject before analyzing the grammar, as error 505 with
+  generation's message: lexer actions and predicates, semantic predicates
+  in the Go target, rules whose generated names clash, a parser grammar
+  without the `tokenVocab` option its native parser needs. A grammar
+  `-check` accepts can still fail to generate only where generating itself
+  shows the problem (a lexer DFA past its bounds).
 - **`-format`** prints a canonical form. Comments are not part of the grammar
   model, so they are not printed.
 

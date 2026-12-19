@@ -54,8 +54,24 @@ func (t goTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[
             case Some(problem) => Left(ArrayOf(problem))
             case None() => generateFlavor(in, opts, t.Version, f).FlatMap(gofmt)
         }
-        case None() => Left(ArrayOf(s"Go target: unknown flavor '${opts.Define("flavor").GetOrElse("")}' (supported: ${GoFlavors.MkString(", ")})"))
+        case None() => Left(ArrayOf(unknownFlavor(opts)))
     }
+
+// Check lists what Generate rejects before analyzing g: an unknown flavor,
+// a misused nativePackage option, the flavor's parser problems
+// (parserProblems) and the lexer's (lexgen.Problems), in Generate's order.
+func (t goTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = flavorOf(opts, g) match {
+    case Some(f) => nativePackageProblem(opts, f) match {
+        case Some(problem) => ArrayOf(problem)
+        case None() => parserProblems(g, c, f).AppendAll(lexgen.Problems(c, g.Channels, opts))
+    }
+    case None() => ArrayOf(unknownFlavor(opts))
+}
+
+// unknownFlavor is Generate's error for a `flavor` option that is not one of
+// GoFlavors.
+func unknownFlavor(opts codegen.Options) string =
+    s"Go target: unknown flavor '${opts.Define("flavor").GetOrElse("")}' (supported: ${GoFlavors.MkString(", ")})"
 
 // gofmt formats each file as gofmt does, so generated code passes gofmt
 // checks whatever the spacing of the templates it comes from. A file that is
@@ -191,25 +207,9 @@ func generateFlavor(in codegen.Input, opts codegen.Options, version string, f Fl
 // flavorParserFile generates a flavor's parser, if the grammar has parser rules.
 func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f Flavor) Either[Array[string], Array[codegen.OutputFile]] {
     val compiled = in.Compiled
-    val predicates = compiled.Rules.Exists((r) => r.Alts.Exists((a) => atn.HasStep(a.Steps, isPredicate)))
-    if predicates {
-        return Left(ArrayOf("Go target: semantic predicates are not supported yet"))
-    }
-    // A node stores its label's number in a byte.
-    val crowded = compiled.Rules.Collect({ case r if codegen.RuleLabels(r).Size() > maxRuleLabels => r.Name })
-    if crowded.NonEmpty() {
-        return Left(ArrayOf(s"Go target: a rule may have at most $maxRuleLabels labels: ${crowded.MkString(", ")}"))
-    }
-    // Rule x's native entry functions are ParseX and ParseXWithRecovery, so
-    // rules x and xWithRecovery clash; the antlr flavor's parser has methods
-    // X and ParseX, so rules x and parseX do.
-    val names = Names(Grammar = in.Grammar.Name, Combined = isCombined(in.Grammar))
-    val clashes = codegen.NameClashes("Go target", compiled.Rules.Map(_.Name), (r) => f match {
-        case NativeFlavor(_) => ArrayOf("Parse" + names.RuleMethod(r), "Parse" + names.RuleMethod(r) + "WithRecovery")
-        case ANTLRFlavor() => ArrayOf(names.RuleMethod(r), "Parse" + names.RuleMethod(r))
-    })
-    if clashes.NonEmpty() {
-        return Left(clashes)
+    val problems = parserProblems(in.Grammar, compiled, f)
+    if problems.NonEmpty() {
+        return Left(problems)
     }
     (compiled.Parser, in.Analysis) match {
         case (Some(parser), Some(an)) => {
@@ -256,6 +256,29 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
         }
         case _ => Right(EmptyArray[codegen.OutputFile]())
     }
+}
+
+// parserProblems is why flavor f's parser of grammar g, compiled to c,
+// cannot be generated, before any analysis: semantic predicates, a rule
+// with more labels than a node can number, or rules whose entry points
+// would have the same name. Only the first kind found is reported.
+func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor) Array[string] {
+    if c.Rules.Exists((r) => r.Alts.Exists((a) => atn.HasStep(a.Steps, isPredicate))) {
+        return ArrayOf("Go target: semantic predicates are not supported yet")
+    }
+    // A node stores its label's number in a byte.
+    val crowded = c.Rules.Collect({ case r if codegen.RuleLabels(r).Size() > maxRuleLabels => r.Name })
+    if crowded.NonEmpty() {
+        return ArrayOf(s"Go target: a rule may have at most $maxRuleLabels labels: ${crowded.MkString(", ")}")
+    }
+    // Rule x's native entry functions are ParseX and ParseXWithRecovery, so
+    // rules x and xWithRecovery clash; the antlr flavor's parser has methods
+    // X and ParseX, so rules x and parseX do.
+    val names = Names(Grammar = g.Name, Combined = isCombined(g))
+    codegen.NameClashes("Go target", c.Rules.Map(_.Name), (r) => f match {
+        case NativeFlavor(_) => ArrayOf("Parse" + names.RuleMethod(r), "Parse" + names.RuleMethod(r) + "WithRecovery")
+        case ANTLRFlavor() => ArrayOf(names.RuleMethod(r), "Parse" + names.RuleMethod(r))
+    })
 }
 
 func isPredicate(s atn.Step) bool = s match {

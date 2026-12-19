@@ -297,3 +297,32 @@ func TestAPINameClash(t T) T =
 func TestGetterNameClash(t T) T =
     Eq(t, generate("grammar C;\ns : start start_ EOF ;\nstart : ID ;\nstart_ : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
         "TypeScript target: rule start in SNode and rule start_ in SNode both get the name start_; rename one of them")
+
+// TestCheckListsGenerateErrors checks that Check, what -check reports, lists
+// exactly the errors Generate reports for grammars it rejects before
+// analyzing them, and nothing for one it generates.
+func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
+    (sub, src, want) => {
+        val (g, c) = grammartest.Compile(src)
+        Eq(Eq(sub, Target().Check(g, c, codegen.Options()), want), generate(src).V2.Fold((msgs) => msgs, (_) => EmptyArray[string]()), want)
+    },
+    Case[string, Array[string]](Name = "valid", Input = "grammar E;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
+    Case[string, Array[string]](
+        Name = "lexer action and predicate",
+        Input = "lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\n",
+        Expected = ArrayOf("rule A: embedded actions in lexer rules are not supported", "rule B: semantic predicates in lexer rules are not supported"),
+    ),
+    Case[string, Array[string]](
+        Name = "lexer action and clashing names",
+        Input = "grammar C;\ns : x xWithRecovery EOF ;\nx : ID ;\nxWithRecovery : ID ;\nID : [a-z]+ {n++;} ;\n",
+        Expected = ArrayOf(
+            "rule ID: embedded actions in lexer rules are not supported",
+            "TypeScript target: rules x and xWithRecovery both get the name parseXWithRecovery; rename one of them",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "parser grammar without tokenVocab",
+        Input = "parser grammar P;\ns : A EOF ;\n",
+        Expected = ArrayOf("TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
+    ),
+)

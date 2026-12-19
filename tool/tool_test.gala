@@ -186,14 +186,17 @@ val fakeGo = codegen.Target(
         return Right[Array[string], Array[codegen.OutputFile]](ArrayOf(codegen.OutputFile(name + "_galop_lexer.go", content)))
     },
     FileNames = (g, c, opts) => ArrayOf(strings.ToLower(g.Name) + "_galop_lexer.go"),
+    Check = (g, c, opts) => EmptyArray[string](),
     Flavors = () => EmptyArray[string](),
 )
 
-// failing is a target that rejects every grammar, though it can name its files.
+// failing is a target that rejects every grammar, though it can name its
+// files, and says so to -check too.
 val failing = codegen.Target(
     Language = () => "Go",
     Generate = (in, opts) => Left[Array[string], Array[codegen.OutputFile]](ArrayOf(s"cannot handle ${in.Grammar.Name}")),
     FileNames = (g, c, opts) => ArrayOf(strings.ToLower(g.Name) + "_galop_lexer.go"),
+    Check = (g, c, opts) => ArrayOf(s"cannot handle ${g.Name}"),
     Flavors = () => EmptyArray[string](),
 )
 
@@ -280,6 +283,7 @@ val flavored = codegen.Target(
     Language = () => "Go",
     Generate = fakeGo.Generate,
     FileNames = fakeGo.FileNames,
+    Check = fakeGo.Check,
     Flavors = () => ArrayOf("native", "antlr"),
 )
 
@@ -312,6 +316,34 @@ func TestUnknownFlavorWithDepend(t T) T {
 func TestTargetErrors(t T) T {
     val m = newMemory(("Lex.g4", lexerGrammar))
     Eq(t, run(m, ArrayOf(failing), "Lex.g4"), Outcome("", "error(505): Lex.g4:1:14: Go code generation failed: cannot handle Lex\n", 1))
+}
+
+// TestCheckReportsTargetErrors checks that -check reports what the target
+// would reject as generation does, with no "ok", and writes nothing.
+func TestCheckReportsTargetErrors(t T) T {
+    val m = newMemory(("g/Lex.g4", lexerGrammar))
+    val t1 = Eq(t, run(m, ArrayOf(failing), "-check g/Lex.g4"), Outcome("", "error(505): Lex.g4:1:14: Go code generation failed: cannot handle Lex\n", 1))
+    val t2 = Eq(t1, run(m, ArrayOf(failing), "g/Lex.g4").Stderr, "error(505): Lex.g4:1:14: Go code generation failed: cannot handle Lex\n")
+    Eq(t2, m.writes, EmptyArray[string]())
+}
+
+// TestCheckUsesTheChosenTarget checks that -check asks the target the
+// `language` option names, as generation does, and reports an unknown one
+// or an unknown flavor as generation does.
+func TestCheckUsesTheChosenTarget(t T) T {
+    val m = newMemory(("Lex.g4", "lexer grammar Lex;\nID : [a-z]+ ;\n"))
+    val python = codegen.Target(
+        Language = () => "Python3",
+        Generate = fakeGo.Generate,
+        FileNames = fakeGo.FileNames,
+        Check = fakeGo.Check,
+        Flavors = () => EmptyArray[string](),
+    )
+    val ok = Outcome("Lex.g4: ok (grammar Lex: 0 parser rules, 1 lexer rules)\n", "", 0)
+    val t1 = Eq(t, run(m, ArrayOf(failing, python), "-check -Dlanguage=Python3 Lex.g4"), ok)
+    val t2 = Eq(t1, run(m, ArrayOf(failing, python), "-check Lex.g4").ExitCode, 1)
+    val t3 = Eq(t2, run(m, ArrayOf(python), "-check Lex.g4").Stderr, "error(31):  galop cannot generate Go code as of version 9.9.9\n")
+    Eq(t3, run(m, ArrayOf(flavored), "-check -Dflavor=nope Lex.g4").Stderr, "error(508):  unknown Go flavor nope (supported: native, antlr)\n")
 }
 
 func TestOneBadGrammarDoesNotStopOthers(t T) T {

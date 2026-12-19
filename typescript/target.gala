@@ -81,9 +81,26 @@ func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Eithe
         // grammar its tokenVocab option names.
         case None() => vocabLexerModule(in.Grammar) match {
             case Some(module) => nativeParserFile(in, opts, module)
-            case None() => Left(ArrayOf("TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"))
+            case None() => Left(ArrayOf(noVocab))
         }
     }
+
+// Check lists what Generate rejects before analyzing g, in Generate's order:
+// what the lexer uses that galop's lexers do not support (lexgen.Problems),
+// a parser grammar without the tokenVocab option, and names the parser
+// module would declare twice (apiClashes).
+func (t typescriptTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
+    val clashes = if (c.Parser.IsDefined()) apiClashes(c, opts) else EmptyArray[string]()
+    c.Lexer match {
+        case Some(_) => lexgen.Problems(c, g.Channels, opts).AppendAll(clashes)
+        case None() if vocabLexerModule(g).IsEmpty() => ArrayOf(noVocab)
+        case None() => clashes
+    }
+}
+
+// noVocab is Generate's error for a parser grammar without the tokenVocab
+// option.
+val noVocab = "TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"
 
 // nativeParserFile is the parser module of a grammar with parser rules, which
 // imports the lexer module lexerModule; none otherwise. A grammar it cannot
@@ -93,7 +110,7 @@ func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Eithe
 // entryClashes), and names of the typed API (apiClashes). opts' Listener and
 // Visitor add the typed API's listener and visitor.
 func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
-    (in.Compiled.Parser, in.Analysis, apiClashes(in, opts)) match {
+    (in.Compiled.Parser, in.Analysis, apiClashes(in.Compiled, opts)) match {
         case (Some(_), _, clashes) if clashes.NonEmpty() => Left(clashes)
         case (Some(p), Some(an), _) => {
             val code = unsupported(in.Compiled.Rules) match {
@@ -132,7 +149,7 @@ func unsupportedModule(grammar string, problems Array[string]) string =
 // apiClashes are the names the parser module would declare twice: entry
 // functions (entryClashes), names of the typed API (codegen.APIClashes) and
 // getters of one class (codegen.GetterClashes).
-func apiClashes(in codegen.Input, opts codegen.Options) Array[string] =
-    entryClashes(in.Compiled.Rules)
-        .AppendAll(codegen.APIClashes("TypeScript target", in.Compiled.Rules, opts.Listener, opts.Visitor))
-        .AppendAll(codegen.GetterClashes("TypeScript target", in.Compiled.Vocab, in.Compiled.Rules, GetterName, LabelName))
+func apiClashes(c atn.Compiled, opts codegen.Options) Array[string] =
+    entryClashes(c.Rules)
+        .AppendAll(codegen.APIClashes("TypeScript target", c.Rules, opts.Listener, opts.Visitor))
+        .AppendAll(codegen.GetterClashes("TypeScript target", c.Vocab, c.Rules, GetterName, LabelName))
