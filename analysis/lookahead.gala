@@ -294,6 +294,8 @@ struct decider(
     // memo holds the subtrees decided so far by memoHash (see after).
     memo Ptr[m.HashMap[int64, Ptr[m.Array[memoEntry]]]],
     templates Ptr[m.HashMap[int64, template]],
+    // canon holds the canonical state of each state met (see canonical).
+    canon Ptr[m.HashMap[int, int]],
     // atomSets holds the one-token set of each token type met, built once.
     atomSets Ptr[m.HashMap[int, atn.IntervalSet]],
     // followIds numbers the follows met by rule and Exit (see followsOf),
@@ -326,6 +328,7 @@ func newDecider(
         newContextTable(),
         m.EmptyHashMap[int64, Ptr[m.Array[memoEntry]]](),
         m.EmptyHashMap[int64, template](),
+        m.EmptyHashMap[int, int](),
         m.EmptyHashMap[int, atn.IntervalSet](),
         m.EmptyHashMap[int64, int](),
         m.EmptyArray[Tuple[int, int]](),
@@ -754,7 +757,7 @@ func sameKeys(a Array[int64], b Array[int64]) bool =
 // ones before the first token.
 // Past EOF there are no more tokens to look at: every alternative sees EOF again.
 func (d decider) after(next Array[config], depth int, atEOF bool) Lookahead {
-    val keys = unique(next.Map(_.key())).Sorted()
+    val keys = unique(next.Map((c) => d.canonical(c).key())).Sorted()
     val bucket = d.memo.GetOrElseUpdate(memoHash(keys, depth, atEOF), () => m.EmptyArray[memoEntry]())
     bucket.Find((e) => e.Depth == depth && e.AtEOF == atEOF && sameKeys(e.Keys, keys)).Map(_.Result) match {
         case Some(known) => known
@@ -770,6 +773,30 @@ func (d decider) after(next Array[config], depth int, atEOF bool) Lookahead {
             result
         }
     }
+}
+
+// canonical is c with its state replaced by its canonical state (see
+// canonicalState): the same template, so after decides both alike.
+func (d decider) canonical(c config) config =
+    if (c.State == endOfInput) c else config(d.canonicalState(c.State), c.Stack, c.Exit, c.Alt)
+
+// canonicalState is the state at the end of the chain of states that leave
+// state by a single epsilon transition (and do not end their rule). The
+// template of such a state is its target's: the template's traversal goes
+// straight on to the target and meets the rest in the same order. So
+// configurations that differ only in such states reach the same moves and
+// groups. They are common: every alternative of `word : ID | KW1 | KW2 ...`
+// goes on by epsilon to the end of the rule, and the tokens that reach them
+// lead to equal subtrees, which the memo of after then shares.
+func (d decider) canonicalState(state int) int =
+    d.canon.GetOrElseUpdate(state, () => epsilonChainEnd(d.g.a, state, d.g.a.States.Size()))
+
+// epsilonChainEnd follows the single epsilon transitions out of state, at
+// most budget of them: an ATN has no cycle of such states, the budget bounds
+// the chain anyway.
+func epsilonChainEnd(a atn.ATN, state int, budget int) int = a.State(state).Out match {
+    case Array(atn.Epsilon(target)) if budget > 0 && !a.State(state).IsRuleStop() => epsilonChainEnd(a, target, budget - 1)
+    case _ => state
 }
 
 // settle decides with no more tokens to look at: the stopping rule applied to

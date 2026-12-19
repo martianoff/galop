@@ -5,6 +5,13 @@ lists every merged pull request.
 
 ## 0.14.0
 
+- **Changed:** the lookahead analysis shares the subtree below tokens that
+  lead to the same configurations once the states that only go on by one
+  epsilon transition are set aside. Grammars whose words may be any of
+  hundreds of keywords, as COBOL's, built that subtree once per keyword: the
+  slowest decisions of grammars-v4's COBOL 85 grammar take about 10 s instead
+  of 90 s, and a guard grammar of that shape (`Keywords.g4`) generates in
+  1 s instead of 22 s. The generated code is unchanged.
 - **Fixed:** a `more` token that runs into the end of the input (an
   unterminated string) leaves its text on ANTLR's EOF token; the native
   lexers (Go, Python, TypeScript) and the Python antlr flavor's token adapter

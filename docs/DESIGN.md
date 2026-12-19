@@ -347,6 +347,19 @@ called. What a rule left with an empty stack leads to, global FOLLOW, does not
 depend on the walk: a decision computes it once per rule and Exit and every
 walk that gets there takes it whole.
 
+The lookahead tree is built token by token: after each token, the
+configurations reached decide the subtree below, and a decision keeps each
+subtree by those configurations so that tokens leading to the same ones share
+it. A configuration is known there by a canonical state: a state whose only
+way on is one epsilon transition (inside its rule) has its target's template,
+so it stands for the state at the end of that chain. The tokens of a rule like
+COBOL's `cobolWord : IDENTIFIER | COBOL | PROGRAM | …` each end in a state of
+their own, and all of them go on by epsilon to the end of the rule; with
+canonical states they share one subtree instead of building one each. A
+decision whose clause and enclosing statement list both start with any of
+hundreds of such words built hundreds squared subtrees at the third token
+before (`differential/perf/grammars/Keywords.g4` guards it).
+
 On input it parses, ANTLR's LL prediction picks the smallest alternative that can
 parse the rest of the input; it stops as soon as every group of configurations
 with the same state and full stack has the same smallest alternative. The
