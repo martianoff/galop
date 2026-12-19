@@ -1047,7 +1047,7 @@ new parser for each call grew all of it again: 0.14.0 allocated 2.5 MB and 720
 objects for a 30 KB file, and with the smaller caches of 0.13.0 the garbage
 collector ran 60% more often than in 0.3.3. Now the parse allocates the tree,
 which gets copies of exactly its size of the arrays the parser builds it in,
-and little else (about 1 MB and 150 objects there).
+and little else (about 1 MB and 140 objects there).
 
 Comparing the walk with ANTLR found one place where the first error's replay
 decided differently from ANTLR's generated code without changing a first error:

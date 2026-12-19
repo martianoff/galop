@@ -487,7 +487,9 @@ func counters(flavor string, srcs []string) map[string]int64 {
 // scratch, which is several times the tree it returns, so a parse that
 // rebuilt it would allocate several times as often.
 func recoveryCounters(srcs []string) map[string]int64 {
-	c := map[string]int64{"files": int64(len(srcs))}
+	// Every file has an error, so accepted is 0; it is reported as on the
+	// other inputs.
+	c := map[string]int64{"files": int64(len(srcs)), "accepted": 0}
 	for _, src := range srcs {
 		s, errs := nativegala.RecoverWithStats(src)
 		if errs == 0 {
