@@ -1104,9 +1104,18 @@ ignored inside a called rule), and the longest accepted prefix wins.
   like a token) and 176 (an unknown mode in a command), and the syntax errors
   ANTLR's grammar gives a mode before any rule or a parser rule in a mode.
 - **Literal rules.** A rule that is exactly a literal gives the literal its
-  token, as in ANTLR, with no command, one, or two that do not both take an
-  argument: ANTLR's tree pattern for two commands does not match two command
-  calls (`-> type(X), pushMode(M)`), which modes made common.
+  token, as in ANTLR, which matches each lexer rule's tree against fixed
+  patterns (`Grammar.getStringLiteralAliasesFromLexerRules`). The rule's one
+  alternative is the literal, with no element options, and either one action
+  or predicate after it (`OPEN : '(' {n++;} ;`), or no command, one, or two
+  that do not both take an argument. ANTLR's pattern for two commands does
+  not match two command calls (`-> type(X), pushMode(M)`), which modes made
+  common, and none matches an action and a command, two actions, an action
+  before the literal, a fragment, or more than one alternative. A literal two
+  rules give this way belongs to neither. In a parser grammar whose
+  `tokenVocab` names the lexer, and in a combined grammar's parser rules, the
+  literal is that token; anywhere else it needs a token of its own: an
+  implicit one in a combined grammar, error 126 in a parser grammar.
 - **Not supported yet:** predicates and embedded actions in lexer rules
   (reported as errors).
 

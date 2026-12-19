@@ -23,6 +23,13 @@ lists every merged pull request.
   about 11 s instead of about 53 s and Java 20 in about 12 s instead of
   19 s. All four finish under a 2 GB memory cap. The generated code does
   not depend on the GALA version.
+- **Fixed:** a lexer rule that is a literal followed by one action or
+  predicate (`OPEN : '(' {opened++;} ;`) makes the literal its token's name,
+  as in ANTLR: a parser grammar with that lexer's `tokenVocab` may use `'('`,
+  where `-check` reported error 126, and a combined grammar's parser rules
+  use the rule's token instead of an implicit one. A literal with element
+  options (`'('<x>`) no longer names its token, as in ANTLR. The rules follow
+  ANTLR's patterns exactly (see DESIGN.md, "Literal rules").
 
 ## 0.14.0
 

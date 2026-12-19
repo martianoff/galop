@@ -368,18 +368,27 @@ func TokenPositions(g Grammar) Array[Pos] =
 
 // LiteralRules pairs a literal with each lexer rule that is exactly that
 // literal (`VAL: 'val';`), as (literal, rule name), in file order. As in ANTLR
-// (Grammar.getStringLiteralAliasesFromLexerRules), the rule may have one
-// command (`AT: '@' -> more;`) or two, but not two that both take an
-// argument (`-> type(X), pushMode(M)`): ANTLR's tree pattern for two commands
-// does not match two command calls.
+// (Grammar.getStringLiteralAliasesFromLexerRules, which matches the rule's
+// tree against fixed patterns), the rule's one alternative is the literal
+// alone or followed by one action or predicate (`OPEN: '(' {n++;};`), with
+// no element options; the literal alone may have one command
+// (`AT: '@' -> more;`) or two, but not two that both take an argument
+// (`-> type(X), pushMode(M)`): ANTLR's pattern for two commands does not
+// match two command calls.
 func LiteralRules(g Grammar) Array[Tuple[string, string]] =
-    g.Rules.Filter((r) => r.IsLexer() && !r.Fragment).Collect((r) => r.Alts match {
-        case Array(alt) if literalCommands(alt.Commands) => alt.Elements match {
-            case Array(Literal(v)) => Some(Tuple(v, r.Name))
-            case _ => None[Tuple[string, string]]()
-        }
+    g.Rules.Filter((r) => r.IsLexer() && !r.Fragment && r.ElementOptions.IsEmpty()).Collect((r) => r.Alts match {
+        case Array(alt) => aliasedLiteral(alt).Map((v) => Tuple(v, r.Name))
         case _ => None[Tuple[string, string]]()
     })
+
+// aliasedLiteral is the literal a lexer rule's only alternative alt is, in
+// one of the shapes LiteralRules lists.
+func aliasedLiteral(alt Alt) Option[string] = alt.Elements match {
+    case Array(Literal(v)) if literalCommands(alt.Commands) => Some(v)
+    case Array(Literal(v), Action(_)) if alt.Commands.IsEmpty() => Some(v)
+    case Array(Literal(v), Predicate(_)) if alt.Commands.IsEmpty() => Some(v)
+    case _ => None()
+}
 
 func literalCommands(cmds Array[LexerCommand]) bool =
     cmds.Size() <= 1 || cmds.Size() == 2 && !cmds.ForAll(_.Arg.IsDefined())
