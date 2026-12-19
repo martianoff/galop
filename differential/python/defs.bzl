@@ -1,12 +1,20 @@
 """py_lexer_test: galop's Python lexer checked against ANTLR's for one grammar."""
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
-def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = None, antlr_module = None, defines = [], imports = [], corpus = None):
+# The ANTLR tool and Python runtime a test generates ANTLR's code with and
+# runs on: 4.13.1, the version galop's Python target follows, or 4.7.2, the
+# oldest runtime its antlr flavor supports; and lexer_test.py's flags for the
+# tool's lexers (see lexer_test.py).
+_RUNTIMES = {
+    "4.13.1": ("@antlr4_tool//jar", "@pypi//antlr4_python3_runtime", []),
+    "4.7.2": ("@antlr4_tool_4_7_2//jar", "@pypi_antlr_4_7_2//antlr4_python3_runtime", ["--before-4.10"]),
+}
+
+def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = None, antlr_module = None, defines = [], imports = [], corpus = None, runtime = "4.13.1"):
     """Generates both Python lexers of a grammar and compares them.
 
-    It generates ANTLR 4.13.1's Python lexer and galop's in both flavors, and
+    It generates ANTLR's Python lexer (by default 4.13.1's) and galop's in both flavors, and
     sentences from galop-sample, and runs lexer_test.py over them as
     `<name>_test`: every sentence, mutants of them and, with corpus, every file
     it lists, must give the same tokens and errors from all three lexers. A lexer grammar, which
@@ -25,7 +33,10 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
       defines: -D options for galop (`lexerDepth=2`).
       imports: the grammars the grammar imports, next to it.
       corpus: a corpus_manifest target whose files are lexed too.
+      runtime: the version of the ANTLR tool that generates ANTLR's lexer
+        and of the runtime the test runs on, "4.13.1" or "4.7.2".
     """
+    tool, runtime_lib, lexer_flags = _RUNTIMES[runtime]
     antlr_module = antlr_module or grammar_name + "Lexer"
     base = grammar_name[:-len("Lexer")] if grammar_name.endswith("Lexer") and grammar_name != "Lexer" else grammar_name
     galop_module = base + "GalopLexer"
@@ -38,13 +49,13 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -no-listener \
+            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -no-listener \
                 -Xexact-output-dir -o "$$out" $(location {grammar})
             cp "$$out"/{module}.py $@
             rm -rf "$$out"
-        """.format(name = name, grammar = grammar, module = antlr_module),
+        """.format(name = name, grammar = grammar, module = antlr_module, tool = tool),
         toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
-        tools = ["@antlr4_tool//jar"],
+        tools = [tool],
     )
 
     native.genrule(
@@ -87,7 +98,7 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         imports = [name],
     )
 
-    args = [antlr_module, galop_module, native_module, "$(rlocationpath " + samples + ")"]
+    args = lexer_flags + [antlr_module, galop_module, native_module, "$(rlocationpath " + samples + ")"]
     data = [samples]
     if corpus:
         args.append("$(rlocationpath " + corpus + ")")
@@ -102,17 +113,17 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         data = data,
         deps = [
             ":" + name + "_lexers",
-            requirement("antlr4-python3-runtime"),
+            runtime_lib,
             "@rules_python//python/runfiles",
         ],
     )
 
-def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None):
+def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None, runtime = "4.13.1"):
     """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
 
-    It generates ANTLR 4.13.1's Python lexer and parser, galop's native lexer
-    and parser (with the typed API's listener and visitor, -visitor), galop's
-    antlr-flavor parser, and sentences from galop-sample,
+    It generates ANTLR's Python lexer and parser (by default 4.13.1's), galop's
+    native lexer and parser (with the typed API's listener and visitor,
+    -visitor), galop's antlr-flavor parser, and sentences from galop-sample,
     and runs parser_test.py over them as `<name>_test`: where ANTLR parses an
     input without a syntax error, galop must build the same tree; where ANTLR
     reports one, galop must raise ParseError. `<name>_antlr_test` runs
@@ -138,7 +149,10 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
       shard_count: how many shards each of the two tests runs in, each
         checking a share of the inputs (see parser_test.py's shard), for a
         test that would otherwise come near its size's timeout.
+      runtime: the version of the ANTLR tool that generates ANTLR's lexer
+        and parser and of the runtime the tests run on, "4.13.1" or "4.7.2".
     """
+    tool, runtime_lib, _ = _RUNTIMES[runtime]
     grammars = [grammar] + ([lexer] if lexer else [])
     locations = " ".join(["$(location " + g + ")" for g in grammars])
     base = grammar_name.lower()
@@ -150,13 +164,13 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -no-listener \
+            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -no-listener \
                 -Xexact-output-dir -o "$$out" {grammars}
             cp "$$out"/{g}Lexer.py "$$out"/{g}Parser.py $(RULEDIR)/{name}/
             rm -rf "$$out"
-        """.format(name = name, grammars = locations, g = grammar_name),
+        """.format(name = name, grammars = locations, g = grammar_name, tool = tool),
         toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
-        tools = ["@antlr4_tool//jar"],
+        tools = [tool],
     )
 
     native.genrule(
@@ -192,7 +206,7 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     else:
         _sample(name, grammar, imports, start, sample_flags)
 
-    _test(name, grammar_name, base, start, corpus, shard_count)
+    _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib)
 
 def _sample(name, grammar, imports, start, sample_flags):
     """Samples grammar's sentences into <name>_samples.txt with galop-sample."""
@@ -207,7 +221,7 @@ def _sample(name, grammar, imports, start, sample_flags):
         ),
     )
 
-def _test(name, grammar_name, base, start, corpus, shard_count):
+def _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib):
     """Declares the parsers' library and the test, <name>_test."""
     py_library(
         name = name + "_parsers",
@@ -220,7 +234,7 @@ def _test(name, grammar_name, base, start, corpus, shard_count):
     data = [":" + name + "_samples"] + ([corpus] if corpus else [])
     deps = [
         ":" + name + "_parsers",
-        requirement("antlr4-python3-runtime"),
+        runtime_lib,
         "@rules_python//python/runfiles",
     ]
 

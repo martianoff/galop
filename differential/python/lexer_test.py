@@ -1,7 +1,11 @@
 """Checks galop's Python lexers against ANTLR's, token by token.
 
-Usage: lexer_test.py <ANTLR lexer module> <galop lexer module> <galop native
-lexer module> <samples> [<corpus manifest>]. The first two modules each
+Usage: lexer_test.py [--before-4.10] <ANTLR lexer module> <galop lexer
+module> <galop native lexer module> <samples> [<corpus manifest>]. With
+--before-4.10, ANTLR's lexer comes from an ANTLR tool older than 4.10, which
+wrote literal names with their escapes interpreted ('\t' as a tab, where
+ANTLR 4.10 and galop write a backslash and a t): galop's literal names must
+be ANTLR's once their escapes are interpreted. The first two modules each
 declare a class of their own name; the native module has lex(). The inputs
 are the galop-sample sentences in <samples>, mutants of them (code
 points inserted, inputs cut short), the sentences joined into one input, a
@@ -11,10 +15,14 @@ text, through EOF) and the same token recognition errors, and the native
 lexer the same tokens split into default-channel and hidden ones, each error
 with the index of the first default-channel token after it. The class
 attributes ANTLR's lexer declares must be galop's too, and its constants the
-native module's.
+native module's. Making galop's lexer must print nothing: it checks no
+runtime version (ANTLR's lexer prints a warning when the runtime's differs
+from the tool's that generated it).
 """
 
+import contextlib
 import importlib
+import io
 import random
 import sys
 import time
@@ -99,21 +107,40 @@ def mutants(inputs, rnd):
     return out
 
 
+def interpreted(names):
+    """Literal names as an ANTLR tool older than 4.10 writes them: with each
+    escape interpreted, as Python reads the escapes it left in its string
+    literals."""
+    return [n.encode("latin-1", "backslashreplace").decode("unicode_escape") for n in names]
+
+
 def main(argv):
+    before_4_10 = argv[:1] == ["--before-4.10"]
+    if before_4_10:
+        argv = argv[1:]
     r = runfiles.Create()
     antlr = getattr(importlib.import_module(argv[0]), argv[0])
     galop = getattr(importlib.import_module(argv[1]), argv[1])
     native = importlib.import_module(argv[2])
     problems = []
     for attr in ["literalNames", "symbolicNames", "ruleNames", "channelNames", "modeNames", "grammarFileName"]:
-        if getattr(antlr, attr) != getattr(galop, attr):
-            problems.append("%s: ANTLR %r, galop %r" % (attr, getattr(antlr, attr), getattr(galop, attr)))
+        theirs = getattr(galop, attr)
+        if attr == "literalNames" and before_4_10:
+            theirs = interpreted(theirs)
+        if getattr(antlr, attr) != theirs:
+            problems.append("%s: ANTLR %r, galop %r" % (attr, getattr(antlr, attr), theirs))
     for k, v in vars(antlr).items():
         if isinstance(v, int) and not k.startswith("_") and getattr(galop, k, None) != v:
             problems.append("constant %s: ANTLR %r, galop %r" % (k, v, getattr(galop, k, None)))
         native_name = k + "_" if k in ("Token", "Tokens", "HiddenToken", "LexError", "LexerModeError") else k
         if isinstance(v, int) and not k.startswith("_") and k not in ("DEFAULT_MODE", "MORE", "SKIP", "DEFAULT_TOKEN_CHANNEL", "HIDDEN", "MIN_CHAR_VALUE", "MAX_CHAR_VALUE") and getattr(native, native_name, None) != v:
             problems.append("native constant %s: ANTLR %r, galop %r" % (k, v, getattr(native, native_name, None)))
+
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        galop(InputStream(""))
+    if printed.getvalue():
+        problems.append("galop's lexer printed %r when made" % printed.getvalue())
 
     path = r.Rlocation(argv[3])
     if path.endswith("_inputs.txt"):

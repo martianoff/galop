@@ -1139,6 +1139,14 @@ and position, and recovery skips the same characters.
 A standalone token source is not an option: `antlr.TokenSource` has an unexported
 method, so only a type embedding an antlr type can implement it.
 
+Both antlr-flavor files import `github.com/antlr4-go/antlr/v4`, the module ANTLR's
+Go target has used since 4.13.0 (before, its code imported
+`github.com/antlr/antlr4/runtime/Go/antlr/v4`), so they need ANTLR's code generated
+by ANTLR 4.13.0 or later and that module at v4.13.0 or later. The Go code has no
+version check to disagree, as ANTLR's Go code has none; `//differential/errors`
+passes with the ANTLR 4.13.0 tool and v4.13.0 of the module (checked by hand; CI
+runs 4.13.1).
+
 ANTLR's token stream lexes as its parser reads, so a token recognition error
 reaches the error listeners when the parse first reads past it, and not at all
 past where the parse stops; the antlr flavor's parser reads every token before
@@ -1279,6 +1287,22 @@ The input must be one of the runtime's character streams (`InputStream`,
 Tokens are still made by the lexer's `emit`, through its token factory, so a
 subclass that overrides `emit` or sets a factory works as with ANTLR's lexer;
 that object creation is most of what is left of the time.
+
+**Runtimes.** The lexer runs on `antlr4-python3-runtime` 4.7.2 and later
+(checked with 4.7.2, 4.8, 4.9.3, 4.10, 4.11.1, 4.12.0 and 4.13.0 to 4.13.2,
+each against the lexer and parser that version's ANTLR tool generates). It
+calls no `checkVersion`: ANTLR's generated code checks the runtime's version
+because it holds a serialized ATN whose format changed between versions, and
+galop's lexer holds none, so it prints no "ANTLR runtime and generated code
+versions disagree" warning on any runtime. Runtime 4.7.1 and 4.7.0 fail on
+ANTLR's own parsers for some grammars (a crash sorting precedence predicates,
+`<INVALID>` in expected-token sets), and 4.6's `Lexer` takes no output stream.
+One difference shows next to code an ANTLR tool before 4.10 generated: that
+tool copied a literal's escapes into the Python strings of `literalNames` as
+they are (`"'\t'"`, which Python reads as a tab), where ANTLR 4.10 and later,
+and galop, escape the backslash (`"'\\t'"`, a backslash and a t). So the
+lexer's `literalNames` differ from that tool's lexer's for literals with
+escapes; the parser's, which its error messages use, are that tool's.
 
 `//differential/python` checks it against ANTLR's Python lexer with a hermetic
 Python 3.12 and `antlr4-python3-runtime` 4.13.1 (`rules_python`): galop-sample
@@ -1529,6 +1553,16 @@ exception and offending token), every context (class, start and stop tokens,
 exception, labels, children, error nodes and made-up tokens), the stream's
 position and the number of syntax errors; and with `BailErrorStrategy`, the
 errors and the exception.
+
+The parser module names no ANTLR version: it subclasses the parser of
+whichever ANTLR tool generated it, whose constructor checks that version
+against the runtime's as usual, and it runs on the runtimes the lexer runs on
+(above), 4.7.2 and later. `//differential/python`'s tests whose names end in
+`_4_7_2` run the antlr flavor's lexer and parser on runtime 4.7.2, against
+ANTLR 4.7.2's lexers and parsers (literal names compared with their escapes
+interpreted, as that tool wrote them); the other versions were checked by hand
+the same way, with each version's ANTLR tool and `lexer_test.py` and
+`antlr_parser_test.py` over the test grammars.
 
 **Differences**, none of which a parse listener, visitor or error listener
 sees in a valid parse:
