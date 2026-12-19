@@ -15,6 +15,14 @@ lists every merged pull request.
   (`CalcVisitor`); and by default a listener (`CalcListener`) with
   `walk(listener, tree)`. It adds nothing to a parse. Names of the API that
   meet (rule `mul` and labeled alternative `Mul`) are a generation error.
+- **Changed:** galop is built with GALA 0.110.0 (was 0.109.0). GALA's
+  `MkString` and collections' `String()` were quadratic in their output,
+  and galop joins its generated tables with them. From grammars-v4, Gherkin
+  (a lexer table of 12.6 million entries) generates in about 22 s and
+  COBOL 85 in about 3.3 minutes, where both ran past 30 minutes, Kotlin in
+  about 11 s instead of about 53 s and Java 20 in about 12 s instead of
+  19 s. All four finish under a 2 GB memory cap. The generated code does
+  not depend on the GALA version.
 
 ## 0.14.0
 
