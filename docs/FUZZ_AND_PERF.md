@@ -26,6 +26,8 @@ flowchart LR
   v --> q["perfgate"]
   i --> q
   c --> q
+  c --> e["files with an unfinished declaration<br/>(recovery)"]
+  e --> q
   x["Milvus's filter expressions"] --> q
   q --> b{"vs baseline.json"}
   b -- "counters: exact" --> r["report / fail"]
@@ -179,7 +181,7 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 ## The performance gate: `perfgate`
 
-`bazel run //differential/cmd/perfgate` measures six fixed inputs:
+`bazel run //differential/cmd/perfgate` measures seven fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
 - **generated:** `//differential:samples`;
@@ -193,6 +195,19 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   went back to replaying the whole file. ANTLR's SLL pass fails on this file
   and its LL pass takes seconds, so it is not timed against ANTLR: only galop
   and the lexer, on one goroutine, and its time is judged against the lexer's;
+- **recovery:** the files of the corpus subset under 20 KB, each with a
+  declaration left unfinished (`func broken(a int = a +`) before a function
+  in its second half, as an editor sends a file being typed in and as the
+  GALA compiler's broken-file benchmark makes its input. They are parsed with
+  `ParseSourceFileWithRecovery`, the GALA compiler's entry point: the parse
+  fails at the unfinished declaration and error recovery parses the rest.
+  ANTLR's side is the GALA compiler's strategy, whose LL pass recovers with
+  ANTLR's default error strategy. Its counters are the native flavor's (the
+  antlr flavor's recovery is ANTLR's own code): the predictions of the first
+  pass and the recovering parse, the caches' states, and `allocs-per-pass` of
+  the entry point, which reuses a pooled parser's recovery scratch: one that
+  made a new parser for every call, as 0.14.0 did, allocates about five times
+  as often;
 - **milvus:** the 1,613 filter expressions of Milvus's plan parser tests
   ([`differential/milvus`](../differential/milvus), about 33 bytes each), parsed
   with Milvus's `Plan.g4`.
@@ -223,7 +238,9 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 Counters are deterministic, so they are gated exactly. Each is measured on one
 goroutine in a fresh process, so the process-wide caches start empty. They are taken
 for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files` and
-`accepted`, for both flavors; on chain, for the native flavor: `predictions`,
+`accepted`, for both flavors; on recovery, for the native flavor:
+`predictions`, `full-context`, `sll-states`, `full-context-states`,
+`allocs-per-pass`, `files` and `accepted`; on chain, for the native flavor: `predictions`,
 `full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
 `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
 antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's

@@ -98,8 +98,8 @@ func TestCachesKeepOnlyTheirStatesContexts(t *testing.T) {
 	}
 	full := ChainGalopFull.gen.Load()
 	var outer []int32
-	for k := range full.starts {
-		outer = append(outer, k.outer)
+	for _, e := range full.startList {
+		outer = append(outer, e.outer)
 	}
 	if n := live(&full.pr.pool, full.states, outer); n != c.FullContexts {
 		t.Errorf("the full-context cache's states hold %d of its %d contexts", n, c.FullContexts)

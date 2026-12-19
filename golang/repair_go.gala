@@ -317,13 +317,22 @@ func (p *PARSER) predictLLUncached(d int) int {
 // the tokens ahead, so it is cached like the SLL DFA, as a DFA per (decision,
 // stack): states are configuration sets whose contexts live in the
 // generation's pool, which is never reset, so they keep their meaning. A
-// start state is keyed by the stack's context in that pool (its return
-// states interned as a chain of singletons, so stacks share their common
-// bottoms): three numbers however deep the stack. As in the SLL DFA
-// (PFXDFAGen), the pool keeps only the contexts of the stacks and of the
-// states' configurations: each step's other contexts are temporary.
+// start state is found by a hash of its key, the decision, the precedence
+// and the stack (see PFXFullHash), and the key is checked against the entry:
+// a lookup is one map access and a comparison of stacks, where looking the
+// stack up frame by frame in the pool was a dependent map access per frame.
+// Each entry also holds the stack's context in the pool (its return states
+// interned as a chain of singletons, so stacks share their common bottoms).
+// As in the SLL DFA (PFXDFAGen), the pool keeps only the contexts of the
+// stacks and of the states' configurations: each step's other contexts are
+// temporary.
 type PFXFullGen struct {
-	starts map[PFXFullKey]*PFXDFAState
+	// starts maps a key's hash to its entry in startList, the first of
+	// those with that hash, which next chains.
+	starts    map[uint64]int32
+	startList []PFXFullEntry
+	// frames holds the entries' stacks, one after another.
+	frames []int32
 	states map[string]*PFXDFAState
 	// configs counts the configurations the states hold.
 	configs int
@@ -331,18 +340,31 @@ type PFXFullGen struct {
 	key     []byte // scratch for state keys
 }
 
-// PFXFullKey keys a start state: the decision, the stack's context in the
-// generation's pool, and the precedence a left-recursive rule's decision
-// starts from (-1 for any other decision).
-type PFXFullKey struct {
-	d, outer, prec int32
+// PFXFullEntry is a cached start state, st, and its key: decision d,
+// the precedence a left-recursive rule's decision starts from (-1 for any
+// other decision), and the stack, frames[from:to] of its generation; outer
+// is the stack's context in the generation's pool, and next the entry with
+// the same hash added before it, or -1.
+type PFXFullEntry struct {
+	d, prec, from, to, outer, next int32
+	st                             *PFXDFAState
+}
+
+// PFXFullHash is the hash of the start state key (d, prec, stack).
+func PFXFullHash(d int, prec int32, stack []int32) uint64 {
+	h := PFXMix(uint64(uint32(d))<<32 | uint64(uint32(prec)))
+	for _, ret := range stack {
+		h = PFXMix(h ^ uint64(uint32(ret)))
+	}
+	return h
 }
 
 // PFXFull is the process's full-context prediction cache. Finding a cached
 // start state takes a read lock and walking cached edges no lock; new states
 // are computed under the write lock. Only the current generation grows: once
-// it holds PFXFullMaxStates states, PFXFullMaxContexts contexts or
-// PFXFullMaxConfigs configurations, it is replaced by an empty one, and a
+// it holds PFXFullMaxStates states, PFXFullMaxContexts contexts,
+// PFXFullMaxConfigs configurations or PFXFullMaxFrames frames of its start
+// states' stacks, it is replaced by an empty one, and a
 // prediction walking the old one finishes uncached where it would need a new
 // state, as with the SLL DFA (PFXDFA). So no generation passes its bounds by
 // more than one prediction step, a long-lived process keeps caching what its
@@ -356,8 +378,9 @@ var PFXFull struct {
 	resets int
 }
 
-// PFXFullMaxStates, PFXFullMaxContexts and PFXFullMaxConfigs bound each
-// generation of the full-context cache. They are read under PFXFull.mu; set
+// PFXFullMaxStates, PFXFullMaxContexts, PFXFullMaxConfigs and
+// PFXFullMaxFrames bound each generation of the full-context cache. They
+// are read under PFXFull.mu; set
 // them before parsing starts, if at all. Predictions under call stacks deeper
 // than PFXFullMaxDepth run uncached: a start state's configurations hold the
 // stack's context, so each stack of deeply nested input gets states of its
@@ -366,12 +389,13 @@ var (
 	PFXFullMaxStates   = 1 << 15
 	PFXFullMaxContexts = 1 << 20
 	PFXFullMaxConfigs  = 1 << 21
+	PFXFullMaxFrames   = 1 << 21
 	PFXFullMaxDepth    = 64
 )
 
 // PFXNewFullGen returns an empty generation of the full-context cache.
 func PFXNewFullGen() *PFXFullGen {
-	g := &PFXFullGen{starts: map[PFXFullKey]*PFXDFAState{}, states: map[string]*PFXDFAState{}}
+	g := &PFXFullGen{starts: map[uint64]int32{}, states: map[string]*PFXDFAState{}}
 	g.pr.pool.reset(false)
 	g.pr.full = true
 	return g
@@ -403,7 +427,7 @@ func PFXFullReset() {
 // grows reports whether g may add to itself: it is the current generation
 // and below its bounds. Call it under PFXFull.mu.
 func (g *PFXFullGen) grows() bool {
-	return g == PFXFull.gen.Load() && len(g.states) < PFXFullMaxStates && len(g.pr.pool.kind) < PFXFullMaxContexts && g.configs < PFXFullMaxConfigs
+	return g == PFXFull.gen.Load() && len(g.states) < PFXFullMaxStates && len(g.pr.pool.kind) < PFXFullMaxContexts && g.configs < PFXFullMaxConfigs && len(g.frames) < PFXFullMaxFrames
 }
 
 // replace makes an empty generation current in place of g, the current one.
@@ -414,18 +438,17 @@ func (g *PFXFullGen) replace() {
 	PFXFull.gen.Store(PFXNewFullGen())
 }
 
-// outer is the context of stack in g's pool, and whether every frame of it
-// is interned there. It adds nothing, so it may run under the read lock.
-func (g *PFXFullGen) outer(stack []int32) (int32, bool) {
-	outer := int32(0)
-	for _, ret := range stack {
-		id, ok := g.pr.pool.singles.get(uint64(uint32(ret))<<32 | uint64(uint32(outer)))
-		if !ok {
-			return 0, false
+// start is g's start state for the key (d, prec, stack), whose hash is h,
+// or nil. It adds nothing, so it may run under the read lock.
+func (g *PFXFullGen) start(h uint64, d int, prec int32, stack []int32) *PFXDFAState {
+	i, ok := g.starts[h]
+	for ; ok && i >= 0; i = g.startList[i].next {
+		e := &g.startList[i]
+		if int(e.d) == d && e.prec == prec && slices.Equal(g.frames[e.from:e.to], stack) {
+			return e.st
 		}
-		outer = id
 	}
-	return outer, true
+	return nil
 }
 
 // intern returns g's state for the configurations in set, computed in a
@@ -452,13 +475,12 @@ func PFXFullStart(d int, stack []int32, prec int32) (*PFXFullGen, *PFXDFAState) 
 		// A left-recursive rule's decision starts from its precedence.
 		keyPrec = prec
 	}
+	h := PFXFullHash(d, keyPrec, stack)
 	PFXFull.mu.RLock()
 	g := PFXFull.gen.Load()
-	if outer, ok := g.outer(stack); ok {
-		if st := g.starts[PFXFullKey{int32(d), outer, keyPrec}]; st != nil {
-			PFXFull.mu.RUnlock()
-			return g, st
-		}
+	if st := g.start(h, d, keyPrec, stack); st != nil {
+		PFXFull.mu.RUnlock()
+		return g, st
 	}
 	PFXFull.mu.RUnlock()
 	PFXFull.mu.Lock()
@@ -468,19 +490,25 @@ func PFXFullStart(d int, stack []int32, prec int32) (*PFXFullGen, *PFXDFAState) 
 		g.replace()
 		g = PFXFull.gen.Load()
 	}
+	if st := g.start(h, d, keyPrec, stack); st != nil {
+		return g, st
+	}
 	outer := int32(0)
 	for _, ret := range stack {
 		outer = g.pr.pool.singleton(outer, ret)
-	}
-	key := PFXFullKey{int32(d), outer, keyPrec}
-	if st := g.starts[key]; st != nil {
-		return g, st
 	}
 	g.pr.prec = prec
 	g.pr.pool.begin()
 	g.pr.startLL(d, stack, &g.pr.sets[0])
 	st := g.intern(&g.pr.sets[0])
-	g.starts[key] = st
+	next, ok := g.starts[h]
+	if !ok {
+		next = -1
+	}
+	g.starts[h] = int32(len(g.startList))
+	from := int32(len(g.frames))
+	g.frames = append(g.frames, stack...)
+	g.startList = append(g.startList, PFXFullEntry{d: int32(d), prec: keyPrec, from: from, to: int32(len(g.frames)), outer: outer, next: next, st: st})
 	return g, st
 }
 

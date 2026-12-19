@@ -37,3 +37,19 @@ func SLLCache() (peak, resets int) {
 	_, peak, resets = galaGalopDFAStats()
 	return peak, resets
 }
+
+// RecoverWithStats parses src as ParseSourceFileWithRecovery does, on a
+// parser of its own, and reports the work of its first pass and, after a
+// syntax error, of the recovering parse, and how many syntax errors that
+// reports.
+func RecoverWithStats(src string) (Stats, int) {
+	ts := Tokens(src)
+	p := newgalaGalopParser(ts)
+	p.keepErr = true
+	rule := GalaRULE_sourceFile
+	if _, _, err := p.run((*galaGalopParser).ruleSourceFile, galaGalopRuleStartState[rule], galaGalopRuleRepairs[rule]); err == nil {
+		return p.stats, 0
+	}
+	_, _, errs := p.recoverParse(rule)
+	return p.stats, len(errs)
+}
