@@ -709,7 +709,7 @@ var genTargets = [][]string{
 // fixed bar. The others are the corpus grammars, also judged by their total
 // ("generate/corpus/w1/seconds"): most take a fraction of a second, too
 // short to judge one by one against a baseline.
-var guards = map[string]bool{"Keywords.g4": true, "Letters.g4": true, "Nested.g4": true, "Stacks.g4": true}
+var guards = map[string]bool{"Keywords.g4": true, "Letters.g4": true, "Nested.g4": true, "Shell.g4": true, "Stacks.g4": true}
 
 // tokenVocab finds the tokenVocab option of a parser grammar.
 var tokenVocab = regexp.MustCompile(`tokenVocab\s*=\s*(\w+)`)

@@ -28,6 +28,21 @@ lists every merged pull request.
   and position. It also reports an unknown target (31) or flavor (508), as
   generation does. A target's new `Check` method lists these problems, and
   `Generate` reports the same messages.
+- **Fixed:** generating a lexer whose DFA no rule-call depth brings within
+  the 2,000-state budget no longer runs without end. galop then built the
+  whole DFA at the least depth its start states allow, and some lexers have
+  none of useful size: earthly's, whose shell arguments nest strings and
+  substitutions that can each be read two ways, doubled its states with each
+  character and ran out of memory. That DFA now stops at 4,000 states, and
+  tokens that go past it are matched on the ATN, as tokens nested past the
+  depth are, so the lexer still gives ANTLR's tokens. earthly's lexer
+  generates in about 1 s. The halving of the depth also skips depths that
+  build the same states: EngineeringPaper.xyz's LaTeX lexer, which calls
+  fragments three deep and has 2,264 states, built them four times (about
+  3 minutes per target); it now generates in about 9 s, with the same output.
+  The generated code is unchanged for every corpus and guard grammar, in Go,
+  Python and TypeScript. A guard grammar of earthly's shape (`Shell.g4`)
+  generates in under 1 s per target.
 - **Added:** the TypeScript and native Python trees have a typed API for
   porting code written against ANTLR's contexts, as the Go native flavor
   has: a class per rule and labeled alternative (`AssignNode`, extending

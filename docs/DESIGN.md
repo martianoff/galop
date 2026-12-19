@@ -1075,7 +1075,19 @@ ignored inside a called rule), and the longest accepted prefix wins.
   recursive fragment called from several places can multiply the states at
   every level (moto's JSONPath lexer has 173 states at depth 2 and 1,054 at
   depth 8), so without `-DlexerDepth` the depth is halved until the DFA has at
-  most 2,000 states; `-DlexerDepth=N` keeps depth N whatever the size.
+  most 2,000 states; `-DlexerDepth=N` keeps depth N whatever the size. A depth
+  that holds every rule call the build made builds the same states, so the
+  halving skips it (a lexer that only calls fragments three deep is built once,
+  not again at 6 and 3). When no depth fits, the least depth the start states
+  allow keeps growing to at most 4,000 states, and an edge to a state past that
+  is dynamic too. Some lexers have no DFA of useful size at any depth:
+  earthly's shell arguments nest strings and substitutions where `$(` may be
+  text or a substitution and a backslash an escape or a line continuation, so
+  the DFA keeps every reading open and its states double with each character;
+  galop used to build that DFA with no bound and never finished. ANTLR builds its lexer DFA
+  lazily at runtime, from the input it meets. The lexers are ANTLR's on every
+  input either way: only the tokens that reach past the static DFA pay for the
+  ATN (`differential/perf/grammars/Shell.g4` guards the generation time).
 - **Reference.** `DFA.Tokenize` runs the DFA the way `BaseLexer.NextToken` runs
   ANTLR's simulator (skip, more, type, channel, EOF, error recovery). The unit
   tests use it, and the generated Go lexer follows it.

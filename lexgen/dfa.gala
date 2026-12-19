@@ -1,7 +1,10 @@
 package lexgen
 
 import (
+    "strconv"
+
     . "martianoff/gala/collection_immutable"
+    mut "martianoff/gala/collection_mutable"
     . "martianoff/gala/concurrent"
 )
 
@@ -31,28 +34,54 @@ struct Config(
 
 // Key identifies c within a configuration set: ANTLR's lexer configurations
 // are equal when state, alternative, stack, non-greedy flag and actions are.
+// DFA construction makes one for every configuration it reaches, so it is
+// built with strconv rather than formatted.
 func (c Config) Key() string =
-    s"${c.State}/${c.Alt}/${c.NonGreedy}/${c.Stack.MkString(",")}/${c.Actions.MkString(",")}"
+    strconv.Itoa(c.State) + "/" + strconv.Itoa(c.Alt) + (if (c.NonGreedy) "/g/" else "//") +
+        c.Stack.FoldLeft("", (acc, r) => acc + strconv.Itoa(r) + ",") + "/" +
+        c.Actions.FoldLeft("", (acc, a) => acc + strconv.Itoa(a) + ",")
 
-// configSet is an ordered set of configurations under construction.
+// configSet is an ordered set of configurations under construction. Closure
+// adds to it in its hottest loop, so it is built in mutable collections.
 type configSet struct {
-    var configs Array[Config]
-    var keys HashSet[string]
+    var list Ptr[mut.Array[Config]]
+    // keys holds the configurations' keys, and order the same keys in list's order.
+    var keys Ptr[mut.HashSet[string]]
+    var order Ptr[mut.Array[string]]
     // overflow is set when a configuration needed a stack deeper than the limit.
     var overflow bool
+    // deepest is the deepest rule-call stack a rule call needed, whether the
+    // limit let it through or not.
+    var deepest int
 }
 
 func newConfigSet() Ptr[configSet] = &configSet{
-    configs: EmptyArray[Config](),
-    keys: EmptyHashSet[string](),
+    list: mut.EmptyArray[Config](),
+    keys: mut.EmptyHashSet[string](),
+    order: mut.EmptyArray[string](),
     overflow: false,
+    deepest: 0,
+}
+
+// configs are the configurations of s, in the order they were added.
+func (s Ptr[configSet]) configs() Array[Config] = ArrayFromSlice(s.list.ToGoSlice())
+
+// key identifies the configuration list of s: the same configurations in the
+// same order make the same DFA state.
+func (s Ptr[configSet]) key() string = ArrayFromSlice(s.order.ToGoSlice()).MkString(";")
+
+// called notes a rule call that needs a stack of depth.
+func (s Ptr[configSet]) called(depth int) {
+    if depth > s.deepest {
+        s.deepest = depth
+    }
 }
 
 func (s Ptr[configSet]) add(c Config) {
     val key = c.Key()
-    if !s.keys.Contains(key) {
-        s.keys = s.keys.Add(key)
-        s.configs = s.configs.Append(c)
+    if s.keys.Add(key) {
+        s.list.Append(c)
+        s.order.Append(key)
     }
 }
 
@@ -87,9 +116,13 @@ func (s Sim) closure(c Config, set Ptr[configSet], reached bool, eof bool = fals
         case Eps(target) => s.closure(s.moved(c, target, c.Stack, c.Actions), set, r, eof)
         case Call(_, _) if s.MaxDepth > 0 && c.Stack.Size() >= s.MaxDepth => {
             set.overflow = true
+            set.called(c.Stack.Size() + 1)
             r
         }
-        case Call(target, follow) => s.closure(s.moved(c, target, c.Stack.Prepend(follow), c.Actions), set, r, eof)
+        case Call(target, follow) => {
+            set.called(c.Stack.Size() + 1)
+            s.closure(s.moved(c, target, c.Stack.Prepend(follow), c.Actions), set, r, eof)
+        }
         // Commands of a rule reached through a rule call are ignored, as in ANTLR.
         case Act(target, acts) if c.Stack.IsEmpty() => s.closure(s.moved(c, target, c.Stack, c.Actions.AppendAll(acts)), set, r, eof)
         case Act(target, _) => s.closure(s.moved(c, target, c.Stack, c.Actions), set, r, eof)
@@ -163,7 +196,9 @@ struct Options(
     Parallel bool = true,
     // MaxStates, when positive, is a budget: a DFA that grows past it is
     // built again with half the rule-call depth, down to a depth of 1 or the
-    // least depth its start states need.
+    // least depth its start states need. At that depth the DFA grows to at
+    // most CapFactor times the budget; an edge to a state past that is
+    // dynamic, as an edge past the depth is.
     MaxStates int = 0,
 )
 
@@ -172,6 +207,12 @@ struct Options(
 // level of depth; a deeper static DFA only spares deeply nested tokens a run
 // on the ATN.
 val DefaultMaxStates = 2000
+
+// CapFactor bounds the DFA no depth brings within its budget (see
+// Options.MaxStates). Nested quotes and substitutions that can each be read
+// two ways (earthly's shell arguments) double the states with every
+// character, at any depth, so that DFA has no useful size.
+val CapFactor = 2
 
 // HasDynamicEdges reports whether some edge leaves the static DFA.
 func (d DFA) HasDynamicEdges() bool = d.Edges.Exists(_.Contains(DynamicEdge))
@@ -183,25 +224,28 @@ sealed type rowTarget {
     case Reached(Configs Array[Config], Key string)
 }
 
-func setKey(configs Array[Config]) string = configs.Map(_.Key()).MkString(";")
+// stateRow is the edges out of one state, before their targets have state
+// ids, and the deepest rule-call stack computing them needed.
+struct stateRow(Targets Array[rowTarget], Deepest int)
 
 // row computes every edge out of configs. Classes that the configurations'
 // transitions cannot tell apart give the same reach, so it is computed once
 // per group of such classes.
-func (s Sim) row(configs Array[Config]) Array[rowTarget] {
+func (s Sim) row(configs Array[Config]) stateRow {
     val numClasses = s.M.Classes.Size()
     val consumes = configs.FlatMap((cfg) => s.M.Out.Get(cfg.State).Collect({ case Consume(_, _, in) => in }))
-    val signature = (cls int) string =>
-        consumes.ZipWithIndex().Collect({ case (in, i) if in.Get(cls) => s"$i" }).MkString(",")
+    val indices = ArrayTabulate(consumes.Size(), (i) => i)
+    val signature = (cls int) string => indices.Filter((i) => consumes.Get(i).Get(cls)).MkString(",")
     val sigs = ArrayTabulate(numClasses, signature)
-    val reaches = sigs.Distinct().Filter(_ != "").FoldLeft(EmptyHashMap[string, rowTarget](), (acc, sig) => {
+    val (reaches, deepest) = sigs.Distinct().Filter(_ != "").FoldLeft((EmptyHashMap[string, rowTarget](), 0), (acc, sig) => {
         val reach = s.Reach(configs, sigs.IndexOf(sig))
+        val reached = reach.configs()
         val target = if (reach.overflow) Overflow()
-            else if (reach.configs.IsEmpty()) NoTarget()
-            else Reached(reach.configs, setKey(reach.configs))
-        acc.Put(sig, target)
+            else if (reached.IsEmpty()) NoTarget()
+            else Reached(reached, reach.key())
+        (acc.V1.Put(sig, target), deeper(acc.V2, reach.deepest))
     })
-    sigs.Map((sig) => reaches.Get(sig).GetOrElse(NoTarget()))
+    stateRow(sigs.Map((sig) => reaches.Get(sig).GetOrElse(NoTarget())), deepest)
 }
 
 // Build constructs the lexer DFA of m, breadth first. Each frontier's rows are
@@ -215,30 +259,48 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
     if starts.Exists(_.overflow) {
         return Left(ArrayOf(s"the lexer's start state needs rule calls deeper than ${opts.MaxDepth}"))
     }
-    val empty = growth(EmptyArray[DFAState](), EmptyHashMap[string, int](), EmptyArray[Array[int]]())
+    val empty = growth(EmptyArray[DFAState](), EmptyHashMap[string, int](), EmptyArray[Array[int]](), starts.FoldLeft(0, (d, st) => deeper(d, st.deepest)))
     val (first, ids) = starts.FoldLeft((empty, EmptyArray[int]()), (acc, st) => {
         val (g, ids) = acc
-        val (next, id) = g.target(sim, Reached(st.configs, setKey(st.configs)))
+        val (next, id) = g.target(sim, Reached(st.configs(), st.key()), 0)
         (next, ids.Append(id))
     })
-    val done = grow(sim, opts.Parallel, opts.MaxStates, first)
+    val done = grow(sim, opts.Parallel, opts.MaxStates, 0, first)
     if done.Edges.Size() < done.States.Size() {
-        // Over budget: halve the depth. At depth 1, or when half the depth
-        // cannot hold the start states, build this depth's whole DFA.
-        val whole = opts.Copy(MaxStates = 0)
-        return if (opts.MaxDepth > 1) Build(m, opts.Copy(MaxDepth = opts.MaxDepth / 2)).Fold((_) => Build(m, whole), (d) => Right[Array[string], DFA](d)) else Build(m, whole)
+        // Over budget: halve the depth. A depth that holds every rule call
+        // made so far builds the same states and is over budget too, so the
+        // halving skips to the least such depth. Below it, at depth 1 or when
+        // half the depth cannot hold the start states, this depth's DFA grows
+        // on to its cap.
+        val same = leastSameDepth(opts.MaxDepth, done.Deepest)
+        return if (same > 1) Build(m, opts.Copy(MaxDepth = same / 2)).Fold((_) => capped(m, opts, same, done, ids), (d) => Right[Array[string], DFA](d)) else capped(m, opts, same, done, ids)
     }
     Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids))
 }
 
+// capped grows the DFA of done, which is over budget, to its cap at depth,
+// which holds every rule call done made: the DFA a build at depth with no
+// budget would have, up to the cap.
+func capped(m Model, opts Options, depth int, done growth, ids Array[int]) Either[Array[string], DFA] {
+    val whole = grow(Sim(m, depth), opts.Parallel, 0, CapFactor * opts.MaxStates, done)
+    Right(DFA(m, depth, whole.States, whole.Edges, ids))
+}
+
+// leastSameDepth is the least of depth, depth/2, depth/4, ... that holds a
+// rule-call stack of deepest.
+func leastSameDepth(depth int, deepest int) int =
+    if (depth > 1 && depth / 2 >= deepest) leastSameDepth(depth / 2, deepest) else depth
+
 // growth is a DFA under construction: its states, their ids by
-// configuration-set key, and the rows of the states processed so far.
-struct growth(States Array[DFAState], Ids HashMap[string, int], Edges Array[Array[int]])
+// configuration-set key, the rows of the states processed so far, and the
+// deepest rule-call stack building them needed.
+struct growth(States Array[DFAState], Ids HashMap[string, int], Edges Array[Array[int]], Deepest int)
 
 // grow computes the rows of every state not yet processed, one frontier at a
 // time, until no new state appears or, with a positive maxStates, the states
-// outnumber it (some then have no row).
-func grow(sim Sim, parallel bool, maxStates int, g growth) growth {
+// outnumber it (some then have no row). With a positive cap, an edge to a new
+// state once there are cap states is dynamic instead.
+func grow(sim Sim, parallel bool, maxStates int, cap int, g growth) growth {
     if g.Edges.Size() == g.States.Size() || (maxStates > 0 && g.States.Size() > maxStates) {
         return g
     }
@@ -248,25 +310,31 @@ func grow(sim Sim, parallel bool, maxStates int, g growth) growth {
     } else {
         frontier.Map((st) => sim.row(st.Configs))
     }
-    grow(sim, parallel, maxStates, rows.FoldLeft(g, (acc, r) => acc.withRow(sim, r)))
+    grow(sim, parallel, maxStates, cap, rows.FoldLeft(g, (acc, r) => acc.withRow(sim, r, cap)))
 }
 
 // withRow numbers the targets of row, adding the states it reaches first, and
 // appends the row.
-func (g growth) withRow(sim Sim, row Array[rowTarget]) growth {
-    val numbered = row.FoldLeft(Tuple(g, EmptyArray[int]()), (acc, t) => {
+func (g growth) withRow(sim Sim, row stateRow, cap int) growth {
+    val numbered = row.Targets.FoldLeft(Tuple(g, EmptyArray[int]()), (acc, t) => {
         val (cur, ids) = acc
-        val (next, id) = cur.target(sim, t)
+        val (next, id) = cur.target(sim, t, cap)
         Tuple(next, ids.Append(id))
     })
-    numbered.V1.Copy(Edges = numbered.V1.Edges.Append(numbered.V2))
+    numbered.V1.Copy(Edges = numbered.V1.Edges.Append(numbered.V2), Deepest = deeper(numbered.V1.Deepest, row.Deepest))
 }
 
-func (g growth) target(sim Sim, t rowTarget) Tuple[growth, int] = t match {
+// deeper is the greater of two stack depths.
+func deeper(a int, b int) int = if (a > b) a else b
+
+// target is the state id of t, adding its state if it is new; with a
+// positive cap, a new state once there are cap states is left to the ATN.
+func (g growth) target(sim Sim, t rowTarget, cap int) Tuple[growth, int] = t match {
     case NoTarget() => Tuple(g, ErrorEdge)
     case Overflow() => Tuple(g, DynamicEdge)
     case Reached(configs, key) => g.Ids.Get(key) match {
         case Some(id) => Tuple(g, id)
+        case None() if cap > 0 && g.States.Size() >= cap => Tuple(g, DynamicEdge)
         case None() => {
             val id = g.States.Size()
             Tuple(g.Copy(States = g.States.Append(DFAState(id, configs, sim.AcceptOf(configs))), Ids = g.Ids.Put(key, id)), id)

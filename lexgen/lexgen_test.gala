@@ -114,6 +114,57 @@ func TestStateBudgetHalvesTheDepth(t T) T {
     Eq(t3, built(nestedGrammar, Options(MaxStates = 1)).MaxDepth, 1)
 }
 
+// shellGrammar has strings and substitutions that nest in each other, and
+// line continuations that may hold comments (earthly's shell arguments): '$('
+// in a string may be text or a substitution, a backslash an escape or a
+// continuation, '#' after one a comment or text, so the DFA keeps every
+// reading open and its states multiply with each character at any depth.
+val shellGrammar = `lexer grammar Sh;
+WORD : (PLAIN | DQ | SUB)+ ;
+SPACE : ' ' (' ' | CONT)* ;
+NL : '\n' ;
+COMMENT : ' '* '#' ~[\n]* ;
+fragment PLAIN : ~[ \n"\\] | '\\' . | CONT ' '* ;
+fragment DQ : '"' (SUB | ~["\\] | '\\' .)* '"' ;
+fragment SUB : '$(' (~[ \n"\\)] | '\\' . | DQ | SUB | SPACE)+ ')' ;
+fragment CONT : '\\' (' '* '\n' | ' '* COMMENT)+ ;
+`
+
+func TestStateCapLeavesTheRestToTheATN(t T) T {
+    // Past the budget at every depth, the DFA of the least depth its start
+    // states allow stops at its cap; edges to the states it would add are
+    // dynamic, and tokens through them match on the ATN.
+    val capped = built(shellGrammar, Options(MaxStates = 40))
+    val input = "a\"$(b \"c$(d)e\" f)\"g $(h \\\n # c)\n\"i\""
+    val t1 = IsTrue(t, capped.States.Size() <= CapFactor * 40)
+    val t2 = IsTrue(t1, capped.HasDynamicEdges())
+    val t3 = Eq(t2, names(capped, capped.Tokenize(input)), "WORD:a\"$(b \"c$(d)e\" f)\"g SPACE:  WORD:$(h \\\n # c) NL:\n WORD:\"i\" EOF")
+    // With every edge dynamic, each token matches on the ATN alone.
+    val atnOnly = capped.Copy(Edges = capped.Edges.Map((row) => row.Map((_) => DynamicEdge)))
+    Eq(t3, capped.Tokenize(input), atnOnly.Tokenize(input))
+}
+
+// chainGrammar calls fragments two deep and nothing recursively, so its DFA
+// is the same at any depth that holds two calls.
+val chainGrammar = `lexer grammar C;
+ID : WORD ('.' WORD)* ;
+fragment WORD : LETTER (LETTER | [0-9])* ;
+fragment LETTER : [a-z] | '_' ;
+NUM : [0-9]+ ;
+WS : ' '+ -> skip ;
+`
+
+func TestStateBudgetSkipsDepthsThatChangeNothing(t T) T {
+    // Halving 12 to 6 and 3 builds the same states; depth 1 cannot hold the
+    // start state's calls, so the DFA is depth 3's, whole: the halving skips
+    // to depth 3 and grows on from the states it has.
+    val full = built(chainGrammar, Options(MaxDepth = 3))
+    val over = built(chainGrammar, Options(MaxStates = full.States.Size() - 1))
+    val t1 = Eq(t, over.MaxDepth, 3)
+    val t2 = Eq(t1, over.States.Size(), full.States.Size())
+    Eq(t2, over.Edges, full.Edges)
+}
+
 // setsGrammar has a fragment whose alternatives are each one set, as Unicode
 // category fragments are.
 val setsGrammar = `lexer grammar S;
