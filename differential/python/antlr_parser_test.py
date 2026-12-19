@@ -19,6 +19,9 @@ errors):
     alike (made-up ones included);
   - token stream position after the parse, and number of syntax errors.
 
+Making galop's parser prints what making ANTLR's prints: ANTLR's version
+check, which galop's parser inherits, and nothing else.
+
 With BailErrorStrategy, both must raise ParseCancellationException with the
 same exception type and offending token, after the same errors.
 
@@ -26,7 +29,9 @@ Where ANTLR reports an error, ANTLR parses again as in a fresh process (see
 parser_test.py), which is what galop parses as.
 """
 
+import contextlib
 import importlib
+import io
 import random
 import sys
 import time
@@ -189,7 +194,17 @@ def main(argv):
             parser_cls.decisionsToDFA, parser_cls.sharedContextCache = saved
             clear_next_tokens()
 
+    def printed(cls):
+        """What making a parser of cls prints."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cls(CommonTokenStream(lexer_cls(InputStream(""))))
+        return out.getvalue()
+
     problems = []
+    made = printed(galop_cls), printed(parser_cls)
+    if made[0] != made[1]:
+        problems.append("made, galop's parser prints %r, ANTLR's %r" % made)
     times = [0.0, 0.0]
     valid = 0
     for name, text in inputs:

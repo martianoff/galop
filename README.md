@@ -261,8 +261,8 @@ galop options:
 - **Python.** `-Dlanguage=Python3` writes lexers and parsers, in two flavors
   (see [design](docs/DESIGN.md#the-python-lexer)). `-Dflavor=antlr` (the
   default) writes `<grammar>GalopLexer.py`, a lexer for ANTLR's Python runtime
-  (4.13.1) that stands in for ANTLR's generated lexer: same tokens, same
-  errors; and
+  (`antlr4-python3-runtime` 4.7.2 or later, with no version warning on any)
+  that stands in for ANTLR's generated lexer: same tokens, same errors; and
   `<grammar>GalopParser.py`, a subclass of ANTLR's generated parser to use in
   its place. Its rule methods return ANTLR's own contexts, and parse
   listeners, visitors and error listeners see what they see with ANTLR's
@@ -363,7 +363,7 @@ The Go target writes one of two kinds of parser, picked with `-Dflavor`:
 | | `native` (default) | `antlr` |
 |---|---|---|
 | Files | `expr_lexer.go`, `expr_parser.go` | `expr_galop_lexer.go`, `expr_galop_parser.go` |
-| Dependencies | none | ANTLR's Go runtime, and ANTLR's generated code in the same package |
+| Dependencies | none | ANTLR's Go runtime (`github.com/antlr4-go/antlr/v4`, v4.13.0 or later), and ANTLR's generated code in the same package |
 | Tokens | a slice of 20-byte tokens; comments and other off-channel tokens in a side slice | `antlr.CommonToken`s from an `antlr.TokenStream` |
 | Tree | galop's compact tree, with typed accessors per rule | ANTLR's own context types |
 | For | new code, and speed | a drop-in for ANTLR's parser in programs written against its trees |

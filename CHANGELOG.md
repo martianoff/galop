@@ -30,6 +30,13 @@ lists every merged pull request.
   use the rule's token instead of an implicit one. A literal with element
   options (`'('<x>`) no longer names its token, as in ANTLR. The rules follow
   ANTLR's patterns exactly (see DESIGN.md, "Literal rules").
+- **Fixed:** the Python antlr flavor's lexer no longer calls
+  `checkVersion("4.13.1")`, which printed "ANTLR runtime and generated code
+  versions disagree" on every lexer made on a runtime other than 4.13.x. It
+  holds no serialized ATN, the reason ANTLR's code checks; it runs on
+  `antlr4-python3-runtime` 4.7.2 and later, now documented and tested on
+  4.7.2 in CI. The parser's docstring no longer claims ANTLR 4.13.1 generated
+  the parser it subclasses.
 
 ## 0.14.0
 
