@@ -2,9 +2,9 @@ package typescript
 
 // The fixed parts of the native TypeScript parser module: its header, the
 // tree, the token sets, the parser's core and the entry functions.
-// @GRAMMAR@, @GRAMMARFILE@, @LEXER@, @RULE@, @ENTRY@ and @INDEX@ are filled
-// in. The templates are TypeScript without template literals, as GALA's raw
-// strings cannot hold a backquote.
+// @GRAMMAR@, @GRAMMARFILE@, @LEXER@, @RULE@, @ENTRY@, @CLASS@ and @INDEX@
+// are filled in. The templates are TypeScript without template literals, as
+// GALA's raw strings cannot hold a backquote.
 
 // headerTemplate starts the module: its comment and the lexer module's
 // names, which it re-exports.
@@ -132,13 +132,17 @@ export class Tree {
   exceptions: readonly [number, number, number, number][] = [];
   lexerPoints: readonly [number, number, number][] = [];
   openIterations: readonly [number, number, number, number][] = [];
+  // _parents is each node's parent, -1 for none, made when Node.parent first
+  // asks for it (declared only, so that a parse does not set it).
+  declare _parents?: Int32Array;
 
   constructor(tokens: Tokens) {
     this.tokens = tokens;
   }
 
+  /** node is node i, as the class of its rule or labeled alternative. */
   node(i: number): Node {
-    return new Node(this, i);
+    return _node(this, i);
   }
 
   /** kids are node i's children: kidList[kidStart[i]:kidStart[i + 1]]. */
@@ -151,10 +155,17 @@ function _escapeWhitespace(s: string): string {
   return s.replace(/\t/g, "\\t").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
 }
 
+// _type is the type of token i of tree: past the tokens, one the recovery
+// made up.
+function _type(tree: Tree, i: number): number {
+  const types = tree.tokens.types;
+  return i < types.length ? types[i] : tree.conjured[i - types.length][0];
+}
+
 /**
  * Terminal is a token in the tree: its index in the tokens (past them, one
  * the recovery made up), and whether it is an error token (ANTLR's
- * ErrorNode).
+ * ErrorNode). Like ANTLR's Token, it has type, text, line and column.
  */
 export class Terminal {
   readonly tree: Tree;
@@ -168,11 +179,7 @@ export class Terminal {
   }
 
   get type(): number {
-    const tokens = this.tree.tokens;
-    if (this.index >= tokens.types.length) {
-      return this.tree.conjured[this.index - tokens.types.length][0];
-    }
-    return tokens.types[this.index];
+    return _type(this.tree, this.index);
   }
 
   /** getText is the token's text; "<EOF>" for EOF, as ANTLR gives it. */
@@ -184,12 +191,36 @@ export class Terminal {
     return tokens.text(this.index);
   }
 
+  /** text is getText(), as ANTLR's Token has it. */
+  get text(): string {
+    return this.getText();
+  }
+
+  /** line is the token's line, from 1. */
+  get line(): number {
+    const tokens = this.tree.tokens;
+    const i = this.index;
+    return i < tokens.types.length ? tokens.lines[i] : this.tree.conjured[i - tokens.types.length][2];
+  }
+
+  /** column is the token's column, in code points from 0. */
+  get column(): number {
+    const tokens = this.tree.tokens;
+    const i = this.index;
+    return i < tokens.types.length ? tokens.columns[i] : this.tree.conjured[i - tokens.types.length][3];
+  }
+
   toStringTree(): string {
     return _escapeWhitespace(this.getText());
   }
 }
 
-/** Node is a rule's node in the tree. */
+/**
+ * Node is a rule's node in the tree. Every node is an instance of its rule's
+ * class (ExprNode for rule expr) or, in a rule with labeled alternatives, of
+ * its alternative's (MulNode for # Mul), which have the getters ANTLR's
+ * contexts have.
+ */
 export class Node {
   readonly tree: Tree;
   readonly index: number;
@@ -235,9 +266,163 @@ export class Node {
     const out: (Node | Terminal)[] = [];
     for (let j = 0; j < end - first; j++) {
       const k = list[first + j];
-      out.push(k >= 0 ? new Node(tree, k) : new Terminal(tree, -1 - k, errs.size > 0 && errs.has(this.index + ":" + j)));
+      out.push(k >= 0 ? _node(tree, k) : new Terminal(tree, -1 - k, errs.size > 0 && errs.has(this.index + ":" + j)));
     }
     return out;
+  }
+
+  /** childCount is the number of the node's children. */
+  get childCount(): number {
+    const starts = this.tree.kidStart;
+    return starts[this.index + 1] - starts[this.index];
+  }
+
+  /** getChild is the node's i-th child, or null. */
+  getChild(i: number): Node | Terminal | null {
+    const tree = this.tree;
+    const first = tree.kidStart[this.index];
+    if (i < 0 || first + i >= tree.kidStart[this.index + 1]) {
+      return null;
+    }
+    const k = tree.kidList[first + i];
+    return k >= 0 ? _node(tree, k) : this.__terminal(i, -1 - k);
+  }
+
+  /** parent is the node's parent, or null for the root. */
+  get parent(): Node | null {
+    const tree = this.tree;
+    let parents = tree._parents;
+    if (parents === undefined) {
+      parents = new Int32Array(tree.rule.length).fill(-1);
+      const list = tree.kidList;
+      for (let i = 0; i < tree.rule.length; i++) {
+        for (let j = tree.kidStart[i]; j < tree.kidStart[i + 1]; j++) {
+          if (list[j] >= 0) {
+            parents[list[j]] = i;
+          }
+        }
+      }
+      tree._parents = parents;
+    }
+    const p = parents[this.index];
+    return p < 0 ? null : _node(tree, p);
+  }
+
+  // The getters of the generated classes read the children with the
+  // helpers below: by rule, by token type, by label number. Their names
+  // start with two underscores, which no getter's can: a label's getter is
+  // its name after one (_op), and a grammar's names do not start with one.
+
+  // __terminal is token tok, the node's child at position pos.
+  protected __terminal(pos: number, tok: number): Terminal {
+    const errs = this.tree.errorKids;
+    return new Terminal(this.tree, tok, errs.size > 0 && errs.has(this.index + ":" + pos));
+  }
+
+  // __kids is the node's children of rule.
+  protected __kids(rule: number): Node[] {
+    const tree = this.tree;
+    const out: Node[] = [];
+    for (let j = tree.kidStart[this.index]; j < tree.kidStart[this.index + 1]; j++) {
+      const k = tree.kidList[j];
+      if (k >= 0 && tree.rule[k] === rule) {
+        out.push(_node(tree, k));
+      }
+    }
+    return out;
+  }
+
+  // __kid is the node's i-th child of rule, or null.
+  protected __kid(rule: number, i: number): Node | null {
+    const tree = this.tree;
+    for (let j = tree.kidStart[this.index]; j < tree.kidStart[this.index + 1]; j++) {
+      const k = tree.kidList[j];
+      if (k >= 0 && tree.rule[k] === rule && i-- === 0) {
+        return _node(tree, k);
+      }
+    }
+    return null;
+  }
+
+  // __toks is the node's child tokens of type ttype.
+  protected __toks(ttype: number): Terminal[] {
+    const tree = this.tree;
+    const first = tree.kidStart[this.index];
+    const out: Terminal[] = [];
+    for (let j = first; j < tree.kidStart[this.index + 1]; j++) {
+      const k = tree.kidList[j];
+      if (k < 0 && _type(tree, -1 - k) === ttype) {
+        out.push(this.__terminal(j - first, -1 - k));
+      }
+    }
+    return out;
+  }
+
+  // __tok is the node's i-th child token of type ttype, or null.
+  protected __tok(ttype: number, i: number): Terminal | null {
+    const tree = this.tree;
+    const first = tree.kidStart[this.index];
+    for (let j = first; j < tree.kidStart[this.index + 1]; j++) {
+      const k = tree.kidList[j];
+      if (k < 0 && _type(tree, -1 - k) === ttype && i-- === 0) {
+        return this.__terminal(j - first, -1 - k);
+      }
+    }
+    return null;
+  }
+
+  // __labeled is the node's children stored under label.
+  protected __labeled(label: number): Node[] {
+    const tree = this.tree;
+    const out: Node[] = [];
+    for (let j = tree.kidStart[this.index]; j < tree.kidStart[this.index + 1]; j++) {
+      const k = tree.kidList[j];
+      if (k >= 0 && tree.nodeLabel[k] === label) {
+        out.push(_node(tree, k));
+      }
+    }
+    return out;
+  }
+
+  // __lastLabeled is the node's last child stored under label, or null: as in
+  // ANTLR, a label that matches more than once keeps its last match.
+  protected __lastLabeled(label: number): Node | null {
+    const tree = this.tree;
+    for (let j = tree.kidStart[this.index + 1] - 1; j >= tree.kidStart[this.index]; j--) {
+      const k = tree.kidList[j];
+      if (k >= 0 && tree.nodeLabel[k] === label) {
+        return _node(tree, k);
+      }
+    }
+    return null;
+  }
+
+  // __labeledToks is the tokens stored under label in the node, in order.
+  // tokenLabels is in node order, and a node's records in the order the
+  // parse stored them.
+  protected __labeledToks(label: number): Terminal[] {
+    const labels = this.tree.tokenLabels;
+    const out: Terminal[] = [];
+    for (let j = _firstLabel(labels, this.index); j < labels.length && labels[j][0] === this.index; j++) {
+      if (labels[j][2] === label) {
+        out.push(new Terminal(this.tree, labels[j][1]));
+      }
+    }
+    return out;
+  }
+
+  // __lastLabeledTok is the last token stored under label in the node, or
+  // null; a negative label number is the token a set match stored before it
+  // failed (see Tree).
+  protected __lastLabeledTok(label: number): Terminal | null {
+    const labels = this.tree.tokenLabels;
+    let last = -1;
+    for (let j = _firstLabel(labels, this.index); j < labels.length && labels[j][0] === this.index; j++) {
+      if (labels[j][2] === label || labels[j][2] === -label) {
+        last = labels[j][1];
+      }
+    }
+    return last < 0 ? null : new Terminal(this.tree, last);
   }
 
   /** getText is the text of the node's tokens, as ANTLR's getText gives it. */
@@ -254,6 +439,22 @@ export class Node {
     }
     return "(" + name + " " + kids.map((k) => k.toStringTree()).join(" ") + ")";
   }
+}
+
+// _firstLabel is the first of node's records in labels, which are in node
+// order.
+function _firstLabel(labels: readonly [number, number, number][], node: number): number {
+  let lo = 0;
+  let hi = labels.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (labels[mid][0] < node) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 `
 
@@ -421,23 +622,24 @@ class _Parser extends _Predictor {
 val entryTemplate = `
 /**
  * @ENTRY@ parses tokens (a Tokens, or a string to lex first) as @RULE@ and
- * returns its Node; it throws ParseError on a syntax error.
+ * returns its node, a @CLASS@; it throws ParseError on a syntax error.
  */
-export function @ENTRY@(tokens: Tokens | string): Node {
-  return _parse(tokens, @INDEX@);
+export function @ENTRY@(tokens: Tokens | string): @CLASS@ {
+  return _parse(tokens, @INDEX@) as @CLASS@;
 }
 
 /**
  * @ENTRY@WithRecovery parses tokens (a Tokens, or a string to lex first) as
  * @RULE@ and recovers from syntax errors as ANTLR's default error strategy
- * does. It returns the rule's Node, of the tree ANTLR's parser builds while
- * it recovers (its error tokens' isError is set), and every syntax error
- * ANTLR reports, in order, as ParseErrors; no errors and the @ENTRY@ tree
- * without a syntax error. ANTLR reports the lexer's errors (tokens.errors)
- * among them: see mergeErrors.
+ * does. It returns the rule's node, a @CLASS@, of the tree ANTLR's parser
+ * builds while it recovers (its error tokens' isError is set), and every
+ * syntax error ANTLR reports, in order, as ParseErrors; no errors and the
+ * @ENTRY@ tree without a syntax error. ANTLR reports the lexer's errors
+ * (tokens.errors) among them: see mergeErrors.
  */
-export function @ENTRY@WithRecovery(tokens: Tokens | string): [Node, ParseError[]] {
-  return _parseWithRecovery(tokens, @INDEX@);
+export function @ENTRY@WithRecovery(tokens: Tokens | string): [@CLASS@, ParseError[]] {
+  const [root, errors] = _parseWithRecovery(tokens, @INDEX@);
+  return [root as @CLASS@, errors];
 }
 `
 
@@ -462,7 +664,7 @@ function _parse(tokens: Tokens | string, rule: number): Node {
     }
     throw _syntaxError(ts, rule);
   }
-  return new Node(p._tree(), p.root);
+  return _node(p._tree(), p.root);
 }
 
 // _firstPass parses tokens as rule: an SLL first pass where _SLL_FIRST allows
@@ -524,7 +726,7 @@ function _parseWithRecovery(tokens: Tokens | string, rule: number): [Node, Parse
     }
     const r = new _Recovery(ts);
     const root = r.recover(rule);
-    return [new Node(r.tree(), root), r.errors()];
+    return [_node(r.tree(), root), r.errors()];
   }
   const tree = p._tree();
   if (ts.errors.length > 0) {
@@ -538,6 +740,6 @@ function _parseWithRecovery(tokens: Tokens | string, rule: number): [Node, Parse
       tree.read = r.read();
     }
   }
-  return [new Node(tree, p.root), []];
+  return [_node(tree, p.root), []];
 }
 `

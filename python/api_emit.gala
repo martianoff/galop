@@ -1,0 +1,267 @@
+package python
+
+import (
+    "strconv"
+    galastrings "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// The typed API of the native Python tree, so that code written against
+// ANTLR's generated contexts ports by renaming: a class per rule and labeled
+// alternative (codegen.Handles) with ANTLR's getters and label attributes (as
+// properties), constants for the labeled alternatives and the labels, and,
+// as the options ask, a visitor and a listener with walk. It is code over the
+// tree the parse builds, which a parse does not run: it only makes its root
+// an instance of the root's class (_NODE_CLASSES).
+
+// nodeMembers are the members of Node that a getter must not override: a
+// getter named like one gets a trailing underscore.
+val nodeMembers = ArrayOf(
+    "tree", "index", "rule", "rule_name", "alt", "start", "stop", "children", "child_count", "get_child",
+    "parent", "get_text", "to_string_tree", "_terminal", "_kids", "_kid", "_toks", "_tok", "_labeled",
+    "_last_labeled", "_labels", "_labeled_toks", "_last_labeled_tok",
+)
+
+// GetterName is the name of the getter of a rule, token or label, as ANTLR's
+// Python3 target names it (lexgen.PyName), escaped when Node has a member of
+// that name: `expr`, `ID`, `op`.
+func GetterName(name string) string {
+    val antlr = lexgen.PyName(name)
+    if (nodeMembers.Contains(antlr)) antlr + "_" else antlr
+}
+
+// typedAPI renders the typed API: the constants, the classes and their table
+// by rule and alternative, then the visitor and the listener the options ask
+// for.
+func typedAPI(e penv) string {
+    val handles = e.rules.Map((r) => codegen.Handles(e.vocab, r))
+    val classes = handles.FlatMap((hs) => hs.Map((h) => emitClass(e, h))).MkString("\n\n")
+    val visitor = if (e.visitor) "\n\n" + emitVisitor(e, handles) else ""
+    val listener = if (e.listener) "\n\n" + emitListener(e, handles) else ""
+    apiConstants(e) + "\n\n" + classes + "\n\n\n" + nodeClasses(handles.Map((hs) => hs.Map((h) => codegen.NodeClass(h.Name)))) +
+        visitor + listener + "\n"
+}
+
+// plainNodes is the table of the nodes' classes for a module without the
+// typed API (the antlr flavor's), where every node is a Node.
+func plainNodes(e penv) string =
+    nodeClasses(e.rules.Map((r) => ArrayFill(codegen.AltLabels(r).Size() + 1, "Node"))) + "\n"
+
+// nodeClasses renders _NODE_CLASSES, the nodes' classes by rule and
+// alternative number.
+func nodeClasses(classes Array[Array[string]]) string =
+    "# The nodes' classes, by rule and alternative number.\n_NODE_CLASSES = (\n" +
+        classes.Map((cs) => "    (" + cs.Map((c) => c + ", ").MkString("") + "),").MkString("\n") + "\n)\n"
+
+// apiConstants are the numbers of the labeled alternatives (ALT_, and their
+// names by rule, ALT_NAMES) and of the labels (LABEL_), as the tree holds
+// them.
+func apiConstants(e penv) string {
+    val alts = e.rules.FlatMap((r) => codegen.AltLabels(r).ZipWithIndex().Map((li) => s"ALT_${li.V1} = ${li.V2 + 1}"))
+    val labels = e.rules.FlatMap((r) => codegen.RuleLabels(r).ZipWithIndex().Map((li) => s"LABEL_${r.Name}_${li.V1} = ${li.V2 + 1}"))
+    val names = e.rules.Map((r) => codegen.AltLabels(r) match {
+        case Array() => "    (),"
+        case ls => "    (\"\", " + ls.Map((l) => strconv.Quote(l)).MkString(", ") + "),"
+    })
+    val consts = (cs Array[string], doc string) => if (cs.IsEmpty()) "" else s"\n# $doc\n" + cs.MkString("\n") + "\n"
+    "# The labels of each rule's labeled alternatives, by rule index and then by\n" +
+        "# Node.alt (so entry 0 is \"\"); empty for a rule without them.\n" +
+        "ALT_NAMES = (\n" + names.MkString("\n") + "\n)\n" +
+        consts(alts, "The numbers of the labeled alternatives, by rule, as Node.alt has them.") +
+        consts(labels, "The numbers of the labels, by rule, as Tree.node_label and Tree.token_labels\n# hold them.")
+}
+
+// emitClass renders the class of handle h, with its getters.
+func emitClass(e penv, h codegen.Handle) string {
+    val name = codegen.NodeClass(h.Name)
+    val rule = e.rules.Get(h.Rule).Name
+    val doc = if (h.Alt > 0) s"A node of rule $rule's labeled alternative ${h.Name}."
+        else if (h.Methods) s"A node of rule $rule."
+        else s"A node of rule $rule: of one of its labeled alternatives' classes, or, in a\n    tree a recovering parse built, a node ANTLR's recovery left before it\n    chose one."
+    val base = if (h.Alt > 0) codegen.NodeClass(rule) else "Node"
+    val members = h.Getters.Map((g) => if (g.Elem.IsRule) ruleGetter(e.rules.Get(g.Elem.Id).Name, g.Many) else tokenGetter(e, g.Elem.Id, g.Many))
+        .AppendAll(h.Labels.Map((l) => labelGetter(l)))
+    s"class $name($base):\n    \"\"\"$doc\"\"\"\n\n    __slots__ = ()\n" + members.Map((m) => "\n" + m).MkString("")
+}
+
+// ruleGetter renders ANTLR's getter of rule: `expr()` for its one child, or,
+// when the rule may occur more than once, `expr()` for its children and
+// `expr(i)` for the i-th.
+func ruleGetter(rule string, many bool) string {
+    val g = GetterName(rule)
+    if (many) s"    def $g(self, i=None):\n        \"\"\"The $rule children, or the i-th of them (None when there is none).\"\"\"\n" +
+        s"        if i is None:\n            return self._kids(RULE_$rule)\n        return self._kid(RULE_$rule, i)\n"
+    else s"    def $g(self):\n        \"\"\"The $rule child, or None.\"\"\"\n        return self._kid(RULE_$rule, 0)\n"
+}
+
+// tokenGetter renders ANTLR's getter of token type t, as ruleGetter does for
+// a rule.
+func tokenGetter(e penv, t int, many bool) string {
+    val name = e.vocab.Name(t)
+    val g = GetterName(name)
+    if (many) s"    def $g(self, i=None):\n        \"\"\"The $name tokens, or the i-th of them (None when there is none).\"\"\"\n" +
+        s"        if i is None:\n            return self._toks($t)\n        return self._tok($t, i)\n"
+    else s"    def $g(self):\n        \"\"\"The $name token, or None.\"\"\"\n        return self._tok($t, 0)\n"
+}
+
+// labelGetter renders label l's attribute in ANTLR's contexts, as a
+// property: the node or token stored under it (its last match, as in ANTLR),
+// or all of them for a list label (`+=`).
+func labelGetter(l codegen.LabelGroup) string {
+    val g = GetterName(l.Use.Name)
+    val n = l.Number
+    val label = l.Use.Name
+    val db = (l.Use.Rule.IsDefined(), l.List) match {
+        case (true, true) => Tuple(s"The nodes stored under label $label.", s"self._labeled($n)")
+        case (true, false) => Tuple(s"The node stored under label $label (its last match), or None.", s"self._last_labeled($n)")
+        case (_, true) => Tuple(s"The tokens stored under label $label.", s"self._labeled_toks($n)")
+        case _ => Tuple(s"The token stored under label $label (its last match), or None.", s"self._last_labeled_tok($n)")
+    }
+    s"    @property\n    def $g(self):\n        \"\"\"${db.V1}\"\"\"\n        return ${db.V2}\n"
+}
+
+// method is the visitor's or listener's method of handle h, after prefix:
+// `visitMul`.
+func method(prefix string, h codegen.Handle) string = prefix + galastrings.S(h.Name).Capitalize().ToString()
+
+// dispatch renders a table, by rule and alternative number, of the visitor's
+// or listener's method for a node (method prefix), or other for a handle
+// without methods.
+func dispatch(name string, handles Array[Array[codegen.Handle]], prefix string, other string) string =
+    s"$name = (\n" + handles.Map((hs) => "    (" + hs.Map((h) =>
+        (if (h.Methods) strconv.Quote(method(prefix, h)) else other) + ", "
+    ).MkString("") + "),").MkString("\n") + "\n)\n"
+
+// emitVisitor renders the visitor: ANTLR's generated visitor, on ANTLR's
+// ParseTreeVisitor.
+func emitVisitor(e penv, handles Array[Array[codegen.Handle]]) string {
+    val methods = handles.FlatMap((hs) => hs.Filter(_.Methods)).Map((h) => {
+        val m = method("visit", h)
+        s"\n    def $m(self, node):\n        \"\"\"Visits node, of class ${codegen.NodeClass(h.Name)}; by default, its children.\"\"\"\n        return self.visitChildren(node)\n"
+    }).MkString("")
+    fill(pyVisitorTemplate, "@V@", e.grammar + "Visitor") + methods + "\n\n" + dispatch("_VISIT", handles, "visit", "\"visitChildren\"")
+}
+
+// emitListener renders the listener, whose methods do nothing, and walk.
+func emitListener(e penv, handles Array[Array[codegen.Handle]]) string {
+    val methods = handles.FlatMap((hs) => hs.Filter(_.Methods)).Map((h) => {
+        val c = codegen.NodeClass(h.Name)
+        s"\n    def ${method("enter", h)}(self, node):\n        \"\"\"Called as a walk enters node, of class $c.\"\"\"\n" +
+            s"\n    def ${method("exit", h)}(self, node):\n        \"\"\"Called as a walk leaves node, of class $c.\"\"\"\n"
+    }).MkString("")
+    fill(pyListenerTemplate, "@L@", e.grammar + "Listener") + methods + "\n\n" +
+        dispatch("_ENTER", handles, "enter", "None") + "\n" + dispatch("_EXIT", handles, "exit", "None") + pyWalkTemplate
+}
+
+// pyVisitorTemplate is the visitor class up to the rules' methods.
+val pyVisitorTemplate = `class @V@:
+    """Visits a tree as the visitor ANTLR generates with -visitor does:
+    visit(tree) calls the method of the node's rule or labeled alternative
+    (visitMul for a MulNode; visitChildren for a node of a labeled rule that
+    ANTLR's recovery left before it chose an alternative), and those visit
+    the children by default. visitChildren combines the children's results
+    as ANTLR's ParseTreeVisitor does: from defaultResult(), with
+    aggregateResult, while shouldVisitNextChild."""
+
+    def visit(self, tree):
+        """Visits a node, or a token (visitTerminal, visitErrorNode)."""
+        if isinstance(tree, Node):
+            t, i = tree.tree, tree.index
+            return getattr(self, _VISIT[t.rule[i]][t.alt[i]])(tree)
+        if tree.is_error:
+            return self.visitErrorNode(tree)
+        return self.visitTerminal(tree)
+
+    def visitChildren(self, node):
+        """Visits node's children in order and combines their results."""
+        result = self.defaultResult()
+        for child in node.children:
+            if not self.shouldVisitNextChild(node, result):
+                break
+            result = self.aggregateResult(result, self.visit(child))
+        return result
+
+    def visitTerminal(self, node):
+        """Visits a token; by default it gives defaultResult()."""
+        return self.defaultResult()
+
+    def visitErrorNode(self, node):
+        """Visits an error token; by default it gives defaultResult()."""
+        return self.defaultResult()
+
+    def defaultResult(self):
+        """The result of a node without children, and where visitChildren starts."""
+        return None
+
+    def aggregateResult(self, aggregate, nextResult):
+        """Combines the result so far with a child's; by default the child's."""
+        return nextResult
+
+    def shouldVisitNextChild(self, node, currentResult):
+        """Whether visitChildren goes on to the next child."""
+        return True
+`
+
+// pyListenerTemplate is the listener class up to the rules' methods.
+val pyListenerTemplate = `class @L@:
+    """Hears a walk of a tree (see walk) as the listener ANTLR generates does:
+    enterX and exitX for each rule and labeled alternative X, around
+    enterEveryRule and exitEveryRule, and visitTerminal and visitErrorNode
+    for the tokens. Its methods do nothing; a subclass overrides those it
+    needs."""
+
+    def enterEveryRule(self, node):
+        """Called as a walk enters any node, before its enterX."""
+
+    def exitEveryRule(self, node):
+        """Called as a walk leaves any node, after its exitX."""
+
+    def visitTerminal(self, node):
+        """Called for each token that is not an error token."""
+
+    def visitErrorNode(self, node):
+        """Called for each error token."""
+`
+
+// pyWalkTemplate is walk.
+val pyWalkTemplate = `
+
+def walk(listener, tree):
+    """Walks tree depth first as ANTLR's ParseTreeWalker does, and tells
+    listener as it enters and leaves each node and meets each token. It keeps
+    a stack of its own, so a deep tree cannot exceed Python's recursion
+    limit."""
+    _enter(listener, tree)
+    stack = [[tree, tree.children, 0]]
+    while stack:
+        top = stack[-1]
+        kids = top[1]
+        if top[2] < len(kids):
+            child = kids[top[2]]
+            top[2] += 1
+            if isinstance(child, Node):
+                _enter(listener, child)
+                stack.append([child, child.children, 0])
+            elif child.is_error:
+                listener.visitErrorNode(child)
+            else:
+                listener.visitTerminal(child)
+        else:
+            node = top[0]
+            name = _EXIT[node.tree.rule[node.index]][node.tree.alt[node.index]]
+            if name is not None:
+                getattr(listener, name)(node)
+            listener.exitEveryRule(node)
+            stack.pop()
+
+
+def _enter(listener, node):
+    listener.enterEveryRule(node)
+    name = _ENTER[node.tree.rule[node.index]][node.tree.alt[node.index]]
+    if name is not None:
+        getattr(listener, name)(node)
+`

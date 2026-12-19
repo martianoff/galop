@@ -77,7 +77,7 @@ func (t pythonTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Optio
 // tokens (a parser grammar's, those of the lexer grammar its tokenVocab
 // option names); the antlr flavor's reads ANTLR's token stream.
 func (t pythonTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
-    entryClashes(in) match {
+    entryClashes(in, opts) match {
         case Array() => generateFiles(in, opts)
         case clashes => Left(clashes)
     }
@@ -85,9 +85,11 @@ func (t pythonTarget) Generate(in codegen.Input, opts codegen.Options) Either[Ar
 // entryClashes says which rules would get entry functions of the same name,
 // in either flavor: rule x's are parse_x and parse_x_with_recovery, so rules
 // x and x_with_recovery both get parse_x_with_recovery, and the second
-// definition would replace the first.
-func entryClashes(in codegen.Input) Array[string] = in.Compiled.Parser match {
+// definition would replace the first. In the native flavor, so do the typed
+// API's names (apiClashes).
+func entryClashes(in codegen.Input, opts codegen.Options) Array[string] = in.Compiled.Parser match {
     case Some(_) => codegen.NameClashes("Python3 target", in.Compiled.Rules.Map(_.Name), (r) => ArrayOf("parse_" + r, "parse_" + r + "_with_recovery"))
+        .AppendAll(if (native(opts)) apiClashes(in, opts) else EmptyArray[string]())
     case None() => EmptyArray[string]()
 }
 
@@ -117,7 +119,8 @@ func generateFiles(in codegen.Input, opts codegen.Options) Either[Array[string],
 // nativeParserFile is the native flavor's parser module for a combined
 // grammar, which imports the lexer module lexerModule; none otherwise. A
 // grammar it cannot parse (see unsupported) gets a module that says why when
-// imported, so that its lexer module is still written.
+// imported, so that its lexer module is still written. opts' Listener and
+// Visitor add the typed API's listener and visitor.
 func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
     (in.Compiled.Parser, in.Analysis) match {
         case (Some(_), Some(an)) if native(opts) => {
@@ -130,6 +133,8 @@ func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string
                     rules = in.Compiled.Rules,
                     plans = an.Plans,
                     analysis = an,
+                    listener = opts.Listener,
+                    visitor = opts.Visitor,
                 ))
                 case problems => unsupportedModule(in.Grammar.Name, problems)
             }
@@ -145,3 +150,10 @@ func unsupportedModule(grammar string, problems Array[string]) string =
         s"\"\"\"galop cannot generate the native Python parser of the $grammar grammar.\n\n" +
         problems.Map((m) => m + "\n").MkString("") + "\"\"\"\n\n" +
         "raise NotImplementedError(\n" + problems.Map((m) => "    " + strconv.Quote(m + "; ")).MkString("\n") + "\n)\n"
+
+// apiClashes are the names of the native flavor's typed API that its module
+// would declare twice (codegen.APIClashes), and getters of one class that
+// would have the same name (codegen.GetterClashes).
+func apiClashes(in codegen.Input, opts codegen.Options) Array[string] =
+    codegen.APIClashes("Python3 target", in.Compiled.Rules, opts.Listener, opts.Visitor)
+        .AppendAll(codegen.GetterClashes("Python3 target", in.Compiled.Vocab, in.Compiled.Rules, GetterName, GetterName))

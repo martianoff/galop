@@ -3,6 +3,19 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Added:** the TypeScript and native Python trees have a typed API for
+  porting code written against ANTLR's contexts, as the Go native flavor
+  has: a class per rule and labeled alternative (`AssignNode`, extending
+  `StatNode`), returned by the entry functions, `children`, `parent` and the
+  getters; ANTLR's getters (`expr()` and `expr(i)` in TypeScript, as in
+  antlr4ng; `expr(i=None)` in Python) and labels (`_op`; `op`); `ALT_`,
+  `ALT_NAMES` and `LABEL_` constants; a visitor with `-visitor`
+  (`CalcVisitor`); and by default a listener (`CalcListener`) with
+  `walk(listener, tree)`. It adds nothing to a parse. Names of the API that
+  meet (rule `mul` and labeled alternative `Mul`) are a generation error.
+
 ## 0.14.0
 
 - **Changed:** the lookahead analysis shares the subtree below tokens that

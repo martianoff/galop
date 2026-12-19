@@ -281,8 +281,11 @@ galop options:
   `parse_<rule>_with_recovery(tokens)` recovers as ANTLR's default error
   strategy does: it returns ANTLR's error-recovered tree and every error ANTLR
   reports, in order (`merge_errors` adds the lexer's where ANTLR reports
-  them). It does not read grammars with actions or predicates (see the
-  [roadmap](docs/ROADMAP.md#the-python-parser)). Python 3.10 or later.
+  them). The tree has a class per rule and labeled alternative with ANTLR's
+  getters, a listener and, with `-visitor`, a visitor
+  ([below](#flavors)). It does not read grammars with actions or predicates
+  (see the [roadmap](docs/ROADMAP.md#the-python-parser)). Python 3.10 or
+  later.
   Threads may parse with one module at once: the prediction caches it shares
   are safe for concurrent use, and a warm parse takes no lock (see
   [design](docs/DESIGN.md#the-native-python-parser)).
@@ -293,7 +296,9 @@ galop options:
   `parse<Rule>(tokens)` builds the tree ANTLR's TypeScript target builds on
   its `antlr4` runtime, and throws `ParseError` with ANTLR's first syntax
   error; `parse<Rule>WithRecovery(tokens)` returns ANTLR's error-recovered
-  tree and every error it reports (`mergeErrors` adds the lexer's). Both pass
+  tree and every error it reports (`mergeErrors` adds the lexer's). The tree
+  has a class per rule and labeled alternative with ANTLR's getters, a
+  listener and, with `-visitor`, a visitor ([below](#flavors)). Both pass
   `tsc --strict`. It does not read grammars with actions or predicates, and
   has no `antlr` flavor yet (see
   [design](docs/DESIGN.md#the-typescript-target)).
@@ -437,6 +442,68 @@ case *parser.AssignNode:
 }
 parser.ExprWalk(prog.Ref(), myListener)       // EnterAssign/ExitAssign, VisitTerminal, ...
 v := parser.ExprAccept[int](expr.Ref(), myVisitor) // VisitX per rule and labeled alternative
+```
+
+The TypeScript and native Python modules have the same API with ANTLR's
+names, so a visitor or listener written for ANTLR's contexts ports by
+renaming the classes (`AssignContext` to `AssignNode`): a class per rule and
+labeled alternative, ANTLR's getters and labels, `RULE_`, `ALT_` and `LABEL_`
+constants, a visitor with `-visitor`, and a listener with `walk` (see
+[design](docs/DESIGN.md#the-typed-api-of-the-typescript-and-native-python-trees)).
+In TypeScript a list getter is overloaded as in antlr4ng (`stat()` is ANTLR's
+`stat_list()`), and a label is the getter `_target`:
+
+```ts
+import { AssignNode, CalcListener, CalcVisitor, ProgNode, Terminal, parseProg, walk } from "./calc_parser.js";
+
+class Printer extends CalcVisitor<string> {  // generated with -visitor
+  protected defaultResult(): string { return ""; }
+  protected aggregateResult(a: string, b: string): string { return a + b; }
+  visitTerminal(t: Terminal): string { return t.text; }
+  visitProg(ctx: ProgNode): string { return ctx.stat().map((s) => this.visit(s)).join("\n"); }
+  visitAssign(ctx: AssignNode): string { return ctx._target!.text + " := " + this.visit(ctx._value!); }
+}
+class Targets extends CalcListener {
+  names: string[] = [];
+  enterAssign(ctx: AssignNode): void { this.names.push(ctx._target!.text); }
+}
+const tree = parseProg("x = 1; y = x * 2;");
+console.log(new Printer().visit(tree));
+walk(new Targets(), tree);
+```
+
+In Python, as in ANTLR's Python3 target, `stat(i=None)` gives the list or the
+i-th, and a label is the property `target`:
+
+```python
+import calc_parser
+
+class Printer(calc_parser.CalcVisitor):  # generated with -visitor
+    def defaultResult(self):
+        return ""
+
+    def aggregateResult(self, aggregate, next_result):
+        return aggregate + next_result
+
+    def visitTerminal(self, node):
+        return node.text
+
+    def visitProg(self, ctx):
+        return "\n".join(self.visit(s) for s in ctx.stat())
+
+    def visitAssign(self, ctx):
+        return ctx.target.text + " := " + self.visit(ctx.value)
+
+class Targets(calc_parser.CalcListener):
+    def __init__(self):
+        self.names = []
+
+    def enterAssign(self, ctx):
+        self.names.append(ctx.target.text)
+
+tree = calc_parser.parse_prog("x = 1; y = x * 2;")
+print(Printer().visit(tree))
+calc_parser.walk(Targets(), tree)
 ```
 
 To parse text cut from a larger file, such as an expression inside a string,

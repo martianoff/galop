@@ -1,0 +1,69 @@
+package codegen
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/grammartest"
+)
+
+// calc has labeled alternatives with rule and token labels, list labels, a
+// rule that occurs more than once, and implicit literal tokens.
+val calc = "grammar Calc;\nprog : stat+ EOF ;\n" +
+    "stat : target=ID '=' value=expr ';' # Assign | 'print' args+=expr (',' args+=expr)* ';' # Print ;\n" +
+    "expr : left=ID (ops+=('+' | '-') rights+=ID)* ;\nID : [a-z]+ ;\n"
+
+// describe writes a rule's handles as `Name/alt: getters | labels`, a getter
+// as its element's name with `*` when it is a list, a label as its name, its
+// number and `*` when it is a list.
+func describe(c atn.Compiled, rule string) string = Handles(c.Vocab, c.Rules.Find(_.Name == rule).Get()).Map((h) => {
+    val getters = h.Getters.Map((g) => (if (g.Elem.IsRule) c.Rules.Get(g.Elem.Id).Name else c.Vocab.Name(g.Elem.Id)) + (if (g.Many) "*" else ""))
+    val labels = h.Labels.Map((l) => s"${l.Use.Name}${l.Number}" + (if (l.List) "*" else ""))
+    s"${h.Name}/${h.Alt}${if (h.Methods) "" else "!"}: ${getters.MkString(" ")} | ${labels.MkString(" ")}"
+}).MkString("; ")
+
+// TestHandles checks the handles of rules with and without labeled
+// alternatives: ANTLR's getters (a list where an element may occur more than
+// once, none for an implicit literal token), the labels with their numbers,
+// and a labeled rule's own handle without getters or methods.
+func TestHandles(t T) T {
+    val (_, c) = grammartest.Compile(calc)
+    RunCases(t, (sub T, rule string, want string) => Eq(sub, describe(c, rule), want),
+        Case[string, string](Name = "unlabeled", Input = "prog", Expected = "prog/0: stat* EOF | "),
+        Case[string, string](Name = "labeled", Input = "stat",
+            Expected = "stat/0!:  | ; Assign/1: ID expr | target1 value2; Print/2: expr* | args3*"),
+        Case[string, string](Name = "token lists", Input = "expr", Expected = "expr/0: ID* | left1 ops2* rights3*"),
+    )
+}
+
+// TestAPIClashes checks that names of the typed API declared twice are
+// reported: a rule and a labeled alternative with one class name, a label
+// named like ALT_NAMES' suffix, and a rule whose visitor method is one of the
+// visitor's own.
+func TestAPIClashes(t T) T {
+    val clash = (src string, listener bool, visitor bool) string => {
+        val (_, c) = grammartest.Compile(src)
+        APIClashes("X target", c.Rules, listener, visitor).MkString("; ")
+    }
+    val t1 = Eq(t, clash(calc, true, true), "")
+    val t2 = Eq(t1, clash("grammar G;\ns : mul EOF # Mul ;\nmul : ID ;\nID : [a-z]+ ;\n", false, false),
+        "X target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them")
+    val t3 = Eq(t2, clash("grammar G;\ns : ID # NAMES ;\nID : [a-z]+ ;\n", false, false),
+        "X target: the module's ALT_NAMES and labeled alternative NAMES of rule s both get the name ALT_NAMES; rename one of them")
+    val visitor = clash("grammar G;\ns : children EOF ;\nchildren : ID ;\nID : [a-z]+ ;\n", false, true)
+    val t4 = IsTrue(t3, strings.Contains(visitor, "the visitor's visitChildren and rule children both get the name visitChildren"))
+    Eq(t4, clash("grammar G;\ns : children EOF ;\nchildren : ID ;\nID : [a-z]+ ;\n", true, false), "")
+}
+
+// TestDeclClashes checks that each name declared again is reported, naming
+// what declared it first.
+func TestDeclClashes(t T) T = Eq(t,
+    DeclClashes("X target", ArrayOf(Tuple("A", "rule a"), Tuple("B", "rule b"), Tuple("A", "label a"), Tuple("A", "label c"))),
+    ArrayOf(
+        "X target: rule a and label a both get the name A; rename one of them",
+        "X target: rule a and label c both get the name A; rename one of them",
+    ),
+)

@@ -4,6 +4,7 @@ import (
     . "martianoff/gala/collection_immutable"
 
     "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
 )
 
 // antlrRecoverySource is the antlr flavor's error recovery: on input with a
@@ -367,7 +368,7 @@ func antlrRecoveryCode(e env) string =
 func contextMakers(e env) string {
     val p = e.names.ParserType()
     val rules = e.rules.Map((r) => s"\tcase ${r.Index}:\n\t\treturn New${e.names.Context(r.Name)}(p.$p, parent, invoking)")
-    val alts = e.rules.FlatMap((r) => altLabelsOf(r).ZipWithIndex().Map((li) =>
+    val alts = e.rules.FlatMap((r) => codegen.AltLabels(r).ZipWithIndex().Map((li) =>
         s"\tcase ${r.Index << 8 | (li.V2 + 1)}:\n\t\treturn New${e.names.Context(li.V1)}(p.$p, ctx)"
     ))
     val altSwitch = if (alts.IsEmpty()) "" else s"\tswitch rule<<8 | int32(alt) {\n${alts.MkString("\n")}\n\t}\n"
@@ -392,19 +393,19 @@ func contextMakers(e env) string {
 
 // contextLabels is a context type and the labels whose fields it has: a
 // labeled alternative's, or a rule's without labeled alternatives.
-struct contextLabels(CtxType string, Rule atn.RuleIR, Uses Array[labelUse])
+struct contextLabels(CtxType string, Rule atn.RuleIR, Uses Array[codegen.LabelUse])
 
 // labelSetter emits setLabel, which stores a token or a rule's context in the
 // label field of a context, as ANTLR's generated code does: label is
 // PFXStateLabel's encoding (the label's number in its rule, plus
 // PFXLabelList for a list label, which appends).
 func labelSetter(e env) string {
-    val kinds = e.rules.FlatMap((r) => altLabelsOf(r) match {
-        case Array() => ArrayOf(contextLabels(e.names.Context(r.Name), r, atn.SourceAlts(r).FlatMap((a) => labelUses(a.Steps))))
-        case names => names.Map((l) => contextLabels(e.names.Context(l), r, atn.SourceAlts(r).Filter(_.Label == Some(l)).FlatMap((a) => labelUses(a.Steps))))
+    val kinds = e.rules.FlatMap((r) => codegen.AltLabels(r) match {
+        case Array() => ArrayOf(contextLabels(e.names.Context(r.Name), r, atn.SourceAlts(r).FlatMap((a) => codegen.LabelUses(a.Steps))))
+        case names => names.Map((l) => contextLabels(e.names.Context(l), r, atn.SourceAlts(r).Filter(_.Label == Some(l)).FlatMap((a) => codegen.LabelUses(a.Steps))))
     }).Filter(_.Uses.NonEmpty())
     val cases = kinds.Map((k) => {
-        val numbered = ruleLabels(k.Rule)
+        val numbered = codegen.RuleLabels(k.Rule)
         val stores = k.Uses.Distinct().Map((u) => {
             val code = numbered.IndexOf(u.Name) + 1 + (if (u.Append) maxRuleLabels + 1 else 0)
             val field = s"c.${e.names.LabelField(u.Name)}"

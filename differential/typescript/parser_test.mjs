@@ -25,7 +25,11 @@
 //   - where ANTLR reports any error, lexical or syntactic,
 //     parse<Start>WithRecovery must give the tree ANTLR's error recovery
 //     builds and, merged with the lexer's errors (mergeErrors), every error
-//     ANTLR reports, in order.
+//     ANTLR reports, in order;
+//   - wherever the trees are compared and equal, galop's typed API must give
+//     what ANTLR's generated contexts give (see apiProblems): each node's
+//     class, every getter and label, the listener's walk (walk) and the
+//     visitor's visits.
 //
 // It exits 1 on any mismatch, or when no input is valid.
 //
@@ -40,7 +44,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CharStreams, CommonTokenStream, DFA, ErrorListener, Interval, IntervalSet } from "antlr4";
+import { CharStreams, CommonTokenStream, DFA, ErrorListener, Interval, IntervalSet, ParserRuleContext, ParseTreeWalker } from "antlr4";
 
 const argv = process.argv.slice(2);
 const negatedSets = argv.includes("--negated-sets");
@@ -51,6 +55,10 @@ const Lexer = (await load(antlrDir, grammar + "Lexer")).default;
 const Parser = (await load(antlrDir, grammar + "Parser")).default;
 // RawParser is a second instance of ANTLR's parser module, with an ATN of its
 // own: the sets it caches are those of the runtime as it is.
+// apiName is the grammar's name as ANTLR names its listener and visitor:
+// CalcListener for grammar Calc, MoreParserListener for parser grammar
+// MoreParser.
+const apiName = Parser.prototype.grammarFileName.replace(/\.g4$/, "");
 const RawParser = negatedSets ? (await load(antlrDir, grammar + "Parser", "?raw")).default : null;
 
 // removeRange is IntervalSet.removeRange corrected: it removes the interval v
@@ -214,7 +222,7 @@ function antlrParse(text, P = Parser) {
   p.addErrorListener(recorder);
   // ANTLR's TypeScript target escapes a rule named like a reserved word.
   const tree = typeof p[start] === "function" ? p[start]() : p[start + "_"]();
-  return [tree.toStringTree(p.ruleNames, p), counter, recorder];
+  return [tree.toStringTree(p.ruleNames, p), counter, recorder, tree];
 }
 
 // freshParse is antlrParse as in a fresh process: with empty DFAs, which are
@@ -243,6 +251,236 @@ function rawDiffers(text) {
 }
 
 const show = (x) => JSON.stringify(x);
+
+// The typed API. ANTLR's TypeScript target names a getter of a rule or token
+// that may occur more than once x_list() (galop: x()), and x(i) the i-th; a
+// label _x (galop: a getter); a context class XContext (galop: XNode).
+
+// pairs lists each of ANTLR's contexts in tree with galop's node at the same
+// place, in preorder.
+function pairs(tree, root) {
+  const out = [];
+  const stack = [[tree, root]];
+  while (stack.length > 0) {
+    const [ctx, node] = stack.pop();
+    out.push([ctx, node]);
+    const kids = node.children;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i] instanceof parser.Node) {
+        stack.push([ctx.getChild(i), kids[i]]);
+      }
+    }
+  }
+  return out;
+}
+
+const isErrorNode = (t) => typeof t.isErrorNode === "function" && t.isErrorNode();
+
+// same says whether ANTLR's value a (a context, terminal node, token, null
+// or an array of them) is galop's b; nodes maps each context to galop's node
+// index.
+function same(a, b, nodes) {
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i], nodes));
+  }
+  if (a === null || a === undefined) {
+    return b === null;
+  }
+  if (a instanceof ParserRuleContext) {
+    return b instanceof parser.Node && nodes.get(a) === b.index;
+  }
+  if (!(b instanceof parser.Terminal)) {
+    return false;
+  }
+  // A terminal node or a token.
+  const tok = a.symbol !== undefined ? a.symbol : a;
+  return tok.type === b.type && tok.text === b.text && tok.line === b.line && tok.column === b.column &&
+    (a.symbol === undefined || isErrorNode(a) === b.isError);
+}
+
+// describe writes ANTLR's or galop's value v (see same), for a message.
+const describe = (v) => Array.isArray(v) ? "[" + v.map(describe).join(", ") + "]" :
+  v === null || v === undefined ? "null" : v instanceof parser.Node ? v.constructor.name + "@" + v.start :
+  v instanceof parser.Terminal ? show(v.text) + "@" + v.line + ":" + v.column : v instanceof ParserRuleContext ?
+  v.constructor.name + "@" + v.start.tokenIndex : show((v.symbol !== undefined ? v.symbol : v).text);
+
+// antlrGetters lists the methods of ANTLR's context classes (name and arity),
+// from ctx's class up to ParserRuleContext, but those every context has.
+const skip = new Set(["constructor", "ruleIndex", "copyFrom", "enterRule", "exitRule", "accept"]);
+function antlrGetters(ctx) {
+  const out = [];
+  for (let proto = Object.getPrototypeOf(ctx); proto !== ParserRuleContext.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const d = Object.getOwnPropertyDescriptor(proto, name);
+      if (!skip.has(name) && typeof d.value === "function") {
+        out.push([name, d.value.length]);
+      }
+    }
+  }
+  return out;
+}
+
+// escaped is the name of galop's getter for ANTLR's getter or label field
+// name: with a trailing underscore when Node has a member of that name.
+const escaped = (name) => name in parser.Node.prototype ? name + "_" : name;
+
+// galopLabels lists the label getters (_x) of galop's node classes.
+function galopLabels(node) {
+  const out = [];
+  for (let proto = Object.getPrototypeOf(node); proto !== parser.Node.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      if (name.startsWith("_") && !name.startsWith("__") && Object.getOwnPropertyDescriptor(proto, name).get !== undefined) {
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
+// hasMethods says whether ANTLR's context class for ctx has listener and
+// visitor methods: all but a labeled rule's own context.
+const hasMethods = (ctx) => {
+  const rule = parser.RULE_NAMES[ctx.ruleIndex];
+  return parser.ALT_NAMES[ctx.ruleIndex].length === 0 || ctx.constructor.name !== rule[0].toUpperCase() + rule.slice(1) + "Context";
+};
+
+const kind = (ctx) => ctx.constructor.name.slice(0, -"Context".length);
+
+// antlrEvents is what galop's walk must tell a listener for ANTLR's tree, as
+// ANTLR's ParseTreeWalker walks it.
+function antlrEvents(tree) {
+  const out = [];
+  ParseTreeWalker.DEFAULT.walk({
+    enterEveryRule: (ctx) => out.push("enterEveryRule", ...(hasMethods(ctx) ? ["enter" + kind(ctx)] : [])),
+    exitEveryRule: (ctx) => out.push(...(hasMethods(ctx) ? ["exit" + kind(ctx)] : []), "exitEveryRule"),
+    visitTerminal: (t) => out.push("t " + t.getText()),
+    visitErrorNode: (t) => out.push("e " + t.getText()),
+  }, tree);
+  return out;
+}
+
+// galopEvents is what galop's walk tells a listener for root.
+function galopEvents(root) {
+  const out = [];
+  const listener = new parser[apiName + "Listener"]();
+  for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(listener))) {
+    if (name !== "constructor" && !name.startsWith("visit")) {
+      listener[name] = () => out.push(name);
+    }
+  }
+  listener.visitTerminal = (t) => out.push("t " + t.getText());
+  listener.visitErrorNode = (t) => out.push("e " + t.getText());
+  parser.walk(listener, root);
+  return out;
+}
+
+// antlrVisits is what galop's visitor must visit for ANTLR's tree, in order:
+// the method of each node that has one, and the tokens.
+function antlrVisits(tree) {
+  const out = [];
+  const stack = [tree];
+  while (stack.length > 0) {
+    const t = stack.pop();
+    if (t instanceof ParserRuleContext) {
+      if (hasMethods(t)) {
+        out.push("visit" + kind(t));
+      }
+      for (let i = t.getChildCount() - 1; i >= 0; i--) {
+        stack.push(t.getChild(i));
+      }
+    } else {
+      out.push((isErrorNode(t) ? "e " : "t ") + t.getText());
+    }
+  }
+  return out;
+}
+
+// galopVisits is what galop's visitor visits for root: each method returns
+// its name and its children's results, as aggregateResult joins them.
+function galopVisits(root) {
+  const Visitor = parser[apiName + "Visitor"];
+  class Recorder extends Visitor {
+    defaultResult() {
+      return [];
+    }
+    aggregateResult(aggregate, next) {
+      return aggregate.concat(next);
+    }
+    visitTerminal(t) {
+      return ["t " + t.getText()];
+    }
+    visitErrorNode(t) {
+      return ["e " + t.getText()];
+    }
+  }
+  for (const name of Object.getOwnPropertyNames(Visitor.prototype)) {
+    if (/^visit[A-Z]/.test(name) && !["visitChildren", "visitTerminal", "visitErrorNode"].includes(name)) {
+      Recorder.prototype[name] = function (node) {
+        return [name].concat(this.visitChildren(node));
+      };
+    }
+  }
+  return new Recorder().visit(root);
+}
+
+// apiProblems compares galop's typed API on root, the root of a tree equal
+// to ANTLR's tree, with ANTLR's generated contexts: for each node its class
+// (XContext and XNode), each of ANTLR's getters and galop's labels; then the
+// events of a walk and the visits of a visitor. It gives the first
+// difference, or null.
+let apiNodes = 0;
+function apiProblems(tree, root) {
+  const ps = pairs(tree, root);
+  apiNodes += ps.length;
+  const nodes = new Map(ps.map(([ctx, node]) => [ctx, node.index]));
+  for (const [ctx, node] of ps) {
+    const where = node.constructor.name + " at token " + node.start + ": ";
+    if (node.constructor.name !== kind(ctx) + "Node") {
+      return where + "ANTLR's context is a " + ctx.constructor.name;
+    }
+    for (const [name, arity] of antlrGetters(ctx)) {
+      const list = arity === 0 && name.endsWith("_list");
+      const g = escaped(list ? name.slice(0, -"_list".length) : name);
+      if (typeof node[g] !== "function") {
+        return where + "no getter " + g + " for ANTLR's " + name;
+      }
+      if (arity === 0) {
+        const want = ctx[name]();
+        if (!same(want, node[g](), nodes)) {
+          return where + g + "() is " + describe(node[g]()) + ", ANTLR's " + name + "() " + describe(want);
+        }
+        continue;
+      }
+      for (let i = -1; i <= ctx.getChildCount(); i++) {
+        const want = ctx[name](i);
+        if (!same(want, node[g](i), nodes)) {
+          return where + g + "(" + i + ") is " + describe(node[g](i)) + ", ANTLR's " + describe(want);
+        }
+      }
+    }
+    for (const label of galopLabels(node)) {
+      const field = label.endsWith("_") && escaped(label.slice(0, -1)) === label ? label.slice(0, -1) : label;
+      if (!same(ctx[field], node[label], nodes)) {
+        return where + label + " is " + describe(node[label]) + ", ANTLR's " + field + " " + describe(ctx[field]);
+      }
+    }
+  }
+  if (typeof parser.walk === "function") {
+    const want = antlrEvents(tree);
+    const got = galopEvents(root);
+    if (show(want) !== show(got)) {
+      return "the walk's events differ:\n  ANTLR " + show(want).slice(0, 400) + "\n  galop " + show(got).slice(0, 400);
+    }
+  }
+  if (typeof parser[apiName + "Visitor"] === "function") {
+    const want = antlrVisits(tree);
+    const got = galopVisits(root);
+    if (show(want) !== show(got)) {
+      return "the visits differ:\n  ANTLR " + show(want).slice(0, 400) + "\n  galop " + show(got).slice(0, 400);
+    }
+  }
+  return null;
+}
 
 const sentences = samples(samplePath);
 let inputs = sentences.map((s, i) => ["sample " + i, s]);
@@ -274,12 +512,14 @@ for (const [name, text] of inputs) {
     continue;
   }
   const t0 = performance.now();
-  let [tree, counter, recorder] = antlrParse(text);
+  let [tree, counter, recorder, ctx] = antlrParse(text);
   const t1 = performance.now();
   let galop = null;
+  let root = null;
   let error = null;
   try {
-    galop = parse(native.lex(text)).toStringTree();
+    root = parse(native.lex(text));
+    galop = root.toStringTree();
   } catch (e) {
     if (!(e instanceof parser.ParseError)) {
       throw e;
@@ -292,10 +532,15 @@ for (const [name, text] of inputs) {
     valid++;
     if (galop !== tree) {
       problems.push(name + " " + brief + ":\n  ANTLR " + tree + "\n  galop " + (error === null ? galop : error.message));
+    } else {
+      const p = apiProblems(ctx, root);
+      if (p !== null) {
+        problems.push(name + " " + brief + ": the typed API differs: " + p);
+      }
     }
     continue;
   }
-  [tree, counter, recorder] = freshParse(text);
+  [tree, counter, recorder, ctx] = freshParse(text);
   if (counter.errors === 0) {
     if (galop !== tree) {
       problems.push(name + " " + brief + ":\n  ANTLR " + tree + "\n  galop " + (error === null ? galop : error.message));
@@ -306,16 +551,21 @@ for (const [name, text] of inputs) {
     problems.push(name + " " + brief + ": different first errors:\n  ANTLR " + show(counter.first) + "\n  galop " + show([error.line, error.column, error.msg]));
   }
   const tokens = native.lex(text);
-  const [root, errors] = recover(tokens);
-  const gotErrors = parser.mergeErrors(tokens, root, errors).map((e) => [e.line, e.column, e.msg]);
-  if (root.toStringTree() !== tree) {
-    problems.push(name + " " + brief + ": different recovered trees:\n  ANTLR " + tree + "\n  galop " + root.toStringTree());
+  const [recovered, errors] = recover(tokens);
+  const gotErrors = parser.mergeErrors(tokens, recovered, errors).map((e) => [e.line, e.column, e.msg]);
+  if (recovered.toStringTree() !== tree) {
+    problems.push(name + " " + brief + ": different recovered trees:\n  ANTLR " + tree + "\n  galop " + recovered.toStringTree());
   } else if (show(gotErrors) !== show(recorder.errors)) {
     problems.push(name + " " + brief + ": different errors:\n  ANTLR " + show(recorder.errors) + "\n  galop " + show(gotErrors));
+  } else {
+    const p = apiProblems(ctx, recovered);
+    if (p !== null) {
+      problems.push(name + " " + brief + ": the typed API of the recovered tree differs: " + p);
+    }
   }
 }
 console.log(inputs.length + " inputs (" + valid + " valid), " + problems.length + " problems; ANTLR " +
-  (times[0] / 1000).toFixed(2) + "s, galop " + (times[1] / 1000).toFixed(2) + "s");
+  (times[0] / 1000).toFixed(2) + "s, galop " + (times[1] / 1000).toFixed(2) + "s; the typed API compared on " + apiNodes + " nodes");
 if (negatedSets) {
   console.log(known + " inputs where ANTLR's runtime as it is differs, the known difference of its removeRange");
   if (known === 0) {

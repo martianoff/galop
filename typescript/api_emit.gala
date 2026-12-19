@@ -1,0 +1,305 @@
+package typescript
+
+import (
+    "strconv"
+    galastrings "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+)
+
+// The typed API of the native TypeScript tree, so that code written against
+// ANTLR's generated contexts ports by renaming: a class per rule and labeled
+// alternative (codegen.Handles) with ANTLR's getters, constants for the
+// labeled alternatives and the labels, and, as the options ask, a visitor and
+// a listener with walk. It is code over the tree the parse builds, which a
+// parse does not run: it only makes its root an instance of the root's class
+// (see _node).
+
+// antlrReserved are the words ANTLR's TypeScript target escapes with a
+// trailing underscore in the names it generates (its TypeScriptTarget's
+// reserved words).
+val antlrReserved = ArrayOf(
+    "any", "as", "boolean", "break", "case", "catch", "class", "continue", "const", "constructor", "debugger",
+    "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from",
+    "function", "get", "if", "implements", "import", "in", "instanceof", "interface", "let", "module", "new",
+    "null", "number", "package", "private", "protected", "public", "require", "return", "set", "static",
+    "string", "super", "switch", "symbol", "throw", "true", "try", "type", "typeof", "var", "void", "while",
+    "with", "yield", "of",
+)
+
+// nodeMembers are the members of Node (and of JavaScript's objects) that a
+// getter must not override: a getter named like one gets a trailing
+// underscore.
+val nodeMembers = ArrayOf(
+    "tree", "index", "rule", "ruleName", "alt", "start", "stop", "children", "childCount", "getChild", "parent",
+    "getText", "toStringTree", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf",
+    "propertyIsEnumerable",
+)
+
+// antlrName is name as ANTLR's TypeScript target writes it.
+func antlrName(name string) string = if (antlrReserved.Contains(name)) name + "_" else name
+
+// memberName is a getter's name, escaped when Node has a member of that name.
+func memberName(name string) string = if (nodeMembers.Contains(name)) name + "_" else name
+
+// GetterName is the name of the getter of a rule or token: `expr`, `ID`.
+func GetterName(name string) string = memberName(antlrName(name))
+
+// LabelName is the name of label l's getter: `_op`, as ANTLR's TypeScript
+// target names its field.
+func LabelName(l string) string = memberName("_" + antlrName(l))
+
+// visitorName and listenerName are the visitor's and the listener's classes,
+// named as ANTLR names them from the grammar: `CalcVisitor`.
+func visitorName(grammar string) string = grammar + "Visitor"
+
+func listenerName(grammar string) string = grammar + "Listener"
+
+// typedAPI renders the typed API: the constants, the classes and how a node
+// gets its class, then the visitor and the listener the options ask for.
+func typedAPI(e penv) string {
+    val handles = e.rules.Map((r) => codegen.Handles(e.vocab, r))
+    val classes = handles.Map((hs) => hs.Map((h) => emitClass(e, h)).MkString("\n")).MkString("\n")
+    val table = "// _NODE_CLASSES are the nodes' classes, by rule and alternative number.\n" +
+        "const _NODE_CLASSES: readonly (readonly (new (tree: Tree, index: number) => Node)[])[] = [\n" +
+        handles.Map((hs) => "  [" + hs.Map((h) => codegen.NodeClass(h.Name)).MkString(", ") + "],").MkString("\n") + "\n];\n\n" +
+        "// _node is node i of tree, as an instance of its class.\nfunction _node(tree: Tree, i: number): Node {\n" +
+        "  return new _NODE_CLASSES[tree.rule[i]][tree.alt[i]](tree, i);\n}\n"
+    val visitor = if (e.visitor) "\n" + emitVisitor(e, handles) else ""
+    val listener = if (e.listener) "\n" + emitListener(e, handles) else ""
+    apiConstants(e) + "\n" + classes + "\n" + table + visitor + listener
+}
+
+// apiConstants are the numbers of the labeled alternatives (ALT_, and their
+// names by rule, ALT_NAMES) and of the labels (LABEL_), as the tree holds
+// them.
+func apiConstants(e penv) string {
+    val alts = e.rules.FlatMap((r) => codegen.AltLabels(r).ZipWithIndex().Map((li) => Tuple(s"ALT_${li.V1}", li.V2 + 1)))
+    val labels = e.rules.FlatMap((r) => codegen.RuleLabels(r).ZipWithIndex().Map((li) => Tuple(s"LABEL_${r.Name}_${li.V1}", li.V2 + 1)))
+    val names = e.rules.Map((r) => codegen.AltLabels(r) match {
+        case Array() => "  [],"
+        case ls => "  [\"\", " + ls.Map((l) => strconv.Quote(l)).MkString(", ") + "],"
+    })
+    val consts = (cs Array[Tuple[string, int]], doc string) => cs.HeadOption() match {
+        case Some(first) => s"/**\n * ${first.V1} and the constants below $doc\n */\n" + cs.Map((c) => s"export const ${c.V1} = ${c.V2};").MkString("\n") + "\n\n"
+        case None() => ""
+    }
+    consts(alts, "are the numbers of the\n * labeled alternatives, by rule, as Node.alt has them.") +
+        "/**\n * ALT_NAMES are the labels of each rule's labeled alternatives, by rule index\n" +
+        " * and then by Node.alt (so entry 0 is \"\"); empty for a rule without them.\n */\n" +
+        "export const ALT_NAMES: readonly (readonly string[])[] = [\n" + names.MkString("\n") + "\n];\n\n" +
+        consts(labels, "are the numbers of the\n * labels, by rule, as Tree.nodeLabel and Tree.tokenLabels hold them.")
+}
+
+// emitClass renders the class of handle h, with its getters.
+func emitClass(e penv, h codegen.Handle) string {
+    val name = codegen.NodeClass(h.Name)
+    val rule = e.rules.Get(h.Rule).Name
+    val doc = if (h.Alt > 0) s"$name is a node of rule $rule's labeled alternative ${h.Name}."
+        else if (h.Methods) s"$name is a node of rule $rule."
+        else s"$name is a node of rule $rule: of one of its labeled\n * alternatives' classes, or, in a tree a recovering parse built, a node ANTLR's\n * recovery left before it chose one."
+    val base = if (h.Alt > 0) codegen.NodeClass(rule) else "Node"
+    val members = h.Getters.Map((g) => if (g.Elem.IsRule) ruleGetter(e.rules.Get(g.Elem.Id).Name, g.Many) else tokenGetter(e, g.Elem.Id, g.Many))
+        .AppendAll(h.Labels.Map((l) => labelGetter(e, l)))
+    s"/**\n * $doc\n */\nexport class $name extends $base {\n  declare private readonly __$name: undefined;\n" +
+        members.Map((m) => "\n" + m).MkString("") + "}\n"
+}
+
+// ruleGetter renders ANTLR's getters of rule: `expr()` for one child, or the
+// children with `expr()` and the i-th with `expr(i)` when the rule may occur
+// more than once.
+func ruleGetter(rule string, many bool) string {
+    val g = GetterName(rule)
+    val c = codegen.NodeClass(rule)
+    if (many) s"  /** $g is the node's $rule children; $g(i) is the i-th, or null. */\n" +
+        s"  $g(): $c[];\n  $g(i: number): $c | null;\n  $g(i?: number): $c[] | $c | null {\n" +
+        s"    return i === undefined ? this.__kids(RULE_$rule) as $c[] : this.__kid(RULE_$rule, i) as $c | null;\n  }\n"
+    else s"  /** $g is the node's $rule child, or null. */\n  $g(): $c | null {\n    return this.__kid(RULE_$rule, 0) as $c | null;\n  }\n"
+}
+
+// tokenGetter renders ANTLR's getters of token type t, as ruleGetter does for
+// a rule.
+func tokenGetter(e penv, t int, many bool) string {
+    val name = e.vocab.Name(t)
+    val g = GetterName(name)
+    val ref = e.tokenRef(t)
+    if (many) s"  /** $g is the node's $name tokens; $g(i) is the i-th, or null. */\n" +
+        s"  $g(): Terminal[];\n  $g(i: number): Terminal | null;\n  $g(i?: number): Terminal[] | Terminal | null {\n" +
+        s"    return i === undefined ? this.__toks($ref) : this.__tok($ref, i);\n  }\n"
+    else s"  /** $g is the node's $name token, or null. */\n  $g(): Terminal | null {\n    return this.__tok($ref, 0);\n  }\n"
+}
+
+// labelGetter renders the getter of label l, ANTLR's field: the node or token
+// stored under it (its last match, as in ANTLR), or all of them for a list
+// label (`+=`).
+func labelGetter(e penv, l codegen.LabelGroup) string {
+    val g = LabelName(l.Use.Name)
+    val n = l.Number
+    val label = l.Use.Name
+    (l.Use.Rule, l.List) match {
+        case (Some(r), true) => {
+            val c = codegen.NodeClass(e.rules.Get(r).Name)
+            s"  /** $g is the nodes stored under label $label. */\n  get $g(): $c[] {\n    return this.__labeled($n) as $c[];\n  }\n"
+        }
+        case (Some(r), false) => {
+            val c = codegen.NodeClass(e.rules.Get(r).Name)
+            s"  /** $g is the node stored under label $label (its last match), or null. */\n  get $g(): $c | null {\n    return this.__lastLabeled($n) as $c | null;\n  }\n"
+        }
+        case (_, true) => s"  /** $g is the tokens stored under label $label. */\n  get $g(): Terminal[] {\n    return this.__labeledToks($n);\n  }\n"
+        case _ => s"  /** $g is the token stored under label $label (its last match), or null. */\n  get $g(): Terminal | null {\n    return this.__lastLabeledTok($n);\n  }\n"
+    }
+}
+
+// method is the visitor's or listener's method of handle h, after prefix:
+// `visitMul`.
+func method(prefix string, h codegen.Handle) string = prefix + galastrings.S(h.Name).Capitalize().ToString()
+
+// dispatch renders a table, by rule and alternative number, of functions of
+// type typ that call method prefix of the visitor or listener (v) on a node
+// (n), or other for a handle without methods.
+func dispatch(name string, typ string, handles Array[Array[codegen.Handle]], prefix string, other string) string =
+    s"const $name: readonly (readonly ($typ)[])[] = [\n" + handles.Map((hs) => "  [" + hs.Map((h) =>
+        if (h.Methods) s"(v, n) => v.${method(prefix, h)}(n as ${codegen.NodeClass(h.Name)})" else other
+    ).MkString(", ") + "],").MkString("\n") + "\n];\n"
+
+// emitVisitor renders the visitor: ANTLR's generated visitor, with
+// AbstractParseTreeVisitor's way to combine results (as in ANTLR's Java and
+// Python runtimes, and antlr4ng).
+func emitVisitor(e penv, handles Array[Array[codegen.Handle]]) string {
+    val v = visitorName(e.grammar)
+    val methods = handles.FlatMap((hs) => hs.Filter(_.Methods)).Map((h) => {
+        val m = method("visit", h)
+        s"\n  /** $m visits node, of class ${codegen.NodeClass(h.Name)}; by default, its children. */\n  $m(node: ${codegen.NodeClass(h.Name)}): R {\n    return this.visitChildren(node);\n  }\n"
+    }).MkString("")
+    fill(visitorTemplate, "@V@", v) + methods + "}\n\n" +
+        dispatch("_VISIT", s"<R>(v: $v<R>, n: Node) => R", handles, "visit", "(v, n) => v.visitChildren(n)")
+}
+
+// emitListener renders the listener, whose methods do nothing, and walk.
+func emitListener(e penv, handles Array[Array[codegen.Handle]]) string {
+    val l = listenerName(e.grammar)
+    val methods = handles.FlatMap((hs) => hs.Filter(_.Methods)).Map((h) => {
+        val c = codegen.NodeClass(h.Name)
+        val enter = method("enter", h)
+        val exit = method("exit", h)
+        s"\n  /** $enter is called as a walk enters node, of class $c. */\n  $enter(node: $c): void {}\n" +
+            s"\n  /** $exit is called as a walk leaves node, of class $c. */\n  $exit(node: $c): void {}\n"
+    }).MkString("")
+    val typ = s"(v: $l, n: Node) => void"
+    fill(listenerTemplate, "@L@", l) + methods + "}\n\n" +
+        dispatch("_ENTER", typ, handles, "enter", "_none") + "\n" + dispatch("_EXIT", typ, handles, "exit", "_none") + "\n" +
+        fill(walkTemplate, "@L@", l)
+}
+
+// visitorTemplate is the visitor class up to the rules' methods.
+val visitorTemplate = `/**
+ * @V@ visits a tree as the visitor ANTLR generates with -visitor does:
+ * visit(tree) calls the method of the node's rule or labeled alternative
+ * (visitMul for a MulNode; visitChildren for a node of a labeled rule that
+ * ANTLR's recovery left before it chose an alternative), and those visit the
+ * children by default. visitChildren combines the children's results as
+ * ANTLR's AbstractParseTreeVisitor does: from defaultResult(), which a
+ * subclass gives, with aggregateResult, while shouldVisitNextChild.
+ */
+export abstract class @V@<R> {
+  /** visit visits a node, or a token (visitTerminal, visitErrorNode). */
+  visit(tree: Node | Terminal): R {
+    if (tree instanceof Node) {
+      return _VISIT[tree.rule][tree.alt](this, tree);
+    }
+    return tree.isError ? this.visitErrorNode(tree) : this.visitTerminal(tree);
+  }
+
+  /** visitChildren visits node's children in order and combines their results. */
+  visitChildren(node: Node): R {
+    let result = this.defaultResult();
+    for (const child of node.children) {
+      if (!this.shouldVisitNextChild(node, result)) {
+        break;
+      }
+      result = this.aggregateResult(result, this.visit(child));
+    }
+    return result;
+  }
+
+  /** visitTerminal visits a token; by default it gives defaultResult(). */
+  visitTerminal(node: Terminal): R {
+    return this.defaultResult();
+  }
+
+  /** visitErrorNode visits an error token; by default it gives defaultResult(). */
+  visitErrorNode(node: Terminal): R {
+    return this.defaultResult();
+  }
+
+  /** defaultResult is the result of a node without children, and where visitChildren starts. */
+  protected abstract defaultResult(): R;
+
+  /** aggregateResult combines the result so far with a child's; by default the child's. */
+  protected aggregateResult(aggregate: R, nextResult: R): R {
+    return nextResult;
+  }
+
+  /** shouldVisitNextChild says whether visitChildren goes on to the next child. */
+  protected shouldVisitNextChild(node: Node, currentResult: R): boolean {
+    return true;
+  }
+`
+
+// listenerTemplate is the listener class up to the rules' methods.
+val listenerTemplate = `/**
+ * @L@ hears a walk of a tree (see walk) as the listener ANTLR generates
+ * does: enterX and exitX for each rule and labeled alternative X, around
+ * enterEveryRule and exitEveryRule, and visitTerminal and visitErrorNode for
+ * the tokens. Its methods do nothing; a subclass overrides those it needs.
+ */
+export class @L@ {
+  /** enterEveryRule is called as a walk enters any node, before its enterX. */
+  enterEveryRule(node: Node): void {}
+
+  /** exitEveryRule is called as a walk leaves any node, after its exitX. */
+  exitEveryRule(node: Node): void {}
+
+  /** visitTerminal is called for each token that is not an error token. */
+  visitTerminal(node: Terminal): void {}
+
+  /** visitErrorNode is called for each error token. */
+  visitErrorNode(node: Terminal): void {}
+`
+
+// walkTemplate is walk.
+val walkTemplate = `function _none(): void {}
+
+/**
+ * walk walks tree depth first as ANTLR's ParseTreeWalker does, and tells
+ * listener as it enters and leaves each node and meets each token. It keeps
+ * a stack of its own, so a deep tree cannot overflow JavaScript's.
+ */
+export function walk(listener: @L@, tree: Node): void {
+  listener.enterEveryRule(tree);
+  _ENTER[tree.rule][tree.alt](listener, tree);
+  const stack: [Node, (Node | Terminal)[], number][] = [[tree, tree.children, 0]];
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (top[2] < top[1].length) {
+      const child = top[1][top[2]++];
+      if (child instanceof Node) {
+        listener.enterEveryRule(child);
+        _ENTER[child.rule][child.alt](listener, child);
+        stack.push([child, child.children, 0]);
+      } else if (child.isError) {
+        listener.visitErrorNode(child);
+      } else {
+        listener.visitTerminal(child);
+      }
+    } else {
+      const node = top[0];
+      _EXIT[node.rule][node.alt](listener, node);
+      listener.exitEveryRule(node);
+      stack.pop();
+    }
+  }
+}
+`

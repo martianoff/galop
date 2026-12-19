@@ -272,3 +272,90 @@ func TestElementOptionsChangeNothing(t T) T {
 func TestEntryNameClash(t T) T =
     Eq(t, generate("grammar C;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
         "Python3 target: rules x and x_with_recovery both get the name parse_x_with_recovery; rename one of them")
+
+// labeled is a grammar with labeled alternatives, rule and token labels, list
+// labels and left recursion, for the typed API's tests.
+val labeled = "grammar Calc;\nprog : stat+ EOF ;\n" +
+    "stat : target=ID '=' value=e ';' # Assign | 'print' args+=e (',' args+=e)* ';' # Print ;\n" +
+    "e : l=e op=('*' | '/') r=e # Mul | ID # Id ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n"
+
+// parserOf is the native parser module for src with opts' Listener and
+// Visitor.
+func parserOf(src string, opts codegen.Options) string =
+    filesOf(src, opts.Copy(Defines = nativeOptions.Defines)).Find((f) => strings.HasSuffix(f.Name, "_parser.py")).Map(_.Content).GetOrElse("")
+
+// TestTypedAPI checks the native flavor's typed API: a class per rule and
+// labeled alternative, an alternative's class extending its rule's, ANTLR's
+// getters (x(i=None) where x may occur more than once), label properties,
+// the constants and the classes' table, and that a parse's root is of its
+// class.
+func TestTypedAPI(t T) T {
+    val code = parserOf(labeled, codegen.Options())
+    RunCases(t, (sub T, want string, present bool) => Eq(sub, strings.Contains(code, want), present),
+        Case[string, bool](Name = "rule class", Input = "class ProgNode(Node):\n    \"\"\"A node of rule prog.\"\"\"\n\n    __slots__ = ()\n", Expected = true),
+        Case[string, bool](Name = "alternative class", Input = "class AssignNode(StatNode):", Expected = true),
+        Case[string, bool](Name = "list getter", Input = "    def stat(self, i=None):\n        \"\"\"The stat children, or the i-th of them (None when there is none).\"\"\"\n" +
+            "        if i is None:\n            return self._kids(RULE_stat)\n        return self._kid(RULE_stat, i)\n", Expected = true),
+        Case[string, bool](Name = "token getter", Input = "    def EOF(self):\n        \"\"\"The EOF token, or None.\"\"\"\n        return self._tok(-1, 0)\n", Expected = true),
+        Case[string, bool](Name = "token label", Input = "    @property\n    def target(self):\n        \"\"\"The token stored under label target (its last match), or None.\"\"\"\n        return self._last_labeled_tok(1)\n", Expected = true),
+        Case[string, bool](Name = "list label", Input = "    def args(self):\n        \"\"\"The nodes stored under label args.\"\"\"\n        return self._labeled(3)\n", Expected = true),
+        Case[string, bool](Name = "alternative numbers", Input = "ALT_Assign = 1\nALT_Print = 2\nALT_Mul = 1\nALT_Id = 2\n", Expected = true),
+        Case[string, bool](Name = "label numbers", Input = "LABEL_stat_target = 1\n", Expected = true),
+        Case[string, bool](Name = "classes", Input = "    (StatNode, AssignNode, PrintNode, ),\n    (ENode, MulNode, IdNode, ),\n", Expected = true),
+        Case[string, bool](Name = "typed root", Input = "    tree = p._tree()\n    return _NODE_CLASSES[tree.rule[p.root]][tree.alt[p.root]](tree, p.root)\n", Expected = true),
+        Case[string, bool](Name = "listener", Input = "class CalcListener:", Expected = true),
+        Case[string, bool](Name = "no visitor", Input = "CalcVisitor", Expected = false),
+    )
+}
+
+// TestVisitorAndListener checks that -visitor adds the visitor, with a method
+// per rule and labeled alternative and a table to dispatch on, and that
+// -no-listener leaves the listener and walk out.
+func TestVisitorAndListener(t T) T {
+    val code = parserOf(labeled, codegen.Options(Visitor = true, Listener = false))
+    val t1 = IsTrue(t, strings.Contains(code, "class CalcVisitor:"))
+    val t2 = IsTrue(t1, strings.Contains(code, "    def visitMul(self, node):\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "    (\"visitChildren\", \"visitAssign\", \"visitPrint\", ),\n"))
+    val t4 = IsFalse(t3, strings.Contains(code, "visitStat("))
+    IsFalse(t4, strings.Contains(code, "def walk("))
+}
+
+// TestAntlrFlavorHasNoTypedAPI checks that the antlr flavor's module, which
+// builds ANTLR's contexts, gets only Node as its nodes' class.
+func TestAntlrFlavorHasNoTypedAPI(t T) T {
+    val code = antlrFiles(labeled).Map(_.Content).MkString("")
+    val t1 = IsTrue(t, strings.Contains(code, "    (Node, Node, Node, ),\n"))
+    IsFalse(t1, strings.Contains(code, "class AssignNode"))
+}
+
+// TestGetterNames checks that a getter is named as ANTLR's Python3 target
+// names it, escaped when it is a reserved word or one of Node's members.
+func TestGetterNames(t T) T = RunCases(t, (sub T, name string, want string) => Eq(sub, GetterName(name), want),
+    Case[string, string](Name = "plain", Input = "expr", Expected = "expr"),
+    Case[string, string](Name = "reserved", Input = "type", Expected = "type_"),
+    Case[string, string](Name = "member", Input = "parent", Expected = "parent_"),
+    Case[string, string](Name = "both", Input = "rule", Expected = "rule_"),
+)
+
+// TestAPINameClash checks that names of the native flavor's typed API
+// declared twice are an error, and that the antlr flavor, without it, has no
+// such clash.
+func TestAPINameClash(t T) T {
+    val src = "grammar C;\ns : mul EOF # Mul ;\nmul : ID ;\nID : [a-z]+ ;\n"
+    val (g, c) = grammartest.Compile(src)
+    val in = codegen.Input(g, c, Some(analysis.Analyze(c.Parser.Get(), repair.PlanFor(g, c), true)))
+    val t1 = Eq(t, Target().Generate(in, nativeOptions).Fold((msgs) => msgs.Head(), (_) => ""),
+        "Python3 target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them")
+    IsTrue(t1, Target().Generate(in, codegen.Options()).IsRight())
+}
+
+// TestGetterNameClash checks that getters of one class that escaping gives
+// the same name are an error in the native flavor: `class` is a reserved
+// word, so rule class's getter is class_, as is rule class_'s.
+func TestGetterNameClash(t T) T {
+    val src = "grammar C;\ns : class class_ EOF ;\nclass : ID ;\nclass_ : ID ;\nID : [a-z]+ ;\n"
+    val (g, c) = grammartest.Compile(src)
+    val in = codegen.Input(g, c, Some(analysis.Analyze(c.Parser.Get(), repair.PlanFor(g, c), true)))
+    Eq(t, Target().Generate(in, nativeOptions).Fold((msgs) => msgs.MkString("; "), (_) => ""),
+        "Python3 target: rule class in SNode and rule class_ in SNode both get the name class_; rename one of them")
+}

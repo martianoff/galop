@@ -80,7 +80,7 @@ func nativeParser(
 func nativeRuleConstants(e env) string {
     val x = e.exported()
     val consts = e.rules.Map((r) => lexgen.ConstLine(s"${x}RULE_${r.Name}", s"${r.Index}", ""))
-    val alts = e.rules.Map((r) => altLabelsOf(r) match {
+    val alts = e.rules.Map((r) => codegen.AltLabels(r) match {
         case Array() => "\tnil,"
         case labels => "\t{\"\", " + labels.Map((l) => strconv.Quote(l)).MkString(", ") + "},"
     })
@@ -91,10 +91,6 @@ func nativeRuleConstants(e env) string {
         "// index and then by a node's Alt (so entry 0 is empty); nil for a rule without labels.\n" +
         s"var ${x}AltNames = [][]string{\n" + alts.MkString("\n") + "\n}\n"
 }
-
-// altLabelsOf are the labels of a rule's labeled alternatives; a node's Alt is
-// a label's position here plus one.
-func altLabelsOf(r atn.RuleIR) Array[string] = atn.SourceAlts(r).Collect((a) => a.Label).Distinct()
 
 // nativeEntry is the public function that parses tokens as one rule.
 func nativeEntry(e env, r atn.RuleIR) string = fill(`// ParseMETHOD parses the tokens of ts as RULE, from the first token, and
@@ -145,9 +141,9 @@ func nativeRuleRef(e env, r atn.RuleIR) string =
 // labeled alternative records which one it is in the node. A rewritten
 // left-recursive rule's function takes the precedence it is called with.
 func emitNativeRule(e env, r atn.RuleIR) string {
-    val altLabels = altLabelsOf(r)
+    val altLabels = codegen.AltLabels(r)
     val labeled = altLabels.NonEmpty()
-    val sc = scope(Labels = ruleLabels(r), Rule = r.Index, AltLabels = altLabels, Items = retriesItems(e) && itemsIn(e, r))
+    val sc = scope(Labels = codegen.RuleLabels(r), Rule = r.Index, AltLabels = altLabels, Items = retriesItems(e) && itemsIn(e, r))
     val vars = if (labeled) "\tmark, start, alt := len(p.kids), p.pos, uint8(0)" else "\tmark, start := len(p.kids), p.pos"
     val altArg = if (labeled) "alt" else "0"
     val labMark = if (e.tokenLabels) ArrayOf("\tlabs := len(p.labs)") else EmptyArray[string]()
@@ -161,116 +157,42 @@ func emitNativeRule(e env, r atn.RuleIR) string {
     header.AppendAll(body).AppendAll(ArrayOf(finish, "}")).MkString("\n") + "\n"
 }
 
-// labelUse is one label of a rule: its name, whether it collects a list
-// (`xs+=e`), and what it stores, a rule's node or a token.
-struct labelUse(Name string, Append bool, Rule Option[int])
-
-// labelUses lists the labels in steps, in order of appearance.
-func labelUses(steps Array[atn.Step]) Array[labelUse] = steps.FlatMap((s) => s match {
-    case atn.MatchToken(_, Some(l)) => ArrayOf(labelUse(l.Name, l.Append, None()))
-    case atn.MatchSet(_, Some(l), _) => ArrayOf(labelUse(l.Name, l.Append, None()))
-    case atn.CallRule(rule, _, Some(l), _, _) => ArrayOf(labelUse(l.Name, l.Append, Some(rule)))
-    case atn.Choose(_, alts, _) => alts.FlatMap(labelUses)
-    case atn.Loop(_, _, _, body) => labelUses(body)
-    case _ => EmptyArray[labelUse]()
-})
-
-// ruleLabels are the distinct label names of a rule; a label's number is its
-// position here plus one.
-func ruleLabels(r atn.RuleIR) Array[string] = atn.SourceAlts(r).FlatMap((a) => labelUses(a.Steps)).Map(_.Name).Distinct()
-
 // HasTokenLabels reports whether any rule labels a token, which the native
 // parser then records in the tree.
-func HasTokenLabels(rules Array[atn.RuleIR]) bool = rules.Exists((r) => atn.SourceAlts(r).Exists((a) => labelUses(a.Steps).Exists(_.Rule.IsEmpty())))
-
-// elemRef is an element an accessor reaches: a rule (IsRule) or a token type.
-struct elemRef(IsRule bool, Id int)
-
-// occurrences lists the rules and named tokens steps reference, each as many
-// times as it can occur in one match, but at most twice: twice means a list
-// accessor (ANTLR's `AllX()`).
-func occurrences(e env, steps Array[atn.Step]) Array[elemRef] =
-    steps.FoldLeft(EmptyArray[elemRef](), (acc, s) => capTwice(acc.AppendAll(stepOccurrences(e, s))))
-
-func stepOccurrences(e env, s atn.Step) Array[elemRef] = s match {
-    case atn.MatchToken(t, _) => namedToken(e, t)
-    // ANTLR has getters for the tokens a set lists, `(A | B)`, but none for `~A` or `.`.
-    case atn.MatchSet(set, _, listed) => if (listed) set.Values().FlatMap((t) => namedToken(e, t)) else EmptyArray[elemRef]()
-    case atn.CallRule(rule, _, _, _, _) => ArrayOf(elemRef(true, rule))
-    case atn.Choose(_, alts, _) => {
-        val each = alts.Map((a) => occurrences(e, a))
-        each.FlatMap((o) => o).Distinct().FlatMap((el) => {
-            val most = each.FoldLeft(0, (m, o) => { val c = o.Count(_ == el); if (c > m) c else m })
-            ArrayFill(most, el)
-        })
-    }
-    case atn.Loop(_, _, _, body) => {
-        val once = occurrences(e, body)
-        capTwice(once.AppendAll(once))
-    }
-    case _ => EmptyArray[elemRef]()
-}
-
-// namedToken is t as an accessor element, unless it is an implicit literal
-// token (`T__3`), which, as in ANTLR, has no accessor.
-func namedToken(e env, t int) Array[elemRef] =
-    if (t != atn.TokenEOF && e.vocab.Implicit.Get(t)) EmptyArray[elemRef]() else ArrayOf(elemRef(false, t))
-
-// capTwice keeps at most two copies of each element.
-func capTwice(refs Array[elemRef]) Array[elemRef] = refs.ZipWithIndex().Collect((ri) =>
-    if (refs.Take(ri.V2).Count(_ == ri.V1) < 2) Some(ri.V1) else None[elemRef]()
-)
+func HasTokenLabels(rules Array[atn.RuleIR]) bool = rules.Exists((r) => atn.SourceAlts(r).Exists((a) => codegen.LabelUses(a.Steps).Exists(_.Rule.IsEmpty())))
 
 // nativeHandles emits a rule's handle type and accessors, and those of its
-// labeled alternatives.
+// labeled alternatives (see codegen.Handles).
 func nativeHandles(e env, r atn.RuleIR) string {
     val x = e.exported()
-    val altLabels = altLabelsOf(r)
-    val labels = ruleLabels(r)
     val ruleType = nodeType(r.Name)
     val doc = s"// $ruleType is a node of rule ${r.Name}, or no node when !Ok().\ntype $ruleType struct{ ${x}NodeRef }\n\n"
-    altLabels match {
-        case Array() => doc + accessors(e, ruleType, ArrayOf(atn.Choose(-1, atn.SourceAlts(r).Map(_.Steps), None())), labels)
-        case _ => {
-            val casts = altLabels.ZipWithIndex().Map((li) => {
-                val t = nodeType(li.V1)
-                s"// As${capitalize(li.V1)} is the node as its ${li.V1} alternative, and whether it is that one.\n" +
-                    s"func (n $ruleType) As${capitalize(li.V1)}() ($t, bool) {\n\treturn $t{n.${x}NodeRef}, n.Ok() && n.Alt() == ${li.V2 + 1}\n}\n\n"
+    codegen.Handles(e.vocab, r) match {
+        case Array(h) => doc + accessors(e, ruleType, h)
+        case hs => {
+            val alts = hs.Drop(1)
+            val casts = alts.Map((h) => {
+                val t = nodeType(h.Name)
+                s"// As${capitalize(h.Name)} is the node as its ${h.Name} alternative, and whether it is that one.\n" +
+                    s"func (n $ruleType) As${capitalize(h.Name)}() ($t, bool) {\n\treturn $t{n.${x}NodeRef}, n.Ok() && n.Alt() == ${h.Alt}\n}\n\n"
             })
-            val alts = altLabels.Map((l) => {
-                val t = nodeType(l)
-                val steps = ArrayOf(atn.Choose(-1, atn.SourceAlts(r).Filter(_.Label == Some(l)).Map(_.Steps), None()))
-                s"// $t is rule ${r.Name}'s labeled alternative $l.\ntype $t struct{ ${x}NodeRef }\n\n" + accessors(e, t, steps, labels)
+            val types = alts.Map((h) => {
+                val t = nodeType(h.Name)
+                s"// $t is rule ${r.Name}'s labeled alternative ${h.Name}.\ntype $t struct{ ${x}NodeRef }\n\n" + accessors(e, t, h)
             })
-            doc + casts.MkString("") + alts.MkString("")
+            doc + casts.MkString("") + types.MkString("")
         }
     }
 }
 
-// accessors emits the accessors of handle type t for the elements and labels
-// of steps (one Choose of the alternatives it covers).
-func accessors(e env, t string, steps Array[atn.Step], labels Array[string]) string {
-    val refs = occurrences(e, steps)
-    val elems = refs.Distinct().Map((el) =>
-        if (el.IsRule) ruleAccessor(e, t, e.ruleName(el.Id), refs.Count(_ == el) > 1)
-        else tokenAccessor(e, t, el.Id, refs.Count(_ == el) > 1)
+// accessors emits the accessors of handle type t for handle h's getters and
+// labels.
+func accessors(e env, t string, h codegen.Handle) string {
+    val elems = h.Getters.Map((g) =>
+        if (g.Elem.IsRule) ruleAccessor(e, t, e.ruleName(g.Elem.Id), g.Many)
+        else tokenAccessor(e, t, g.Elem.Id, g.Many)
     )
-    val labelGetters = labelGroups(steps, labels).Map((g) => labelAccessor(e, t, g.Use, g.List, g.Number))
-    elems.AppendAll(labelGetters).MkString("")
-}
-
-// labelGroup is one label of some steps: its first use, whether it holds a
-// list (any use is `+=`), and its number (from 1) among the rule's labels.
-struct labelGroup(Use labelUse, List bool, Number int)
-
-// labelGroups groups the label uses of steps by label; labels are the rule's
-// labels in numbering order (see ruleLabels).
-func labelGroups(steps Array[atn.Step], labels Array[string]) Array[labelGroup] {
-    val uses = labelUses(steps)
-    uses.Map(_.Name).Distinct().Map((name) => {
-        val same = uses.Filter(_.Name == name)
-        labelGroup(same.Head(), same.Exists(_.Append), labels.IndexOf(name) + 1)
-    })
+    elems.AppendAll(h.Labels.Map((g) => labelAccessor(e, t, g.Use, g.List, g.Number))).MkString("")
 }
 
 // ruleAccessor emits ANTLR's getters for a rule: `X()` when it occurs at most
@@ -300,7 +222,7 @@ func tokenAccessor(e env, t string, token int, many bool) string {
 
 // labelAccessor emits ANTLR's label getter, `GetGuard()`: the node or token
 // stored under the label, or all of them for a list label.
-func labelAccessor(e env, t string, lu labelUse, list bool, id int) string {
+func labelAccessor(e env, t string, lu codegen.LabelUse, list bool, id int) string {
     val name = nativeName("Get" + capitalize(lu.Name))
     val term = e.exported() + "Terminal"
     lu.Rule match {

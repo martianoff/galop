@@ -32,7 +32,8 @@ def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng
     """Generates and compiles ANTLR's TypeScript lexer and parser and galop's.
 
     <name>_antlr_js: ANTLR 4.13.1's, for the antlr4 runtime, in <name>/antlr/;
-    <name>_galop_js: galop's native flavor, in <name>/galop/; with antlr4ng,
+    <name>_galop_js: galop's native flavor, with the typed API's listener and
+    visitor (-visitor), in <name>/galop/; with antlr4ng,
     <name>_antlr4ng_js: antlr4ng-cli's, for the antlr4ng runtime, in
     <name>/antlr4ng/.
 
@@ -87,7 +88,7 @@ def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng
         name = name + "_galop_ts",
         srcs = ["//cmd/galop"] + grammars + imports,
         outs = [name + "/galop_ts/" + f for f in galop_ts],
-        cmd = "$(location //cmd/galop) -Dlanguage=TypeScript -Xexact-output-dir -o $(RULEDIR)/{name}/galop_ts {grammars}".format(
+        cmd = "$(location //cmd/galop) -Dlanguage=TypeScript -visitor -Xexact-output-dir -o $(RULEDIR)/{name}/galop_ts {grammars}".format(
             name = name,
             grammars = locations,
         ),
@@ -181,6 +182,54 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
             "@npm_antlr4//:files",
             "@npm_antlr4//:package.json",
         ] + ([corpus] if corpus else []),
+        deps = ["@rules_python//python/runfiles"],
+    )
+
+def ts_port_test(name, parsers, grammar_name, port, samples):
+    """Checks code ported from ANTLR's generated contexts to galop's typed API.
+
+    It compiles port (a TypeScript module that imports galop's parser of
+    ts_parsers(parsers)) with tsc --strict, next to galop's modules, and runs
+    port_test.mjs, which compares the port with the same code on ANTLR's
+    trees, as `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      parsers: the name of the ts_parsers (or ts_parser_test) to port from.
+      grammar_name: see ts_parsers.
+      port: the port's TypeScript source.
+      samples: the galop-sample sentences port_test.mjs reads.
+    """
+    base = grammar_name.lower()
+    module = port.rsplit("/", 1)[-1].rsplit(":", 1)[-1][:-len(".ts")]
+    sources = [base + "_lexer.ts", base + "_parser.ts", module + ".ts"]
+    native.genrule(
+        name = name + "_ts",
+        srcs = [":" + parsers + "_galop_ts", port],
+        outs = [name + "/ts/" + f for f in sources],
+        cmd = "cp $(SRCS) $(RULEDIR)/{name}/ts/".format(name = name),
+    )
+    modules = [name + "/galop/" + f.replace(".ts", ".js") for f in sources]
+    _compile(name + "_js", [":" + name + "_ts"], modules, _GALOP_TSC)
+    antlr = [parsers + "/antlr/" + grammar_name + f + ".js" for f in ["Lexer", "Parser"]]
+    files = []
+    for m in antlr + modules:
+        files += ["--file", "/".join(m.split("/")[1:]) + "=$(rlocationpath :" + m + ")"]
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
+               ["--file", "port_test.mjs=$(rlocationpath :port_test.mjs)", "--",
+                "port_test.mjs", "dir:antlr", "dir:galop", "rloc:$(rlocationpath " + samples + ")"],
+        data = [":" + m for m in antlr + modules] + [
+            _NODE,
+            ":port_test.mjs",
+            samples,
+            "@npm_antlr4//:files",
+            "@npm_antlr4//:package.json",
+        ],
         deps = ["@rules_python//python/runfiles"],
     )
 

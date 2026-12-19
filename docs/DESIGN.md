@@ -1621,6 +1621,80 @@ functions are `parseX` and `parseXWithRecovery`, so rules `x` and
 `xWithRecovery` would declare one function twice: galop reports that as an
 error and writes no parser module (see [Code generation](#code-generation-codegen-golang)).
 
+### The typed API of the TypeScript and native Python trees
+
+Code written against ANTLR's contexts (`ctx.expr(0)`, `ctx._op`, a
+`CalcVisitor`, a `ParseTreeWalker`) ports to the TypeScript and native Python
+trees with its names kept: the classes are renamed (`AssignContext` to
+`AssignNode`) and little else. The API mirrors the Go native flavor's
+[typed view, visitor and listener](#typed-view-visitor-and-listener) and is
+built from the same model (`codegen/accessors.gala`: the handles of each
+rule and labeled alternative, their getters and labels). Each module gets:
+
+- **A class per rule and labeled alternative**, `XNode`, extending `Node`; a
+  labeled alternative's class extends its rule's, as ANTLR's contexts do.
+  `parse<Rule>`/`parse_<rule>` return the root as its class, and `children`,
+  `getChild`/`get_child`, `parent` and every getter give nodes of theirs, so
+  `instanceof`/`isinstance` reads as it does on ANTLR's contexts. A labeled
+  rule's own class is what ANTLR's recovery leaves before it chooses an
+  alternative (as in Go, alternative 0).
+- **ANTLR's getters.** An element that may occur more than once gets a list
+  and an indexed getter, one that occurs at most once a single one, and an
+  implicit literal token none, as ANTLR decides. In TypeScript the list and
+  indexed getters are one overloaded method, as in antlr4ng and antlr4ts:
+  `expr(): ExprNode[]` and `expr(i): ExprNode | null` (ANTLR's `antlr4`
+  target names the list `expr_list()`); in Python they are ANTLR's
+  `expr(i=None)`. A label is `_op` in TypeScript (ANTLR's field name) and
+  `op` in Python, a getter rather than a field: a single label is its last
+  match, `| null`/`None` when there is none; a list label (`+=`) all of its
+  matches. A getter named like a reserved word or one of `Node`'s members
+  gets a trailing underscore. Nodes also have `childCount`/`child_count` and
+  `getChild(i)`/`get_child(i)`, and tokens `text`, `line` and `column`.
+- **Constants.** `RULE_x` (already there), `ALT_X` per labeled alternative
+  (`Node.alt`), `ALT_NAMES` by rule and alternative, and `LABEL_x_l` per
+  label, the numbers `Tree.nodeLabel` and `Tree.tokenLabels` hold.
+- **A visitor** with `-visitor` (`CalcVisitor`): `visit`, `visitChildren`,
+  `visitTerminal`, `visitErrorNode`, `defaultResult`, `aggregateResult` and
+  `shouldVisitNextChild`, as ANTLR's `AbstractParseTreeVisitor`
+  (antlr4ng's, which folds the children's results; ANTLR's `antlr4` runtime
+  returns an array of them instead), and a `visitX` per kind that visits the
+  children by default. TypeScript's is generic in its result
+  (`CalcVisitor<R>`), with `defaultResult` abstract.
+- **A listener** by default (`-no-listener` leaves it out): `CalcListener`,
+  whose `enterX`/`exitX`, `enterEveryRule`/`exitEveryRule`, `visitTerminal`
+  and `visitErrorNode` do nothing, and `walk(listener, tree)`, which calls
+  them in `ParseTreeWalker`'s order with a stack of its own.
+
+The nodes have no `accept`: `visit` and `walk` dispatch through a table by
+rule and alternative (of arrow functions in TypeScript, of method names in
+Python), as the Go flavor switches on `Kind`. As in ANTLR and Go, a labeled
+rule's own class has no visitor or listener method.
+
+The API costs the parse nothing. The tree is built as before; a node handle
+is made when it is asked for, from a table of classes indexed by rule and
+alternative (`_NODE_CLASSES`), which replaces the one `Node` the root was
+made of. The getters scan the node's children (by rule, token type or label
+number; a label's records are found by binary search in `tokenLabels`), and
+`parent` builds an array of parents on its first call, a lazy field that a
+parse never sets. The perf gates measure the parse with the API in the
+module.
+
+Two TypeScript classes with the same members are the same type, so each
+class declares a private brand (`declare private readonly __XNode:
+undefined`), which emits no code. The helpers the getters call start with
+two underscores (`__kids`), so no label's getter (`_kids`) can meet one.
+Names of the API that meet (rule `mul` and labeled alternative `Mul` both
+give `MulNode`, a rule `children` whose `visitChildren` is the visitor's own,
+rules `start` and `start_` whose getters are both `start_` once `start` is
+escaped) are a generation error, as clashing entry functions are.
+
+The differential tests compare every getter, label, visit and walk event
+with ANTLR's contexts on every node of the test corpora
+(`differential/typescript/parser_test.mjs`,
+`differential/python/parser_test.py`), and a visitor and a listener ported
+from ANTLR's contexts (`calc_port.ts`, compiled with `tsc --strict`, and
+`port_test.py`) must print what the originals print on ANTLR's trees.
+
 ## Code generation (`codegen`, `golang`)
 
 `codegen.Target` (in `codegen/target.gala`) is the extension point for languages:

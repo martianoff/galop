@@ -71,7 +71,7 @@ func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Eithe
         case Some(_) => {
             val name = lexerFileName(in.Grammar)
             val lexer = lexgen.NativeTypeScriptLexerFile(in, opts, name)
-            val parser = nativeParserFile(in, strings.TrimSuffix(name, ".ts"))
+            val parser = nativeParserFile(in, opts, strings.TrimSuffix(name, ".ts"))
             lexer match {
                 case Right(l) => parser.Map((p) => ArrayOf(l).AppendAll(p))
                 case Left(le) => Left(le.AppendAll(parser.Fold((pe) => pe, (_) => EmptyArray[string]())))
@@ -80,7 +80,7 @@ func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Eithe
         // A parser grammar's parser imports the native lexer of the lexer
         // grammar its tokenVocab option names.
         case None() => vocabLexerModule(in.Grammar) match {
-            case Some(module) => nativeParserFile(in, module)
+            case Some(module) => nativeParserFile(in, opts, module)
             case None() => Left(ArrayOf("TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"))
         }
     }
@@ -88,10 +88,12 @@ func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Eithe
 // nativeParserFile is the parser module of a grammar with parser rules, which
 // imports the lexer module lexerModule; none otherwise. A grammar it cannot
 // parse (see unsupported) gets a module that says why when imported, so that
-// its lexer module is still written. Rules whose entry functions would have
-// the same name are an error (see entryClashes).
-func nativeParserFile(in codegen.Input, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
-    (in.Compiled.Parser, in.Analysis, entryClashes(in.Compiled.Rules)) match {
+// its lexer module is still written. Names the module would declare twice
+// are an error: rules whose entry functions would have the same name (see
+// entryClashes), and names of the typed API (apiClashes). opts' Listener and
+// Visitor add the typed API's listener and visitor.
+func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
+    (in.Compiled.Parser, in.Analysis, apiClashes(in, opts)) match {
         case (Some(_), _, clashes) if clashes.NonEmpty() => Left(clashes)
         case (Some(p), Some(an), _) => {
             val code = unsupported(in.Compiled.Rules) match {
@@ -103,6 +105,8 @@ func nativeParserFile(in codegen.Input, lexerModule string) Either[Array[string]
                     rules = in.Compiled.Rules,
                     plans = an.Plans,
                     analysis = an,
+                    listener = opts.Listener,
+                    visitor = opts.Visitor,
                 ))
                 case problems => unsupportedModule(in.Grammar.Name, problems)
             }
@@ -124,3 +128,11 @@ func unsupportedModule(grammar string, problems Array[string]) string =
         s"// galop cannot generate the native TypeScript parser of the $grammar grammar:\n" +
         problems.Map((m) => "// " + m + "\n").MkString("") + "\n" +
         "throw new Error(\n" + problems.Map((m) => "  " + strconv.Quote(m + "; ")).MkString(" +\n") + "\n);\n\nexport {};\n"
+
+// apiClashes are the names the parser module would declare twice: entry
+// functions (entryClashes), names of the typed API (codegen.APIClashes) and
+// getters of one class (codegen.GetterClashes).
+func apiClashes(in codegen.Input, opts codegen.Options) Array[string] =
+    entryClashes(in.Compiled.Rules)
+        .AppendAll(codegen.APIClashes("TypeScript target", in.Compiled.Rules, opts.Listener, opts.Visitor))
+        .AppendAll(codegen.GetterClashes("TypeScript target", in.Compiled.Vocab, in.Compiled.Rules, GetterName, LabelName))
