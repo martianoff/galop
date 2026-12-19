@@ -26,6 +26,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
 | `more/` | A split test grammar (`MoreLexer.g4`, `MoreParser.g4`) whose lexer can end the input inside a `more` token, when ANTLR's EOF token holds that token's text: both Go flavors against ANTLR's Go parser here, and the Python and TypeScript targets in `python/` and `typescript/` |
+| `caseless/` | `Caseless.g4`, a grammar written for a stream whose `LA` changes the input's case (ANTLR's `CaseChangingStream`): the antlr flavor's lexer and parser against ANTLR's Go ones, read through such streams; `//differential/python:caseless_test` does the same for the Python lexers |
 | `milvus/` | Milvus's filter expressions (`exprs.json`, below) parsed by galop's native flavor of Milvus's `Plan.g4`, by ANTLR out of the box and by ANTLR as Milvus drives it: the performance gate's `milvus` input, and a test that galop builds ANTLR's tree for each |
 | `convert/` | For each test grammar and each corpus grammar with left-recursive rules: ANTLR's parser, both flavors and the converter, checked against each other (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
 | `lexdiff/` | galop's generated lexers (both flavors) against ANTLR's, token by token over the corpus; lexer benchmarks |

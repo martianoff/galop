@@ -43,6 +43,14 @@ lists every merged pull request.
   The generated code is unchanged for every corpus and guard grammar, in Go,
   Python and TypeScript. A guard grammar of earthly's shape (`Shell.g4`)
   generates in under 1 s per target.
+- **Fixed:** the `antlr` flavor's lexers, Go and Python, match the input as
+  the stream's `LA` gives it, as ANTLR's lexer does. They read the text of
+  the runtime's own input streams directly, so a stream that overrides `LA`
+  (ANTLR's documented `CaseChangingStream`, for case-insensitive grammars
+  such as cloudevents' CESQL) was ignored: keywords in another case lexed as
+  other tokens or as errors, with no warning. Such a stream is now read
+  through `LA` once, when the lexer gets it; ANTLR's own streams still take
+  the fast path, so their generated lexers lex as fast as before.
 - **Added:** the TypeScript and native Python trees have a typed API for
   porting code written against ANTLR's contexts, as the Go native flavor
   has: a class per rule and labeled alternative (`AssignNode`, extending
