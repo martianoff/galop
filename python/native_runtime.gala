@@ -2,7 +2,7 @@ package python
 
 // The fixed parts of the native Python parser module: its header, the tree,
 // the parser's core and the entry functions. @GRAMMAR@, @GRAMMARFILE@,
-// @LEXER@, @RULE@ and @INDEX@ are filled in.
+// @LEXER@, @RULE@, @CLASS@ and @INDEX@ are filled in.
 
 // headerTemplate starts the module: its docstring and the lexer module's
 // names, which it re-exports.
@@ -14,6 +14,8 @@ lexes first) as that rule, from the first token, and returns the rule's Node:
 the tree ANTLR 4.13.1's parser builds for the same input. On a syntax error it
 raises ParseError. It needs no runtime.
 """
+
+from bisect import bisect_left as _bisect_left
 
 if "." in __name__:
     from .@LEXER@ import *  # noqa: F401,F403 (the token types, Tokens and lex)
@@ -111,7 +113,8 @@ class Tree:
     code tells parse listeners that node exits as such an iteration begins."""
 
     __slots__ = ("tokens", "rule", "alt", "start", "stop", "kids", "node_label", "token_labels",
-                 "error_kids", "conjured", "read", "exceptions", "lexer_points", "open_iterations")
+                 "error_kids", "conjured", "read", "exceptions", "lexer_points", "open_iterations",
+                 "parents")
 
     def __init__(self, tokens):
         self.tokens = tokens
@@ -130,16 +133,24 @@ class Tree:
         self.open_iterations = ()
 
     def node(self, i):
-        return Node(self, i)
+        """Node i, of its rule's or labeled alternative's class."""
+        return _NODE_CLASSES[self.rule[i]][self.alt[i]](self, i)
 
 
 def _escape_whitespace(s):
     return s.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
 
 
+def _type(tree, i):
+    """The type of token i of tree: past the tokens, one the recovery made up."""
+    types = tree.tokens.types
+    return types[i] if i < len(types) else tree.conjured[i - len(types)][0]
+
+
 class Terminal:
     """A token in the tree: its index in the tokens (past them, one the
-    recovery made up), and whether it is an error token (ANTLR's ErrorNode)."""
+    recovery made up), and whether it is an error token (ANTLR's ErrorNode).
+    Like ANTLR's Token, it has type, text, line and column."""
 
     __slots__ = ("tree", "index", "is_error")
 
@@ -150,10 +161,7 @@ class Terminal:
 
     @property
     def type(self):
-        tokens = self.tree.tokens
-        if self.index >= len(tokens.types):
-            return self.tree.conjured[self.index - len(tokens.types)][0]
-        return tokens.types[self.index]
+        return _type(self.tree, self.index)
 
     def get_text(self):
         """The token's text; "<EOF>" for EOF, as ANTLR gives it."""
@@ -161,6 +169,23 @@ class Terminal:
         if self.index >= len(tokens.types):
             return self.tree.conjured[self.index - len(tokens.types)][1]
         return tokens.text(self.index)
+
+    @property
+    def text(self):
+        """get_text(), as ANTLR's Token has it."""
+        return self.get_text()
+
+    @property
+    def line(self):
+        """The token's line, from 1."""
+        tokens, i = self.tree.tokens, self.index
+        return tokens.lines[i] if i < len(tokens.types) else self.tree.conjured[i - len(tokens.types)][2]
+
+    @property
+    def column(self):
+        """The token's column, in code points from 0."""
+        tokens, i = self.tree.tokens, self.index
+        return tokens.columns[i] if i < len(tokens.types) else self.tree.conjured[i - len(tokens.types)][3]
 
     def to_string_tree(self):
         return _escape_whitespace(self.get_text())
@@ -170,7 +195,10 @@ class Terminal:
 
 
 class Node:
-    """A rule's node in the tree."""
+    """A rule's node in the tree. Every node is an instance of its rule's class
+    (ExprNode for rule expr) or, in a rule with labeled alternatives, of its
+    alternative's (MulNode for # Mul), which have the getters ANTLR's
+    contexts have."""
 
     __slots__ = ("tree", "index")
 
@@ -207,10 +235,117 @@ class Node:
     def children(self):
         tree = self.tree
         kids = tree.kids[self.index]
+        classes, rule, alt = _NODE_CLASSES, tree.rule, tree.alt
         if not tree.error_kids:
-            return [Node(tree, k) if k >= 0 else Terminal(tree, -1 - k) for k in kids]
+            return [classes[rule[k]][alt[k]](tree, k) if k >= 0 else Terminal(tree, -1 - k) for k in kids]
         errs, i = tree.error_kids, self.index
-        return [Node(tree, k) if k >= 0 else Terminal(tree, -1 - k, (i, j) in errs) for j, k in enumerate(kids)]
+        return [classes[rule[k]][alt[k]](tree, k) if k >= 0 else Terminal(tree, -1 - k, (i, j) in errs)
+                for j, k in enumerate(kids)]
+
+    @property
+    def child_count(self):
+        """The number of the node's children."""
+        return len(self.tree.kids[self.index])
+
+    def get_child(self, i):
+        """The node's i-th child, or None."""
+        kids = self.tree.kids[self.index]
+        if not 0 <= i < len(kids):
+            return None
+        k = kids[i]
+        return self.tree.node(k) if k >= 0 else self._terminal(i, -1 - k)
+
+    @property
+    def parent(self):
+        """The node's parent, or None for the root."""
+        tree = self.tree
+        try:
+            parents = tree.parents
+        except AttributeError:
+            # Made when first asked for, so that a parse does not set it.
+            parents = [-1] * len(tree.rule)
+            for i, kids in enumerate(tree.kids):
+                for k in kids:
+                    if k >= 0:
+                        parents[k] = i
+            tree.parents = parents
+        p = parents[self.index]
+        return None if p < 0 else tree.node(p)
+
+    # The getters of the generated classes read the children with the helpers
+    # below: by rule, by token type, by label number.
+
+    def _terminal(self, pos, tok):
+        """Token tok, the node's child at position pos."""
+        errs = self.tree.error_kids
+        return Terminal(self.tree, tok, bool(errs) and (self.index, pos) in errs)
+
+    def _kids(self, rule):
+        """The node's children of rule."""
+        tree = self.tree
+        return [tree.node(k) for k in tree.kids[self.index] if k >= 0 and tree.rule[k] == rule]
+
+    def _kid(self, rule, i):
+        """The node's i-th child of rule, or None."""
+        tree = self.tree
+        for k in tree.kids[self.index]:
+            if k >= 0 and tree.rule[k] == rule:
+                if i == 0:
+                    return tree.node(k)
+                i -= 1
+        return None
+
+    def _toks(self, ttype):
+        """The node's child tokens of type ttype."""
+        tree = self.tree
+        return [self._terminal(j, -1 - k) for j, k in enumerate(tree.kids[self.index]) if k < 0 and _type(tree, -1 - k) == ttype]
+
+    def _tok(self, ttype, i):
+        """The node's i-th child token of type ttype, or None."""
+        tree = self.tree
+        for j, k in enumerate(tree.kids[self.index]):
+            if k < 0 and _type(tree, -1 - k) == ttype:
+                if i == 0:
+                    return self._terminal(j, -1 - k)
+                i -= 1
+        return None
+
+    def _labeled(self, label):
+        """The node's children stored under label."""
+        tree = self.tree
+        return [tree.node(k) for k in tree.kids[self.index] if k >= 0 and tree.node_label[k] == label]
+
+    def _last_labeled(self, label):
+        """The node's last child stored under label, or None: as in ANTLR, a
+        label that matches more than once keeps its last match."""
+        tree = self.tree
+        for k in reversed(tree.kids[self.index]):
+            if k >= 0 and tree.node_label[k] == label:
+                return tree.node(k)
+        return None
+
+    def _labels(self):
+        """The node's records in token_labels, which are in node order, and a
+        node's in the order the parse stored them."""
+        labels, node = self.tree.token_labels, self.index
+        j = _bisect_left(labels, node, key=_first)
+        while j < len(labels) and labels[j][0] == node:
+            yield labels[j]
+            j += 1
+
+    def _labeled_toks(self, label):
+        """The tokens stored under label in the node, in order."""
+        return [Terminal(self.tree, tok) for _, tok, number in self._labels() if number == label]
+
+    def _last_labeled_tok(self, label):
+        """The last token stored under label in the node, or None; a negative
+        label number is the token a set match stored before it failed (see
+        Tree)."""
+        last = -1
+        for _, tok, number in self._labels():
+            if number == label or number == -label:
+                last = tok
+        return None if last < 0 else Terminal(self.tree, last)
 
     def get_text(self):
         """The text of the node's tokens, as ANTLR's getText gives it."""
@@ -226,6 +361,10 @@ class Node:
 
     def __repr__(self):
         return "Node(%s)" % self.rule_name
+
+
+def _first(record):
+    return record[0]
 
 `
 
@@ -337,7 +476,7 @@ class _Parser(_Predictor):
 val entryTemplate = `
 def parse_@RULE@(tokens):
     """Parses tokens (a Tokens, or a string to lex first) as @RULE@ and
-    returns its Node; raises ParseError on a syntax error."""
+    returns its node, a @CLASS@; raises ParseError on a syntax error."""
     return _parse(tokens, @INDEX@)
 `
 
@@ -352,7 +491,8 @@ def _parse(tokens, rule):
         p = _first_pass(tokens, rule)
     except _Stop:
         raise _syntax_error(tokens, rule) from None
-    return Node(p._tree(), p.root)
+    tree = p._tree()
+    return _NODE_CLASSES[tree.rule[p.root]][tree.alt[p.root]](tree, p.root)
 
 
 def _first_pass(tokens, rule):

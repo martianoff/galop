@@ -111,7 +111,8 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
 
     It generates ANTLR 4.13.1's Python lexer and parser, galop's native lexer
-    and parser, galop's antlr-flavor parser, and sentences from galop-sample,
+    and parser (with the typed API's listener and visitor, -visitor), galop's
+    antlr-flavor parser, and sentences from galop-sample,
     and runs parser_test.py over them as `<name>_test`: where ANTLR parses an
     input without a syntax error, galop must build the same tree; where ANTLR
     reports one, galop must raise ParseError. `<name>_antlr_test` runs
@@ -162,7 +163,7 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         name = name + "_native_py",
         srcs = ["//cmd/galop"] + grammars + imports,
         outs = [name + "/" + base + f + ".py" for f in ["_lexer", "_parser"]],
-        cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -Xexact-output-dir -o $(RULEDIR)/{name} {grammars}".format(
+        cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -visitor -Xexact-output-dir -o $(RULEDIR)/{name} {grammars}".format(
             name = name,
             grammars = locations,
         ),

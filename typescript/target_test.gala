@@ -111,8 +111,8 @@ func TestParserRules(t T) T {
     val t1 = IsTrue(t, strings.Contains(code, "  _r0(): number {\n    // s\n    const mark = this.nk;\n    const start = this.pos;\n    const labs = this.labs.length;\n"))
     val t2 = IsTrue(t1, strings.Contains(code, "      alt = 1;\n      this.labs.push(1, this._match(2 /* ID */));\n"))
     val t3 = IsTrue(t2, strings.Contains(code, "      const t2 = this._la(2);\n"))
-    val t4 = IsTrue(t3, strings.Contains(code, "export function parseS(tokens: Tokens | string): Node {"))
-    IsTrue(t4, strings.Contains(code, "export function parseSWithRecovery(tokens: Tokens | string): [Node, ParseError[]] {"))
+    val t4 = IsTrue(t3, strings.Contains(code, "export function parseS(tokens: Tokens | string): SNode {"))
+    IsTrue(t4, strings.Contains(code, "export function parseSWithRecovery(tokens: Tokens | string): [SNode, ParseError[]] {"))
 }
 
 // TestParserLeftRecursion checks a left-recursive rule's method: it takes
@@ -205,7 +205,7 @@ func TestModulesUseOnlyTheirGlobals(t T) T {
     val depth = codegen.Options(Defines = ArrayOf(g4.OptionEntry("lexerDepth", "1")))
     val lexer = "lexer grammar M;\nNEST : '(' (NEST | ~[()])* ')' ;\nOPEN : '\"' -> more, pushMode(S) ;\nWS : ' '+ -> skip ;\nmode S;\nCLOSE : '\"' -> popMode ;\nCH : . -> more ;\n"
     val parser = "grammar E;\ns : e (',' e)* EOF ;\ne : e '*' e | e '+' e | x=ID | '(' e ')' | ~(',' | ID)+ ;\nID : [a-z]+ ;\n"
-    val code = filesOf(lexer, depth).AppendAll(filesOf(parser, codegen.Options())).Map(_.Content).MkString("\n")
+    val code = filesOf(lexer, depth).AppendAll(filesOf(parser, codegen.Options(Visitor = true))).Map(_.Content).MkString("\n")
     val t1 = IsTrue(t, strings.Contains(code, "_DYNAMIC"))
     val bare = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`).ReplaceAllString(
         regexp.MustCompile(`//[^\n]*`).ReplaceAllString(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(code, ""), ""), "")
@@ -226,3 +226,74 @@ func filesOf(src string, opts codegen.Options) Array[codegen.OutputFile] {
 func TestEntryNameClash(t T) T =
     Eq(t, generate("grammar C;\ns : x xWithRecovery EOF ;\nx : ID ;\nxWithRecovery : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
         "TypeScript target: rules x and xWithRecovery both get the name parseXWithRecovery; rename one of them")
+
+// labeled is a grammar with labeled alternatives, rule and token labels, list
+// labels and left recursion, for the typed API's tests.
+val labeled = "grammar Calc;\nprog : stat+ EOF ;\n" +
+    "stat : target=ID '=' value=e ';' # Assign | 'print' args+=e (',' args+=e)* ';' # Print ;\n" +
+    "e : l=e op=('*' | '/') r=e # Mul | ID # Id ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n"
+
+// TestTypedAPI checks the typed API: a class per rule and labeled
+// alternative, an alternative's class extending its rule's, ANTLR's getters
+// (a list getter overloaded with the indexed one), label getters, the
+// constants, the classes' table and the entry functions' types.
+func TestTypedAPI(t T) T {
+    val code = fileOf(labeled, "calc_parser.ts")
+    RunCases(t, (sub T, want string, present bool) => Eq(sub, strings.Contains(code, want), present),
+        Case[string, bool](Name = "rule class", Input = "export class ProgNode extends Node {\n  declare private readonly __ProgNode: undefined;\n", Expected = true),
+        Case[string, bool](Name = "alternative class", Input = "export class AssignNode extends StatNode {", Expected = true),
+        Case[string, bool](Name = "list getter", Input = "  stat(): StatNode[];\n  stat(i: number): StatNode | null;\n" +
+            "  stat(i?: number): StatNode[] | StatNode | null {\n    return i === undefined ? this.__kids(RULE_stat) as StatNode[] : this.__kid(RULE_stat, i) as StatNode | null;\n  }\n", Expected = true),
+        Case[string, bool](Name = "token getter", Input = "  EOF(): Terminal | null {\n    return this.__tok(-1 /* EOF */, 0);\n  }\n", Expected = true),
+        Case[string, bool](Name = "token label", Input = "  get _target(): Terminal | null {\n    return this.__lastLabeledTok(1);\n  }\n", Expected = true),
+        Case[string, bool](Name = "rule label", Input = "  get _value(): ENode | null {\n    return this.__lastLabeled(2) as ENode | null;\n  }\n", Expected = true),
+        Case[string, bool](Name = "list label", Input = "  get _args(): ENode[] {\n    return this.__labeled(3) as ENode[];\n  }\n", Expected = true),
+        Case[string, bool](Name = "left operand", Input = "  get _l(): ENode | null {\n    return this.__lastLabeled(1) as ENode | null;\n  }\n", Expected = true),
+        Case[string, bool](Name = "alternative numbers", Input = "export const ALT_Assign = 1;\nexport const ALT_Print = 2;\nexport const ALT_Mul = 1;\nexport const ALT_Id = 2;\n", Expected = true),
+        Case[string, bool](Name = "label numbers", Input = "export const LABEL_stat_target = 1;\n", Expected = true),
+        Case[string, bool](Name = "alternative names", Input = "  [\"\", \"Assign\", \"Print\"],\n", Expected = true),
+        Case[string, bool](Name = "classes", Input = "  [StatNode, AssignNode, PrintNode],\n  [ENode, MulNode, IdNode],\n", Expected = true),
+        Case[string, bool](Name = "typed entry", Input = "export function parseE(tokens: Tokens | string): ENode {\n  return _parse(tokens, 2) as ENode;\n}", Expected = true),
+        Case[string, bool](Name = "listener", Input = "export class CalcListener {", Expected = true),
+        Case[string, bool](Name = "no visitor", Input = "CalcVisitor", Expected = false),
+    )
+}
+
+// TestVisitorAndListener checks that -visitor adds the visitor, with a method
+// per rule and labeled alternative and a table to dispatch on, and that
+// -no-listener leaves the listener and walk out.
+func TestVisitorAndListener(t T) T {
+    val code = filesOf(labeled, codegen.Options(Visitor = true, Listener = false)).Find(_.Name == "calc_parser.ts").Map(_.Content).GetOrElse("")
+    val t1 = IsTrue(t, strings.Contains(code, "export abstract class CalcVisitor<R> {"))
+    val t2 = IsTrue(t1, strings.Contains(code, "  visitMul(node: MulNode): R {\n    return this.visitChildren(node);\n  }\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "  [(v, n) => v.visitChildren(n), (v, n) => v.visitAssign(n as AssignNode), (v, n) => v.visitPrint(n as PrintNode)],\n"))
+    val t4 = IsFalse(t3, strings.Contains(code, "visitStat("))
+    IsFalse(t4, strings.Contains(code, "export function walk("))
+}
+
+// TestGetterNames checks that a getter is named as ANTLR's TypeScript target
+// names it (a label's `_x`), escaped when it is a reserved word or one of
+// Node's members.
+func TestGetterNames(t T) T = RunCases(t, (sub T, name string, want string) =>
+    Eq(sub, if (strings.HasPrefix(name, "label ")) LabelName(strings.TrimPrefix(name, "label ")) else GetterName(name), want),
+    Case[string, string](Name = "plain", Input = "expr", Expected = "expr"),
+    Case[string, string](Name = "token", Input = "ID", Expected = "ID"),
+    Case[string, string](Name = "reserved", Input = "type", Expected = "type_"),
+    Case[string, string](Name = "member", Input = "parent", Expected = "parent_"),
+    Case[string, string](Name = "label", Input = "label op", Expected = "_op"),
+    Case[string, string](Name = "label named like a helper", Input = "label kids", Expected = "_kids"),
+    Case[string, string](Name = "object member", Input = "hasOwnProperty", Expected = "hasOwnProperty_"),
+)
+
+// TestAPINameClash checks that names of the typed API declared twice are an
+// error: a rule and a labeled alternative would declare one class twice.
+func TestAPINameClash(t T) T =
+    Eq(t, generate("grammar C;\ns : mul EOF # Mul ;\nmul : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.Head(), (_) => ""),
+        "TypeScript target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them")
+
+// TestGetterNameClash checks that getters of one class that escaping gives
+// the same name are an error: `start` is one of Node's members, so rule
+// start's getter is start_, as is rule start_'s.
+func TestGetterNameClash(t T) T =
+    Eq(t, generate("grammar C;\ns : start start_ EOF ;\nstart : ID ;\nstart_ : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
+        "TypeScript target: rule start in SNode and rule start_ in SNode both get the name start_; rename one of them")

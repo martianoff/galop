@@ -24,7 +24,8 @@ import (
 // with the first error ANTLR reports (errorsTemplate), and
 // parse<Rule>WithRecovery recovers as ANTLR does (recoveryTemplate).
 
-// penv is what emitting one grammar's parser needs.
+// penv is what emitting one grammar's parser needs; listener and visitor
+// add the typed API's listener and visitor (see typedAPI).
 struct penv(
     grammar string,
     lexerModule string,
@@ -33,6 +34,8 @@ struct penv(
     rules Array[atn.RuleIR],
     plans Array[analysis.DecisionPlan],
     analysis analysis.Analysis,
+    listener bool = false,
+    visitor bool = false,
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -89,13 +92,15 @@ func parserBody(e penv) string {
     val ruleConsts = e.rules.Map((r) => s"export const RULE_${r.Name} = ${r.Index};").MkString("\n")
     val ruleNames = "/** RULE_NAMES are the parser's rule names, by index. */\nexport const RULE_NAMES: readonly string[] = [\n" +
         e.rules.Grouped(8).Map((row) => "  " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n];\n"
-    val entries = e.rules.Map((r) => fill(entryTemplate, "@RULE@", r.Name, "@ENTRY@", EntryName(r.Name), "@INDEX@", s"${r.Index}")).MkString("\n")
+    val entries = e.rules.Map((r) =>
+        fill(entryTemplate, "@RULE@", r.Name, "@ENTRY@", EntryName(r.Name), "@CLASS@", codegen.NodeClass(r.Name), "@INDEX@", s"${r.Index}")
+    ).MkString("\n")
     val ruleFuncs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) =>
         if (e.recursive(r.Index)) s"  (p) => p._r${r.Index}(0)," else s"  (p) => p._r${r.Index}(),"
     ).MkString("\n") + "\n];\n" +
         lexgen.TsInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0), "says whether a parse of each rule may run an SLL first pass (see\n// _Predictor).") +
         (if (items) itemsSwitch else "")
-    ruleConsts + "\n\n" + ruleNames + treeTemplate + setsTemplate +
+    ruleConsts + "\n\n" + ruleNames + treeTemplate + typedAPI(e) + setsTemplate +
         atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + setCode + "\n\n" + automatonTables(e.plans) +
         predictTemplate + errorsTemplate + parserTemplate + rulesCode + "\n" + decisionsCode + "}\n\n" + ruleFuncs + "\n" +
         recoveryTemplate + parseTemplate + entries

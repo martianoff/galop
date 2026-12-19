@@ -25,7 +25,8 @@ import (
 // supported (see unsupported). On a syntax error it raises ParseError with
 // the first error ANTLR reports (errorsTemplate).
 
-// penv is what emitting one grammar's parser needs.
+// penv is what emitting one grammar's parser needs; listener and visitor
+// add the typed API's listener and visitor (see typedAPI).
 struct penv(
     grammar string,
     lexerModule string,
@@ -34,6 +35,8 @@ struct penv(
     rules Array[atn.RuleIR],
     plans Array[analysis.DecisionPlan],
     analysis analysis.Analysis,
+    listener bool = false,
+    visitor bool = false,
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -79,12 +82,13 @@ func nativeParser(e penv) string = fill(
     "@GRAMMAR@", e.grammar,
     "@GRAMMARFILE@", e.grammar + ".g4",
     "@LEXER@", e.lexerModule,
-) + parserBody(e)
+) + parserBody(e, typedAPI(e))
 
 // parserBody is the parser module after its header, which declares the token
 // types, EOF and the lexer's Tokens and lex; the antlr flavor's module has it
-// too.
-func parserBody(e penv) string {
+// too. nodes, after the tree, declares the nodes' classes: the native
+// flavor's typed API (typedAPI), the antlr flavor's plainNodes.
+func parserBody(e penv, nodes string) string {
     val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
     val setKeys = setDefs.Map(_.String())
@@ -94,14 +98,16 @@ func parserBody(e penv) string {
     val setCode = setDefs.ZipWithIndex().Map((si) => s"_SET${si.V2} = frozenset((${si.V1.Values().MkString(", ")},))").MkString("\n")
     val ruleConsts = e.rules.Map((r) => s"RULE_${r.Name} = ${r.Index}").MkString("\n")
     val ruleNames = "RULE_NAMES = [\n" + e.rules.Grouped(8).Map((row) => "    " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n]\n"
-    val entries = e.rules.Map((r) => fill(entryTemplate + recoveryEntryTemplate, "@RULE@", r.Name, "@INDEX@", s"${r.Index}")).MkString("\n")
+    val entries = e.rules.Map((r) =>
+        fill(entryTemplate + recoveryEntryTemplate, "@RULE@", r.Name, "@CLASS@", codegen.NodeClass(r.Name), "@INDEX@", s"${r.Index}")
+    ).MkString("\n")
     val ruleFuncs = "_RULE_FUNCS = (\n" + e.rules.Map((r) =>
         if (e.recursive(r.Index)) s"    lambda p: p._r${r.Index}(0)," else s"    _Parser._r${r.Index},"
     ).MkString("\n") + "\n)\n" +
         "# Whether a parse of each rule may run an SLL first pass (see _Predictor).\n" +
         pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0)) +
         (if (e.rules.Exists((r) => itemsIn(e, r))) itemsSwitch else "")
-    ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate +
+    ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate + "\n" + nodes + "\n" +
         atnTables(e) + errorTables(e) + recoveryTables(e) + predictTemplate + parserTemplate + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsTemplate + recoveryTemplate + parseTemplate + entries
 }
 

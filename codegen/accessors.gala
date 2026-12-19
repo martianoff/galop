@@ -1,0 +1,181 @@
+package codegen
+
+import (
+    galastrings "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+)
+
+// The typed API of the native trees. ANTLR generates a context type per rule
+// and per labeled alternative, with a getter for each rule and named token
+// its alternatives reference and a field for each label; the native flavors
+// generate the same getters over their own trees, in each language's style.
+// Handles says which a rule has; each target renders them.
+
+// LabelUse is one label of a rule: its name, whether it collects a list
+// (`xs+=e`), and what it stores, a rule's node or a token.
+struct LabelUse(Name string, Append bool, Rule Option[int])
+
+// LabelUses lists the labels in steps, in order of appearance.
+func LabelUses(steps Array[atn.Step]) Array[LabelUse] = steps.FlatMap((s) => s match {
+    case atn.MatchToken(_, Some(l)) => ArrayOf(LabelUse(l.Name, l.Append, None()))
+    case atn.MatchSet(_, Some(l), _) => ArrayOf(LabelUse(l.Name, l.Append, None()))
+    case atn.CallRule(rule, _, Some(l), _, _) => ArrayOf(LabelUse(l.Name, l.Append, Some(rule)))
+    case atn.Choose(_, alts, _) => alts.FlatMap(LabelUses)
+    case atn.Loop(_, _, _, body) => LabelUses(body)
+    case _ => EmptyArray[LabelUse]()
+})
+
+// RuleLabels are the distinct label names of a rule; a label's number in the
+// native trees is its position here plus one.
+func RuleLabels(r atn.RuleIR) Array[string] = atn.SourceAlts(r).FlatMap((a) => LabelUses(a.Steps)).Map(_.Name).Distinct()
+
+// AltLabels are the labels of a rule's labeled alternatives; a native node's
+// alternative number is a label's position here plus one (0 for a rule
+// without them).
+func AltLabels(r atn.RuleIR) Array[string] = atn.SourceAlts(r).Collect((a) => a.Label).Distinct()
+
+// LabelGroup is one label of some steps: its first use, whether it holds a
+// list (any use is `+=`), and its number (from 1) among the rule's labels.
+struct LabelGroup(Use LabelUse, List bool, Number int)
+
+// LabelGroups groups the label uses of steps by label; labels are the rule's
+// labels in numbering order (see RuleLabels).
+func LabelGroups(steps Array[atn.Step], labels Array[string]) Array[LabelGroup] {
+    val uses = LabelUses(steps)
+    uses.Map(_.Name).Distinct().Map((name) => {
+        val same = uses.Filter(_.Name == name)
+        LabelGroup(same.Head(), same.Exists(_.Append), labels.IndexOf(name) + 1)
+    })
+}
+
+// ElemRef is an element a getter reaches: a rule (IsRule) or a token type.
+struct ElemRef(IsRule bool, Id int)
+
+// Occurrences lists the rules and named tokens steps reference, each as many
+// times as it can occur in one match, but at most twice: twice means a list
+// getter (ANTLR's `AllX()` in Go, `x(i)` in Python).
+func Occurrences(vocab atn.Vocabulary, steps Array[atn.Step]) Array[ElemRef] =
+    steps.FoldLeft(EmptyArray[ElemRef](), (acc, s) => capTwice(acc.AppendAll(stepOccurrences(vocab, s))))
+
+func stepOccurrences(vocab atn.Vocabulary, s atn.Step) Array[ElemRef] = s match {
+    case atn.MatchToken(t, _) => namedToken(vocab, t)
+    // ANTLR has getters for the tokens a set lists, `(A | B)`, but none for `~A` or `.`.
+    case atn.MatchSet(set, _, listed) => if (listed) set.Values().FlatMap((t) => namedToken(vocab, t)) else EmptyArray[ElemRef]()
+    case atn.CallRule(rule, _, _, _, _) => ArrayOf(ElemRef(true, rule))
+    case atn.Choose(_, alts, _) => {
+        val each = alts.Map((a) => Occurrences(vocab, a))
+        each.FlatMap((o) => o).Distinct().FlatMap((el) => {
+            val most = each.FoldLeft(0, (m, o) => { val c = o.Count(_ == el); if (c > m) c else m })
+            ArrayFill(most, el)
+        })
+    }
+    case atn.Loop(_, _, _, body) => {
+        val once = Occurrences(vocab, body)
+        capTwice(once.AppendAll(once))
+    }
+    case _ => EmptyArray[ElemRef]()
+}
+
+// namedToken is t as a getter's element, unless it is an implicit literal
+// token (`T__3`), which, as in ANTLR, has no getter.
+func namedToken(vocab atn.Vocabulary, t int) Array[ElemRef] =
+    if (t != atn.TokenEOF && vocab.Implicit.Get(t)) EmptyArray[ElemRef]() else ArrayOf(ElemRef(false, t))
+
+// capTwice keeps at most two copies of each element.
+func capTwice(refs Array[ElemRef]) Array[ElemRef] = refs.ZipWithIndex().Collect((ri) =>
+    When(refs.Take(ri.V2).Count(_ == ri.V1) < 2, ri.V1)
+)
+
+// Getter is one element getter of a handle: the element, and whether it can
+// occur more than once (a list getter).
+struct Getter(Elem ElemRef, Many bool)
+
+// Handle is a context type of the native tree: a rule's (Alt 0) or one of
+// its labeled alternatives' (Alt from 1, the node's alternative number).
+// Name is the rule's name or the alternative's label. A labeled rule's own
+// handle has no getters or labels, as ANTLR's context for it has none: only
+// an error-recovered tree has nodes of it. Methods says whether the handle
+// has visitor and listener methods: all but a labeled rule's own, as in
+// ANTLR.
+struct Handle(Name string, Rule int, Alt int, Getters Array[Getter], Labels Array[LabelGroup], Methods bool = true)
+
+// Handles are rule r's handles: the rule's, then its labeled alternatives'
+// in the order of AltLabels.
+func Handles(vocab atn.Vocabulary, r atn.RuleIR) Array[Handle] {
+    val labels = RuleLabels(r)
+    AltLabels(r) match {
+        case Array() => {
+            val g = handleOf(vocab, atn.SourceAlts(r).Map(_.Steps), labels)
+            ArrayOf(Handle(r.Name, r.Index, 0, g.V1, g.V2))
+        }
+        case alts => ArrayOf(Handle(r.Name, r.Index, 0, EmptyArray[Getter](), EmptyArray[LabelGroup](), Methods = false))
+            .AppendAll(alts.ZipWithIndex().Map((li) => {
+                val g = handleOf(vocab, atn.SourceAlts(r).Filter(_.Label == Some(li.V1)).Map(_.Steps), labels)
+                Handle(li.V1, r.Index, li.V2 + 1, g.V1, g.V2)
+            }))
+    }
+}
+
+// handleOf is the getters and labels of a handle that covers alts (the
+// steps of each), as one choice between them.
+func handleOf(vocab atn.Vocabulary, alts Array[Array[atn.Step]], labels Array[string]) Tuple[Array[Getter], Array[LabelGroup]] {
+    val steps = ArrayOf[atn.Step](atn.Choose(-1, alts, None()))
+    val refs = Occurrences(vocab, steps)
+    Tuple(refs.Distinct().Map((el) => Getter(el, refs.Count(_ == el) > 1)), LabelGroups(steps, labels))
+}
+
+// NodeClass is the class of the nodes of a rule or labeled alternative in
+// the TypeScript and Python native trees: `ExprNode` for rule expr, `MulNode`
+// for `# Mul`.
+func NodeClass(name string) string = galastrings.S(name).Capitalize().ToString() + "Node"
+
+// VisitorBase are the methods of the TypeScript and Python native visitors
+// that are not a rule's or a labeled alternative's, named as ANTLR's.
+val VisitorBase = ArrayOf("visit", "visitChildren", "visitTerminal", "visitErrorNode", "defaultResult", "aggregateResult", "shouldVisitNextChild")
+
+// ListenerBase are the methods of the TypeScript and Python native listeners
+// that are not a rule's or a labeled alternative's.
+val ListenerBase = ArrayOf("enterEveryRule", "exitEveryRule", "visitTerminal", "visitErrorNode")
+
+// APIClashes says which names of the typed API of the TypeScript and Python
+// native trees would be declared twice (see DeclClashes): in the module, the
+// classes (NodeClass), the ALT_ constants and ALT_NAMES, and the LABEL_
+// constants; in the visitor (with visitor) and in the listener (with
+// listener), the methods.
+func APIClashes(target string, rules Array[atn.RuleIR], listener bool, visitor bool) Array[string] {
+    val kinds = rules.FlatMap((r) => AltLabels(r) match {
+        case Array() => ArrayOf(Tuple(r.Name, s"rule ${r.Name}", true))
+        case alts => ArrayOf(Tuple(r.Name, s"rule ${r.Name}", false))
+            .AppendAll(alts.Map((l) => Tuple(l, s"labeled alternative $l of rule ${r.Name}", true)))
+    })
+    val module = kinds.Map((k) => Tuple(NodeClass(k.V1), k.V2))
+        .Append(Tuple("ALT_NAMES", "the module's ALT_NAMES"))
+        .AppendAll(rules.FlatMap((r) => AltLabels(r).Map((l) => Tuple("ALT_" + l, s"labeled alternative $l of rule ${r.Name}"))))
+        .AppendAll(rules.FlatMap((r) => RuleLabels(r).Map((l) => Tuple(s"LABEL_${r.Name}_$l", s"label $l of rule ${r.Name}"))))
+    val methods = (prefix string) => kinds.Collect({ case k if k.V3 => Tuple(prefix + galastrings.S(k.V1).Capitalize().ToString(), k.V2) })
+    val base = (names Array[string], of string) => names.Map((m) => Tuple(m, s"the $of's $m"))
+    val visits = if (visitor) base(VisitorBase, "visitor").AppendAll(methods("visit")) else EmptyArray[Tuple[string, string]]()
+    val listens = if (listener) base(ListenerBase, "listener").AppendAll(methods("enter")).AppendAll(methods("exit")) else EmptyArray[Tuple[string, string]]()
+    DeclClashes(target, module).AppendAll(DeclClashes(target, visits)).AppendAll(DeclClashes(target, listens))
+}
+
+// GetterClashes says which getters of a class of the typed API (see Handles)
+// would have the same name once the target escapes them: getter names a rule
+// or token getter, label a label's (rules `start` and `start_` both give
+// `start_` where `start` is escaped).
+func GetterClashes(
+    target string,
+    vocab atn.Vocabulary,
+    rules Array[atn.RuleIR],
+    getter func(string) string,
+    label func(string) string,
+) Array[string] = rules.FlatMap((r) => Handles(vocab, r).FlatMap((h) => {
+    val of = s" in ${NodeClass(h.Name)}"
+    DeclClashes(target, h.Getters.Map((g) => {
+        val name = if (g.Elem.IsRule) rules.Get(g.Elem.Id).Name else vocab.Name(g.Elem.Id)
+        Tuple(getter(name), (if (g.Elem.IsRule) "rule " else "token ") + name + of)
+    }).AppendAll(h.Labels.Map((l) => Tuple(label(l.Use.Name), s"label ${l.Use.Name}$of"))))
+}))
