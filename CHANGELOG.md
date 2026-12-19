@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.14.0
 
 - **Fixed:** a `more` token that runs into the end of the input (an
   unterminated string) leaves its text on ANTLR's EOF token; the native
