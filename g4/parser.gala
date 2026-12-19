@@ -9,7 +9,7 @@ import (
 // Parse reads a .g4 grammar into the grammar model, with source positions.
 // It stops at the first error: a syntax error (diag.SyntaxError,
 // diag.UnterminatedStringLiteral) or a construct outside the supported subset
-// (rule arguments, `returns`, rule-level options, `catch`, alternative
+// (rule arguments, `returns`, rule actions, `catch`, alternative
 // options other than `assoc`, element options on a left-recursive rule's call
 // of itself where they change ANTLR's rewrite), reported as diag.Unsupported
 // rather than ignored. The diagnostic has a position but no file.
@@ -341,13 +341,22 @@ func (p Ptr[parser]) rule() Rule {
         p.failAt(nameTok, s"fragment rule '$name' must be a lexer rule (uppercase name)")
     }
     p.rejectRulePrequel()
+    // ANTLR's grammar takes one `options {}` section on a lexer rule, any
+    // number on a parser rule, between which a parser rule may have actions.
+    var ruleOptions = EmptyArray[OptionEntry]()
+    var sections = 0
+    for p.ok() && p.peek().IsId("options") && p.peekAt(1).IsPunct("{") && (sections == 0 || !IsTokenName(name)) {
+        ruleOptions = ruleOptions.AppendAll(p.optionsBlock())
+        sections = sections + 1
+        p.rejectRulePrequel()
+    }
     p.expectPunct(":")
     p.nodePos = EmptyArray[Pos]()
     p.nodeOpts = EmptyArray[Option[NodeOptions]]()
     val alts = p.alternatives()
     p.expectPunct(";")
     val options = p.nodeOpts.ZipWithIndex().Collect({ case (Some(o), i) => o.Copy(Node = i) })
-    val r = Rule(name, isFragment, alts, posOf(nameTok), p.nodePos, ElementOptions = options)
+    val r = Rule(name, isFragment, alts, posOf(nameTok), p.nodePos, ElementOptions = options, Options = ruleOptions)
     if p.ok() {
         leftRecursiveCallOptions(r).ForEach((o) =>
             p.reportAtPos(o.Pos, diag.Unsupported.New(s"element options on rule ${r.Name}'s call of itself at the start or end of its alternative")))
@@ -397,7 +406,6 @@ func (p Ptr[parser]) rejectRulePrequel() {
     val unsupported = t.Kind match {
         case TokSet() => Some("rule arguments")
         case TokId() if t.Text == "returns" || t.Text == "locals" || t.Text == "throws" => Some(s"'${t.Text}'")
-        case TokId() if t.Text == "options" => Some("rule-level options")
         case TokPunct() if t.Text == "@" => Some("rule actions")
         case _ => None[string]()
     }

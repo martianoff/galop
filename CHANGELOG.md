@@ -8,6 +8,24 @@ lists every merged pull request.
 - **Fixed:** the Go parsers' error-recovery code no longer names a variable
   `isSE`, which spell checkers such as codespell flag in projects that
   commit galop's output. The behaviour is unchanged.
+- **Added:** the `caseInsensitive` option (ANTLR 4.10+), on lexer and
+  combined grammars (`options { caseInsensitive = true; }`) and on lexer
+  rules, overriding the grammar's (`ID options { caseInsensitive = false; }
+  : [a-z]+ ;`), in every target and flavor. It means what it means in ANTLR,
+  quirks included: only a range's bounds are case-mapped, with Unicode's
+  simple case mappings, so `'select'` matches `SELECT` and `[a-z]` both
+  cases, a titlecase letter matches its two other forms but not itself, and
+  `~'a'` matches neither `a` nor `A`; token text keeps the input's case. The
+  sets are expanded when the lexer is generated, so lexing is as fast as
+  without the option. Rule options are read (galop reported them as
+  unsupported): ANTLR's warnings 84 (a value other than `true` or `false`),
+  187 (a rule's option with the grammar's value) and 83 (any other rule
+  option) are reported as ANTLR reports them. The option was error 500; it
+  kept 22 of the first 86 grammar directories of grammars-v4 from
+  generating. Which letters have a case pair follows Unicode 15.0 (as ANTLR
+  on Java 21); see [design](docs/DESIGN.md#the-caseinsensitive-option).
+  grammars-v4's SQLite grammar joins the corpus, and its lexer and a new test
+  grammar are checked against ANTLR's in Go, Python and TypeScript.
 - **Fixed:** galop's Go parsers (the native flavor's `ParseX` and the antlr
   flavor's `ParseX`) rejected input that ANTLR parses when an
   entry rule without EOF ends in an optional block or a loop that ANTLR

@@ -184,7 +184,8 @@ func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab
     // then the checks'. Each group is in source order, root's own file
     // first, then each imported file's.
     val inOrder = (ds Array[diag.Diagnostic]) => diag.InFileOrder(ds, (d) => importFiles.IndexOf(d.File) + 1)
-    val ordered = inOrder(nameProblems(path, g).AppendAll(optionProblems(g))).AppendAll(vocab.Problems).AppendAll(inOrder(g4.Check(g)))
+    val options = optionProblems(g).FlatMap(inOrder)
+    val ordered = inOrder(nameProblems(path, g)).AppendAll(options).AppendAll(vocab.Problems).AppendAll(inOrder(g4.Check(g)))
     val problems = importProblems.AppendAll(ordered).Map((d) => located(d, path))
     val stop = diag.HasErrors(problems) || (stage.Werror && problems.NonEmpty())
     if stop {
@@ -237,13 +238,52 @@ func nameProblems(path string, g g4.Grammar) Array[diag.Diagnostic] =
     if (baseName(path) == g.Name) EmptyArray[diag.Diagnostic]()
     else ArrayOf(diag.FileAndGrammarNameDiffer.New(g.Name, fileName(path)).At(g.Pos.Line, g.Pos.Col))
 
-// optionProblems checks the grammar's own `options {}`: an option galop does
-// not know is ANTLR's warning 83; one it does not implement yet is error 500.
-func optionProblems(g g4.Grammar) Array[diag.Diagnostic] = g.Options.Collect((o) => o.Name match {
-    case name if UnsupportedOptions.Contains(name) => Some(diag.Unsupported.New(s"the $name option").At(o.Pos.Line, o.Pos.Col))
-    case name if !GrammarOptions.Contains(name) => Some(diag.IllegalOption.New(name).At(o.Pos.Line, o.Pos.Col))
-    case _ => None[diag.Diagnostic]()
-})
+// optionProblems checks the grammar's options and its rules', as ANTLR's
+// BasicSemanticChecks does: an option galop does not know is warning 83, a
+// caseInsensitive option whose value is not `true` or `false` warning 84 (and
+// ignored). A lexer rule takes only caseInsensitive, warning 187 when it has
+// the grammar's value; a parser rule takes no option. ANTLR checks a combined
+// grammar's lexer rules in the lexer it extracts (when the grammar has lexer
+// rules or literals), first, and that lexer has a copy of the grammar's
+// caseInsensitive option, so a bad value of it is reported twice. The result
+// has the problems of each pass, the lexer's first.
+func optionProblems(g g4.Grammar) Array[Array[diag.Diagnostic]] {
+    val grammarCase = g4.GrammarCaseInsensitive(g)
+    val ruleProblems = (rules Array[g4.Rule]) => rules.FlatMap((r) => r.Options.Collect((o) => ruleOptionProblem(r, o, grammarCase)))
+    val own = g.Options.Collect((o) => grammarOptionProblem(o))
+    g.Kind match {
+        case g4.Combined() => {
+            val extracted = g.Rules.Exists(_.IsLexer()) || g4.ImplicitLiterals(g).NonEmpty()
+            val inLexer = if (extracted)
+                g.Options.Filter(_.Name == g4.CaseInsensitiveOption).Collect((o) => grammarOptionProblem(o))
+                    .AppendAll(ruleProblems(g.Rules.Filter(_.IsLexer())))
+                else EmptyArray[diag.Diagnostic]()
+            ArrayOf(inLexer, own.AppendAll(ruleProblems(g.Rules.Filter((r) => !r.IsLexer()))))
+        }
+        case _ => ArrayOf(own.AppendAll(ruleProblems(g.Rules)))
+    }
+}
+
+// grammarOptionProblem checks one option of the grammar's `options {}`.
+func grammarOptionProblem(o g4.OptionEntry) Option[diag.Diagnostic] =
+    if (!GrammarOptions.Contains(o.Name)) Some(g4.At(diag.IllegalOption.New(o.Name), o.Pos))
+    else caseInsensitiveValueProblem(o)
+
+// ruleOptionProblem checks option o of rule r, in a grammar whose own
+// caseInsensitive option is grammarCase.
+func ruleOptionProblem(r g4.Rule, o g4.OptionEntry, grammarCase bool) Option[diag.Diagnostic] =
+    if (!r.IsLexer() || o.Name != g4.CaseInsensitiveOption) Some(g4.At(diag.IllegalOption.New(o.Name), o.Pos))
+    else g4.CaseInsensitiveValue(o) match {
+        case Some(v) if v == grammarCase => Some(g4.At(diag.RedundantCaseInsensitive.New(o.Value), o.Pos))
+        case Some(_) => None[diag.Diagnostic]()
+        case None() => caseInsensitiveValueProblem(o)
+    }
+
+// caseInsensitiveValueProblem is warning 84, at the value, for a
+// caseInsensitive option whose value is not `true` or `false`.
+func caseInsensitiveValueProblem(o g4.OptionEntry) Option[diag.Diagnostic] =
+    When(o.Name == g4.CaseInsensitiveOption && g4.CaseInsensitiveValue(o).IsEmpty(),
+        g4.At(diag.IllegalOptionValue.New(o.Name, o.Value), o.ValuePos))
 
 // roundTripProblem is -check -roundtrip's error when the grammar as written,
 // root, does not survive the formatter.

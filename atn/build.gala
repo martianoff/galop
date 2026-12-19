@@ -34,7 +34,9 @@ func Compile(g g4.Grammar) Either[Array[diag.Diagnostic], Compiled] {
     val built = parserRules.ZipWithIndex().Map((ri) => parser.rule(ri.V2, ri.V1))
     val returns = parser.tailReturns()
     val ruleIRs = built.Map((ir) => ir.Copy(Alts = ir.Alts.Map((a) => a.Copy(Steps = retargetCalls(a.Steps, returns)))))
-    val lexer = newBuilder(true, vocab, lexerRules)
+    // A lexer rule's caseInsensitive option, else the grammar's; ANTLR's
+    // implicit literal rules have only the grammar's.
+    val lexer = newBuilder(true, vocab, lexerRules, caseInsensitive = lexerRules.Map((r) => g4.RuleCaseInsensitive(g, r)))
     // Implicit literal rules are in the first mode.
     val modes = g.ModeNames()
     val ruleModes = lexerRules.Map((r) => if (r.Mode == 0) g4.DefaultMode else g.RuleMode(r))
@@ -98,6 +100,9 @@ type builder struct {
     var contextSteps Array[Option[Step]]
     // rewrites is, by rule, ANTLR's rewrite of a directly left-recursive rule.
     rewrites Array[Option[Rewrite]]
+    // caseInsensitive says, by rule, whether a lexer rule matches letters in
+    // either case (the caseInsensitive option); empty in a parser.
+    caseInsensitive Array[bool]
     lexer bool
     vocab Vocabulary
     rules Array[g4.Rule]
@@ -106,7 +111,13 @@ type builder struct {
 
 // newBuilder allocates the start and stop state of every rule up front, so a
 // rule can be called before it is compiled.
-func newBuilder(lexer bool, vocab Vocabulary, rules Array[g4.Rule], rewrites Array[Option[Rewrite]] = EmptyArray[Option[Rewrite]]()) Ptr[builder] {
+func newBuilder(
+    lexer bool,
+    vocab Vocabulary,
+    rules Array[g4.Rule],
+    rewrites Array[Option[Rewrite]] = EmptyArray[Option[Rewrite]](),
+    caseInsensitive Array[bool] = EmptyArray[bool](),
+) Ptr[builder] {
     val b = &builder{
         kinds: EmptyArray[StateKind](),
         owner: EmptyArray[int](),
@@ -122,6 +133,7 @@ func newBuilder(lexer bool, vocab Vocabulary, rules Array[g4.Rule], rewrites Arr
         precedences: EmptyArray[int](),
         contextSteps: EmptyArray[Option[Step]](),
         rewrites: rewrites,
+        caseInsensitive: caseInsensitive,
         lexer: lexer,
         vocab: vocab,
         rules: rules,
@@ -247,7 +259,7 @@ func (b Ptr[builder]) rule(index int, r g4.Rule) RuleIR = b.rewrites.GetOption(i
 func (b Ptr[builder]) plainRule(index int, r g4.Rule) RuleIR {
     val start = b.ruleStart.Get(index)
     val stop = b.ruleStop.Get(index)
-    (if (b.lexer && r.Alts.Size() > 1) b.setOf(g4.Block(r.Alts)) else None[IntervalSet]()) match {
+    (if (b.lexer && r.Alts.Size() > 1) b.setOf(index, g4.Block(r.Alts)) else None[IntervalSet]()) match {
         case Some(set) => {
             val p = b.matchSet(index, set, None[LabelRef](), true, true)
             b.eps(start, p.Frag.Entry)
@@ -336,7 +348,7 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
         case Some(t) => b.matchSet(rule, SetOf(t), label, true)
         case None() => b.empty(rule, diag.ImplicitStringDefinition.New(s"'$v'"))
     }
-    case g4.Block(alts) => b.setOf(e) match {
+    case g4.Block(alts) => b.setOf(rule, e) match {
         case Some(set) => b.matchSet(rule, set, label, true, alts.Size() > 1)
         case None() if label.IsDefined() => b.empty(rule, diag.LabelBlockNotASet.New(label.Get().Name))
         case None() => b.block(rule, alts)
@@ -344,7 +356,7 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
     case g4.Repeat(inner, q) => b.repeat(rule, inner, q)
     case g4.Action(body) => b.passThrough(rule, Action(-1, rule, body), RunAction(body))
     case g4.Predicate(body) => b.passThrough(rule, Predicate(-1, rule, body), CheckPredicate(body))
-    case g4.CharSet(body) if b.lexer => DecodeCharSet(body) match {
+    case g4.CharSet(body) if b.lexer => b.charSet(rule, body) match {
         case Right(set) => b.matchSet(rule, set, label, false)
         case Left(d) => b.empty(rule, d)
     }
@@ -354,7 +366,7 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
         b.wildcards = b.wildcards.Updated(p.Frag.Entry, true)
         p
     }
-    case _ => b.setOf(e) match {
+    case _ => b.setOf(rule, e) match {
         case Some(set) => b.matchSet(rule, set, label, false)
         case None() => b.empty(rule, diag.NotAllowedHere.New(g4.FormatElement(e), if (b.lexer) "lexer" else "parser"))
     }
@@ -365,37 +377,49 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
 func (b Ptr[builder]) universe() IntervalSet =
     if (b.lexer) RangeSet(0, MaxCodePoint) else RangeSet(1, b.vocab.MaxType())
 
-// setOf is the set of symbols e matches when e matches exactly one symbol
-// from a set: a token, a one-character literal, a lexer set or range, a
-// wildcard, a negation, or a block whose every alternative is one such element.
-func (b Ptr[builder]) setOf(e g4.Element) Option[IntervalSet] = e match {
+// setOf is the set of symbols e, an element of rule, matches when e matches
+// exactly one symbol from a set: a token, a one-character literal, a lexer
+// set or range, a wildcard, a negation, or a block whose every alternative is
+// one such element. In a caseInsensitive lexer rule each character and range
+// is expanded before a negation complements it, as in ANTLR: `~'a'` matches
+// neither a nor A.
+func (b Ptr[builder]) setOf(rule int, e g4.Element) Option[IntervalSet] = e match {
     case g4.TokenRef(name) if !b.lexer => b.vocab.TypeOf(name).Map((t) => SetOf(t))
     case g4.Literal(v) if !b.lexer => b.vocab.LiteralType(v).Map((t) => SetOf(t))
-    case g4.Literal(v) => singleChar(v).Map((c) => SetOf(c))
-    case g4.CharSet(body) if b.lexer => DecodeCharSet(body) match {
-        case Right(set) => Some(set)
-        case Left(_) => None[IntervalSet]()
-    }
-    case g4.Range(from, to) if b.lexer => singleChar(from).FlatMap((lo) => singleChar(to).Map((hi) => RangeSet(lo, hi)))
+    case g4.Literal(v) => singleChar(v).Map((c) => b.charRange(rule, c, c))
+    case g4.CharSet(body) if b.lexer => b.charSet(rule, body).Fold((_) => None[IntervalSet](), (set) => Some(set))
+    case g4.Range(from, to) if b.lexer => singleChar(from).FlatMap((lo) => singleChar(to).Map((hi) => b.charRange(rule, lo, hi)))
     case g4.Wildcard() => Some(b.universe())
-    case g4.Not(inner) => b.setOf(inner).Map((set) => set.Complement(b.universe().Min().GetOrElse(0), b.universe().Ranges.Last().Hi))
+    case g4.Not(inner) => b.setOf(rule, inner).Map((set) => set.Complement(b.universe().Min().GetOrElse(0), b.universe().Ranges.Last().Hi))
     case g4.Block(alts) => {
-        val sets = alts.Map((a) => b.altSet(a))
+        val sets = alts.Map((a) => b.altSet(rule, a))
         if (sets.ForAll(_.IsDefined())) Some(sets.FoldLeft(EmptySet(), (acc, s) => acc.Union(s.Get()))) else None[IntervalSet]()
     }
     case _ => None[IntervalSet]()
 }
 
-// altSet is the set an alternative matches when it is a single unlabeled
-// one-symbol element with no lexer commands.
-func (b Ptr[builder]) altSet(a g4.Alt) Option[IntervalSet] = a.Elements match {
+// altSet is the set an alternative of rule matches when it is a single
+// unlabeled one-symbol element with no lexer commands.
+func (b Ptr[builder]) altSet(rule int, a g4.Alt) Option[IntervalSet] = a.Elements match {
     case Array(single) if a.Commands.IsEmpty() && a.Label.IsEmpty() => single match {
         case g4.Labeled(_, _, _) => None[IntervalSet]()
         case g4.Block(_) => None[IntervalSet]()
-        case _ => b.setOf(single)
+        case _ => b.setOf(rule, single)
     }
     case _ => None[IntervalSet]()
 }
+
+// ignoresCase says whether lexer rule matches letters in either case.
+func (b Ptr[builder]) ignoresCase(rule int) bool = b.caseInsensitive.GetOption(rule).GetOrElse(false)
+
+// charRange is what the lexer range lo..hi (one character when lo == hi)
+// matches in rule.
+func (b Ptr[builder]) charRange(rule int, lo int, hi int) IntervalSet =
+    if (b.ignoresCase(rule)) CaseInsensitiveRange(lo, hi) else RangeSet(lo, hi)
+
+// charSet is what the lexer set `[body]` matches in rule.
+func (b Ptr[builder]) charSet(rule int, body string) Either[diag.Diagnostic, IntervalSet] =
+    if (b.ignoresCase(rule)) DecodeCharSetRanges(body).Map(CaseInsensitiveSet) else DecodeCharSet(body)
 
 // singleChar is the code point of a one-character literal body.
 func singleChar(body string) Option[int] = DecodeLiteral(body) match {
@@ -410,7 +434,7 @@ func singleChar(body string) Option[int] = DecodeLiteral(body) match {
 func (b Ptr[builder]) repeat(rule int, inner g4.Element, q g4.Quantifier) Piece {
     val text = g4.FormatElement(g4.Repeat(inner, q))
     val alts = inner match {
-        case g4.Block(blockAlts) if b.setOf(inner).IsEmpty() => blockAlts
+        case g4.Block(blockAlts) if b.setOf(rule, inner).IsEmpty() => blockAlts
         case _ => ArrayOf(g4.Alt(ArrayOf(inner), None[string](), EmptyArray[g4.LexerCommand]()))
     }
     q match {
@@ -505,7 +529,8 @@ func (b Ptr[builder]) matchSet(rule int, set IntervalSet, label Option[LabelRef]
     Piece(Frag(from, to), ArrayOf(step))
 }
 
-// chars compiles a lexer literal into one atom per code point.
+// chars compiles a lexer literal into one atom per code point, or in a
+// caseInsensitive rule a set where the code point has a case pair.
 func (b Ptr[builder]) chars(rule int, body string) Piece = DecodeLiteral(body) match {
     case Left(d) => b.empty(rule, d)
     case Right(cps) if cps.IsEmpty() => b.empty(rule, diag.EmptyStringsAndSetsNotAllowed.New("''"))
@@ -513,7 +538,8 @@ func (b Ptr[builder]) chars(rule int, body string) Piece = DecodeLiteral(body) m
         val entry = b.state(rule, BasicState())
         val exit = cps.FoldLeft(entry, (from, cp) => {
             val to = b.state(rule, BasicState())
-            b.edge(from, Atom(to, cp))
+            val set = b.charRange(rule, cp, cp)
+            b.edge(from, if (set.Size() == 1) Atom(to, set.Min().Get()) else SetMatch(to, set))
             to
         })
         Piece(Frag(entry, exit), EmptyArray[Step]())

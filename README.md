@@ -573,12 +573,20 @@ sources for a `go_library`.
 - `EOF` in lexer rules, matching the end of the input (`LINE : '//' ~[\n]* ('\n' | EOF) ;`)
 - lexer modes: `mode NAME;` sections and the `mode(X)`, `pushMode(X)` and `popMode`
   commands, in the Go and Python lexers of both flavors
+- the `caseInsensitive` option (ANTLR 4.10+), on a lexer or combined grammar
+  (`options { caseInsensitive = true; }`) and on a lexer rule, overriding the
+  grammar's (`ID options { caseInsensitive = false; } : [a-z]+ ;`), with ANTLR's
+  meaning: literals, sets and ranges match letters in either case, token text
+  keeps the input's case. It costs nothing at run time: the sets are expanded
+  when galop generates the lexer. ANTLR's warnings 84 and 187 and, for other rule
+  options, 83 are reported as ANTLR reports them (see
+  [design](docs/DESIGN.md#the-caseinsensitive-option))
 
 Not supported yet, and reported as errors rather than ignored: rule arguments,
-`returns`/`locals`, rule-level options and actions, options at the start of an
+`returns`/`locals`, rule actions, options at the start of an
 alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
-(where they change how ANTLR's rewrite reads it), the `caseInsensitive` option, Unicode
+(where they change how ANTLR's rewrite reads it), Unicode
 property escapes (`\p{...}`), embedded actions and predicates in lexer rules,
 and in the Go target, semantic predicates in parser rules.
 

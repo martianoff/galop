@@ -19,6 +19,7 @@ Each file's license and copyright notice, as its license requires, is in
 | `JsonQuery.g4`, `SemverGrammar.g4` | [nikunjy/rules](https://github.com/nikunjy/rules) `parser/JsonQuery.g4`, `parser/SemverGrammar.g4` | `master` at `fa9c2951` | MIT |
 | `OmegaConfGrammarLexer.g4`, `OmegaConfGrammarParser.g4` | [omry/omegaconf](https://github.com/omry/omegaconf) `omegaconf/grammar/OmegaConfGrammarLexer.g4`, `omegaconf/grammar/OmegaConfGrammarParser.g4` | `master` at `3ea73190` | BSD-3-Clause |
 | `lolcode.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `esolang/lolcode/lolcode.g4` | `master` at `11fff9da` | BSD-3-Clause |
+| `SQLiteLexer.g4`, `SQLiteParser.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `sql/sqlite/SQLiteLexer.g4`, `sql/sqlite/SQLiteParser.g4` | `master` at `11fff9da` | MIT |
 
 `.gitattributes` stores every grammar with LF line endings; `grulev3.g4` has CRLF
 upstream.
@@ -39,3 +40,10 @@ whose interpolation lexer has five modes. The check reads both together, as ANTL
 `lolcode.g4` writes an element option, `'ITZ' < value>`, which ANTLR reads as
 an option on the literal `'ITZ'` (not a reference to `value`): the check reads
 it as ANTLR does, and the formatter prints it back.
+
+`SQLiteLexer.g4` sets the `caseInsensitive` option, so its keywords match in
+any case; `SQLiteParser.g4` takes its tokens from it (`tokenVocab`).
+`//differential/caseinsensitive` checks galop's Go lexers of it against
+ANTLR's on SQL statements written in mixed case (`sqlite_inputs.txt`) and
+mutants of them, and `//differential/python` and `//differential/typescript`
+check the Python and TypeScript lexers on the same inputs.

@@ -178,7 +178,40 @@ struct Rule(
     // (`'a'<x>`), in Nodes order. They are kept beside the elements rather
     // than in them: they do not change what the rule matches.
     ElementOptions Array[NodeOptions] = EmptyArray[NodeOptions](),
+    // Options are the rule's own options (`ID options { caseInsensitive =
+    // false; } : ...;`), every `options {}` section's in source order. ANTLR
+    // reads one, caseInsensitive, on lexer rules (see RuleCaseInsensitive)
+    // and warns about any other.
+    Options Array[OptionEntry] = EmptyArray[OptionEntry](),
 )
+
+// CaseInsensitiveOption is the option, ANTLR 4.10's, that makes lexer rules
+// match letters in either case: on the grammar, for all its lexer rules, and
+// on a lexer rule, for that rule.
+val CaseInsensitiveOption = "caseInsensitive"
+
+// CaseInsensitiveValue is the value o sets the caseInsensitive option to, if
+// o is that option with a value ANTLR accepts, `true` or `false` (unquoted).
+func CaseInsensitiveValue(o OptionEntry) Option[bool] = o.Value match {
+    case "true" if o.Name == CaseInsensitiveOption => Some(true)
+    case "false" if o.Name == CaseInsensitiveOption => Some(false)
+    case _ => None[bool]()
+}
+
+// GrammarCaseInsensitive is g's caseInsensitive option: the last valid value
+// its options give it, false when they give none, as ANTLR's RuleCollector
+// reads it. A -D option does not change it: ANTLR reads the option from the
+// grammar's tree only.
+func GrammarCaseInsensitive(g Grammar) bool = lastCaseInsensitive(g.Options).GetOrElse(false)
+
+// RuleCaseInsensitive says whether lexer rule r of g matches letters in
+// either case: the last valid caseInsensitive value of r's own options, else
+// the grammar's.
+func RuleCaseInsensitive(g Grammar, r Rule) bool = lastCaseInsensitive(r.Options).GetOrElse(GrammarCaseInsensitive(g))
+
+// lastCaseInsensitive is the last valid caseInsensitive value of options.
+func lastCaseInsensitive(options Array[OptionEntry]) Option[bool] =
+    options.Collect(CaseInsensitiveValue).LastOption()
 
 // NodeOptions are the element options written after one element of a rule,
 // `ID<x>`, `e<p=2, tokenIndex=7>` or `{...}?<fail='msg'>`: Node is the
@@ -280,6 +313,7 @@ func InFile(g Grammar, file string) Grammar {
                 Pos = inFile(n.Pos),
                 Options = n.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
             )),
+            Options = r.Options.Map((o) => o.Copy(Pos = inFile(o.Pos), ValuePos = inFile(o.ValuePos))),
             Alts = r.Alts.Map((a) => a.Copy(
                 Options = a.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
                 Commands = a.Commands.Map((c) => c.Copy(ArgPos = inFile(c.ArgPos))),
@@ -296,6 +330,7 @@ func StripRulePositions(r Rule) Rule = r.Copy(
     Pos = NoPos,
     NodePos = EmptyArray[Pos](),
     ElementOptions = r.ElementOptions.Map((n) => n.Copy(Pos = NoPos, Options = n.Options.Map(_.Copy(Pos = NoPos)))),
+    Options = r.Options.Map(_.Copy(Pos = NoPos, ValuePos = NoPos)),
     Alts = r.Alts.Map((a) => a.Copy(
         Options = a.Options.Map(_.Copy(Pos = NoPos)),
         Commands = a.Commands.Map(_.Copy(ArgPos = NoPos)),
@@ -371,12 +406,12 @@ func TokenPositions(g Grammar) Array[Pos] =
 // (Grammar.getStringLiteralAliasesFromLexerRules, which matches the rule's
 // tree against fixed patterns), the rule's one alternative is the literal
 // alone or followed by one action or predicate (`OPEN: '(' {n++;};`), with
-// no element options; the literal alone may have one command
+// no element options and no rule options; the literal alone may have one command
 // (`AT: '@' -> more;`) or two, but not two that both take an argument
 // (`-> type(X), pushMode(M)`): ANTLR's pattern for two commands does not
 // match two command calls.
 func LiteralRules(g Grammar) Array[Tuple[string, string]] =
-    g.Rules.Filter((r) => r.IsLexer() && !r.Fragment && r.ElementOptions.IsEmpty()).Collect((r) => r.Alts match {
+    g.Rules.Filter((r) => r.IsLexer() && !r.Fragment && r.ElementOptions.IsEmpty() && r.Options.IsEmpty()).Collect((r) => r.Alts match {
         case Array(alt) => aliasedLiteral(alt).Map((v) => Tuple(v, r.Name))
         case _ => None[Tuple[string, string]]()
     })

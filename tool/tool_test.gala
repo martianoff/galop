@@ -370,14 +370,52 @@ func TestFileNameMustMatchGrammarName(t T) T {
 }
 
 func TestGrammarOptionProblems(t T) T {
+    // A parser grammar takes caseInsensitive, as ANTLR does, and ignores it.
     val m = newMemory(("P.g4", "parser grammar P;\noptions { k = 2; caseInsensitive = true; }\na : A ;\n"))
     val t1 = Eq(t, run(m, ArrayOf(fakeGo), "-check P.g4").Stderr,
         "warning(83): P.g4:2:10: unsupported option k\n" +
-            "error(500): P.g4:2:17: galop does not support the caseInsensitive option yet\n" +
             "warning(125): P.g4:3:4: implicit definition of token A in parser\n")
-    // The same option on the command line is reported before any grammar is read.
-    Eq(t1, run(m, ArrayOf(fakeGo), "-DcaseInsensitive=true P.g4").Stderr,
-        "error(500):  galop does not support the caseInsensitive option yet\n")
+    // On the command line it is taken, unchecked, and changes nothing.
+    Eq(t1, run(m, ArrayOf(fakeGo), "-check -DcaseInsensitive=yes P.g4").Stderr,
+        "warning(83): P.g4:2:10: unsupported option k\n" +
+            "warning(125): P.g4:3:4: implicit definition of token A in parser\n")
+}
+
+// The caseInsensitive option's problems, with ANTLR 4.13.1's messages,
+// positions and order: a bad value is warning 84 at the value, a lexer rule's
+// option with the grammar's value warning 187, any other rule option warning
+// 83. ANTLR checks a combined grammar's lexer rules first, in the lexer it
+// extracts, which has a copy of the grammar's caseInsensitive option.
+func TestCaseInsensitiveOptionProblems(t T) T {
+    val m = newMemory(
+        ("C.g4", "grammar C;\noptions { caseInsensitive = yes; foo = 2; }\nr options { caseInsensitive = true; } : ID EOF;\n" +
+            "ID options { caseInsensitive = false; } : [a-z]+ ;\nWS : [ \\t\\r\\n]+ -> skip;\n"),
+        ("L.g4", "lexer grammar L;\noptions { caseInsensitive = true; }\nA options { caseInsensitive = true; } : 'a';\n" +
+            "B options { caseInsensitive = maybe; } : 'b';\nC options { caseInsensitive = 'true'; } : 'c';\n" +
+            "D options { caseInsensitive = false; caseInsensitive = true; } : 'd';\nE options { foo = 1; } : 'e';\n"),
+        ("P.g4", "grammar P;\noptions { caseInsensitive = 1; }\nr : 'a';\n"),
+        ("N.g4", "grammar N;\noptions { caseInsensitive = 1; }\nr : X;\n"),
+    )
+    val t1 = Eq(t, run(m, ArrayOf(fakeGo), "-check C.g4").Stderr,
+        "warning(84): C.g4:2:28: unsupported option value caseInsensitive=yes\n" +
+            "warning(187): C.g4:4:13: caseInsensitive lexer rule option is redundant because its value equals to global value (false)\n" +
+            "warning(84): C.g4:2:28: unsupported option value caseInsensitive=yes\n" +
+            "warning(83): C.g4:2:33: unsupported option foo\n" +
+            "warning(83): C.g4:3:12: unsupported option caseInsensitive\n")
+    val t2 = Eq(t1, run(m, ArrayOf(fakeGo), "-check L.g4").Stderr,
+        "warning(187): L.g4:3:12: caseInsensitive lexer rule option is redundant because its value equals to global value (true)\n" +
+            "warning(84): L.g4:4:30: unsupported option value caseInsensitive=maybe\n" +
+            "warning(84): L.g4:5:30: unsupported option value caseInsensitive='true'\n" +
+            "warning(187): L.g4:6:37: caseInsensitive lexer rule option is redundant because its value equals to global value (true)\n" +
+            "warning(83): L.g4:7:12: unsupported option foo\n")
+    // A literal is enough for ANTLR to extract a lexer; without lexer rules or
+    // literals it extracts none, and the value is reported once.
+    val t3 = Eq(t2, run(m, ArrayOf(fakeGo), "-check P.g4").Stderr,
+        "warning(84): P.g4:2:28: unsupported option value caseInsensitive=1\n" +
+            "warning(84): P.g4:2:28: unsupported option value caseInsensitive=1\n")
+    Eq(t3, run(m, ArrayOf(fakeGo), "-check N.g4").Stderr,
+        "warning(84): N.g4:2:28: unsupported option value caseInsensitive=1\n" +
+            "warning(125): N.g4:3:4: implicit definition of token X in parser\n")
 }
 
 func TestWerror(t T) T {
