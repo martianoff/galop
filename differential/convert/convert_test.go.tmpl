@@ -9,6 +9,7 @@
 package convert
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -165,6 +166,80 @@ func TestConvertMatchesNative(t *testing.T) {
 		t.Fatal("native parsing accepts no sentence")
 	}
 	t.Logf("%d sentences converted and compared", accepted)
+}
+
+// TestVerdictsMatchANTLR parses mutants and pairs of sentences (one after
+// the other, where an entry rule without EOF may stop before the second)
+// with ANTLR and both flavors. Where ANTLR reports no error, each flavor
+// must accept and give ANTLR's tree, and native recovery must report nothing
+// and give it too; where ANTLR reports one, each flavor must report ANTLR's
+// first error.
+func TestVerdictsMatchANTLR(t *testing.T) {
+	srcs := sentences(t)
+	r := rand.New(rand.NewSource(4))
+	var inputs []string
+	for i := 0; i < *mutants; i++ {
+		inputs = append(inputs, mutate(r, srcs[r.Intn(len(srcs))]))
+	}
+	for i := 0; i+1 < len(srcs); i += 2 {
+		inputs = append(inputs, srcs[i]+"\n"+srcs[i+1])
+	}
+	accepted, rejected := 0, 0
+	for i, src := range inputs {
+		if len(gn.@N@Lex(src).Errors) > 0 {
+			continue
+		}
+		var ctx antlr.ParserRuleContext
+		var stream *antlr.CommonTokenStream
+		var aerr error
+		if crashes(func() { ctx, stream, aerr = parseANTLR(src) }) {
+			continue
+		}
+		native, nerr := parseNative(src)
+		_, _, ferr := parseFlavor(src)
+		if aerr != nil {
+			rejected++
+			want := aerr.Error()
+			if got := nativeError(nerr); got != want {
+				t.Errorf("input %d: native parsing reports %q, ANTLR %q\n%s", i, got, want, src)
+			}
+			if ferr == nil {
+				t.Errorf("input %d: galop's antlr flavor accepts, ANTLR reports %q\n%s", i, want, src)
+			} else if got, w := ferr.Error(), "line "+strings.Replace(want, ": ", " ", 1); got != w {
+				t.Errorf("input %d: galop's antlr flavor reports %q, ANTLR %q\n%s", i, got, w, src)
+			}
+			continue
+		}
+		accepted++
+		want, _, _ := ga.@N@ToNativeContexts(ctx, stream, src)
+		if nerr != nil {
+			t.Errorf("input %d: ANTLR accepts, native parsing reports %v\n%s", i, nerr, src)
+		} else if d := sameTree(want, native); d != "" {
+			t.Errorf("input %d: native tree: %s\n%s", i, d, src)
+		}
+		if ferr != nil {
+			t.Errorf("input %d: ANTLR accepts, galop's antlr flavor reports %v\n%s", i, ferr, src)
+		}
+		if errs, _, tree := recoverGalop(src); len(errs) > 0 {
+			t.Errorf("input %d: ANTLR accepts, native recovery reports %v\n%s", i, errs, src)
+		} else if d := sameTree(want, tree); d != "" {
+			t.Errorf("input %d: native recovery's tree: %s\n%s", i, d, src)
+		}
+	}
+	if accepted == 0 || rejected == 0 {
+		t.Fatalf("ANTLR accepted %d inputs and rejected %d; both must be some", accepted, rejected)
+	}
+	t.Logf("%d inputs ANTLR accepts and %d it rejects compared", accepted, rejected)
+}
+
+// nativeError renders a native parse's error as errorListener renders
+// ANTLR's, or "no error".
+func nativeError(err error) string {
+	var se *gn.@N@SyntaxError
+	if !errors.As(err, &se) {
+		return "no error"
+	}
+	return fmt.Sprintf("%d:%d: %s", se.Line, se.Column, se.Msg)
 }
 
 // mutate drops, doubles or swaps a token of src, or copies one elsewhere.

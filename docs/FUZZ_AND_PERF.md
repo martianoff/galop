@@ -115,7 +115,8 @@ both corpora and both generated sets:
   child exactly once, real tokens in order and at most once, spans in bounds. It
   must also print as ANTLR prints the recovered tree.
 - **`//differential/convert`** builds every test grammar (Expr, Calc, Labels, Errors,
-  Repair, Recovery, Shapes, Text) and the corpus grammars from other projects
+  Repair, Recovery, Shapes, Text, Lines, Chain, Stops) and the corpus grammars from
+  other projects
   (Milvus's Plan, CEL, SigNoz's HavingExpression, Grule, gofileseq's fileseq) with ANTLR, the antlr flavor
   with the converter and the native flavor with its listener and visitor. It runs
   the two checks above on sentences `galop-sample` generates and on mutants of them, and walks every tree with `Typed`, `Accept` and
@@ -126,7 +127,13 @@ both corpora and both generated sets:
   called from another's primary). Every node's `GetText` must be ANTLR's, on native,
   converted and recovered trees; Text.g4 and fileseq.g4 make whitespace a token, so
   nodes' tokens are contiguous and `GetText` returns a slice of the source, and
-  Text.g4's entry rule goes on after EOF.
+  Text.g4's entry rule goes on after EOF. **`TestVerdictsMatchANTLR`** parses
+  mutants and pairs of sentences (one after the other) with ANTLR and both
+  flavors: where ANTLR reports no error, both must accept with ANTLR's tree,
+  and native recovery must report nothing; where it reports one, both must
+  report ANTLR's first error. Stops.g4's entry rule has no EOF and ends in
+  optional blocks and loops, so a pair may stop after its first sentence: ANTLR
+  leaves such a subrule on any token it does not take and stops there.
 - **`TestTypedVisitorListener`** (`diff_test`) checks `Typed`, `GalaAccept` and
   `GalaWalk` on the corpus trees and on recovered trees. Each node must get its
   rule's or labeled alternative's handle, and the walk must report the order
