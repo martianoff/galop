@@ -105,7 +105,12 @@ galop's contract is "the same grammar means the same thing as in ANTLR 4":
        expression is `a`). The replay that finds ANTLR's syntax error (see
        [Reporting syntax errors as ANTLR does](#reporting-syntax-errors-as-antlr-does))
        makes those choices; when it finds no error, the parse runs again in LL
-       mode, taking them.
+       mode, taking them. ANTLR's code for an optional block or a loop it
+       decides by one token leaves the subrule on any token its alternatives
+       do not take, with no prediction at all, so the replay records those
+       exits as fallbacks too: where the generated lookahead, which
+       follows the entry rule to EOF, finds no case (`s : 'x' ID* ;` on
+       `x ,`), the rerun takes the exit and stops before `,` as ANTLR does.
      - **Contexts** are graph-structured stacks, hash-consed and merged with ANTLR's
        rules (`merge`, `mergeSingletons`, `mergeArrays`, wildcard root in SLL), so
        configuration sets, conflict subsets and DFA states are exactly ANTLR's.

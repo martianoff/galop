@@ -5,6 +5,20 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** galop's Go parsers (the native flavor's `ParseX` and the antlr
+  flavor's `ParseX`) rejected input that ANTLR parses when an
+  entry rule without EOF ends in an optional block or a loop that ANTLR
+  decides by one token, and a token follows that the subrule does not take:
+  with `s : 'x' ID* ;`, `x ,` reported "no viable alternative at input ','"
+  where ANTLR stops before `,` and returns `(s x)`. ANTLR's parse leaves such
+  a subrule on any token its alternatives do not take; galop's lookahead
+  follows the rule to EOF and found no alternative. They now take the exit
+  there, as they already did where ANTLR's adaptive prediction falls back
+  on one. The antlr flavor's rule method (`p.S()`), TypeScript and Python
+  were right. A new
+  test grammar, `Stops.g4`, and a new check of every test grammar's mutants
+  and sentence pairs against ANTLR (`TestVerdictsMatchANTLR`) cover it for
+  both Go flavors, and Python and TypeScript parse `Stops.g4` too.
 - **Added:** the TypeScript and native Python trees have a typed API for
   porting code written against ANTLR's contexts, as the Go native flavor
   has: a class per rule and labeled alternative (`AssignNode`, extending
