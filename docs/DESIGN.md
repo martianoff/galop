@@ -1132,13 +1132,81 @@ ignored inside a called rule), and the longest accepted prefix wins.
   rules give this way belongs to neither. In a parser grammar whose
   `tokenVocab` names the lexer, and in a combined grammar's parser rules, the
   literal is that token; anywhere else it needs a token of its own: an
-  implicit one in a combined grammar, error 126 in a parser grammar.
+  implicit one in a combined grammar, error 126 in a parser grammar. A rule
+  with an `options {}` section matches no pattern either, so
+  `SELECT options { caseInsensitive = true; } : 'select' ;` is no alias.
+- **The `caseInsensitive` option** is expanded when the ATN is built; see
+  [below](#the-caseinsensitive-option).
 - **Not supported yet:** predicates and embedded actions in lexer rules
   (reported as errors).
 
 ANTLR's Go runtime compares two lexer configurations with no actions as equal
 whenever their hashes collide, whatever their states; galop compares them in full.
 This only matters on a 32-bit hash collision inside one configuration set.
+
+### The caseInsensitive option
+
+ANTLR 4.10's `caseInsensitive` option makes lexer rules match letters in
+either case: `options { caseInsensitive = true; }` on a lexer or combined
+grammar applies to all its lexer rules, and a lexer rule's own
+`options { caseInsensitive = ...; }` overrides it for that rule. ANTLR
+expands the rule's sets in its ATN (`LexerATNFactory`), and so does galop
+(`atn/case.gala`, used by `atn/build.gala`): the lexer DFA and the generated
+code see larger sets and nothing else, so lexing costs what it costs without
+the option, and a token's text is the input's, in the case it was written.
+
+What a character or a range matches is ANTLR's `RangeBorderCharactersData`:
+only the bounds are case-mapped, with Java's `Character.toLowerCase` and
+`toUpperCase`, Unicode's simple case mappings (Go's `unicode.ToLower` and
+`ToUpper` are the same mappings). A range `lo..hi`, a character being a
+range of one, becomes `lower(lo)..lower(hi)` plus `upper(lo)..upper(hi)`,
+unless its bounds have no case (`0-9`), are of different cases (`A-z`), or the
+two ranges would differ in length (`0-z`); then it stays as written. So:
+
+- `'select'` matches `SELECT`, `Select`, ...; `[a-z]` and `'a'..'z'` match
+  both cases; a character without case pair (`ß`) only itself.
+- A titlecase letter matches its lowercase and uppercase forms and not itself
+  (`'ǅ'` matches `ǆ` and `Ǆ`); `'k'` matches `k` and `K`, not the Kelvin sign,
+  which matches itself and `k`; `'ı'` (dotless) matches `ı` and `I`; `'ς'` and
+  `'σ'` each match themselves and `Σ`, which matches `Σ` and `σ`.
+- Only the bounds of a range are mapped, not the characters between them:
+  `'x'..'à'` matches `x`-`à` and `X`-`À`.
+- A set's ranges are expanded one by one, as written, before they are
+  merged: `[A-Z[-\]]` matches both cases of `A-Z`.
+- `~` complements the expanded set: `~'a'` matches neither `a` nor `A`.
+  `.` and `EOF` are unchanged, as are Unicode property escapes, which galop
+  does not support yet.
+- Each rule uses its own setting where its elements are written: a fragment
+  with `caseInsensitive = false` stays case sensitive when a case-insensitive
+  rule calls it. A combined grammar's implicit literal tokens (`T__0` for a
+  parser rule's `'select'`) have the grammar's setting, as ANTLR copies the
+  option to the lexer it extracts.
+
+The options are checked as ANTLR's `BasicSemanticChecks` checks them: a value
+other than `true` or `false` (unquoted) is warning 84 at the value, and is
+ignored; a lexer rule's option with the grammar's value is warning 187; any
+other rule option, and any option of a parser rule, is warning 83. ANTLR
+checks a combined grammar's lexer rules in the lexer it extracts (when there
+are lexer rules or literals), before the parser, and that lexer has a copy of
+the grammar's `caseInsensitive`, so a bad grammar-level value is reported
+twice, as galop reports it. A parser grammar takes the option and ignores it.
+`-DcaseInsensitive=...` is taken and changes nothing: ANTLR reads the option
+from the grammar's tree only.
+
+Two differences remain, both documented here rather than hidden:
+
+- **Unicode version.** Which letters have a case pair depends on the Unicode
+  version: galop's is Go's, 15.0; ANTLR's that of the JDK running it (Java 17:
+  13.0, Java 21: 15.0, Java 25: 16.0). The mappings of Java 17 and Go differ
+  only on the 80 code points that gained a case pair in Unicode 14 and 15
+  (Glagolitic `Ⱟ`/`ⱟ`, a few Latin letters `Ꟁ`-`ꟙ`, Vithkuqi), those of Java 25
+  on 54 more from Unicode 16. A grammar gets a different set only where such
+  a letter is a literal's character or a range's bound.
+- **Warnings 180 and 185.** ANTLR warns about a character a set lists twice
+  (180, which the option makes common: `[a-zA-Z]` lists `a-z` twice once
+  expanded) and about a range of mixed case such as `A-z` (185), with or
+  without the option. galop reports neither, as before: they change nothing
+  the lexer matches.
 
 ### The Go lexer, `antlr` flavor
 
@@ -2086,7 +2154,7 @@ problems only galop has use codes from 500 up:
 
 | Code | Problem |
 |---|---|
-| 500 | a construct galop does not support yet (`caseInsensitive`, rule arguments, ...) |
+| 500 | a construct galop does not support yet (rule arguments, Unicode property escapes, ...) |
 | 501 | a parser rule references a fragment rule |
 | 502 | `-check -roundtrip`: the formatter does not preserve the grammar |
 | 503 | an element that cannot appear in this kind of rule (a `[set]` in a parser rule) |

@@ -207,6 +207,68 @@ func TestElementOptionsModel(t T) T {
     IsTrue(t6, in.ForAll((n) => n.Pos.File == "lib/G.g4" && n.Options.ForAll(_.Pos.File == "lib/G.g4")))
 }
 
+// TestRuleOptions checks rule options as ANTLR 4.13.1 reads them: one
+// `options {}` section on a lexer rule, after `fragment` and the name, any
+// number on a parser rule; each prints as one section after the name and
+// round-trips.
+func TestRuleOptions(t T) T = RunCases[string, string](t,
+    (sub, in, want) => {
+        val t1 = Eq(sub, ruleText(in), want)
+        Parse("grammar t;\n" + in) match {
+            case Right(g) => Eq(t1, RoundTrip(g), None[string]())
+            case Left(d) => Fail(t1, d.String())
+        }
+    },
+    Case[string, string](Name = "lexer rule", Input = "ID options { caseInsensitive = true; } : [a-z]+ ;", Expected = "ID options { caseInsensitive = true; }: [a-z]+;\n"),
+    Case[string, string](Name = "fragment", Input = "fragment F options{caseInsensitive=false;}:'f';", Expected = "fragment F options { caseInsensitive = false; }: 'f';\n"),
+    Case[string, string](Name = "several options", Input = "A options { caseInsensitive = false; foo = 'x'; } : 'a' ;", Expected = "A options { caseInsensitive = false; foo = 'x'; }: 'a';\n"),
+    Case[string, string](
+        Name = "several alternatives",
+        Input = "A options { caseInsensitive = true; } : 'a' | 'b' -> skip ;",
+        Expected = "A options { caseInsensitive = true; }\n    : 'a'\n    | 'b' -> skip\n    ;\n",
+    ),
+    Case[string, string](Name = "parser rule, two sections", Input = "r options { a = 1; } options { b = c.d; } : A ;", Expected = "r options { a = 1; b = c.d; }: A;\n"),
+    Case[string, string](Name = "empty", Input = "r options { } : A ;", Expected = "r: A;\n"),
+)
+
+// TestRuleOptionsModel checks where rule options go, with the positions of
+// their names and values, which StripPositions clears and InFile marks, and
+// how they and the grammar's options set a lexer rule's caseInsensitive: the
+// rule's last valid value, else the grammar's last valid one, else false.
+func TestRuleOptionsModel(t T) T {
+    val src = "lexer grammar L;\noptions { caseInsensitive = true; caseInsensitive = maybe; }\n" +
+        "A options { caseInsensitive = false; } : 'a';\nB : 'b';\nC options { caseInsensitive = no; } : 'c';\n" +
+        "D options { caseInsensitive = false; caseInsensitive = true; } : 'd';\n"
+    val (t1, g) = parseOrFail(t, src)
+    val a = g.Rules.Get(0)
+    val t2 = Eq(t1, a.Options, ArrayOf(OptionEntry("caseInsensitive", "false", Pos(3, 13), Pos(3, 31))))
+    val t3 = Eq(t2, StripPositions(g).Rules.Get(0).Options, ArrayOf(OptionEntry("caseInsensitive", "false")))
+    val in = InFile(g, "lib/L.g4").Rules.Get(0).Options.Get(0)
+    val t4 = Eq(t3, (in.Pos.File, in.ValuePos.File), ("lib/L.g4", "lib/L.g4"))
+    val t5 = Eq(t4, GrammarCaseInsensitive(g), true)
+    val t6 = Eq(t5, g.Rules.Map((r) => RuleCaseInsensitive(g, r)), ArrayOf(false, true, true, true))
+    // Without the option, or with no valid value of it, a grammar is case sensitive.
+    val (t7, plain) = parseOrFail(t6, "lexer grammar L;\noptions { caseInsensitive = 'true'; }\nA : 'a';\n")
+    Eq(t7, (GrammarCaseInsensitive(plain), RuleCaseInsensitive(plain, plain.Rules.Get(0))), (false, false))
+}
+
+// TestRuleOptionsAndLiteralAliases checks that a lexer rule with options is
+// not a literal's alias: ANTLR's alias patterns do not match a rule with an
+// options section, so a parser rule's 'select' gets an implicit token.
+func TestRuleOptionsAndLiteralAliases(t T) T {
+    val (t1, g) = parseOrFail(t, "grammar g;\nr : 'select' 'from' ;\nSELECT options { caseInsensitive = true; } : 'select' ;\nFROM : 'from' ;\n")
+    val t2 = Eq(t1, LiteralRules(g), ArrayOf(Tuple("from", "FROM")))
+    Eq(t2, ImplicitLiterals(g), ArrayOf("select"))
+}
+
+// TestRuleOptionErrors checks the rule option forms ANTLR's grammar rejects.
+func TestRuleOptionErrors(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, errorOf("grammar g;\n" + in), want),
+    Case[string, string](Name = "two sections on a lexer rule", Input = "A options { a = b; } options { c = d; } : 'a' ;", Expected = "2:22: syntax error: expected ':', found 'options'"),
+    Case[string, string](Name = "missing value", Input = "A options { caseInsensitive; } : 'a' ;", Expected = "2:28: syntax error: expected '=', found ';'"),
+    Case[string, string](Name = "rule action after options", Input = "r options { a = b; } @init {} : A ;", Expected = "2:22: galop does not support rule actions yet"),
+)
+
 // TestElementOptionErrors checks the element option forms ANTLR rejects, and
 // the options on a left-recursive rule's call of itself that change how
 // ANTLR's rewrite reads the alternative, which galop reports as unsupported.

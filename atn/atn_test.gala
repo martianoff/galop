@@ -68,6 +68,78 @@ func TestDecodeEscapes(t T) T {
     IsTrue(t3, DecodeCharSet(`z-a`).IsLeft())
 }
 
+// TestCaseInsensitiveRange checks the caseInsensitive expansion of a range,
+// a character being a range of one, against what ANTLR 4.13.1's
+// RangeBorderCharactersData makes of it: only the bounds are case-mapped.
+func TestCaseInsensitiveRange(t T) T = RunCases[Tuple[int, int], string](t,
+    (sub, r, want) => Eq(sub, CaseInsensitiveRange(r.V1, r.V2).String(), want),
+    Case[Tuple[int, int], string](Name = "letter", Input = (97, 97), Expected = "{65, 97}"),
+    Case[Tuple[int, int], string](Name = "uppercase letter", Input = (81, 81), Expected = "{81, 113}"),
+    Case[Tuple[int, int], string](Name = "letters", Input = (97, 122), Expected = "{65..90, 97..122}"),
+    Case[Tuple[int, int], string](Name = "digits have no case", Input = (48, 57), Expected = "{48..57}"),
+    Case[Tuple[int, int], string](Name = "bounds of mixed case", Input = (65, 122), Expected = "{65..122}"),
+    Case[Tuple[int, int], string](Name = "ranges of different lengths", Input = (48, 122), Expected = "{48..122}"),
+    // Only the bounds are mapped: X..À joins x..à, whatever lies between.
+    Case[Tuple[int, int], string](Name = "bounds mapped, not the range", Input = (120, 0xE0), Expected = "{88..224}"),
+    Case[Tuple[int, int], string](Name = "Latin-1 letters", Input = (0xE0, 0xFE), Expected = "{192..222, 224..254}"),
+    Case[Tuple[int, int], string](Name = "no simple uppercase", Input = (0xDF, 0xDF), Expected = "{223}"),
+    // A titlecase letter matches its lowercase and uppercase forms, not itself.
+    Case[Tuple[int, int], string](Name = "titlecase", Input = (0x1C5, 0x1C5), Expected = "{452, 454}"),
+    Case[Tuple[int, int], string](Name = "Kelvin sign", Input = (0x212A, 0x212A), Expected = "{107, 8490}"),
+    Case[Tuple[int, int], string](Name = "k is not the Kelvin sign", Input = (107, 107), Expected = "{75, 107}"),
+    Case[Tuple[int, int], string](Name = "dotless i", Input = (0x131, 0x131), Expected = "{73, 305}"),
+    Case[Tuple[int, int], string](Name = "dotted capital I", Input = (0x130, 0x130), Expected = "{105, 304}"),
+    Case[Tuple[int, int], string](Name = "final sigma", Input = (0x3C2, 0x3C2), Expected = "{931, 962}"),
+    Case[Tuple[int, int], string](Name = "capital sigma", Input = (0x3A3, 0x3A3), Expected = "{931, 963}"),
+    Case[Tuple[int, int], string](Name = "Cyrillic", Input = (0x430, 0x44F), Expected = "{1040..1103}"),
+    Case[Tuple[int, int], string](Name = "Deseret, beyond the BMP", Input = (0x10428, 0x10428), Expected = "{66560, 66600}"),
+)
+
+// TestCaseInsensitiveSetExpandsEachRange checks that each range of a set is
+// expanded as written: `[A-Z[-\]]` matches both cases of A-Z, which the
+// merged range A-] (of mixed case) would not.
+func TestCaseInsensitiveSetExpandsEachRange(t T) T = DecodeCharSetRanges(`A-Z[-\]`) match {
+    case Right(ranges) => {
+        val t1 = Eq(t, CaseInsensitiveSet(ranges).String(), "{65..93, 97..122}")
+        Eq(t1, CaseInsensitiveRange(65, 93).String(), "{65..93}")
+    }
+    case Left(d) => Fail(t, d.String())
+}
+
+// consumed renders what each consuming transition of rule matches, in state order.
+func consumed(a ATN, rule string) string {
+    val index = a.RuleNames.IndexOf(rule)
+    a.States.Filter(_.Rule == index).FlatMap(_.Out).Collect({
+        case Atom(_, cp) => s"$cp"
+        case SetMatch(_, set) => set.String()
+    }).MkString(" ")
+}
+
+// TestCaseInsensitiveLexerRules checks what the caseInsensitive option makes
+// of each lexer element, as ANTLR's LexerATNFactory builds it: a literal's
+// characters, sets, ranges, characters and ranges under `~` (expanded before
+// the complement), and blocks of them; a rule's option overrides the
+// grammar's, a fragment keeps its own, and an implicit literal token has the
+// grammar's.
+func TestCaseInsensitiveLexerRules(t T) T {
+    val src = "grammar C;\noptions { caseInsensitive = true; }\nr : 'if' ID ;\n" +
+        "ID options { caseInsensitive = false; } : [a-c] ;\n" +
+        "LIT : 'a1' ;\nSET : [x-z_] ;\nRANGE : 'b'..'d' ;\nNOT : ~'a' ;\nNOTSET : ~[a-y] ;\n" +
+        "BLOCK : ('p' | 'q'..'r' | [s]) ;\nDOT : . ;\nfragment F options { caseInsensitive = false; } : 'f' ;\nUSE : F 'g' ;\n"
+    val lx = compiled(t, src).Lexer.Get()
+    val t1 = Eq(t, consumed(lx, "T__0"), "{73, 105} {70, 102}")
+    val t2 = Eq(t1, consumed(lx, "ID"), "{97..99}")
+    val t3 = Eq(t2, consumed(lx, "LIT"), "{65, 97} 49")
+    val t4 = Eq(t3, consumed(lx, "SET"), "{88..90, 95, 120..122}")
+    val t5 = Eq(t4, consumed(lx, "RANGE"), "{66..68, 98..100}")
+    val t6 = Eq(t5, consumed(lx, "NOT"), "{0..64, 66..96, 98..1114111}")
+    val t7 = Eq(t6, consumed(lx, "NOTSET"), "{0..64, 90..96, 122..1114111}")
+    val t8 = Eq(t7, consumed(lx, "BLOCK"), "{80..83, 112..115}")
+    val t9 = Eq(t8, consumed(lx, "DOT"), "{0..1114111}")
+    val t10 = Eq(t9, consumed(lx, "F"), "102")
+    Eq(t10, consumed(lx, "USE"), "{71, 103}")
+}
+
 func TestParserDecisions(t T) T {
     val c = compiled(t, `grammar D;
 s : a? (b | c)* ('+' | '-') d+? EOF ;

@@ -1,0 +1,39 @@
+package atn
+
+import (
+    "unicode"
+
+    . "martianoff/gala/collection_immutable"
+)
+
+// CaseInsensitiveRange is what a lexer range lo..hi (a single character when
+// lo == hi) matches in a rule with the caseInsensitive option, exactly as
+// ANTLR's LexerATNFactory builds it (RangeBorderCharactersData): only the
+// bounds are case-mapped, with Java's Character.toLowerCase and toUpperCase,
+// which are Unicode's simple case mappings, as Go's unicode.ToLower and
+// ToUpper are. The range becomes lower(lo)..lower(hi) plus
+// upper(lo)..upper(hi), unless the bounds have no case (the mappings leave
+// them as they are), are of different cases (`A-z`), or the two ranges would
+// differ in length; then it stays lo..hi. So 'a'..'z' matches a-z and A-Z, a
+// letter both of its cases, and a titlecase letter (U+01C5) its lowercase and
+// uppercase forms but not itself, as in ANTLR.
+//
+// Which letters have a case pair depends on the Unicode version: galop's is
+// Go's (15.0), ANTLR's that of the JDK running it (15.0 is Java 21's).
+func CaseInsensitiveRange(lo int, hi int) IntervalSet {
+    val lowerLo = int(unicode.ToLower(rune(lo)))
+    val upperLo = int(unicode.ToUpper(rune(lo)))
+    val lowerHi = int(unicode.ToLower(rune(hi)))
+    val upperHi = int(unicode.ToUpper(rune(hi)))
+    val mixed = (lowerLo == lo) != (lowerHi == hi)
+    val single = (lowerLo == upperLo && lowerHi == upperHi) || mixed || lowerHi - lowerLo != upperHi - upperLo
+    if (single) RangeSet(lo, hi) else RangeSet(lowerLo, lowerHi).Union(RangeSet(upperLo, upperHi))
+}
+
+// CaseInsensitiveSet is what the ranges of a set match in a rule with the
+// caseInsensitive option: each range as written expanded on its own (see
+// CaseInsensitiveRange). The ranges must not be merged first: `[A-Z[-`]`
+// matches both cases of A-Z, while the merged `A-`` is a range of mixed case,
+// which stays as it is.
+func CaseInsensitiveSet(ranges Array[Interval]) IntervalSet =
+    UnionAll(ranges.Map((r) => CaseInsensitiveRange(r.Lo, r.Hi)))

@@ -235,12 +235,12 @@ flowchart LR
    code walks ANTLR's trees (omegaconf, Hydra).
 
 Grammar features ANTLR users rely on and galop does not read yet matter as much as the
-languages: a project needs all of its grammar supported too. Lexer modes and
-`tokenVocab` (split lexer and parser grammars) are done. In the first 86 grammar
-directories of grammars-v4, the `caseInsensitive` option (grammar-wide or on a rule)
-blocks the most, 22 of them, about one in four; then embedded actions and predicates in
-lexer rules, parser predicates in the Go target, and Unicode property escapes
-(`\p{...}`).
+languages: a project needs all of its grammar supported too. Lexer modes,
+`tokenVocab` (split lexer and parser grammars) and the `caseInsensitive` option
+(grammar-wide or on a rule) are done; the option blocked the most of the first 86
+grammar directories of grammars-v4, 22 of them, about one in four. What blocks the
+most now: embedded actions and predicates in lexer rules, parser predicates in the
+Go target, and Unicode property escapes (`\p{...}`).
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with
