@@ -5,6 +5,9 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the Go parsers' error-recovery code no longer names a variable
+  `isSE`, which spell checkers such as codespell flag in projects that
+  commit galop's output. The behaviour is unchanged.
 - **Fixed:** galop's Go parsers (the native flavor's `ParseX` and the antlr
   flavor's `ParseX`) rejected input that ANTLR parses when an
   entry rule without EOF ends in an optional block or a loop that ANTLR
