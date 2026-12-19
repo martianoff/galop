@@ -230,6 +230,45 @@ func TestTwoCommandCallsClaimNoLiteral(t T) T {
     Eq(t1, ArrayTabulate(v.Names.Size(), (k) => v.LiteralName(k).GetOrElse("")), ArrayOf("", "'x'", "", "'z'"))
 }
 
+// literalOf is the token type the vocabulary of lexer grammar L gives
+// literal '(' when rule is L's first rule, 0 for none: in a parser grammar
+// with L's tokenVocab, a '(' without a type is error 126.
+func literalOf(t T, rule string) int =
+    compiled(t, "lexer grammar L;\nchannels { C }\n" + rule + "\nB : 'b' ;\nmode M;\nX : 'x' ;\n").Vocab.LiteralType("(").GetOrElse(0)
+
+// TestLiteralAliasesFollowANTLR checks which lexer rules make their literal
+// the name of their token, as ANTLR's tree patterns
+// (Grammar.getStringLiteralAliasesFromLexerRules) decide. The expected types
+// are ANTLR 4.13.1's: those a parser grammar with the lexer's tokenVocab
+// accepts '(' with; 0 where ANTLR reports error 126 for it.
+func TestLiteralAliasesFollowANTLR(t T) T = RunCases[string, int](t,
+    (sub, rule, want) => Eq(sub, literalOf(sub, rule), want),
+    Case[string, int](Name = "the literal alone", Input = "A : '(' ;", Expected = 1),
+    Case[string, int](Name = "an action after it", Input = "A : '(' {n++;} ;", Expected = 1),
+    Case[string, int](Name = "a predicate after it", Input = "A : '(' {p()}? ;", Expected = 1),
+    Case[string, int](Name = "one command", Input = "A : '(' -> skip ;", Expected = 1),
+    Case[string, int](Name = "one command call", Input = "A : '(' -> channel(C) ;", Expected = 1),
+    Case[string, int](Name = "two commands", Input = "A : '(' -> more, skip ;", Expected = 3),
+    Case[string, int](Name = "a call, then a command", Input = "A : '(' -> channel(C), more ;", Expected = 3),
+    Case[string, int](Name = "a command, then a call", Input = "A : '(' -> more, channel(C) ;", Expected = 3),
+    Case[string, int](Name = "a type command", Input = "A : '(' -> type(B) ;", Expected = 3),
+    Case[string, int](Name = "two calls", Input = "A : '(' -> channel(C), type(B) ;", Expected = 0),
+    Case[string, int](Name = "three commands", Input = "A : '(' -> more, skip, popMode ;", Expected = 0),
+    Case[string, int](Name = "an action and a command", Input = "A : '(' {n++;} -> skip ;", Expected = 0),
+    Case[string, int](Name = "a predicate and a command", Input = "A : '(' {p()}? -> skip ;", Expected = 0),
+    Case[string, int](Name = "two actions", Input = "A : '(' {n++;} {m++;} ;", Expected = 0),
+    Case[string, int](Name = "a predicate and an action", Input = "A : '(' {p()}? {n++;} ;", Expected = 0),
+    Case[string, int](Name = "an action first", Input = "A : {n++;} '(' ;", Expected = 0),
+    Case[string, int](Name = "two literals", Input = "A : '(' '(' ;", Expected = 0),
+    Case[string, int](Name = "two alternatives", Input = "A : '(' | '[' ;", Expected = 0),
+    Case[string, int](Name = "a block", Input = "A : ('(') ;", Expected = 0),
+    Case[string, int](Name = "a fragment", Input = "fragment A : '(' ;", Expected = 0),
+    Case[string, int](Name = "options on the literal", Input = "A : '('<x> ;", Expected = 0),
+    Case[string, int](Name = "options on the action", Input = "A : '(' {n++;}<x> ;", Expected = 0),
+    Case[string, int](Name = "options on the predicate", Input = "A : '(' {p()}?<fail='f'> ;", Expected = 0),
+    Case[string, int](Name = "a second rule claims it", Input = "A : '(' {n++;} ;\nD : '(' ;", Expected = 0),
+)
+
 // TestLexerModesStartStates checks that each mode gets a start state with its
 // token rules as alternatives, in ANTLR's mode numbering.
 func TestLexerModesStartStates(t T) T {
