@@ -392,6 +392,10 @@ p.AddErrorListener(myListener) // called as ANTLR calls it, GetExpectedTokens() 
 prog := p.Prog()               // ANTLR's IProgContext, error-recovered on bad input
 ```
 
+The lexer reads its input as ANTLR's does, through the stream's `LA`, so a
+stream that overrides it, like ANTLR's documented `CaseChangingStream` for
+case-insensitive grammars, works unchanged.
+
 `p.ParseProg()` instead returns the first syntax error and no tree, and calls
 no listener. The antlr flavor parses with galop's decisions and never with
 ANTLR's: an error strategy, parse listeners or a prediction mode set on the

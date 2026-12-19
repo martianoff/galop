@@ -1153,6 +1153,15 @@ where ANTLR's lexer leaves it, so `GetInputStream().LA(1)` still reads the next
 character. Token recognition errors go to the error listeners with ANTLR's message
 and position, and recovery skips the same characters.
 
+The lexer matches the input as the stream's `LA` gives it, as ANTLR's lexer does,
+so a stream that overrides `LA` (ANTLR's documented `CaseChangingStream`, for
+case-insensitive grammars) is honored. It reads the stream once, when it is set:
+ANTLR's own `*antlr.InputStream` and `*antlr.FileStream` through their text, any
+other `antlr.CharStream` one code point at a time through `Seek` and `LA(1)`.
+Token texts come from the stream's `GetTextFromInterval`, in the input's own case,
+as with ANTLR (`//differential/caseless` checks both against ANTLR's lexer and
+parser).
+
 A standalone token source is not an option: `antlr.TokenSource` has an unexported
 method, so only a type embedding an antlr type can implement it.
 
@@ -1299,8 +1308,12 @@ point:
 - The position lives in locals and reaches the input stream and the simulator
   only before a token is emitted or an error reported.
 
-The input must be one of the runtime's character streams (`InputStream`,
-`FileStream`, `StdinStream`): the lexer reads their text (`strdata`) directly.
+The lexer reads the runtime's character streams (`InputStream` and its
+subclasses that keep its `LA`: `FileStream`, `StdinStream`) through their text
+(`strdata`). Any other stream, such as ANTLR's documented `CaseChangingStream`,
+which overrides `LA` to lex case insensitively, it reads once through `seek` and
+`LA(1)`, so it matches what ANTLR's lexer matches; token texts come from the
+stream's `getText` either way.
 Tokens are still made by the lexer's `emit`, through its token factory, so a
 subclass that overrides `emit` or sets a factory works as with ANTLR's lexer;
 that object creation is most of what is left of the time.

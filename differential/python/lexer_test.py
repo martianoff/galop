@@ -13,7 +13,10 @@ few edge cases and, with a manifest, every file it lists. For each input both
 lexers must give the same tokens (type, channel, start, stop, line, column,
 text, through EOF) and the same token recognition errors, and the native
 lexer the same tokens split into default-channel and hidden ones, each error
-with the index of the first default-channel token after it. The class
+with the index of the first default-channel token after it. Read through a
+CaseChangingStream, which upper- or lower-cases what LA returns, every input
+but the files and the joined one must give ANTLR's tokens from galop's lexer
+too. The class
 attributes ANTLR's lexer declares must be galop's too, and its constants the
 native module's. Making galop's lexer must print nothing: it checks no
 runtime version (ANTLR's lexer prints a warning when the runtime's differs
@@ -44,10 +47,34 @@ class Recorder(ErrorListener):
         self.error_at.append(sum(1 for t in self.tokens if t[1] == 0))
 
 
-def lex(cls, text):
-    """ANTLR-style lexing with cls: the tokens, the errors and, for each
+class CaseChangingStream:
+    """ANTLR's documented way to lex case insensitively
+    (doc/resources/CaseChangingStream.py in ANTLR's repository): LA returns
+    each character upper- or lower-cased, everything else is the wrapped
+    stream's, so token texts keep the input's case. A character whose other
+    case is longer (\u00df upper-cases to "SS") is left as it is."""
+
+    def __init__(self, stream, upper):
+        self._stream = stream
+        self._upper = upper
+
+    def __getattr__(self, name):
+        return self._stream.__getattribute__(name)
+
+    def LA(self, offset):
+        c = self._stream.LA(offset)
+        if c <= 0:
+            return c
+        s = chr(c).upper() if self._upper else chr(c).lower()
+        return ord(s) if len(s) == 1 else c
+
+
+def lex(cls, text, case=None):
+    """ANTLR-style lexing with cls, of text read through a CaseChangingStream
+    when case is "upper" or "lower": the tokens, the errors and, for each
     error, how many default-channel tokens came before it."""
-    lexer = cls(InputStream(text))
+    stream = InputStream(text)
+    lexer = cls(stream if case is None else CaseChangingStream(stream, case == "upper"))
     lexer.removeErrorListeners()
     tokens = []
     recorder = Recorder(tokens)
@@ -196,8 +223,22 @@ def main(argv):
                     problems.append("  ANTLR %d tokens, galop %d" % (len(a[0]), len(b[0])))
                 if a[1] != b[1]:
                     problems.append("  errors: ANTLR %r, galop %r" % (a[1][:3], b[1][:3]))
-    print("%d inputs (%d files), %d mismatches, %d native; ANTLR %.2fs, galop %.2fs, native %.2fs"
-          % (len(inputs), len(files), mismatches, native_mismatches, times[0], times[1], times[2]))
+    case_mismatches = 0
+    for name, text in inputs[: len(inputs) - len(files)]:
+        if name == "joined":
+            continue
+        for case in ("upper", "lower"):
+            a, b = lex(antlr, text, case), lex(galop, text, case)
+            if a[:2] != b[:2]:
+                case_mismatches += 1
+                if case_mismatches <= 5:
+                    problems.append("%s, %s-cased %r:" % (name, case, text[:80]))
+                    diff = next(((x, y) for x, y in zip(a[0], b[0]) if x != y), (a[0][len(b[0]):][:1], b[0][len(a[0]):][:1]))
+                    problems.append("  first different token: ANTLR %r, galop %r; errors: ANTLR %r, galop %r" % (diff + (a[1][:3], b[1][:3])))
+    print("%d inputs (%d files), %d mismatches, %d native, %d case-changed; ANTLR %.2fs, galop %.2fs, native %.2fs"
+          % (len(inputs), len(files), mismatches, native_mismatches, case_mismatches, times[0], times[1], times[2]))
+    if case_mismatches > 5:
+        problems.append("... %d case-changed inputs differ in all" % case_mismatches)
     if mismatches > 5:
         problems.append("... %d inputs differ in all" % mismatches)
     if native_mismatches > 5:
