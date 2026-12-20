@@ -24,6 +24,43 @@ function samples(path) {
   return out;
 }
 
+// mutants is count inputs made from texts, in turn, each with one to three
+// edits at places a fixed seed picks: a punctuation character or a space
+// inserted, a character removed, or two swapped. Most have a syntax error;
+// perfgate.mjs keeps those every engine finds one in.
+function mutants(texts, count) {
+  let seed = 1;
+  const next = (n) => {
+    // xorshift32
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed >>> 0) % n;
+  };
+  const alphabet = Array.from("(){}[];,.=+:\" \n");
+  const out = [];
+  for (let k = 0; k < count; k++) {
+    const s = Array.from(texts[k % texts.length]);
+    for (let n = 1 + next(3); n > 0; n--) {
+      const i = next(s.length + 1);
+      switch (next(3)) {
+        case 0:
+          s.splice(i, 0, alphabet[next(alphabet.length)]);
+          break;
+        case 1:
+          s.splice(i, 1);
+          break;
+        default:
+          if (i + 1 < s.length) {
+            [s[i], s[i + 1]] = [s[i + 1], s[i]];
+          }
+      }
+    }
+    out.push(s.join(""));
+  }
+  return out;
+}
+
 /**
  * inputsOf reads the inputs spec names (see bench.mjs).
  */
@@ -31,6 +68,8 @@ export function inputsOf(spec) {
   const [kind, ...rest] = spec.split(":");
   const arg = rest.join(":");
   switch (kind) {
+    case "mutants":
+      return mutants(inputsOf(rest.slice(1).join(":")), Number(rest[0]));
     case "samples":
       return samples(arg);
     case "json":
@@ -88,6 +127,33 @@ const CounterNg = counting(ng.BaseErrorListener);
  * galop's native parser, last.
  */
 export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
+  const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir);
+  return [
+    ["antlr4 4.13.2, LL (default)", e.ll4],
+    ["antlr4, SLL then LL", e.twoStage4],
+    ["antlr4ng 3.1.0, LL (default)", e.llNg],
+    ["antlr4ng, SLL then LL", e.twoStageNg],
+    ["galop, native", e.runGalop],
+  ];
+}
+
+/**
+ * recoveringEngines is the engines for input with syntax errors, which
+ * report them all and build the tree error recovery makes: ANTLR's on each
+ * runtime at its fastest there, SLL prediction with its default error
+ * strategy, and galop's native parse<Start>WithRecovery with the lexer's
+ * errors merged in, last.
+ */
+export async function recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir) {
+  const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir);
+  return [
+    ["antlr4 4.13.2, SLL", e.sll4],
+    ["antlr4ng 3.1.0, SLL", e.sllNg],
+    ["galop, native, recovering", e.recoverGalop],
+  ];
+}
+
+async function runs(grammar, base, start, antlrDir, ngDir, galopDir) {
   const Lexer4 = (await load(antlrDir, grammar + "Lexer")).default;
   const Parser4 = (await load(antlrDir, grammar + "Parser")).default;
   const LexerNg = (await load(ngDir, grammar + "Lexer"))[grammar + "Lexer"];
@@ -100,7 +166,7 @@ export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
   // Each engine returns its count of syntax errors. In two stages, the
   // first bails out at its first error, and the second parses again in LL
   // mode with ANTLR's default error strategy.
-  const ll4 = (text) => {
+  const ll4 = (text, sll = false) => {
     const c = new Counter4();
     const lexer = new Lexer4(antlr4.CharStreams.fromString(text));
     lexer.removeErrorListeners();
@@ -108,6 +174,9 @@ export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
     const p = new Parser4(new antlr4.CommonTokenStream(lexer));
     p.removeErrorListeners();
     p.addErrorListener(c);
+    if (sll) {
+      p._interp.predictionMode = antlr4.PredictionMode.SLL;
+    }
     rule(p);
     return c.n;
   };
@@ -125,7 +194,7 @@ export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
       return ll4(text);
     }
   };
-  const llNg = (text) => {
+  const llNg = (text, sll = false) => {
     const c = new CounterNg();
     const lexer = new LexerNg(ng.CharStream.fromString(text));
     lexer.removeErrorListeners();
@@ -133,6 +202,9 @@ export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
     const p = new ParserNg(new ng.CommonTokenStream(lexer));
     p.removeErrorListeners();
     p.addErrorListener(c);
+    if (sll) {
+      p.interpreter.predictionMode = ng.PredictionMode.SLL;
+    }
     rule(p);
     return c.n;
   };
@@ -162,11 +234,20 @@ export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
       throw e;
     }
   };
-  return [
-    ["antlr4 4.13.2, LL (default)", ll4],
-    ["antlr4, SLL then LL", twoStage4],
-    ["antlr4ng 3.1.0, LL (default)", llNg],
-    ["antlr4ng, SLL then LL", twoStageNg],
-    ["galop, native", runGalop],
-  ];
+  const parseWithRecovery = parser["parse" + start[0].toUpperCase() + start.slice(1) + "WithRecovery"];
+  const recoverGalop = (text) => {
+    const ts = native.lex(text);
+    const [root, errors] = parseWithRecovery(ts);
+    return parser.mergeErrors(ts, root, errors).length;
+  };
+  return {
+    ll4: (text) => ll4(text),
+    sll4: (text) => ll4(text, true),
+    twoStage4,
+    llNg: (text) => llNg(text),
+    sllNg: (text) => llNg(text, true),
+    twoStageNg,
+    runGalop,
+    recoverGalop,
+  };
 }

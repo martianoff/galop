@@ -613,8 +613,19 @@ const _FULL_SEEN = new Set<string>();
 const _FULL_MAX = 4096;
 
 // _Predictor is runtime prediction for a parser: what _Parser, _Replay and
-// _Recovery share. dfas are the decisions' SLL DFAs it predicts over: _DFAS,
-// shared by every parse, or a set of its own (see _Replay).
+// _Recovery share. It predicts over _DFAS, the decisions' SLL DFAs every
+// parse shares.
+//
+// ANTLR's prediction falls back on an alternative, where no alternative is
+// viable, by flags the configurations of its cached DFA state keep from when
+// the state was built (how far each reached into the outer context), so what
+// it reports can depend on what the process parsed before. A replay reports
+// what ANTLR reports parsing the tokens in a fresh process: it notes, in
+// fresh, the state and token it first reached each DFA state from, and at a
+// fallback builds the configurations again along those edges, as a DFA built
+// by this parse alone holds them (see _freshConfigs). Every other answer of
+// a DFA state is a function of its configurations' states, alternatives and
+// contexts, which do not depend on the path that built it.
 //
 // With sll set (a first pass, see _parse), an SLL conflict takes the smallest
 // alternative left instead of predicting with full context, as ANTLR's SLL
@@ -627,13 +638,14 @@ abstract class _Predictor {
   stack: number[] = [];
   // peek is the furthest token prediction read.
   peek = 0;
-  readonly dfas: _DFA[];
   sll = false;
+  // fresh, in a replay, maps each DFA state the replay reached to the state,
+  // token and precedence it first reached it from; null in a first pass.
+  fresh: Map<_DFAState, [_DFAState, number, number]> | null = null;
 
-  constructor(ts: Tokens, dfas: _DFA[]) {
+  constructor(ts: Tokens) {
     this.ts = ts;
     this.types = ts.types;
-    this.dfas = dfas;
   }
 
   abstract _deadEnd(decision: number, at: number): number;
@@ -649,7 +661,7 @@ abstract class _Predictor {
   // _adaptive is ANTLR's adaptivePredict in LL mode for decision d, whose
   // rule was called with precedence prec.
   _adaptive(d: number, prec: number): number {
-    const dfa = this.dfas[d];
+    const dfa = _DFAS[d];
     let start = dfa.starts.get(prec);
     if (start === undefined) {
       // A start state only gives the configurations to move from: as in
@@ -676,8 +688,12 @@ abstract class _Predictor {
         this.peek = i;
       }
       if (nxt === _ERROR) {
-        const alt = _finishedEntryRule(s.configs.items);
+        const configs = this.fresh === null ? s.configs : this._freshConfigs(d, s);
+        const alt = _finishedEntryRule(configs.items);
         return alt !== 0 ? alt : this._deadEnd(d, i);
+      }
+      if (this.fresh !== null && !this.fresh.has(nxt)) {
+        this.fresh.set(nxt, [s, t, prec]);
       }
       if (nxt.full) {
         return this.sll ? nxt.minAlt : this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
@@ -690,6 +706,22 @@ abstract class _Predictor {
         i++;
       }
     }
+  }
+
+  // _freshConfigs is the configurations of DFA state s of decision d as a
+  // DFA built by this replay alone holds them: a start state's, which depend
+  // on nothing else, or those of the state the replay first reached s from,
+  // built again, moved over the token it read.
+  _freshConfigs(d: number, s: _DFAState): _Configs {
+    const path: [_DFAState, number, number][] = [];
+    for (let from = this.fresh!.get(s); from !== undefined; from = this.fresh!.get(from[0])) {
+      path.push(from);
+    }
+    let configs = path.length === 0 ? s.configs : path[path.length - 1][0].configs;
+    for (let k = path.length - 1; k >= 0; k--) {
+      configs = _reach(new _Prediction(d, path[k][2]), configs, path[k][1], false)!;
+    }
+    return configs;
   }
 
   // _predictFull is ANTLR's execATNWithFullContext, from the parser's call

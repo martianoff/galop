@@ -368,8 +368,9 @@ def _workloads(workloads):
     Each workload is (label, ts_parsers name, grammar name, start rule,
     inputs), inputs being bench.mjs's inputs with a label in place of the
     file: "json:<label>", "join:<bytes>:<n>:<label>", "samples:<label>",
-    "manifest:<corpus_manifest label>" (every file it lists) or
-    "nth:<n>:<corpus_manifest label>" (every nth).
+    "manifest:<corpus_manifest label>" (every file it lists),
+    "nth:<n>:<corpus_manifest label>" (every nth) or "mutants:<n>:<inputs>"
+    (n inputs with syntax errors made from those inputs; see engines.mjs).
     """
     args = []
     data = []
@@ -381,20 +382,26 @@ def _workloads(workloads):
             files, more = _files(parsers, grammar_name, True, parsers + "/")
             args += files
             data += more
-        kind, rest = inputs.split(":", 1)
-        if kind == "join":
-            size, count, target = rest.split(":", 2)
-            spec = "join:" + size + ":" + count + ":rloc:"
-        elif kind == "nth":
-            every, target = rest.split(":", 1)
-            spec = "nth:" + every + ":manifest:"
-        elif kind == "manifest":
-            target = rest
-            spec = "files:manifest:"
-        else:
-            target = rest
-            spec = kind + ":rloc:"
+        spec, target = _inputs(inputs)
         if target not in data:
             data.append(target)
         run += ["'" + label + "'", grammar_name, grammar_name.lower(), start, "dir:" + parsers + "/antlr", "dir:" + parsers + "/antlr4ng", "dir:" + parsers + "/galop", spec + "$(rlocationpath " + target + ")"]
     return run, args, data
+
+def _inputs(inputs):
+    """The inputs spec for workload inputs, up to the target's path, and the target."""
+    kind, rest = inputs.split(":", 1)
+    mutants = ""
+    if kind == "mutants":
+        count, inner = rest.split(":", 1)
+        mutants = "mutants:" + count + ":"
+        kind, rest = inner.split(":", 1)
+    if kind == "join":
+        size, count, target = rest.split(":", 2)
+        return mutants + "join:" + size + ":" + count + ":rloc:", target
+    if kind == "nth":
+        every, target = rest.split(":", 1)
+        return mutants + "nth:" + every + ":manifest:", target
+    if kind == "manifest":
+        return mutants + "files:manifest:", rest
+    return mutants + kind + ":rloc:", rest

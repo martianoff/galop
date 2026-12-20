@@ -532,10 +532,16 @@ Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
   SigNoz's `FilterQuery.g4`;
 - **signoz-1k:** the same expressions joined with `OR` into 100 queries of
   about 1 KB;
+- **signoz-errors:** 300 inputs with syntax errors made from the same
+  expressions, each with one to three characters inserted, removed or swapped
+  at places a fixed seed picks (`mutants` in `engines.mjs`). Here galop's
+  `parseQueryWithRecovery`, with the lexer's errors merged, is timed against
+  ANTLR's parsers in SLL mode with ANTLR's default error strategy, which
+  recover and report every error as galop's does;
 - **gala:** every third file of the GALA corpus.
 
-It keeps the inputs every timed engine parses without a syntax error, writes a
-report in the Go gate's format, and `//differential/cmd/perfjudge` judges it
+It keeps the inputs every timed engine parses without a syntax error (for
+signoz-errors, those every engine finds an error in), writes a report in the Go gate's format, and `//differential/cmd/perfjudge` judges it
 against
 [`differential/perf/typescript_baseline.json`](../differential/perf/typescript_baseline.json)
 with the [rules](#the-baselines-rules) the other gates use.
