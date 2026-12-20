@@ -57,6 +57,14 @@ lists every merged pull request.
   antlr-flavor parsers (Go and Python), which read every token before they
   parse, a listener still cannot change the tokens: a documented difference
   (see [design](docs/DESIGN.md#the-go-lexer-antlr-flavor)).
+- **Faster:** TypeScript parsing of input with syntax errors
+  (`parse<Rule>WithRecovery`, and `parse<Rule>` on input with an error) no
+  longer builds every decision's prediction DFA again for each such parse,
+  and the `ParseError`s `parse<Rule>WithRecovery` returns no longer capture a
+  stack trace. On FHIR sushi's FSH test inputs with errors, a parse with
+  recovery went from about 2.7 times slower than ANTLR's SLL parse to about
+  1.5 times faster; the errors and trees are unchanged. The TypeScript
+  performance gate gains a workload with syntax errors (`signoz-errors`).
 
 ## 0.15.0
 

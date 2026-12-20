@@ -1775,6 +1775,18 @@ flowchart LR
   the Python parser (see [the native Python
   parser](#the-native-python-parser)). JavaScript runs one parse at a time
   in a thread, so the caches shared across parses take no lock.
+- The first-error replay and the recovering parse predict over the SLL DFAs
+  every parse shares, where the Python parser's build DFAs of their own for
+  each parse. They still report what ANTLR reports in a fresh process: of
+  everything a DFA state answers, only the alternative prediction falls back
+  on where no alternative is viable depends on what built the state (how far
+  each configuration reached into the outer context). The replay notes the
+  state and token it first reached each state from, and at such a fallback
+  builds that state's configurations again along that path, as a DFA built by
+  this parse alone would hold them. A parse with a syntax error so no longer
+  builds its decisions' DFAs from nothing, and the `ParseError`s
+  `parse<Rule>WithRecovery` returns carry no stack trace: together they made
+  recovering from an error several times slower than ANTLR's SLL parse.
 - A grammar with an action or a predicate gets a parser module that throws
   an `Error`, with the reasons, when imported.
 

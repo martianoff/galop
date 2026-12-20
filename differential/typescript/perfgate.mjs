@@ -7,11 +7,14 @@
 // [--update=<path>] [--enforce=true] [--passes=N] <workload>..., each workload
 // eight arguments, as bench.mjs takes them: <name> <grammar name> <native base>
 // <start rule> <ANTLR dir> <antlr4ng dir> <galop dir> <inputs>. The inputs are
-// those every timed engine parses without a syntax error.
+// those every timed engine parses without a syntax error, or, for inputs
+// "mutants:..." (see engines.mjs), those every engine finds an error in.
 //
 // Engines: ANTLR's TypeScript parsers on the antlr4 and antlr4ng runtimes, each
 // in two stages (SLL with BailErrorStrategy, then LL where that fails), its
-// fastest; and galop's native parser.
+// fastest; and galop's native parser. For inputs with errors, ANTLR's parsers
+// in SLL mode with its default error strategy, which recovers and reports
+// every error, and galop's parse<Start>WithRecovery (recoveringEngines).
 //
 // - Ratio, "<name>/w1/warm/native-vs-fastest": galop's warm time over the
 //   faster of the two ANTLR runtimes' in the same round, the median over
@@ -27,7 +30,7 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import v8 from "node:v8";
-import { engines, inputsOf } from "./engines.mjs";
+import { engines, inputsOf, recoveringEngines } from "./engines.mjs";
 
 const SAMPLE_MS = 50;
 const ALLOC_SAMPLES = 7;
@@ -115,9 +118,16 @@ const r = { counters: {}, ratios: {}, info: {} };
 
 for (let i = 0; i + 8 <= workloads.length; i += 8) {
   const [name, grammar, base, start, antlrDir, ngDir, galopDir, spec] = workloads.slice(i, i + 8);
-  const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir);
-  const runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1] };
-  const texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => run(t) === 0));
+  const withErrors = spec.startsWith("mutants:");
+  let runs;
+  if (withErrors) {
+    const all = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir);
+    runs = { antlr4: all[0][1], antlr4ng: all[1][1], native: all[2][1] };
+  } else {
+    const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir);
+    runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1] };
+  }
+  const texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
   r.counters["native/" + name + "/files"] = texts.length;
 
   measureTimes(name, runs, texts, rounds, r);
