@@ -947,8 +947,10 @@ children the rule had, so tokens a `Sync` deleted at the rule's start are not in
 the tree. Labels hold what ANTLR's label fields hold: the last assignment of a
 label that is not a list (a failed token match, or one while an error is
 pending, assigns nil), what each match of a list label ends with (a set
-match appends once, after RecoverInline; a failed token match appends
-nothing), and no token ANTLR's recovery made up. A node whose labels the
+match appends once, after RecoverInline, nil when that fails; a token match
+appends nothing when it fails or while an error is pending, as ANTLR's
+generated code checks for an error between the match and the append), and no
+token ANTLR's recovery made up. A node whose labels the
 converter aligns with its alternatives, and that ANTLR did not recover in, is
 aligned the same way.
 
@@ -1012,13 +1014,18 @@ within its rule, with epsilon where the rule's end can be reached
 errors it reported. **Difference:** `GetState()`, a context's invoking state
 and an exception's offending state are galop's state numbers, so what reads
 ANTLR's ATN at them elsewhere (`GetATN()` with one of them) does not apply.
+**Difference:** a list label's temporary attribute, which ANTLR's code fills
+before it appends (`_ID` for `ids+=ID`, `_e` for `es+=e`, `s<type>` for a
+literal of that token type, `_tset<n>` for a set, named after a state of
+ANTLR's ATN), is left unset (its getter, `Get_ID()`, gives nil); the list
+itself is ANTLR's.
 
 The differential tests compare the two parsers through an error listener and
 the trees: every call with its message, position, offending token, exception
 and the expected tokens (also within the current rule, and whether EOF is),
 rule stack and context it reads; and every node of the
 tree, with context types, start and stop tokens, exceptions, error nodes and
-made-up tokens, and the label fields through the converter.
+made-up tokens, and the label fields, through their getters and through the converter.
 
 **Lexical errors among syntax errors.** ANTLR's lexer runs as its token
 stream is read, so a token recognition error is reported when the parser first
@@ -1692,9 +1699,10 @@ sees in a valid parse:
   grammar SLL cannot parse; error listeners' `reportAmbiguity`,
   `reportAttemptingFullContext` and `reportContextSensitivity` are not
   called.
-- A list label that a set match fills (`ops+=('+'|'-')`) leaves the
-  temporary attribute ANTLR fills first (`_tset<n>`, named after a state of
-  ANTLR's ATN) unset; the list itself is ANTLR's.
+- A list label leaves the temporary attribute ANTLR fills first unset
+  (`_ID` for `ids+=ID`, `_e` for `es+=e`, `s<type>` for a literal,
+  `_tset<n>` for a set match, named after a state of ANTLR's ATN); the
+  list itself is ANTLR's.
 - Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
   fails, and the contexts the strategy marks with the exception are not
   built.
