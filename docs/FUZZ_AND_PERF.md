@@ -358,6 +358,20 @@ reproduce five generation times galop once regressed on:
 
 `-times=false` skips them with the other times.
 
+### Generation memory
+
+What generating a grammar allocates is a regression to guard too. galop's analysis
+once allocated 89 GB to generate the Go parser of a Java grammar (#132) whose heap
+never held more than about 1 GB: on a busy machine, under a memory cap, the garbage
+collector fell behind and the process died with `fatal error: out of memory`. So the
+gate counts the memory generating `gala.g4`'s Go parser (native flavor) allocates, as
+the counter `generate/gala/allocated-mb`. It runs
+[`genalloc`](../differential/cmd/genalloc/main.gala), which runs galop's generator
+in-process as `cmd/galop` does and reports what the run allocated, on one P
+(`GOMAXPROCS=1`): the decisions are then analyzed one at a time, and the count is
+the same from run to run within a few kilobytes, on any machine. It is a counter like
+the others, so `-times=false` measures it too, and the baseline's rules give it 2%.
+
 ### CI
 
 | Where | What | Judged |
@@ -419,6 +433,7 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "*/*/files", "tolerance": 0, "report_only": true},
   {"pattern": "*/*/accepted", "tolerance": 0, "report_only": true},
   {"pattern": "*/*/allocs-per-pass", "tolerance": 0.01},
+  {"pattern": "generate/*/allocated-mb", "tolerance": 0.02},
   {"pattern": "milvus/w32/warm/galop-vs-antlr", "tolerance": 0, "max": 0.1},
   {"pattern": "milvus/w32/warm/galop-vs-driver", "tolerance": 0, "max": 0.1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},

@@ -3,6 +3,23 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Improved:** galop allocates far less memory while it generates a
+  parser: the lookahead analysis reuses its working memory from one closure
+  to the next, merges and interns contexts without building strings, and
+  the guess automata remember their stack operations. The Java grammar of
+  #132 now allocates 38 GB instead of 89 GB (Kotlin 26 GB instead of 89,
+  grammars-v4's Java 20 30 instead of 59, MySQL 225 instead of 765,
+  COBOL 85 584 instead of 1,412); the peak memory is about the same, and
+  generation is as fast or faster (#132's grammar in 14 s instead of 22 on
+  a busy machine, MySQL in 66 s instead of 129). With
+  less garbage to collect, the collector keeps up under a memory cap on a
+  busy machine: five copies generating #132's grammar at once, each under
+  a 4 GB cap, ran out of memory 13 times in 15 before and once in 15 now.
+  The generated code is unchanged, byte for byte. The performance gate
+  counts what generating `gala.g4` allocates (447 MB, 1,091 MB before).
+
 ## 0.15.0
 
 - **Fixed:** the Go parsers' error-recovery code no longer names a variable

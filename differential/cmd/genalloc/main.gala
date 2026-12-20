@@ -1,0 +1,42 @@
+// Command genalloc runs galop's generator in-process on a galop command line,
+// as cmd/galop does, and prints what the run allocated as JSON: bytes and
+// objects. The performance gate counts with it how much memory generating a
+// grammar churns through (see docs/FUZZ_AND_PERF.md): the counts depend only
+// on the grammar and galop's code, not on the machine, when the generator
+// runs on one P (GOMAXPROCS=1), as the gate runs it. galop's own output goes
+// to standard error.
+package main
+
+import (
+    "os"
+    "runtime"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/golang"
+    "github.com/martianoff/galop/python"
+    "github.com/martianoff/galop/tool"
+    "github.com/martianoff/galop/typescript"
+)
+
+// version stands for galop's version, which the generated files name.
+val version = "0.0.0-dev"
+
+// targets are cmd/galop's targets.
+func targets() Array[codegen.Target] = ArrayOf(golang.Target(version), python.Target(), typescript.Target())
+
+func main() {
+    var before runtime.MemStats
+    runtime.ReadMemStats(&before)
+    val kit = tool.Toolkit(Targets = targets(), Files = tool.OSFiles(), Version = version)
+    val outcome = tool.Run(ArrayOf(os.Args...).Drop(1), kit)
+    var after runtime.MemStats
+    runtime.ReadMemStats(&after)
+    os.Stderr.WriteString(outcome.Stdout)
+    os.Stderr.WriteString(outcome.Stderr)
+    if outcome.ExitCode != 0 {
+        os.Exit(outcome.ExitCode)
+    }
+    os.Stdout.WriteString(s"{\"bytes\": ${after.TotalAlloc - before.TotalAlloc}, \"objects\": ${after.Mallocs - before.Mallocs}}\n")
+}
