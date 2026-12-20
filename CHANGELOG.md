@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.16.0
 
 - **Fixed:** the antlr flavor (Go and Python) gave galop's own ATN state
   numbers where ANTLR gives its own: a `RecognitionException`'s offending
