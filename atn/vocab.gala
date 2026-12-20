@@ -73,11 +73,33 @@ func LiteralName(lit string) string {
     s"'$body'"
 }
 
-// BuildVocabulary numbers the tokens of g the way ANTLR does.
+// BuildVocabulary numbers the tokens of g the way ANTLR does. A combined
+// grammar with the tokenVocab option whose lexer defines no token (no lexer
+// rule that makes one, no literal in a parser rule) is numbered as a parser
+// grammar: ANTLR makes it no lexer, and its parser takes the vocabulary's
+// types. One whose lexer defines tokens is rejected (see
+// ImplicitLexerClashes).
 func BuildVocabulary(g g4.Grammar) Vocabulary = g.Vocab match {
-    case Some(tv) if g.Kind == g4.ParserOnly() => importedVocabulary(g, tv)
+    case Some(tv) if g.Kind == g4.ParserOnly() || !definesTokens(g) => importedVocabulary(g, tv)
     case _ => ownVocabulary(g)
 }
+
+// definesTokens reports whether the lexer of combined grammar g, ANTLR's
+// implicit lexer, defines a token: a lexer rule that makes one, or a parser
+// rule's literal, which gets one of its own. A lexer or parser grammar
+// defines none here.
+func definesTokens(g g4.Grammar) bool = g.Kind match {
+    case g4.Combined() => g4.ImplicitLiterals(g).NonEmpty() || g4.LexerTokenNames(g).NonEmpty()
+    case _ => false
+}
+
+// ImplicitLexerClashes reports whether g is a combined grammar with the
+// tokenVocab option whose lexer defines tokens. ANTLR numbers that lexer's
+// tokens from 1 without the vocabulary (it does not pass the option on), and
+// then gives the parser the vocabulary's types as well, so a type stands for
+// two tokens and the lexer and parser disagree. galop rejects the grammar
+// instead (see docs/DESIGN.md, Token vocabularies).
+func ImplicitLexerClashes(g g4.Grammar) bool = g.Vocab.IsDefined() && definesTokens(g)
 
 // importedVocabulary is the vocabulary of parser grammar g, which imports tv
 // with the tokenVocab option, as ANTLR's importTokensFromTokensFile defines

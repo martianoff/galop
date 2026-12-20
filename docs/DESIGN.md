@@ -2349,7 +2349,8 @@ Where galop differs, and its tests (`tool/imports_test.gala`) say so:
 ### Token vocabularies
 
 A parser grammar with `options { tokenVocab = L; }` takes its tokens from
-`L`'s vocabulary, as in ANTLR 4.13.1 (`tool/vocab.gala`).
+`L`'s vocabulary, as in ANTLR 4.13.1 (`tool/vocab.gala`); so does a combined
+grammar without a lexer of its own (below).
 
 - **Finding it.** ANTLR reads `L.tokens` from the `-lib` directory, the `-o`
   directory or the grammar's own directory, in that order. It writes a lexer
@@ -2383,6 +2384,19 @@ A parser grammar with `options { tokenVocab = L; }` takes its tokens from
   no lexer to read, and the native Python flavor reports it.
 - **`-depend`.** ANTLR lists `P.g4: L.tokens` for a parser grammar that reads
   `L.tokens`; galop writes no `.tokens` files and lists none.
+- **Combined grammars.** `grammar P; options { tokenVocab = L; }` with no
+  lexer rules and no literals in its parser rules (FHIR's `FSH.g4`,
+  numscript's `Numscript.g4`) is, to ANTLR, a parser grammar: it makes no
+  lexer, and the parser takes `L`'s types. galop does the same, in every
+  target and flavor, and generates its code as for a parser grammar reading
+  `L`. **Difference:** where the combined grammar's own lexer defines tokens
+  (a lexer rule that makes one, or a literal in a parser rule, which gets a
+  `T__n` rule), ANTLR does not pass the option to that lexer: it numbers the
+  lexer's tokens from 1, then gives the parser the vocabulary's types too,
+  so one type stands for two tokens (`C=2` from the lexer and `A=2` from
+  `L`) and the parser expects types neither lexer produces. galop rejects
+  such a grammar with error 500 at the option's value instead of generating
+  that parser. A lexer of fragments only defines no token and is allowed.
 
 `//differential/omegaconf` and `//differential/python:omegaconf_parser`
 check omegaconf's split grammar (its lexer has five modes) in both Go flavors
