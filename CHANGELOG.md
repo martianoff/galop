@@ -31,6 +31,18 @@ lists every merged pull request.
   same rule. The differential tests now compare every label field, through
   its getter, between ANTLR's contexts and the antlr flavor's. The Python
   antlr flavor was right.
+- **Fixed:** a combined grammar with the `tokenVocab` option and no lexer of
+  its own (`grammar P; options { tokenVocab = L; }` with no lexer rules and
+  no literals, as FHIR's `FSH.g4` and formancehq/numscript's
+  `Numscript.g4` are) numbered its tokens itself, in order of use, where
+  ANTLR gives it `L`'s types. In TypeScript and native Python the parser
+  then disagreed with the lexer on every token type, and the Go antlr
+  flavor's token checks did not compile. It now takes `L`'s vocabulary in
+  every target and flavor, as a parser grammar does. A combined grammar
+  with the option whose own lexer defines tokens is error 500 for now:
+  ANTLR numbers that lexer's tokens apart from the vocabulary's, so one
+  type stands for two tokens (see
+  [design](docs/DESIGN.md#token-vocabularies)).
 
 ## 0.15.0
 

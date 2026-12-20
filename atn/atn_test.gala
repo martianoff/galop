@@ -400,3 +400,52 @@ X : 'x' ; Y : 'y' ; Z : 'z' ;
 `)
     IsTrue(t, consumingStatesOwned(c.Parser.Get()))
 }
+
+// withVocab parses src and gives it the vocabulary of ANTLR's `.tokens` file
+// for `lexer grammar L; WS : [ \t]+ -> skip ; A : 'a' ; B : 'b' ;`, as the
+// tool does for a grammar whose tokenVocab option names L.
+func withVocab(src string) g4.Grammar = g4.Parse(src) match {
+    case Right(g) => g.Copy(Vocab = Some(g4.TokenVocab(
+        ArrayOf(("WS", 1), ("A", 2), ("B", 3)),
+        ArrayOf(("'a'", 2), ("'b'", 3)),
+    )))
+    case Left(d) => go_builtins.Panic(s"parse: ${d.String()}")
+}
+
+// TestCombinedGrammarTakesVocabulary checks a combined grammar with the
+// tokenVocab option and no lexer: as with ANTLR 4.13.1, which makes it no
+// lexer, its tokens have the vocabulary's types (A=2, B=3), not types of
+// its own in order of use (B=1, A=2), and a token the vocabulary lacks
+// comes after them.
+func TestCombinedGrammarTakesVocabulary(t T) T = Compile(withVocab("grammar P;\noptions { tokenVocab = L; }\ns : B A C EOF ;\n")) match {
+    case Right(c) => {
+        val t1 = Eq(t, c.Vocab.Names, ArrayOf("<INVALID>", "WS", "A", "B", "C"))
+        val t2 = Eq(t1, c.Vocab.TypeOf("B"), Some(3))
+        val t3 = Eq(t2, c.Vocab.LiteralName(2), Some("'a'"))
+        IsTrue(t3, c.Lexer.IsEmpty())
+    }
+    case Left(errs) => Eq(t, errs.MkString("; "), "")
+}
+
+// TestCombinedGrammarWithLexerAndVocabulary checks that a combined grammar
+// with the tokenVocab option whose lexer defines tokens is rejected at the
+// option: ANTLR numbers that lexer's tokens apart from the vocabulary's, so
+// one type would stand for two tokens.
+func TestCombinedGrammarWithLexerAndVocabulary(t T) T = RunCases[string, string](t,
+    (sub, src, want) => Eq(sub, Compile(withVocab(src)).Fold((errs) => errs.Map(_.String()).MkString("; "), (_) => ""), want),
+    Case[string, string](
+        Name = "a lexer rule",
+        Input = "grammar P;\noptions { tokenVocab = L; }\ns : B C EOF ;\nC : 'c' ;\n",
+        Expected = "2:24: galop does not support the tokenVocab option in a combined grammar whose lexer defines tokens (lexer rules or parser literals) yet",
+    ),
+    Case[string, string](
+        Name = "a literal",
+        Input = "grammar P;\noptions { tokenVocab = L; }\ns : B 'a' EOF ;\n",
+        Expected = "2:24: galop does not support the tokenVocab option in a combined grammar whose lexer defines tokens (lexer rules or parser literals) yet",
+    ),
+    Case[string, string](
+        Name = "only a fragment",
+        Input = "grammar P;\noptions { tokenVocab = L; }\ns : B EOF ;\nfragment F : 'f' ;\n",
+        Expected = "",
+    ),
+)
