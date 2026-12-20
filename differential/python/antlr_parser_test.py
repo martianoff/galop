@@ -11,12 +11,15 @@ errors):
 
   - parse listener events (enterEveryRule, exitEveryRule, visitTerminal,
     visitErrorNode), with the lexer's and the parser's errors among them, in
-    order: each error's position, message, exception type and offending
+    order: each error's position, message, exception, offending token, and
+    the parser's state and expected tokens (getExpectedTokens);
+  - tree: every context's class, start and stop tokens, invoking state,
+    exception, labels (attributes not starting with "_"), and children,
+    tokens and error tokens alike (made-up ones included);
+  - an exception: its type, offending token and state, expected tokens
+    (getExpectedTokens, which reads ANTLR's ATN at that state through the
+    contexts' invoking states), and, for "no viable alternative", start
     token;
-  - tree: every context's class, start and stop tokens, exception (its type,
-    offending token and, for "no viable alternative", start token), labels
-    (attributes not starting with "_"), and children, tokens and error tokens
-    alike (made-up ones included);
   - token stream position after the parse, and number of syntax errors.
 
 Making galop's parser prints what making ANTLR's prints: ANTLR's version
@@ -26,7 +29,13 @@ With BailErrorStrategy, both must raise ParseCancellationException with the
 same exception type and offending token, after the same errors.
 
 Where ANTLR reports an error, ANTLR parses again as in a fresh process (see
-parser_test.py), which is what galop parses as.
+parser_test.py), which is what galop parses as; each parse starts with the
+ATN's cached next-token sets cleared, which ANTLR's error recovery changes.
+
+Before the inputs, every state of galop's parser that stands for a state of
+ANTLR's ATN (_ANTLR_STATE) must stand for one of its kind: a rule call of
+the same rule, a token or set match, a precedence predicate of the same
+precedence, a decision of the same kind, a loop back.
 """
 
 import contextlib
@@ -37,6 +46,8 @@ import sys
 import time
 
 from antlr4 import CommonTokenStream, InputStream
+from antlr4.atn.ATNState import ATNState
+from antlr4.atn.Transition import Transition
 from antlr4.dfa.DFA import DFA
 from antlr4.PredictionContext import PredictionContextCache
 from antlr4.error.ErrorListener import ErrorListener
@@ -48,9 +59,8 @@ from python.runfiles import runfiles
 from differential.python.parser_test import mutants, samples, shard
 
 # The context attributes the tree comparison leaves out: links (compared by
-# position), the invoking state (galop's is the parent rule's start state)
-# and the parser.
-SKIP = {"parser", "parentCtx", "children", "start", "stop", "exception", "invokingState"}
+# position) and the parser.
+SKIP = {"parser", "parentCtx", "children", "start", "stop", "exception"}
 
 
 def tok(t):
@@ -60,10 +70,19 @@ def tok(t):
     return (t.type, t.text, t.tokenIndex, t.line, t.column, t.channel)
 
 
+def expected(f):
+    """The token types f() gives, a getExpectedTokens."""
+    try:
+        return tuple(f())
+    except Exception as x:  # a state that is not ANTLR's can make it fail
+        return "raises %r" % x
+
+
 def exc(e):
     if e is None:
         return None
-    return (type(e).__name__, tok(e.offendingToken), tok(getattr(e, "startToken", None)))
+    return (type(e).__name__, tok(e.offendingToken), e.offendingState, expected(e.getExpectedTokens),
+            tok(getattr(e, "startToken", None)))
 
 
 class Trace(ParseTreeListener):
@@ -93,8 +112,11 @@ class Errors(ErrorListener):
         self.who = who
 
     def syntaxError(self, recognizer, symbol, line, column, msg, e):
-        self.out.append((self.who, line, column, msg, exc(e) if self.who == "parser" else type(e).__name__,
-                         tok(symbol)))
+        if self.who == "parser":
+            self.out.append((self.who, line, column, msg, exc(e), tok(symbol), recognizer.state,
+                             expected(recognizer.getExpectedTokens)))
+        else:
+            self.out.append((self.who, line, column, msg, type(e).__name__, tok(symbol)))
 
 
 def dump(node):
@@ -133,13 +155,66 @@ def ref(v):
     return (type(v).__name__, tok(v.start), tok(v.stop))
 
 
+def state_problems(galop, atn):
+    """Where galop's module's _ANTLR_STATE gives a state of ANTLR's ATN of
+    another kind than galop's state."""
+    A, trans, dec = galop._ANTLR_STATE, galop._TRANS, galop._S_DEC
+    # The states inside a set decision's alternatives, which the parse skips.
+    skipped = set()
+    for s in range(len(A)):
+        if dec[s] >= 0 and galop._DEC_SET_AFTER[dec[s]] >= 0:
+            todo = [t[1] for t in trans[s]]
+            while todo:
+                x = todo.pop()
+                if x not in skipped and x != galop._DEC_SET_AFTER[dec[s]]:
+                    skipped.add(x)
+                    todo.extend(t[1] for t in trans[x])
+    block_starts = (ATNState.BLOCK_START, ATNState.STAR_BLOCK_START, ATNState.PLUS_BLOCK_START)
+    decision_types = {0: block_starts, 1: (ATNState.BLOCK_START,), 2: (ATNState.STAR_LOOP_ENTRY,), 3: (ATNState.PLUS_LOOP_BACK,)}
+    problems = []
+    for s in range(len(A)):
+        if s in skipped:
+            continue
+        a = atn.states[A[s]] if 0 <= A[s] < len(atn.states) else None
+        t = a.transitions[0] if a is not None and a.transitions else None
+        kind, target, arg = trans[s][0] if trans[s] else (0, -1, 0)
+        if dec[s] >= 0 and galop._DEC_SET_AFTER[dec[s]] >= 0:
+            what, ok = "a set decision", t is not None and t.serializationType in (Transition.SET, Transition.ATOM)
+        elif dec[s] >= 0:
+            what = "a decision of kind %d" % galop._DEC_KIND[dec[s]]
+            ok = a is not None and a.stateType in decision_types[galop._DEC_KIND[dec[s]]] and a.decision >= 0
+        elif galop._S_SYNC[s] == 2:
+            what, ok = "a star loop's back", a is not None and a.stateType == ATNState.STAR_LOOP_BACK
+        elif galop._S_SYNC[s] == 1:
+            what, ok = "a plus loop's block start", a is not None and a.stateType == ATNState.PLUS_BLOCK_START
+        elif kind == 1:
+            rule = galop._S_RULE[target]
+            what = "a call of rule %d" % rule
+            ok = t is not None and t.serializationType == Transition.RULE and t.target.ruleIndex == rule
+        elif kind == 2:
+            what, ok = "a match of token %d" % arg, t is not None and t.serializationType == Transition.ATOM and t.label_ == arg
+        elif kind == 3:
+            what = "a set match"
+            ok = t is not None and t.serializationType in (Transition.SET, Transition.NOT_SET, Transition.WILDCARD)
+        elif kind == 4:
+            what = "a precedence predicate of %d" % arg
+            ok = t is not None and t.serializationType == Transition.PRECEDENCE and t.precedence == arg
+        else:
+            continue
+        if not ok or a.ruleIndex != galop._S_RULE[s]:
+            problems.append("galop's state %d, %s in rule %d, is ANTLR's state %d: %s" % (
+                s, what, galop._S_RULE[s], A[s], "none" if a is None else "%s in rule %d" % (type(a).__name__, a.ruleIndex)))
+    return problems
+
+
 def main(argv):
     sys.stdout.reconfigure(errors="backslashreplace")
     r = runfiles.Create()
     grammar, galop_class, base, start, sample_path = argv[:5]
     lexer_cls = getattr(importlib.import_module(grammar + "Lexer"), grammar + "Lexer")
     parser_cls = getattr(importlib.import_module(grammar + "Parser"), grammar + "Parser")
-    galop_cls = getattr(importlib.import_module(galop_class), galop_class)
+    galop_module = importlib.import_module(galop_class)
+    galop_cls = getattr(galop_module, galop_class)
     native_lexer = importlib.import_module(base + "_lexer")
 
     sentences = samples(r.Rlocation(sample_path))
@@ -202,15 +277,19 @@ def main(argv):
         return out.getvalue()
 
     problems = []
+    if hasattr(galop_module, "_ANTLR_STATE"):
+        problems.extend(state_problems(galop_module, parser_cls.atn))
     made = printed(galop_cls), printed(parser_cls)
     if made[0] != made[1]:
         problems.append("made, galop's parser prints %r, ANTLR's %r" % made)
     times = [0.0, 0.0]
     valid = 0
     for name, text in inputs:
+        clear_next_tokens()
         t0 = time.perf_counter()
         want = parse(parser_cls, text)
         t1 = time.perf_counter()
+        clear_next_tokens()
         got = parse(galop_cls, text)
         times[0] += t1 - t0
         times[1] += time.perf_counter() - t1
@@ -219,11 +298,14 @@ def main(argv):
         else:
             clear_next_tokens()
             want = fresh(text)
-            want_bail, got_bail = fresh(text, True), parse(galop_cls, text, True)
+            want_bail = fresh(text, True)
+            clear_next_tokens()
+            got_bail = parse(galop_cls, text, True)
             if want_bail != got_bail:
                 problems.append("%s %r: BailErrorStrategy:\n  ANTLR %s\n  galop %s" % (name, text[:80], want_bail, got_bail))
         # Without parse listeners galop builds the contexts directly where the
         # parse has no errors: the same tree and errors.
+        clear_next_tokens()
         plain = parse(galop_cls, text, listen=False)
         want_plain = ([x for x in want[0] if x[0] in ("lexer", "parser")],) + want[1:]
         if plain != want_plain:

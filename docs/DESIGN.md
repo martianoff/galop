@@ -153,10 +153,51 @@ runtime prediction and the speed ratios from regressing (see
   sees: it takes the lower alternative as soon as their configurations agree, as
   ANTLR does (Milvus's `(1 < A < {max)` reads as a range there, not as two
   comparisons). galop's network otherwise keeps its own states, numbered
-  differently from ANTLR's.
+  differently from ANTLR's; `ANTLRStates` gives ANTLR's number for the ones
+  the antlr flavor needs (see [ANTLR's state numbers](#antlrs-state-numbers)).
 - `Lexer`: the lexer ATN, rules in ANTLR's lexer order (implicit `T__n` rules first),
   `TokensStart` with one alternative per token rule, `RuleTokenType` per rule.
   Lexer commands sit on `LexerActions` transitions at the end of an alternative.
+
+### ANTLR's state numbers
+
+The antlr flavor hands ANTLR's state numbers to whoever reads them: a
+context's `invokingState`, the parser's `state` (`GetState()`) when an error
+listener runs, and a `RecognitionException`'s `offendingState`, from which
+ANTLR's runtime computes `getExpectedTokens()` by reading ANTLR's ATN at that
+state and the invoking states of the contexts above it. These are the numbers
+ANTLR's generated code sets with `self.state = N` (`p.SetState(N)`) before
+each element: a rule call's and a match's left state, a precedence
+predicate's, a block's or a `?`'s start state, a `*` loop's entry and, inside
+the loop, its loop back, a `+` loop's block start and, inside, its loop back.
+
+galop computes them as it builds its network, without ANTLR's tool or its
+ATN: `ANTLRStates` maps each of galop's states to the state of ANTLR's that
+the generated code has set when galop's walk is there. ANTLR 4.13.1's tool
+numbers states in the order its ATN factory makes them (every rule's start
+and stop state first, then each rule's elements in order, a block's start and
+end after its alternatives, a loop's states after its block) and then numbers
+them again without the ones it dropped (`ATNOptimizer.optimizeStates`). It
+drops the right state of a simple element, a token, set, wildcard, rule call,
+action or predicate (or a block of one alternative of one), when another
+element follows it in its alternative (`elemList`), and the right state of the
+element that ends an alternative of a block with a start state, through
+blocks of one alternative, when the `TailEpsilonRemover`'s walk from the
+alternative's start reaches it: the walk follows a rule call into the called
+rule and never to the state after the call, so an element after one that
+cannot be passed without calling a rule keeps its right state. The builder
+follows both (`antlrSize` and `dropsRight` in `atn/build.gala`), on ANTLR's view of the grammar:
+a block of single tokens is one set, a rule of them one set match, and a
+left-recursive rule's rewrite starts its primary block with the empty action
+`{}` and each op alternative with its predicate. Where galop's network has
+another shape than ANTLR's (a block galop matches as a set that ANTLR does
+not), the element's states are numbered as ANTLR's, so the elements after it
+are too.
+
+`//differential/python`'s antlr flavor tests first check every state the
+walk can be at against ANTLR's ATN (a call of the same rule, a match, a
+precedence predicate of the same precedence, a decision of the same kind, a
+loop back), then compare the numbers through the parsers (below).
 
 ### Left-recursive rules
 
@@ -1000,25 +1041,23 @@ The galop parser embeds an instance of ANTLR's generated parser, which never
 parses: it holds the error listeners, the token factory and the parser API a
 listener calls (`GetParserRuleContext`, `GetRuleInvocationStack`, the token and
 rule names). The galop parser passes it to the contexts it makes, as ANTLR's
-code passes itself. Some answers come from galop instead. galop's ATN numbers
-its states differently from ANTLR's (it has more of them; only the rule start
-and stop states agree), so ANTLR's methods that read ANTLR's ATN at the
-parser's state cannot answer, and would index it out of range. The galop
-parser answers them from its own tables, as ANTLR's do while an error listener
-runs: `GetExpectedTokens` gives the replay's expected set, turned into an
+code passes itself. Its state while an error listener runs, the contexts'
+invoking states and the exceptions' offending states are ANTLR's numbers (see
+[ANTLR's state numbers](#antlrs-state-numbers)): the walk keeps its own state
+and the call states of the rules being parsed in galop's numbers, and gives
+ANTLR's to what it hands out. A failed precedence predicate is a
+`FailedPredicateException`, made by ANTLR's runtime at that state. Some
+answers come from galop's tables, as ANTLR's do while an error listener runs: `GetExpectedTokens` gives the replay's expected set, turned into an
 `antlr.IntervalSet` by ANTLR's own `NextTokens` over a throwaway state (the
 runtime exports no other way to fill one); `IsExpectedToken` whether that set
 holds a token; and `GetExpectedTokensWithinCurrentRule` the state's next tokens
 within its rule, with epsilon where the rule's end can be reached
 (`StateNext`, `StateReachesEnd`). And `GetNumberOfSyntaxErrors` counts the
-errors it reported. **Difference:** `GetState()`, a context's invoking state
-and an exception's offending state are galop's state numbers, so what reads
-ANTLR's ATN at them elsewhere (`GetATN()` with one of them) does not apply.
-**Difference:** a list label's temporary attribute, which ANTLR's code fills
-before it appends (`_ID` for `ids+=ID`, `_e` for `es+=e`, `s<type>` for a
-literal of that token type, `_tset<n>` for a set, named after a state of
-ANTLR's ATN), is left unset (its getter, `Get_ID()`, gives nil); the list
-itself is ANTLR's.
+errors it reported. **Difference:** a list label's temporary attribute,
+which ANTLR's code fills before it appends (`_ID` for `ids+=ID`, `_e` for
+`es+=e`, `s<type>` for a literal of that token type, `_tset<n>` for a set,
+named after a state of ANTLR's ATN), is left unset (its getter, `Get_ID()`,
+gives nil); the list itself is ANTLR's.
 
 The differential tests compare the two parsers through an error listener and
 the trees: every call with its message, position, offending token, exception
@@ -1690,14 +1729,29 @@ flowchart LR
 - A grammar with actions or predicates, which the native parser does not
   read, gets a subclass that is ANTLR's parser, unchanged, with the reasons
   in the module's docstring.
+- **State numbers** are ANTLR's (see [ANTLR's state
+  numbers](#antlrs-state-numbers)). The antlr flavor's rule methods record
+  each node a rule call makes with the call's state in ANTLR's numbers
+  (`calls[child] = N`, a dictionary store, which the native flavor's code does
+  not have), for the context's invoking state. The recovering walk is the
+  native parser's, at galop's states; a subclass records, through the table
+  `_ANTLR_STATE`, the call state of each node, and the parser's state at each
+  error it reports and at each error that ends a rule. The replay sets the
+  parser's `state` to the call's before building a called rule, and to the
+  error's before making its exception and reporting it, so the exception's
+  `offendingState` and `getExpectedTokens()` are ANTLR's. After a
+  left-recursive rule, `state` is its loop's entry or loop back, where
+  ANTLR's code decided last. The bail replay tracks the state the same way.
 
 `//differential/python`'s `<grammar>_parser_antlr_test` checks it against
 ANTLR's parser on the inputs of the native parser's test: the parse listener
 events with the lexer's and parser's errors among them (position, message,
-exception and offending token), every context (class, start and stop tokens,
-exception, labels, children, error nodes and made-up tokens), the stream's
-position and the number of syntax errors; and with `BailErrorStrategy`, the
-errors and the exception.
+exception with its offending state and expected tokens, offending token, and
+the parser's state and expected tokens), every context (class, start and stop
+tokens, invoking state, exception, labels, children, error nodes and made-up
+tokens), the stream's position and the number of syntax errors; and with
+`BailErrorStrategy`, the errors and the exception. It first checks every
+state the walk can be at against ANTLR's ATN.
 
 The parser module names no ANTLR version: it subclasses the parser of
 whichever ANTLR tool generated it, whose constructor checks that version
@@ -1712,9 +1766,11 @@ the same way, with each version's ANTLR tool and `lexer_test.py` and
 **Differences**, none of which a parse listener, visitor or error listener
 sees in a valid parse:
 
-- A context's `invokingState`, and the parser's `state`, are the ANTLR ATN
-  start state of the rule being parsed, not the state of the call: galop's
-  tree does not record call sites.
+- The parser's `state` is ANTLR's where an error listener, a context's
+  `invokingState` or an exception (`offendingState`, `getExpectedTokens()`)
+  reads it, and after the parse; a parse listener that reads it between
+  errors sees the state of the last rule call or error (see [ANTLR's state
+  numbers](#antlrs-state-numbers)).
 - The parse is the one ANTLR's default LL prediction mode makes. A parser set
   to SLL mode gets the LL tree, which differs from ANTLR's SLL one only for a
   grammar SLL cannot parse; error listeners' `reportAmbiguity`,

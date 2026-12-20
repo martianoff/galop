@@ -168,16 +168,18 @@ class _Proto:
 
 class _Direct:
     """Builds ANTLR's contexts for a native tree without syntax errors, for a
-    parser without parse listeners: the contexts, their fields and the
-    parser's state are what _Build leaves, without calling the parser's
-    methods for each node and token."""
+    parser without parse listeners: the contexts and their fields are what
+    _Build leaves, without calling the parser's methods for each node and
+    token. calls maps each node a rule call made to its context's invoking
+    state; state is the parser's state after the outermost rule, if it is
+    left-recursive (see _galop_parse)."""
 
-    def __init__(self, parser, tables, tree):
+    def __init__(self, parser, tables, tree, calls):
         self.p = parser
         self.tables = tables
         self.tree = tree
+        self.calls = calls
         self.antlr = tree.tokens.antlr
-        # state is the parser's state as ANTLR's methods would set it.
         self.state = parser.state
         self.proto = _Proto()
         # before is the token before the parse's first, the stop token of a
@@ -215,10 +217,11 @@ class _Direct:
         children = ctx.children
         if children is None:
             children = ctx.children = []
+        calls = self.calls
         for j in range(first, len(kids)):
             k = kids[j]
             if k >= 0:
-                child = self.build(k, ctx)
+                child = self.build(k, ctx, calls[k])
                 if tree.node_label[k]:
                     self.label(ctx, rule, tree.node_label[k], child)
                 continue
@@ -233,21 +236,19 @@ class _Direct:
         if not children:
             ctx.children = None
 
-    def build(self, node, parent):
+    def build(self, node, parent, invoking):
         tree = self.tree
         rule = tree.rule[node]
         if _RECURSIVE[rule]:
-            return self.build_recursive(node, rule, parent)
-        ctx = self.context(rule, tree.alt[node], parent, self.state, self.antlr[tree.start[node]])
-        self.state = self.tables.start[rule]
+            return self.build_recursive(node, rule, parent, invoking)
+        ctx = self.context(rule, tree.alt[node], parent, invoking, self.antlr[tree.start[node]])
         if parent is not None:
             parent.addChild(ctx)
         self.kids(node, ctx, 0)
         ctx.stop = self.stop(node)
-        self.state = ctx.invokingState
         return ctx
 
-    def build_recursive(self, node, rule, parent):
+    def build_recursive(self, node, rule, parent, parent_state):
         tree = self.tree
         chain = [node]
         while True:
@@ -257,11 +258,9 @@ class _Direct:
             else:
                 break
         chain.reverse()
-        parent_state = self.state
         start = self.tables.start[rule]
         primary = chain[0]
         ctx = self.context(rule, tree.alt[primary], parent, parent_state, self.antlr[tree.start[primary]])
-        self.state = start
         self.kids(primary, ctx, 0)
         ctx.stop = self.stop(primary)
         for i in range(1, len(chain)):
@@ -283,6 +282,8 @@ class _Direct:
         ctx.parentCtx = parent
         if parent is not None:
             parent.addChild(ctx)
+        # The generated code's last state: the loop's, at its last decision.
+        self.state = _LOOP_STATES[rule][len(chain) > 1]
         return ctx
 
 
@@ -291,12 +292,16 @@ class _Build:
     tree-building methods. events are the errors to report, in order, as
     (node, kids, how, error): a syntax error (a ParseError) while node has
     kids children (how 0); a lexer error (the lexer listener's arguments) at
-    its point of Tree.lexer_points."""
+    its point of Tree.lexer_points. calls maps each node a rule call made to
+    its context's invoking state; exc_states are the parser's states at the
+    tree's exceptions, and a ParseError's state the parser's at its report,
+    in ANTLR's state numbers."""
 
-    def __init__(self, parser, tables, tree, events):
+    def __init__(self, parser, tables, tree, events, calls, exc_states=()):
         self.p = parser
         self.tables = tables
         self.tree = tree
+        self.calls = calls
         self.ts = tree.tokens
         self.events = events
         self.next_event = 0
@@ -307,8 +312,8 @@ class _Build:
             labels.setdefault(node, []).append((tok, label))
         self.token_labels = labels
         exceptions = {}
-        for node, at, kind, start in tree.exceptions:
-            exceptions.setdefault(node, []).append((at, kind, start))
+        for (node, at, kind, start), state in zip(tree.exceptions, exc_states):
+            exceptions.setdefault(node, []).append((at, kind, start, state))
         self.exceptions = exceptions
         # The left-recursive nodes whose loop began an iteration that an
         # error ended, with their number of children then.
@@ -343,13 +348,16 @@ class _Build:
             return
         e = None
         if err.kind:
-            e = self.exception(err.kind, err.token, err.start, err.msg)
+            e = self.exception(err.kind, err.token, err.start, err.msg, err.state)
             self.reported[(err.node, err.token)] = e
+        self.p.state = err.state
         self.p.notifyErrorListeners(err.msg, self.token(err.token), e)
 
-    def exception(self, kind, at, start, msg):
-        """The RecognitionException ANTLR raises for an error of kind at token at."""
+    def exception(self, kind, at, start, msg, state):
+        """The RecognitionException ANTLR raises for an error of kind at token
+        at, in ANTLR's state state."""
         p = self.p
+        p.state = state
         tok = self.token(at)
         if kind == NO_VIABLE_ALT:
             return _NoViableAlt(p, p._input, self.token(start) if start >= 0 else tok, tok, None, p._ctx)
@@ -362,9 +370,9 @@ class _Build:
 
     def set_exception(self, node, ctx):
         """Sets the exception of node's context, ctx, if an error ended it."""
-        for at, kind, start in self.exceptions.get(node, ()):
+        for at, kind, start, state in self.exceptions.get(node, ()):
             e = self.reported.get((node, at))
-            ctx.exception = e if e is not None else self.exception(kind, at, start, "rule {}?")
+            ctx.exception = e if e is not None else self.exception(kind, at, start, "rule {}?", state)
 
     def token(self, i):
         """ANTLR's token i; past the tokens, the one the recovery made up, made
@@ -423,6 +431,8 @@ class _Build:
             self.flush(node, j, 0)
             k = kids[j]
             if k >= 0:
+                # The generated code sets the call's state before the call.
+                p.state = self.calls[k]
                 child = self.build(k)
                 if tree.node_label[k]:
                     self.label(p._ctx, rule, tree.node_label[k], child)
@@ -539,15 +549,63 @@ class _Build:
             self.kids(n, 1)
             self.end(n)
             self.set_exception(n, ctx)
+        # The generated code's last state: the loop's, at its last decision,
+        # unless an error ended the rule.
+        if chain[-1] not in self.exceptions:
+            p.state = _LOOP_STATES[rule][len(chain) > 1]
         p.unrollRecursionContexts(parent)
         return ctx
 
 
+def _antlr_state(s):
+    """The number of galop's state s in ANTLR's ATN (see ANTLRStates in
+    galop's atn/atn.gala); -1 for none."""
+    return _ANTLR_STATE[s] if s >= 0 else -1
+
+
+class _Walk(_Recovery):
+    """The recovering walk, recording what it does in ANTLR's state numbers:
+    each node a rule call made, with its context's invoking state (calls);
+    the parser's state at each error it reports (err_states) and at each
+    error that ends a rule (exc_states, as Tree.exceptions)."""
+
+    __slots__ = ("calls", "err_states", "exc_states")
+
+    def __init__(self, ts):
+        _Recovery.__init__(self, ts)
+        self.calls = {}
+        self.err_states = []
+        self.exc_states = []
+
+    def _finish(self, f):
+        node = _Recovery._finish(self, f)
+        self.calls[node] = _antlr_state(f[1])
+        return node
+
+    def _report_err(self, err):
+        n = len(self.errs)
+        _Recovery._report_err(self, err)
+        if len(self.errs) > n:
+            self.err_states.append(_antlr_state(self.state))
+
+    def _error_exit(self, err):
+        self.exc_states.append(_antlr_state(self.state))
+        _Recovery._error_exit(self, err)
+
+
 class _BailReplay(_Replay):
     """The first-error replay under BailErrorStrategy, whose sync does nothing
-    and whose recoverInline raises at once; peek is how far it read."""
+    and whose recoverInline raises at once; peek is how far it read. state is
+    the parser's state as the generated code sets it, and pred the state an
+    alternative the last decision took starts at: a precedence predicate's
+    in an op alternative of a left-recursive rule (galop's numbers)."""
 
-    __slots__ = ()
+    __slots__ = ("state", "pred")
+
+    def __init__(self, ts):
+        _Replay.__init__(self, ts)
+        self.state = -1
+        self.pred = -1
 
     def _la(self, i):
         j = self.pos + i - 1
@@ -557,9 +615,18 @@ class _BailReplay(_Replay):
         return types[j] if j < len(types) else types[-1]
 
     def _sync(self, s, block_start):
-        return
+        self.state = s
+
+    def _decide(self, d, s, from_back):
+        # A star loop's next iteration decides at its loop back's state.
+        if not (_DEC_KIND[d] == 2 and from_back):
+            self.state = s
+        alt = _Replay._decide(self, d, s, from_back)
+        self.pred = _TRANS[s][alt - 1][1]
+        return alt
 
     def _recover_inline(self, s, nxt):
+        self.state = s
         raise _Report(self.pos, "mismatched input")
 
 
@@ -585,6 +652,7 @@ def _bail(parser, ts, rule):
         if at <= read:
             call[0].getErrorListenerDispatch().syntaxError(*call)
     tok = ts.antlr[err.at]
+    parser.state = _antlr_state(r.pred if kind == FAILED_PREDICATE else r.state)
     if kind == NO_VIABLE_ALT:
         e = _NoViableAlt(parser, parser._input, ts.antlr[err.start] if err.start >= 0 else tok, tok, None, parser._ctx)
     elif kind == FAILED_PREDICATE:
@@ -609,18 +677,21 @@ def _galop_parse(parser, rule):
     if np is None and isinstance(parser._errHandler, _Bail):
         raise _bail(parser, ts, rule) from None
     events = []
+    exc_states = ()
     if np is not None and not ts.errors:
-        tree, root = np._tree(), np.root
+        tree, root, calls = np._tree(), np.root, np.calls
     else:
         # The recovering walk, also for a valid parse with lexer errors: it
         # finds where ANTLR reads the token after each.
-        r = _Recovery(ts)
+        r = _Walk(ts)
         root = r.recover(rule)
         tree = r.tree()
+        calls, exc_states = r.calls, r.exc_states
         points = tree.lexer_points
         # Where each error and lexer error is in events, to place iterations.
         at_error, at_lexed = [-1], [-1]
-        for e in r.errors():
+        for e, state in zip(r.errors(), r.err_states):
+            e.state = state
             while len(at_lexed) <= e.lexed:
                 events.append(points[len(at_lexed) - 1] + (ts.errors[len(at_lexed) - 1],))
                 at_lexed.append(len(events) - 1)
@@ -637,13 +708,14 @@ def _galop_parse(parser, rule):
         tables = _Tables(cls)
         cls._galop_tables = tables
     if np is not None and not ts.errors and tables.direct and not parser._parseListeners and parser.buildParseTrees:
-        d = _Direct(parser, tables, tree)
-        ctx = d.build(root, parser._ctx)
-        parser.state = d.state
+        d = _Direct(parser, tables, tree, calls)
+        ctx = d.build(root, parser._ctx, parser.state)
+        if _RECURSIVE[rule]:
+            parser.state = d.state
         # The stream is past the tokens the parse consumed, as consume leaves it.
         parser._input.seek(ts.antlr[np.pos].tokenIndex)
         return ctx
-    b = _Build(parser, tables, tree, events)
+    b = _Build(parser, tables, tree, events, calls, exc_states)
     b.flush(-1, 0, 0)
     ctx = b.build(root)
     b.finish()

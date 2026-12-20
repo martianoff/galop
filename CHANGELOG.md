@@ -5,6 +5,22 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the antlr flavor (Go and Python) gave galop's own ATN state
+  numbers where ANTLR gives its own: a `RecognitionException`'s offending
+  state, the parser's state while an error listener runs and a context's
+  invoking state. What ANTLR's runtime reads of its ATN at them was then
+  wrong: in Python, `e.getExpectedTokens()` and the parser's
+  `getExpectedTokens()` (`<INVALID>` instead of `'}'` in latex2sympy2's
+  error messages), or an exception from the runtime. They are now the numbers
+  ANTLR's generated parser sets, which galop works out as it builds its
+  network, the way ANTLR 4.13.1's tool numbers its ATN (see
+  [design](docs/DESIGN.md#antlrs-state-numbers)); the parse costs one
+  dictionary store per rule call in Python, nothing in Go. A failed
+  precedence predicate in the Go antlr flavor is now a
+  `FailedPredicateException`, as in ANTLR. The differential tests compare
+  the parser's state, every exception's offending state and expected tokens
+  and every context's invoking state with ANTLR's, and check each of galop's
+  states against ANTLR's ATN.
 - **Improved:** galop allocates far less memory while it generates a
   parser: the lookahead analysis reuses its working memory from one closure
   to the next, merges and interns contexts without building strings, and

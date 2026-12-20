@@ -43,6 +43,7 @@ func antlrParserFile(in codegen.Input) Array[codegen.OutputFile] = (in.Compiled.
                 rules = in.Compiled.Rules,
                 plans = an.Plans,
                 analysis = an,
+                antlr = true,
             ), in.Grammar)
             case problems => antlrFallback(in.Grammar, problems)
         }
@@ -87,7 +88,10 @@ func antlrFallback(g g4.Grammar, problems Array[string]) string {
 // antlrTables renders what the replay needs of each rule: the names of its
 // context classes (the rule's, then its labeled alternatives', as the tree
 // numbers them), its labels as (attribute, whether a list label), and
-// whether it is left-recursive.
+// whether it is left-recursive; by galop's state, the number of the state
+// of ANTLR's ATN the generated code has set there (atn.ATN.ANTLRStates); and
+// by left-recursive rule, the states its loop decides at, the loop entry and
+// back, in ANTLR's numbers.
 func antlrTables(e penv) string {
     val contexts = e.rules.Map((r) => {
         val alts = atn.SourceAlts(r).Collect((a) => a.Label).Distinct()
@@ -101,7 +105,20 @@ func antlrTables(e penv) string {
         "_CONTEXT_NAMES = (\n" + contexts.MkString("\n") + "\n)\n",
         "_LABELS = (\n" + labels.MkString("\n") + "\n)\n",
         pyInts("_RECURSIVE", e.rules.Map((r) => if (e.recursive(r.Index)) 1 else 0)),
+        pyInts("_ANTLR_STATE", e.parser.ANTLRStates),
+        "_LOOP_STATES = (\n" + e.rules.Map((r) => "    " + loopStates(e, r) + ",").MkString("\n") + "\n)\n",
     ).MkString("\n")
+}
+
+// loopStates is _LOOP_STATES's entry for rule r: the ANTLR numbers of the
+// entry and back of a left-recursive rule's loop, None for another rule.
+func loopStates(e penv, r atn.RuleIR) string = r.Alts.HeadOption().FlatMap(_.Steps.LastOption()) match {
+    case Some(atn.Loop(_, d, _, _)) if r.Rewrite.IsDefined() => {
+        val entry = e.parser.Decisions.Get(d).State
+        val back = e.parser.States.Find((s) => s.Kind == atn.StarLoopBackState() && s.Out.Exists(_.Target() == entry)).Map(_.Id).GetOrElse(-1)
+        s"(${e.parser.ANTLRStates.Get(entry)}, ${e.parser.ANTLRStates.Get(back)})"
+    }
+    case _ => "None"
 }
 
 // labelKind is how the replay stores a rule's label: a list label (`+=`) if

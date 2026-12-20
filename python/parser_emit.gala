@@ -37,6 +37,7 @@ struct penv(
     analysis analysis.Analysis,
     listener bool = false,
     visitor bool = false,
+    antlr bool = false,
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -108,7 +109,7 @@ func parserBody(e penv, nodes string) string {
         pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0)) +
         (if (e.rules.Exists((r) => itemsIn(e, r))) itemsSwitch else "")
     ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate + "\n" + nodes + "\n" +
-        atnTables(e) + errorTables(e) + recoveryTables(e) + predictTemplate + parserTemplate + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsTemplate + recoveryTemplate + parseTemplate + entries
+        atnTables(e) + errorTables(e) + recoveryTables(e) + predictTemplate + parserState(e) + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsTemplate + recoveryTemplate + parseTemplate + entries
 }
 
 // stepSets are the token sets steps match with MatchSet.
@@ -180,7 +181,7 @@ func itemsIn(e penv, r atn.RuleIR) bool = e.analysis.Repair.ScopesItems(r.Index)
 // item starts: a node is added once its rule's children are, every call
 // among the entry's own steps sets child, and the entry is the outermost
 // rule, so its latest child is the tree's latest node (-1 before any).
-func itemStep(rule int, follow int, ind string) Array[string] = ArrayOf(
+func itemStep(e penv, rule int, follow int, from int, ind string) Array[string] = ArrayOf(
     s"${ind}self.stack.append($follow)",
     s"${ind}at, kids = self.pos, self.kids",
     s"${ind}self.kids = []",
@@ -191,7 +192,17 @@ func itemStep(rule int, follow int, ind string) Array[string] = ArrayOf(
     s"${ind}self.kids = kids",
     s"${ind}self.stack.pop()",
     s"${ind}self.kids.append(child)",
-)
+).AppendAll(recordCall(e, from, ind))
+
+// recordCall records, in the antlr flavor, the state of the rule call at
+// galop's state from in ANTLR's ATN as the invoking state of child's context.
+func recordCall(e penv, from int, ind string) Array[string] =
+    if (e.antlr) ArrayOf(s"${ind}self.calls[child] = ${e.parser.ANTLRStates.Get(from)}") else EmptyArray[string]()
+
+// parserState is parserTemplate, with the antlr flavor's calls.
+func parserState(e penv) string =
+    if (e.antlr) fill(parserTemplate, "@CALLSLOT@", ", \"calls\"", "@CALLINIT@", "\n        self.calls = {}")
+    else fill(parserTemplate, "@CALLSLOT@", "", "@CALLINIT@", "")
 
 // itemsSwitch is the module's switch for items: a test turns it off to
 // compare with the parse without them.
@@ -249,8 +260,8 @@ func steps(e penv, ss Array[atn.Step], sc scope, ind string) Array[string] = ss.
 func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
     case atn.MatchToken(t, label) => tokenStep(s"self._match(${e.tokenName(t)})", label, sc.Labels, ind)
     case atn.MatchSet(set, label, _) => tokenStep(s"self._match_in(${sc.SetName(set)})", label, sc.Labels, ind)
-    case atn.CallRule(rule, follow, _, _, _) if sc.ItemCall => itemStep(rule, follow, ind)
-    case atn.CallRule(rule, follow, label, precedence, _) => {
+    case atn.CallRule(rule, follow, _, _, from) if sc.ItemCall => itemStep(e, rule, follow, from, ind)
+    case atn.CallRule(rule, follow, label, precedence, from) => {
         val call = if (e.recursive(rule)) s"self._r$rule($precedence)" else s"self._r$rule()"
         // Full-context prediction reads the call stack.
         val (push, pop) = (ArrayOf(s"${ind}self.stack.append($follow)"), ArrayOf(s"${ind}self.stack.pop()"))
@@ -258,7 +269,7 @@ func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
             case Some(l) => ArrayOf(s"${ind}self.kids.append(child)", s"${ind}self.node_label[child] = ${sc.Labels.IndexOf(l.Name) + 1}")
             case None() => ArrayOf(s"${ind}self.kids.append(child)")
         }
-        push.Append(s"${ind}child = $call").AppendAll(pop).AppendAll(store)
+        push.Append(s"${ind}child = $call").AppendAll(pop).AppendAll(store).AppendAll(recordCall(e, from, ind))
     }
     case atn.Choose(d, alts, exitAlt) => {
         val branches = alts.ZipWithIndex().Map((ai) => (atn.AltNumber(exitAlt, ai.V2), steps(e, ai.V1, sc, ind + "    ")))
