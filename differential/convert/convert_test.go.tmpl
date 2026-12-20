@@ -600,8 +600,9 @@ func TestRecoveryMatchesANTLR(t *testing.T) {
 // observed is everything an error listener sees of a parser, ANTLR's or the
 // antlr flavor's: each error's position, message, offending token and
 // exception, and the parser's expected tokens, rule stack and context
-// (its type and number of children) when the error is reported. ATN state
-// numbers are left out: the antlr flavor's are galop's.
+// (its type and number of children) when the error is reported, with the
+// parser's state and the exception's offending state (ANTLR's ATN state
+// numbers).
 type observed struct {
 	*antlr.DefaultErrorListener
 	reports []string
@@ -616,14 +617,14 @@ func (l *observed) SyntaxError(rec antlr.Recognizer, offending interface{}, line
 	if e != nil && e.GetOffendingToken() != nil {
 		offendingOfE = fmt.Sprint(e.GetOffendingToken().GetTokenIndex())
 	}
-	l.reports = append(l.reports, fmt.Sprintf("%d:%d: %s | token %d | %T %s | expected %s | stack %v | %T with %d children",
-		line, column, msg, tok.GetTokenIndex(), e, offendingOfE, expectedText(p.GetExpectedTokens()),
+	l.reports = append(l.reports, fmt.Sprintf("%d:%d: %s | token %d | %T %s at %d | state %d | expected %s | stack %v | %T with %d children",
+		line, column, msg, tok.GetTokenIndex(), e, offendingOfE, offendingState(reflect.ValueOf(e)), p.GetState(), expectedText(p.GetExpectedTokens()),
 		p.GetRuleInvocationStack(nil), ctx, ctx.GetChildCount()))
 }
 
 // dumpTree prints every node of an ANTLR tree: each context's type, start
-// and stop tokens, exception and label fields, each token's index and text,
-// error nodes marked.
+// and stop tokens, invoking state, exception (with its offending state) and
+// label fields, each token's index and text, error nodes marked.
 func dumpTree(t antlr.Tree) string {
 	var b strings.Builder
 	var walk func(antlr.Tree, string)
@@ -638,7 +639,7 @@ func dumpTree(t antlr.Tree) string {
 			if n.GetStop() != nil {
 				stop = n.GetStop().GetTokenIndex()
 			}
-			fmt.Fprintf(&b, "%s%T %d..%d exception %s%s\n", ind, n, n.GetStart().GetTokenIndex(), stop, exceptionType(n), dumpLabels(n))
+			fmt.Fprintf(&b, "%s%T %d..%d invoked at %d exception %s%s\n", ind, n, n.GetStart().GetTokenIndex(), stop, n.GetInvokingState(), exceptionType(n), dumpLabels(n))
 			for _, c := range n.GetChildren() {
 				walk(c, ind+"  ")
 			}
@@ -821,5 +822,20 @@ func exceptionType(ctx antlr.ParserRuleContext) string {
 	if !f.IsValid() || f.IsNil() {
 		return "<nil>"
 	}
-	return f.Elem().Type().String()
+	return fmt.Sprintf("%s at %d", f.Elem().Type(), offendingState(f.Elem()))
+}
+
+// offendingState is the state a RecognitionException records the parser was
+// in when it arose, which ANTLR's Go runtime keeps unexported; -2 for none.
+func offendingState(e reflect.Value) int64 {
+	for e.Kind() == reflect.Pointer || e.Kind() == reflect.Interface {
+		if e.IsNil() {
+			return -2
+		}
+		e = e.Elem()
+	}
+	if !e.IsValid() {
+		return -2
+	}
+	return e.FieldByName("offendingState").Int()
 }

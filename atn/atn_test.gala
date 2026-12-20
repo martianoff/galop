@@ -449,3 +449,25 @@ func TestCombinedGrammarWithLexerAndVocabulary(t T) T = RunCases[string, string]
         Expected = "",
     ),
 )
+
+// TestANTLRStateNumbers checks ANTLRStates against the numbers ANTLR 4.13.1's
+// generated parser sets (`self.state = N`) for this grammar: each match,
+// rule call and precedence predicate, and each decision, by rule. Rule b is
+// one set match in ANTLR, which galop decides at (its alternatives' matches
+// are not reached).
+func TestANTLRStateNumbers(t T) T {
+    val src = "grammar N;\ns : A b? (C | D) (b | A c)* E+ EOF ;\nb : A | B ;\nc : b C | ;\ne : e '*' e | '-' e | A ;\n" +
+        "A : 'a' ; B : 'b' ; C : 'c' ; D : 'd' ; E : 'e' ;\n"
+    val net = compiled(t, src).Parser.Get()
+    val named = (s State) => s"${net.RuleNames.Get(s.Rule)}:${net.ANTLRStates.Get(s.Id)}"
+    val steps = net.States.Filter((s) => net.RuleNames.Get(s.Rule) != "b").FlatMap((s) => s.Out.Collect({
+        case RuleCall(_, _, _) => named(s)
+        case Atom(_, _) => named(s)
+        case SetMatch(_, _) => named(s)
+        case PrecedencePredicate(_, _, _) => named(s)
+    }).Take(1))
+    val t1 = Eq(t, steps.Sorted(), ArrayOf("c:30", "c:31", "e:37", "e:38", "e:39", "e:42", "e:43", "e:44",
+        "s:12", "s:13", "s:14", "s:15", "s:21", "s:26", "s:8", "s:9").Sorted())
+    val decisions = net.Decisions.Map((d) => named(net.State(d.State)))
+    Eq(t1, decisions.Sorted(), ArrayOf("b:28", "s:10", "s:16", "s:18", "s:24", "c:34", "e:40", "e:47").Sorted())
+}

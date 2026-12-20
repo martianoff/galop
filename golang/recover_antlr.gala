@@ -17,8 +17,9 @@ import (
 // listener asks of its recognizer (its context, rule invocation stack and
 // current token are set to ANTLR's at each report); the galop parser answers
 // GetExpectedTokens from its own state machine. ATN state numbers (GetState,
-// a context's invoking state) are galop's, which differ from ANTLR's. PFX,
-// PARSER and @EOF@ are filled as in parserCore.
+// a context's invoking state, an exception's offending state) are ANTLR's:
+// galop's walk is at its own states, which PFXANTLRState numbers as ANTLR's
+// ATN does. PFX, PARSER and @EOF@ are filled as in parserCore.
 //
 // The contexts are built as ANTLR's parser builds them: a rule's context is
 // added to its parent's children when the rule starts, a labeled
@@ -33,8 +34,8 @@ val antlrRecoverySource = `
 // being parsed.
 type PFXRecovery struct {
 	e PFXEmu
-	// state is ANTLR's GetState(): the ATN state of the generated code's
-	// last SetState.
+	// state is ANTLR's GetState(), in galop's numbering: the ATN state of
+	// the generated code's last SetState.
 	state int32
 	// The default error strategy's errorRecoveryMode, lastErrorIndex and
 	// lastErrorStates.
@@ -42,8 +43,10 @@ type PFXRecovery struct {
 	lastIndex  int
 	lastStates []int32
 	// ctxs are the contexts of the rules being parsed, innermost last; the
-	// parser's stack holds their return states, as in the replay.
-	ctxs []antlr.ParserRuleContext
+	// parser's stack holds their return states, as in the replay, and calls
+	// the states that called them, in galop's numbering.
+	ctxs  []antlr.ParserRuleContext
+	calls []int32
 	// root is the entry rule's context, once the rule is done.
 	root antlr.ParserRuleContext
 	// conjured are the tokens single-token insertion made up: a token
@@ -83,7 +86,7 @@ func (r *PFXRecovery) enter(rule, invoking int32) {
 	if len(r.ctxs) > 0 {
 		parent = r.top()
 	}
-	ctx := p.newContext(rule, parent, int(invoking))
+	ctx := p.newContext(rule, parent, int(PFXANTLRStateOf(invoking)))
 	ctx.SetStart(p.toks[p.pos])
 	// A left-recursive rule's context joins its parent when the rule ends
 	// (EnterRecursionRule, UnrollRecursionContexts).
@@ -91,6 +94,7 @@ func (r *PFXRecovery) enter(rule, invoking int32) {
 		parent.AddChild(ctx)
 	}
 	r.ctxs = append(r.ctxs, ctx)
+	r.calls = append(r.calls, invoking)
 	if alt := PFXRuleAlt[rule]; alt != 0 {
 		r.enterOuterAlt(alt)
 	}
@@ -147,7 +151,9 @@ func (r *PFXRecovery) exit() (int32, int32) {
 	p := r.e.p
 	n := len(r.ctxs) - 1
 	ctx := r.ctxs[n]
+	invoking := r.calls[n]
 	r.ctxs = r.ctxs[:n]
+	r.calls = r.calls[:n]
 	if p.pos > 0 {
 		ctx.SetStop(p.toks[p.pos-1])
 	} else {
@@ -160,7 +166,6 @@ func (r *PFXRecovery) exit() (int32, int32) {
 	if PFXRuleRecursive[ctx.GetRuleIndex()] {
 		r.top().AddChild(ctx)
 	}
-	invoking := int32(ctx.GetInvokingState())
 	if l := PFXStateLabel[invoking]; l != 0 {
 		p.setLabel(r.top(), l, nil, ctx)
 	}
@@ -248,9 +253,14 @@ func (r *PFXRecovery) pend(err *PFXEmuError) {
 	p := r.e.p
 	r.e.pending = err
 	r.syncParser()
-	if err.noViable {
+	switch {
+	case err.noViable:
 		r.exc = antlr.NewNoViableAltException(p, p.input, p.toks[err.start], p.toks[err.at], nil, r.top())
-	} else {
+	case strings.HasPrefix(err.msg, "rule "):
+		// "rule <name> failed predicate: {<predicate>}?"
+		pred := err.msg[strings.IndexByte(err.msg, '{')+1 : len(err.msg)-2]
+		r.exc = antlr.NewFailedPredicateException(p, pred, "")
+	default:
 		r.exc = antlr.NewInputMisMatchException(p)
 	}
 }
@@ -285,11 +295,10 @@ func (r *PFXRecovery) notify(err *PFXEmuError, exc antlr.RecognitionException) {
 
 // syncParser sets the embedded parser's state, context and current token to
 // ANTLR's at this point of its parse, for error listeners and exceptions.
-// The state is galop's number for it: galop's state machine numbers its
-// states differently from ANTLR's.
 func (r *PFXRecovery) syncParser() {
 	p := r.e.p
-	p.SetState(int(r.state))
+	p.state = r.state
+	p.SetState(int(PFXANTLRStateOf(r.state)))
 	p.SetParserRuleContext(r.top())
 	p.input.Seek(p.toks[p.pos].GetTokenIndex())
 }
@@ -336,8 +345,8 @@ func (p *PARSER) IsExpectedToken(symbol int) bool {
 // rule, and antlr.TokenEpsilon when the rule's end can be reached. galop
 // answers it from its own state machine, as GetExpectedTokens.
 func (p *PARSER) GetExpectedTokensWithinCurrentRule() *antlr.IntervalSet {
-	s := p.GetState()
-	if s < 0 || s >= len(PFXStateNext) {
+	s := p.state
+	if p.GetState() < 0 || s < 0 || int(s) >= len(PFXStateNext) {
 		return antlr.NewIntervalSet()
 	}
 	x := PFXNewExpected()
@@ -352,15 +361,31 @@ func (p *PARSER) GetExpectedTokensWithinCurrentRule() *antlr.IntervalSet {
 // GetNumberOfSyntaxErrors is the number of syntax errors the parser reported
 // to its error listeners, as ANTLR's.
 func (p *PARSER) GetNumberOfSyntaxErrors() int { return p.syntaxErrors }
+
+// PFXANTLRStateOf is the number of galop's state s in ANTLR's ATN (see
+// PFXANTLRState); -1 for none.
+func PFXANTLRStateOf(s int32) int32 {
+	if s < 0 {
+		return -1
+	}
+	return PFXANTLRState[s]
+}
 `
 
 // antlrRecoveryCode is the antlr flavor's error recovery for e's parser: the
 // recovery tables, the shared walk, antlrRecoverySource and the functions
 // that make and label its contexts.
 func antlrRecoveryCode(e env) string =
-    recoveryTables(e, false) + fill(antlrRecoverySource + recoveryWalkSource,
+    recoveryTables(e, false) + antlrStateTable(e) + fill(antlrRecoverySource + recoveryWalkSource,
         "@EOF@", "antlr.TokenEOF", "@LABELMAX@", s"$maxRuleLabels", "PARSER", e.parserType, "PFX", e.pfx,
         "ANTLRP", e.names.ParserType()) + "\n" + contextMakers(e) + "\n" + labelSetter(e)
+
+// antlrStateTable is PFXANTLRState: by galop's state, the number of the
+// state of ANTLR's ATN the generated code of ANTLR's parser has set there
+// (atn.ATN.ANTLRStates).
+func antlrStateTable(e env) string =
+    s"\n// ${e.pfx}ANTLRState is, by state, the number of the state of ANTLR's ATN that\n// ANTLR's generated parser has set as its state there (-1 for none).\n" +
+        goSlice(s"${e.pfx}ANTLRState", "int32", e.parser.ANTLRStates.Map((n) => s"$n"))
 
 // contextMakers emits newContext, which makes a rule's context as ANTLR's
 // generated rule function does, and newAltContext, which makes a labeled

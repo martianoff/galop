@@ -173,9 +173,9 @@ func parserCore(e env) string {
 // returns the contexts ANTLR's default error strategy builds. It embeds an
 // ANTLRPARSER for its error listeners, its token factory and most of what a
 // listener asks of its recognizer, but never parses with it: an error
-// strategy, parse listeners or a prediction mode set on it are not used, and
-// ATN state numbers (GetState, a context's invoking state) are galop's, not
-// ANTLR's, so what reads ANTLR's ATN at them does not apply; the parser
+// strategy, parse listeners or a prediction mode set on it are not used.
+// ATN state numbers (GetState while an error listener runs, a context's
+// invoking state, an exception's offending state) are ANTLR's; the parser
 // answers GetExpectedTokens, IsExpectedToken and
 // GetExpectedTokensWithinCurrentRule itself, as ANTLR's does while an error
 // listener runs. Each instance is single-use and not safe for concurrent use;
@@ -188,9 +188,11 @@ type PARSER struct {
 	pos   intPREDICTOR
 
 	// expected is what GetExpectedTokens answers, and syntaxErrors the
-	// number of errors reported (see recoverParse).
+	// number of errors reported (see recoverParse); state is galop's number
+	// of the state GetState gives, ANTLR's (see syncParser).
 	expected     *antlr.IntervalSet
 	syntaxErrors int
+	state        int32
 	// lexErrs are, for each run of token recognition errors the lexer holds
 	// back (see NewPARSER), the token ANTLR's parse first reads after it (an
 	// index into the parser's tokens); lexSrc is the lexer, and lexNext the
@@ -505,7 +507,8 @@ func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
         val push = if (e.adaptive) ArrayOf(s"$ind\tp.stack = append(p.stack, $follow)") else EmptyArray[string]()
         val pop = if (e.adaptive) ArrayOf(s"$ind\tp.stack = p.stack[:len(p.stack)-1]") else EmptyArray[string]()
         val (call, attach) = e.flavor match {
-            case ANTLRFlavor() => (s"p.${e.ruleFunc(rule)}(localctx, $from${if (e.recursive(rule)) s", $precedence" else ""})", "localctx.AddChild(child)")
+            // The context's invoking state is the call's state in ANTLR's ATN.
+            case ANTLRFlavor() => (s"p.${e.ruleFunc(rule)}(localctx, ${e.parser.ANTLRStates.Get(from)}${if (e.recursive(rule)) s", $precedence" else ""})", "localctx.AddChild(child)")
             case NativeFlavor(_) => (s"p.${e.ruleFunc(rule)}(${if (e.recursive(rule)) s"$precedence" else ""})", "p.kids = append(p.kids, child)")
         }
         val store = label match {

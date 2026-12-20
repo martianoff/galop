@@ -399,8 +399,9 @@ case-insensitive grammars, works unchanged.
 `p.ParseProg()` instead returns the first syntax error and no tree, and calls
 no listener. The antlr flavor parses with galop's decisions and never with
 ANTLR's: an error strategy, parse listeners or a prediction mode set on the
-embedded parser are not used, and ATN state numbers (a listener's `GetState()`,
-a context's invoking state) are galop's, which differ from ANTLR's.
+embedded parser are not used. ATN state numbers (an error listener's
+`GetState()`, a context's invoking state, an exception's offending state) are
+ANTLR's.
 
 With the `native` flavor, for `Expr.g4` in package `parser`:
 
