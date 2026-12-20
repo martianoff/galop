@@ -82,20 +82,25 @@ func @X@ParseWithRecovery(ts *@X@Tokens, rule int) (@X@NodeRef, []@X@ParseError)
 	if err := PFXNoEOF(ts); err != nil {
 		return @X@NodeRef{}, []@X@ParseError{{@X@SyntaxError: *err, Token: -1, Node: -1}}
 	}
-	p := newPARSER(ts)
+	// The parses run on pooled parsers, as the Parse functions' do: a
+	// recovering parse's scratch is several times the tree it returns.
+	p := PFXGetParser(ts)
 	p.keepErr = true
 	t, root, err := p.run(PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule])
 	if err != nil {
 		rt, rroot, errs := p.recoverParse(rule)
+		p.put(rt)
 		if len(errs) > 0 {
 			return @X@NodeRef{rt, rroot}, errs
 		}
 		// ANTLR reports no error: its prediction fell back on an alternative
 		// where the parse's prediction failed (see deadEnd). The Parse function's
 		// run takes those, and its tree is the one to return.
-		if t, root, err = newPARSER(ts).run(PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule]); err != nil {
+		if t, root, err = PFXRun(ts, PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule]); err != nil {
 			return @X@NodeRef{rt, rroot}, errs
 		}
+	} else {
+		p.put(t)
 	}
 	switch {
 	case len(ts.ErrorAt) > 0 && int(ts.ErrorAt[len(ts.ErrorAt)-1]) <= t.Next:
@@ -106,8 +111,10 @@ func @X@ParseWithRecovery(ts *@X@Tokens, rule int) (@X@NodeRef, []@X@ParseError)
 		// Where ANTLR's parse stops reading decides which of them it
 		// reports, so the replay runs for Read alone (on a parser of its
 		// own: the replay reuses its parser's tree).
-		r, _, _ := newPARSER(ts).recoverParse(rule)
+		q := PFXGetParser(ts)
+		r, _, _ := q.recoverParse(rule)
 		t.Read = r.Read
+		q.put(nil)
 	default:
 		t.Read = -1
 	}
@@ -124,11 +131,26 @@ func (p *PARSER) recoverParse(rule int) (*@X@Tree, int32, []@X@ParseError) {
 	// The failed parse's tree is dropped; its arrays are reused.
 	t := p.tree
 	t.Nodes, t.Kids, t.TokenLabels = t.Nodes[:0], t.Kids[:0], t.TokenLabels[:0]
-	r := &PFXRecovery{
-		e:         PFXEmu{p: p},
-		tree:      t,
-		last:      -1,
-		lastIndex: -1,
+	// The parser keeps the recovery's scratch for its next recovering
+	// parse; everything else starts over.
+	r := p.rec
+	if r == nil {
+		r = &PFXRecovery{}
+		p.rec = r
+	}
+	*r = PFXRecovery{
+		e:          PFXEmu{p: p, sll: r.e.sll.reused(), precs: r.e.precs[:0]},
+		frames:     r.frames[:0],
+		kids:       r.kids[:0],
+		errPos:     r.errPos[:0],
+		labs:       r.labs[:0],
+		tree:       t,
+		last:       -1,
+		lastIndex:  -1,
+		lastStates: r.lastStates[:0],
+		errs:       r.errs[:0],
+		nodeOf:     r.nodeOf[:0],
+		aligner:    PFXAligner{labels: r.aligner.labels[:0], failed: r.aligner.failed[:0]},
 	}
 	root := r.parse(rule)
 	r.tree.Next = p.pos

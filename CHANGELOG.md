@@ -72,6 +72,23 @@ lists every merged pull request.
   other tokens or as errors, with no warning. Such a stream is now read
   through `LA` once, when the lexer gets it; ANTLR's own streams still take
   the fast path, so their generated lexers lex as fast as before.
+- **Changed:** the Go native parser recovers from errors faster and with
+  less garbage, back past 0.3.3. GALA's compiler, whose parser galop
+  generates, measured 0.14.0 at 14% slower than 0.3.3 on a file with an
+  error and 4% slower on a clean one. Three causes, three fixes:
+  `ParseWithRecovery` made a new parser for each call, which allocated its
+  recovery scratch again (now it takes a pooled parser and keeps that scratch,
+  as `Parse` does: 2.5 MB and 720 allocations become about 1 MB and 140, and
+  with the smaller caches of 0.13.0 the garbage collector no longer runs
+  60% more often); the full-context cache found a start state by looking the
+  call stack up in its context pool frame by frame (now by a hash of the
+  decision, precedence and stack, checked against the stored stack); and the
+  lexer wrote each token's result as a composite literal, which Go builds
+  aside and copies (now field by field, about 15% off lexing). On GALA's
+  benchmark files, against 0.3.3: a file with an error parses 11% faster
+  and a clean one 7% faster, with 63% and 22% fewer bytes allocated. Trees
+  and errors are unchanged. The perf gate
+  measures a new input, `recovery`, so that this stays.
 - **Added:** the TypeScript and native Python trees have a typed API for
   porting code written against ANTLR's contexts, as the Go native flavor
   has: a class per rule and labeled alternative (`AssignNode`, extending

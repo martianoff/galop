@@ -282,6 +282,10 @@ type PARSER struct {
 	// (see PFXRun); nil on a parser of its own.
 	nodeBuf []@X@NodeData
 	kidBuf  []int32LABSPREDICTOR
+
+	// rec is the scratch of the parser's recovering parses (see
+	// recoverParse), kept with the parser.
+	rec *PFXRecovery
 }
 
 // PFXParse parses the tokens of ts as the rule with index rule (an @X@RULE_
@@ -335,27 +339,40 @@ var PFXParsers sync.Pool
 // tree), and on many goroutines the garbage collector, not the parse, set the
 // pace.
 func PFXRun(ts *@X@Tokens, rule func(*PARSER) int32, start int32, repair bool) (*@X@Tree, int32, error) {
+	p := PFXGetParser(ts)
+	t, root, err := p.run(rule, start, repair)
+	p.put(t)
+	return t, root, err
+}
+
+// PFXGetParser returns a parser from PFXParsers, or a new one, prepared for
+// a parse of the tokens of ts. Hand it back with put.
+func PFXGetParser(ts *@X@Tokens) *PARSER {
 	p, _ := PFXParsers.Get().(*PARSER)
 	if p == nil {
-		p = newPARSER(ts)
-	} else {
-		p.reuse(ts)
+		return newPARSER(ts)
 	}
-	t, root, err := p.run(rule, start, repair)
+	p.reuse(ts)
+	return p
+}
+
+// put returns p to PFXParsers. t, the tree p's latest parse built or nil,
+// first gets copies of exactly its size of the arrays p keeps.
+func (p *PARSER) put(t *@X@Tree) {
 	p.nodeBuf, p.kidBuf = p.tree.Nodes[:0], p.tree.Kids[:0]
 	if t != nil {
 		t.Nodes, t.Kids = slices.Clone(t.Nodes), slices.Clone(t.Kids)
 	}
 	p.ts, p.tree = nil, nil
 	PFXParsers.Put(p)
-	return t, root, err
 }
 
 // reuse prepares p, which parsed before, for a parse of the tokens of ts as
 // newPARSER does, keeping the capacity of its scratch.
 func (p *PARSER) reuse(ts *@X@Tokens) {KEEPITEMS
 	types, kids, stack, pred, nodes, treeKids := p.types, p.kids[:0], p.stack[:0], p.pred, p.nodeBuf, p.kidBuf
-	*p = PARSER{kids: kids, stack: stack, pred: pred, nodeBuf: nodes, kidBuf: treeKids}
+	*p = PARSER{kids: kids, stack: stack, pred: pred, nodeBuf: nodes, kidBuf: treeKids, rec: p.rec,
+		rp: PFXRepair{recs: p.rp.recs[:0], stacks: p.rp.stacks[:0]}, gs: PFXGuesses{pts: p.gs.pts[:0]}}
 	p.init(ts, types)RESTOREITEMS
 }
 

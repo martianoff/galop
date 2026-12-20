@@ -686,9 +686,15 @@ tokens ahead, so the predictor caches it like the SLL DFA, as a DFA per
 (decision, stack) with its contexts in its generation's pool, which is never
 reset and, as the SLL DFA's, keeps only the contexts of its states and start
 keys (see "The SLL DFA cache is bounded" below). A start state is keyed by the decision, the precedence (for a
-left-recursive rule's decision) and the stack's context in that pool: the
-stack's return states interned as a chain of singleton contexts, so stacks
-share their common bottoms and a key is three numbers however deep the stack.
+left-recursive rule's decision) and the stack, and found by a hash of the key;
+its entry keeps the stack to check the key against, and the stack's context in
+that pool (its return states interned as a chain of singleton contexts, so
+stacks share their common bottoms). Finding it is one map access and a
+comparison of stacks. Finding the stack's context frame by frame instead, as
+0.10.2 to 0.14.0 did, cost a dependent map access per frame: recovering from
+an error in a GALA file predicts about 2,200 times with full context, under
+stacks 18 frames deep on average, and those accesses made the recovering
+parse 7% slower.
 A start state's configurations hold the stack's context too, so every stack
 of deeply nested input gets states of its own that no later prediction meets:
 predictions under stacks deeper than 64 frames (`PFXFullMaxDepth`) run
@@ -700,13 +706,15 @@ walking cached edges no lock; new states are built under the write lock.
 
 The cache is bounded as the SLL DFA cache is (see "The SLL DFA cache is
 bounded" below, with the parsers' concurrency): once its generation holds
-32,768 states, 2^20 contexts or 2^21 configurations, it starts over with an
+32,768 states, 2^20 contexts, 2^21 configurations or 2^21 frames of start
+keys' stacks, it starts over with an
 empty one, and a prediction walking the old generation finishes uncached where
 it would need a new state. Stopping growth instead, as it once did, kept its
 first inputs' states for good, and every later prediction it lacked ran
 uncached. `PFXFullStats` reports its states, the most any generation held and
 the resets; `PFXFullReset` empties it; `PFXFullMaxStates`,
-`PFXFullMaxContexts` and `PFXFullMaxConfigs` set the bounds. It speeds up the
+`PFXFullMaxContexts`, `PFXFullMaxConfigs` and `PFXFullMaxFrames` set the
+bounds. It speeds up the
 conflicts the repair checks, and the whole-input rerun where that still runs.
 
 ### Why the first pass is exact
@@ -1029,6 +1037,17 @@ reported at all. On input with token recognition errors and no syntax error,
 `ParseWithRecovery` runs the walk for `Tree.Read` alone, unless every one of
 them comes before `Next` (then `Tree.Read` is `Next`: ANTLR reads at least that
 far).
+
+`ParseWithRecovery` parses on a pooled parser, as `Parse` does, and the parser
+keeps its recovering parse's scratch for the next one: the frames, children,
+labels and node numbers of the rules being parsed, the replay's SLL states and
+contexts, the repair's records and the first pass's guesses. On a GALA file
+with an error, that scratch is about twice the tree the parse returns, and a
+new parser for each call grew all of it again: 0.14.0 allocated 2.5 MB and 720
+objects for a 30 KB file, and with the smaller caches of 0.13.0 the garbage
+collector ran 60% more often than in 0.3.3. Now the parse allocates the tree,
+which gets copies of exactly its size of the arrays the parser builds it in,
+and little else (about 1 MB and 140 objects there).
 
 Comparing the walk with ANTLR found one place where the first error's replay
 decided differently from ANTLR's generated code without changing a first error:

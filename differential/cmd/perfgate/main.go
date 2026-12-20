@@ -1,15 +1,17 @@
 // Command perfgate measures galop's generated parsers and judges the numbers
 // against a checked-in baseline (see docs/FUZZ_AND_PERF.md).
 //
-// It measures six inputs. Four are for gala.g4: a fixed subset of the GALA
+// It measures seven inputs. Five are for gala.g4: a fixed subset of the GALA
 // corpus, sentences galop-sample generated (valid code no corpus has),
-// mutated corpus files (mostly invalid code), and one large file made of the
+// mutated corpus files (mostly invalid code), one large file made of the
 // subset's top-level declarations, whose first pass the search settles item
-// by item (see largeInput). The fifth, milvus, is Milvus's
+// by item (see largeInput), and the subset's smaller files with a
+// declaration left unfinished, parsed with error recovery as the GALA
+// compiler parses (see recoveryInput). The sixth, milvus, is Milvus's
 // filter expressions with Milvus's Plan.g4, whose expression rule is
 // left-recursive (see //differential/milvus): its times have a third side,
 // Milvus's own driver around ANTLR's parser, and its counters are both
-// flavors' allocations. The sixth, chain, is Java-like code for Chain.g4,
+// flavors' allocations. The seventh, chain, is Java-like code for Chain.g4,
 // JLS-style expressions whose prediction makes many contexts no cached state
 // keeps (see //differential/chain): its counters are the prediction caches'
 // states, contexts and restarts, and its times only galop's and the lexer's.
@@ -94,8 +96,10 @@ var (
 // galaInputs are the inputs parsed with gala.g4's parsers.
 var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 
-// inputNames are the measured inputs.
-var inputNames = append(slices.Clone(galaInputs), "milvus", "chain")
+// inputNames are the measured inputs. recovery is gala.g4's too, but only
+// the native flavor recovers as galop's own code (the antlr flavor's
+// recovery is ANTLR's), and it has no conversion to time.
+var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain")
 
 // flavors are galop's two output flavors, as the counters name them.
 var flavors = []string{"native", "antlrflavor"}
@@ -223,6 +227,7 @@ func measureCounters(files map[string]string) map[string]int64 {
 			add(in, flavor, flavor)
 		}
 	}
+	add("recovery", "native", "recovery")
 	add("milvus", "native", "milvus")
 	add("milvus", "antlrflavor", "milvus-antlr")
 	add("chain", "native", "chain")
@@ -380,6 +385,14 @@ func phasesOf(input string) map[string]func(string) {
 			"native": func(src string) { chain.ParseProg(chain.ChainLex(src)) },
 			"lexer":  func(src string) { chain.ChainLex(src) },
 		}
+	case "recovery":
+		// ANTLR's side is the GALA compiler's strategy, as on the other
+		// inputs: its LL pass recovers with the default error strategy.
+		return map[string]func(string){
+			"native": func(src string) { nativegala.ParseWithRecovery(src) },
+			"antlr":  func(src string) { gala.Lenient(gala.Tokens(src)) },
+			"lexer":  func(src string) { nativegala.Tokens(src) },
+		}
 	}
 	return map[string]func(string){
 		"native": func(src string) { nativegala.Parse(src) },
@@ -402,6 +415,9 @@ func runChild(srcs []string) {
 			return
 		case "chain":
 			check(json.NewEncoder(os.Stdout).Encode(chainCounters(srcs)))
+			return
+		case "recovery":
+			check(json.NewEncoder(os.Stdout).Encode(recoveryCounters(srcs)))
 			return
 		}
 		check(json.NewEncoder(os.Stdout).Encode(counters(rest, srcs)))
@@ -458,6 +474,35 @@ func counters(flavor string, srcs []string) map[string]int64 {
 	c["allocs-per-pass"] = warmAllocs(func() {
 		for _, src := range srcs {
 			parse(src)
+		}
+	})
+	return c
+}
+
+// recoveryCounters parses srcs once with error recovery, in a fresh
+// process, and counts the work of each file's first pass and recovering
+// parse, and the states the prediction caches built. Then warm passes of
+// ParseSourceFileWithRecovery, as the GALA compiler calls it, count the
+// allocations (see warmAllocs): a recovering parse reuses a pooled parser's
+// scratch, which is several times the tree it returns, so a parse that
+// rebuilt it would allocate several times as often.
+func recoveryCounters(srcs []string) map[string]int64 {
+	// Every file has an error, so accepted is 0; it is reported as on the
+	// other inputs.
+	c := map[string]int64{"files": int64(len(srcs)), "accepted": 0}
+	for _, src := range srcs {
+		s, errs := nativegala.RecoverWithStats(src)
+		if errs == 0 {
+			c["accepted"]++
+		}
+		c["predictions"] += int64(s.Predictions)
+		c["full-context"] += int64(s.FullContext)
+	}
+	sll, full := nativegala.CacheStates()
+	c["sll-states"], c["full-context-states"] = int64(sll), int64(full)
+	c["allocs-per-pass"] = warmAllocs(func() {
+		for _, src := range srcs {
+			nativegala.ParseWithRecovery(src)
 		}
 	})
 	return c
@@ -599,7 +644,7 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements)}
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
 			return nil, fmt.Errorf("input %s is empty: check -every and -mutants", in)
@@ -629,6 +674,26 @@ func largeInput(srcs []string) string {
 		}
 	}
 	return b.String()
+}
+
+// recoveryInput is the smaller of srcs (under 20 KB, as for the mutants),
+// each with a declaration left unfinished before a function in its second
+// half, as an editor sends a file being typed in: the GALA compiler's
+// broken-file benchmark makes its input so. The parse fails there, and
+// error recovery parses the rest of the file. A file with no function in
+// its second half is left out.
+func recoveryInput(srcs []string) []string {
+	var out []string
+	for _, src := range srcs {
+		half := len(src) / 2
+		at := strings.Index(src[half:], "\nfunc ")
+		if len(src) >= 20000 || at < 0 {
+			continue
+		}
+		at += half
+		out = append(out, src[:at]+"\nfunc broken(a int = a +\n"+src[at:])
+	}
+	return out
 }
 
 // mutants makes n mutants of the smaller sources with the diff tests'

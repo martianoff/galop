@@ -56,3 +56,9 @@ func RecoverAlways(ts *GalaTokens) (*GalaTree, int32, []GalaParseError) {
 	p := newgalaGalopParser(ts)
 	return p.recoverParse(GalaRULE_sourceFile)
 }
+
+// ParseWithRecovery parses src as a GALA source file as the GALA compiler
+// does: galop's tokens (Tokens), then ParseSourceFileWithRecovery.
+func ParseWithRecovery(src string) (SourceFileNode, []GalaParseError) {
+	return ParseSourceFileWithRecovery(Tokens(src))
+}
