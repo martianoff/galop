@@ -17,7 +17,11 @@ lists every merged pull request.
   [design](docs/DESIGN.md#antlrs-state-numbers)); the parse costs one
   dictionary store per rule call in Python, nothing in Go. A failed
   precedence predicate in the Go antlr flavor is now a
-  `FailedPredicateException`, as in ANTLR. The differential tests compare
+  `FailedPredicateException`, as in ANTLR. In Python, a recovering parse
+  also changes ANTLR's cached next-token sets as ANTLR's sync at a loop back
+  does, which later errors' expected tokens show, and an exception under
+  `BailErrorStrategy` has the context of the rule that failed (with its
+  parents), not the caller's. The differential tests compare
   the parser's state, every exception's offending state and expected tokens
   and every context's invoking state with ANTLR's, and check each of galop's
   states against ANTLR's ATN.

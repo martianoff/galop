@@ -352,8 +352,15 @@ class _Build:
         if err.kind:
             e = self.exception(err.kind, err.token, err.start, err.msg, err.state)
             self.reported[(err.node, err.token)] = e
-        self.p.state = err.state
-        self.p.notifyErrorListeners(err.msg, self.token(err.token), e)
+        p = self.p
+        p.state = err.state
+        p.notifyErrorListeners(err.msg, self.token(err.token), e)
+        if err.pollutes:
+            # ANTLR's sync at a loop back then adds the recovery set to what
+            # getExpectedTokens returns, the ATN's cached next tokens of the
+            # state when they do not reach the rule's end; later errors at
+            # the state, in this parse and the next, see them.
+            p._interp.atn.getExpectedTokens(p.state, p._ctx).addSet(_DefaultStrategy.getErrorRecoverySet(None, p))
 
     def exception(self, kind, at, start, msg, state):
         """The RecognitionException ANTLR raises for an error of kind at token
@@ -569,15 +576,24 @@ class _Walk(_Recovery):
     """The recovering walk, recording what it does in ANTLR's state numbers:
     each node a rule call made, with its context's invoking state (calls);
     the parser's state at each error it reports (err_states) and at each
-    error that ends a rule (exc_states, as Tree.exceptions)."""
+    error that ends a rule (exc_states, as Tree.exceptions); and the errors a
+    sync at a loop back reports (sync_errs, by index), after which ANTLR's
+    sync changes the ATN's cached next tokens (see _Build.report)."""
 
-    __slots__ = ("calls", "err_states", "exc_states")
+    __slots__ = ("calls", "err_states", "exc_states", "sync_errs")
 
     def __init__(self, ts):
         _Recovery.__init__(self, ts)
         self.calls = {}
         self.err_states = []
         self.exc_states = []
+        self.sync_errs = set()
+
+    def _sync(self, s, block_start):
+        n = len(self.errs)
+        _Recovery._sync(self, s, block_start)
+        if not block_start and len(self.errs) > n:
+            self.sync_errs.add(n)
 
     def _finish(self, f):
         node = _Recovery._finish(self, f)
@@ -632,6 +648,16 @@ class _BailReplay(_Replay):
         raise _Report(self.pos, "mismatched input")
 
 
+def _tables(parser):
+    """The _Tables of parser's class, made once."""
+    cls = type(parser)
+    tables = cls.__dict__.get("_galop_tables")
+    if tables is None:
+        tables = _Tables(cls)
+        cls._galop_tables = tables
+    return tables
+
+
 def _bail(parser, ts, rule):
     """BailErrorStrategy: ANTLR's first syntax error ends the parse with
     ParseCancellationException. A failed prediction or precedence predicate
@@ -654,6 +680,18 @@ def _bail(parser, ts, rule):
         if at <= read:
             call[0].getErrorListenerDispatch().syntaxError(*call)
     tok = ts.antlr[err.at]
+    # The contexts of the rules being parsed, as ANTLR's code has entered
+    # them, for the exception and the listeners: their classes, parents and
+    # invoking states.
+    outer, outer_state = parser._ctx, parser.state
+    contexts = _tables(parser).contexts
+    ctx = contexts[rule][0](parser, outer, outer_state)
+    frames = [(rule, outer_state)]
+    for c in r.calls:
+        callee = _S_RULE[_TRANS[c][0][1]]
+        ctx = contexts[callee][0](parser, ctx, _antlr_state(c))
+        frames.append((callee, ctx.invokingState))
+    parser._ctx = ctx
     parser.state = _antlr_state(r.pred if kind == FAILED_PREDICATE else r.state)
     if kind == NO_VIABLE_ALT:
         e = _NoViableAlt(parser, parser._input, ts.antlr[err.start] if err.start >= 0 else tok, tok, None, parser._ctx)
@@ -665,6 +703,12 @@ def _bail(parser, ts, rule):
         e.offendingToken = tok
     if reported:
         parser.notifyErrorListeners(err.msg, tok, e)
+    # The rules end as the exception leaves them: exitRule sets the state to
+    # the context's invoking state, a left-recursive rule's unrolling does not.
+    for callee, invoking in reversed(frames):
+        if not _RECURSIVE[callee]:
+            parser.state = invoking
+    parser._ctx = outer
     return _Cancel(e)
 
 
@@ -692,8 +736,9 @@ def _galop_parse(parser, rule):
         points = tree.lexer_points
         # Where each error and lexer error is in events, to place iterations.
         at_error, at_lexed = [-1], [-1]
-        for e, state in zip(r.errors(), r.err_states):
+        for i, (e, state) in enumerate(zip(r.errors(), r.err_states)):
             e.state = state
+            e.pollutes = i in r.sync_errs
             while len(at_lexed) <= e.lexed:
                 events.append(points[len(at_lexed) - 1] + (ts.errors[len(at_lexed) - 1],))
                 at_lexed.append(len(events) - 1)
@@ -704,11 +749,7 @@ def _galop_parse(parser, rule):
             at_lexed.append(len(events) - 1)
         for node, kids, errs, lexed in reversed(tree.open_iterations):
             events.insert(max(at_error[errs], at_lexed[lexed]) + 1, (node, kids, 0, None))
-    cls = type(parser)
-    tables = cls.__dict__.get("_galop_tables")
-    if tables is None:
-        tables = _Tables(cls)
-        cls._galop_tables = tables
+    tables = _tables(parser)
     if np is not None and not ts.errors and tables.direct and not parser._parseListeners and parser.buildParseTrees:
         d = _Direct(parser, tables, tree, calls)
         ctx = d.build(root, parser._ctx, parser.state)

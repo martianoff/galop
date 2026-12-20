@@ -147,9 +147,10 @@ def first_diff(a, b):
 
 
 def ref(v):
-    """A label's value: a token, or a context by class and span."""
-    if v is None:
-        return None
+    """A label's value (a token, or a context by class and span), or a
+    context's invoking state."""
+    if v is None or isinstance(v, int):
+        return v
     if hasattr(v, "tokenIndex"):
         return tok(v)
     return (type(v).__name__, tok(v.start), tok(v.stop))

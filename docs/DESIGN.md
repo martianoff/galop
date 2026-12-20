@@ -1741,7 +1741,16 @@ flowchart LR
   error's before making its exception and reporting it, so the exception's
   `offendingState` and `getExpectedTokens()` are ANTLR's. After a
   left-recursive rule, `state` is its loop's entry or loop back, where
-  ANTLR's code decided last. The bail replay tracks the state the same way.
+  ANTLR's code decided last. After an error a sync at a loop back reports,
+  the replay does what ANTLR's sync does next: it adds the recovery set to
+  what `getExpectedTokens()` returns, which is the ATN's cached set of the
+  state's next tokens when they do not reach the rule's end, so later
+  errors at that state see the tokens ANTLR's see (in the same parse and
+  the next, as in ANTLR). The bail replay tracks the state the same way, and
+  the states of the rule calls being parsed (`calls`, which only the antlr
+  flavor's replay keeps), from which it makes the contexts of the rules
+  being parsed (each rule's context class, parent and invoking state) for
+  the exception and the listeners.
 
 `//differential/python`'s `<grammar>_parser_antlr_test` checks it against
 ANTLR's parser on the inputs of the native parser's test: the parse listener
