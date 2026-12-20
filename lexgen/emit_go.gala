@@ -265,13 +265,14 @@ import (
 //
 // @T@ embeds *antlr.BaseLexer and implements antlr.Lexer, so it stands in for
 // ANTLR's lexer anywhere: under a token source that wraps an antlr.Lexer, in
-// an antlr.CommonTokenStream, with the same token factory and listeners. The
-// error listeners get the lexer itself as the recognizer, where ANTLR's give
-// its *antlr.BaseLexer, so that GetText answers as ANTLR's does. As in
+// an antlr.CommonTokenStream, with the same token factory and listeners. As
+// ANTLR's lexer does, it passes its *antlr.BaseLexer to the error listeners as
+// the recognizer, and lexing goes on from where they leave the input. As in
 // ANTLR's lexer, the current line and column live in Interpreter, an
 // *antlr.LexerATNSimulator: set its Line and CharPositionInLine before the
-// first token to count from elsewhere. The simulator only counts; it holds no
-// ATN, so GetATN returns nil.
+// first token to count from elsewhere. The simulator only counts, and starts
+// a failed match at each error so that BaseLexer.GetText answers as ANTLR's
+// does; its ATN, which GetATN returns, has no token rules.
 //
 // Matching runs a DFA computed when the code was generated (@STATS@).
 // Its tables are immutable, so lexers on different goroutines share no state.
@@ -300,6 +301,14 @@ type @T@ struct {
 }
 
 var _ antlr.Lexer = (*@T@)(nil)
+
+// @P@ErrorATN is an ATN with no token rules, and @P@ErrorDFA its DFA, for
+// the lexer's simulator (see startMatch). As in ANTLR's generated lexers,
+// all the lexers share them.
+var (
+	@P@ErrorATN = antlr.NewATNDeserializer(nil).Deserialize([]int32{4, 0, 0, 1, 6, -1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0})
+	@P@ErrorDFA = []*antlr.DFA{antlr.NewDFA(@P@ErrorATN.DecisionToState[0], 0)}
+)
 
 // @P@ErrorRun is a run of held-back token recognition errors: lexing from
 // from, in lexer mode mode, up to code-point index to meets only these errors
@@ -352,24 +361,24 @@ func (l *@T@) galopReportErrors(i int) {
 }
 
 // relex lexes run again as NextToken lexed it, reporting its errors: it
-// holds only errors and skipped tokens, all in one mode.
+// holds only errors and skipped tokens, all in one mode. The tokens after the
+// run are lexed already, so it goes on past each error where NextToken did,
+// whatever the error listeners do to the input.
 func (l *@T@) relex(run @P@ErrorRun) {
 	data := l.data
 	var m @P@Result
 	for at := run.from; at.index < run.to; {
 		start := at
 		for more := true; more; {
+			from := at
 			@P@Match(data, at, run.mode, &m)
 			if m.accepted {
 				at = m.end
 				more = int(m.ttype) == antlr.LexerMore
 				continue
 			}
-			l.report(start, m.stop)
-			at = m.stop
-			if at.off < len(data) {
-				at = at.advance(@P@At(data, at.off))
-			}
+			l.report(start, from, m.stop)
+			at = l.past(m.stop)
 			more = false
 		}
 	}
@@ -384,7 +393,8 @@ func (l *@T@) SetText(text string) {
 // GetText is the text of the token being lexed, as ANTLR's lexer gives it:
 // what SetText set, or the input from the token's start up to the input's
 // position (in an error listener, up to where no token could match).
-// BaseLexer's reads ANTLR's simulator, which galop does not run.
+// BaseLexer's reads where the simulator started its last match, which only
+// an error sets (see startMatch).
 func (l *@T@) GetText() string {
 	if l.text != "" {
 		return l.text
@@ -400,7 +410,7 @@ func (l *@T@) GetText() string {
 func New@T@(input antlr.CharStream) *@T@ {
 	l := &@T@{BaseLexer: antlr.NewBaseLexer(input)}
 	l.Virt = l
-	l.Interpreter = antlr.NewLexerATNSimulator(l, nil, nil, nil)
+	l.Interpreter = antlr.NewLexerATNSimulator(l, @P@ErrorATN, @P@ErrorDFA, nil)
 	l.RuleNames = @P@RuleNames
 	l.LiteralNames = @P@LiteralNames
 	l.SymbolicNames = @P@SymbolicNames
@@ -452,17 +462,34 @@ func (l *@T@) Reset() {
 	l.mode, l.modes = antlr.LexerDefaultMode, l.modes[:0]
 }
 
-// offset is the byte offset in data of code point index.
+// offset is the byte offset in data of code point index, counted from the
+// last position the lexer synced, or from the start where that is nearer.
+// data is valid UTF-8, so it can be read backwards too.
 func (l *@T@) offset(index int) int {
 	i, off := 0, 0
-	if index >= l.lastIndex {
+	switch {
+	case index >= l.lastIndex:
 		i, off = l.lastIndex, l.lastOff
+	case l.lastIndex-index < index:
+		// An error listener moved the input back, most likely by a little.
+		for i, off = l.lastIndex, l.lastOff; i > index; i-- {
+			_, size := utf8.DecodeLastRuneInString(l.data[:off])
+			off -= size
+		}
+		return off
 	}
 	for ; i < index && off < len(l.data); i++ {
 		_, size := @P@At(l.data, off)
 		off += size
 	}
 	return off
+}
+
+// current is the input's position, with the line and column of Interpreter.
+func (l *@T@) current() @P@Pos {
+	index := l.GetInputStream().Index()
+	line, column := l.position()
+	return @P@Pos{index: index, off: l.offset(index), line: line, colBase: index - column}
 }
 
 func (l *@T@) position() (line, column int) {
@@ -492,9 +519,7 @@ func (l *@T@) NextToken() antlr.Token {
 		panic("NextToken requires a non-nil input stream.")
 	}
 	data := l.data
-	line, column := l.position()
-	index := input.Index()
-	at := @P@Pos{index: index, off: l.offset(index), line: line, colBase: index - column}
+	at := l.current()
 	for {
 		if l.hitEOF {
 			l.sync(at)
@@ -505,9 +530,10 @@ func (l *@T@) NextToken() antlr.Token {
 		channel := antlr.TokenDefaultChannel
 		ttype := antlr.LexerMore
 		failed, modeOps := false, false
-		var stop @P@Pos
+		var from, stop @P@Pos
 		var m @P@Result
 		for ttype == antlr.LexerMore {
+			from = at
 			@P@Match(data, at, l.mode, &m)
 			switch {
 			case m.accepted:
@@ -521,13 +547,11 @@ func (l *@T@) NextToken() antlr.Token {
 			case m.stop.off >= len(data) && m.stop.index == at.index:
 				ttype = antlr.TokenEOF
 			default:
-				if l.onRun == nil {
-					l.report(start, m.stop)
-				}
 				failed, stop = true, m.stop
-				at = m.stop
-				if at.off < len(data) {
-					at = at.advance(@P@At(data, at.off))
+				if l.onRun == nil {
+					at = l.report(start, from, m.stop)
+				} else {
+					at = l.past(m.stop)
 				}
 				ttype = antlr.LexerSkip
 			}
@@ -536,7 +560,7 @@ func (l *@T@) NextToken() antlr.Token {
 			}
 		}
 		if l.onRun != nil {
-			l.holdErrors(start, stop, at, mode, ttype == antlr.LexerSkip, failed, modeOps)
+			l.holdErrors(start, from, stop, at, mode, ttype == antlr.LexerSkip, failed, modeOps)
 		}
 		if ttype != antlr.LexerSkip {
 			l.sync(at)
@@ -575,15 +599,15 @@ func (l *@T@) runModeOps(ops []int32) {
 
 // holdErrors keeps the lexing of one token, from start to end in lexer mode
 // mode, in the held-back runs (see galopDeferErrors). An error (failed, the
-// scan stopping at stop) extends the open run or starts one, a skipped token
-// extends the open run, and anything else ends it. A token whose commands
+// match from from stopping at stop) extends the open run or starts one, a
+// skipped token extends the open run, and anything else ends it. A token whose commands
 // change the mode (modeOps) ends the run too, as lexing the run again keeps
 // one mode; an error after such commands, in a chain of more commands, gets a
 // run of its own that holds its report.
-func (l *@T@) holdErrors(start, stop, end @P@Pos, mode int, skipped, failed, modeOps bool) {
+func (l *@T@) holdErrors(start, from, stop, end @P@Pos, mode int, skipped, failed, modeOps bool) {
 	switch {
 	case failed && modeOps:
-		l.runs = append(l.runs, @P@ErrorRun{from: start, to: end.index, report: func() { l.report(start, stop) }})
+		l.runs = append(l.runs, @P@ErrorRun{from: start, to: end.index, report: func() { l.report(start, from, stop) }})
 		l.runOpen = false
 		l.onRun()
 	case !skipped || modeOps:
@@ -597,18 +621,55 @@ func (l *@T@) holdErrors(start, stop, end @P@Pos, mode int, skipped, failed, mod
 	}
 }
 
-// report reports that no token starts at start, having scanned to stop, the
-// way ANTLR's lexer reports it: while the error listeners run, the input
-// position, line and column are at stop and the token start at start.
-func (l *@T@) report(start, stop @P@Pos) {
+// report reports that no token starts at start, the match from from (start,
+// or where a more command left the token) having scanned to stop, the way
+// ANTLR's lexer reports it: the error listeners get the BaseLexer, with the
+// input position, line and column at stop, the token start at start and the
+// simulator's match started at from. It returns where lexing goes on, as
+// ANTLR's lexer recovers: one code point past where the listeners leave the
+// input, line and column (stop, unless they moved them), or there at the end
+// of the input.
+func (l *@T@) report(start, from, stop @P@Pos) @P@Pos {
+	l.startMatch(from)
 	l.sync(stop)
 	l.TokenStartCharIndex = start.index
 	l.TokenStartLine = start.line
 	l.TokenStartColumn = start.column()
 	input := l.GetInputStream()
 	text := input.GetTextFromInterval(antlr.NewInterval(start.index, stop.index))
-	e := antlr.NewLexerNoViableAltException(l, input, start.index, nil)
-	l.GetErrorListenerDispatch().SyntaxError(l, nil, start.line, start.column(), "token recognition error at: '"+text+"'", e)
+	e := antlr.NewLexerNoViableAltException(l, input, from.index, nil)
+	l.GetErrorListenerDispatch().SyntaxError(l.BaseLexer, nil, start.line, start.column(), "token recognition error at: '"+text+"'", e)
+	return l.past(l.current())
+}
+
+// past is where lexing goes on after an error at at, as ANTLR's lexer
+// recovers: one code point further, unless at is the end of the input.
+func (l *@T@) past(at @P@Pos) @P@Pos {
+	if at.off < len(l.data) {
+		return at.advance(@P@At(l.data, at.off))
+	}
+	return at
+}
+
+// startMatch has the simulator start a match at from, where ANTLR's lexer
+// started the match that failed, as BaseLexer.GetText reads its start. The
+// simulator's ATN has no token rules, so the match fails at once, moving
+// nothing.
+func (l *@T@) startMatch(from @P@Pos) {
+	sim, ok := l.Interpreter.(*antlr.LexerATNSimulator)
+	if !ok {
+		return
+	}
+	input := l.GetInputStream()
+	input.Seek(from.index)
+	defer func() {
+		if r := recover(); r != nil {
+			if _, failed := r.(antlr.RecognitionException); !failed {
+				panic(r)
+			}
+		}
+	}()
+	sim.Match(input, antlr.LexerDefaultMode)
 }
 
 `
