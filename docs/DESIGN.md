@@ -1015,9 +1015,10 @@ errors it reported. **Difference:** `GetState()`, a context's invoking state
 and an exception's offending state are galop's state numbers, so what reads
 ANTLR's ATN at them elsewhere (`GetATN()` with one of them) does not apply.
 **Difference:** a list label's temporary attribute, which ANTLR's code fills
-before it appends (`_ID` for `ids+=ID`, `_e` for `es+=e`, `_tset<n>` for a
-set, named after a state of ANTLR's ATN), is left unset (its getter,
-`Get_ID()`, gives nil); the list itself is ANTLR's.
+before it appends (`_ID` for `ids+=ID`, `_e` for `es+=e`, `s<type>` for a
+literal of that token type, `_tset<n>` for a set, named after a state of
+ANTLR's ATN), is left unset (its getter, `Get_ID()`, gives nil); the list
+itself is ANTLR's.
 
 The differential tests compare the two parsers through an error listener and
 the trees: every call with its message, position, offending token, exception
@@ -1699,8 +1700,9 @@ sees in a valid parse:
   `reportAttemptingFullContext` and `reportContextSensitivity` are not
   called.
 - A list label leaves the temporary attribute ANTLR fills first unset
-  (`_ID` for `ids+=ID`, `_e` for `es+=e`, `_tset<n>` for a set match,
-  named after a state of ANTLR's ATN); the list itself is ANTLR's.
+  (`_ID` for `ids+=ID`, `_e` for `es+=e`, `s<type>` for a literal,
+  `_tset<n>` for a set match, named after a state of ANTLR's ATN); the
+  list itself is ANTLR's.
 - Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
   fails, and the contexts the strategy marks with the exception are not
   built.
