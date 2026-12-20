@@ -38,6 +38,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `cmd/difftest` | Compare two parsers over a corpus; exit 1 on any mismatch |
 | `cmd/bench` | Lexer and parser timings, warm and in a fresh process |
 | `cmd/perfgate` | The performance gate: counters and time ratios against `perf/baseline.json` (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
+| `cmd/genalloc` | Runs galop's generator in-process and prints what it allocated: the performance gate's generation memory counter |
 | `cmd/perfjudge` | Judges a report another gate measured (the Python gate's) against a baseline, with the Go gate's rules |
 | `perf/` | The gates' rules and their checked-in baselines (`baseline.json`, `python_baseline.json`), and the guard grammars the Go gate times generating (`grammars/`) |
 

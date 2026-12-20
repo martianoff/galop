@@ -3,6 +3,7 @@ package analysis
 import (
     . "martianoff/gala/collection_immutable"
     m "martianoff/gala/collection_mutable"
+    "martianoff/gala/stream"
 
     "github.com/martianoff/galop/atn"
 )
@@ -51,7 +52,7 @@ func sourceOf(mv move) source =
 
 // dfaFrontier is the content of a DFA state: the moves of its configurations
 // after minimization, known by the sorted keys of its configurations.
-struct dfaFrontier(Keys Array[int64], Moves Array[move])
+struct dfaFrontier(Keys Array[int64], Moves Ptr[m.Array[move]])
 
 // automatonBuilder holds one decision's DFA under construction.
 struct automatonBuilder(
@@ -60,10 +61,34 @@ struct automatonBuilder(
     index Ptr[m.HashMap[int64, Ptr[m.Array[Tuple[Array[int64], int]]]]],
     edges Ptr[m.Array[Array[DFAEdge]]],
     finals Ptr[m.Array[Option[int]]],
-    pending Ptr[m.Array[Array[move]]],
+    pending Ptr[m.Array[Ptr[m.Array[move]]]],
     finalIndex Ptr[m.HashMap[int, int]],
     // stops records why construction gave up, if it did.
     stops Ptr[m.Array[string]],
+    work Ptr[frontierWork],
+)
+
+// frontierWork is the working memory of frontier and sllConflict, kept from
+// one call to the next as a decider's is (see closureWork): slots numbers the
+// merged configurations by (state, alternative), firsts holds the first move
+// of each and contexts its merged context; groupAlts, stateAlts and
+// sharedStates are sllConflict's.
+type frontierWork struct {
+    var slots Ptr[m.HashMap[int64, int]]
+    var firsts Ptr[m.Array[int]]
+    var contexts Ptr[m.Array[int]]
+    var groupAlts Ptr[m.HashMap[int64, int]]
+    var stateAlts Ptr[m.HashMap[int, int]]
+    var sharedStates Ptr[m.HashSet[int]]
+}
+
+func newFrontierWork() Ptr[frontierWork] = &frontierWork(
+    slots = m.EmptyHashMap[int64, int](),
+    firsts = m.EmptyArray[int](),
+    contexts = m.EmptyArray[int](),
+    groupAlts = m.EmptyHashMap[int64, int](),
+    stateAlts = m.EmptyHashMap[int, int](),
+    sharedStates = m.EmptyHashSet[int](),
 )
 
 // buildAutomaton builds the SLL automaton of dec if it settles every input,
@@ -81,11 +106,12 @@ func (g grammarInfo) buildAutomaton(dec atn.Decision) Option[Lookahead] {
         m.EmptyHashMap[int64, Ptr[m.Array[Tuple[Array[int64], int]]]](),
         m.EmptyArray[Array[DFAEdge]](),
         m.EmptyArray[Option[int]](),
-        m.EmptyArray[Array[move]](),
+        m.EmptyArray[Ptr[m.Array[move]]](),
         m.EmptyHashMap[int, int](),
         m.EmptyArray[string](),
+        newFrontierWork(),
     )
-    b.state(b.frontier(seed.Moves.AppendAll(r.Moves)))
+    b.state(b.frontier(withSeed(seed.Moves, r.Moves)))
     var next = 0
     // A worklist: each state's edges may add new states; it stops when
     // construction gives up.
@@ -103,32 +129,37 @@ func (g grammarInfo) buildAutomaton(dec atn.Decision) Option[Lookahead] {
 // SLL ATNConfigSet does, one configuration per (state, alternative) with the
 // merged context, and rebuilds the moves from the merged configurations. A
 // state has one consuming transition, so its moves differ only in context.
-func (b automatonBuilder) frontier(moves Array[move]) dfaFrontier {
-    val order = m.EmptyArray[int64]()
-    val firstMove = m.EmptyHashMap[int64, move]()
-    val context = m.EmptyHashMap[int64, int]()
-    moves.ForEach((mv) => {
+func (b automatonBuilder) frontier(moves Ptr[m.Array[move]]) dfaFrontier {
+    val w = b.work
+    w.slots = reusedMap(w.slots)
+    w.firsts = emptied(w.firsts)
+    w.contexts = emptied(w.contexts)
+    val slots = w.slots
+    val firsts = w.firsts
+    val contexts = w.contexts
+    stream.Range(0, moves.Size()).ForEach((i) => {
+        val mv = moves.Get(i)
         val src = sourceOf(mv)
         // Source states are at least -1000 - alt (see sourceOf).
         val k = (int64(src.State) + stateSpan / 2) * altSpan + int64(mv.Next.Alt)
-        context.Get(k) match {
-            case Some(ctx) => context.Put(k, b.d.stacks.merge(ctx, src.Stack))
+        slots.Get(k) match {
+            case Some(slot) => contexts.Set(slot, b.d.stacks.merge(contexts.Get(slot), src.Stack))
             case None() => {
-                order.Append(k)
-                firstMove.Put(k, mv)
-                context.Put(k, src.Stack)
+                slots.Put(k, firsts.Size())
+                firsts.Append(i)
+                contexts.Append(src.Stack)
             }
         }
     })
-    val merged = ArrayFromSlice(order.ToGoSlice()).Map((k) => {
-        val mv = firstMove.Get(k).Get()
-        val ctx = context.Get(k).Get()
+    val merged = m.ArrayTabulate(firsts.Size(), (slot) => {
+        val mv = moves.Get(firsts.Get(slot))
+        val ctx = contexts.Get(slot)
         if (mv.Group < 0) mv
         else move(mv.Symbols, config(sourceOf(mv).State, ctx, inside, 0).group(), config(mv.Next.State, ctx, inside, mv.Next.Alt))
     })
     // A merged configuration is its group plus its alternative; moves straight
     // out of the decision state have a negative group per alternative.
-    val keys = merged.Map((mv) => if (mv.Group < 0) mv.Group else mv.Group + int64(mv.Next.Alt) * stateSpan).Sorted()
+    val keys = frozen(merged.Map((mv) => if (mv.Group < 0) mv.Group else mv.Group + int64(mv.Next.Alt) * stateSpan).Sorted())
     dfaFrontier(keys, merged)
 }
 
@@ -161,7 +192,7 @@ func (b automatonBuilder) final(alt int) int {
     b.finalIndex.Put(alt, id)
     b.edges.Append(EmptyArray[DFAEdge]())
     b.finals.Append(Some(alt))
-    b.pending.Append(EmptyArray[move]())
+    b.pending.Append(m.EmptyArray[move]())
     id
 }
 
@@ -181,20 +212,24 @@ sealed type sllVerdict {
 // sllFinal is ANTLR's SLL verdict on a merged set of configurations (one move
 // per state and alternative, see frontier): one alternative left, a conflict
 // (all at the end of a start rule, or an SLL conflict), or neither.
-func sllFinal(moves Array[move]) sllVerdict {
+func (b automatonBuilder) sllFinal(moves Ptr[m.Array[move]]) sllVerdict {
     val alts = altsOf(moves)
     if (alts.Size() == 1) sllPredicts(alts.Head())
-    else if (moves.ForAll((mv) => sourceOf(mv).State == endOfInput) || sllConflict(moves)) sllConflicts()
+    else if (moves.ForAll((mv) => sourceOf(mv).State == endOfInput) || b.sllConflict(moves)) sllConflicts()
     else sllGoesOn()
 }
 
 // sllConflict is ANTLR's conflict heuristic: some group of configurations with
 // the same state and merged context holds several alternatives, and no state
 // is associated with a single alternative.
-func sllConflict(moves Array[move]) bool {
-    val altOfGroup = m.EmptyHashMap[int64, int]()
-    val altOfState = m.EmptyHashMap[int, int]()
-    val sharedStates = m.EmptyHashSet[int]()
+func (b automatonBuilder) sllConflict(moves Ptr[m.Array[move]]) bool {
+    val w = b.work
+    w.groupAlts = reusedMap(w.groupAlts)
+    w.stateAlts = reusedMap(w.stateAlts)
+    w.sharedStates = reused(w.sharedStates)
+    val altOfGroup = w.groupAlts
+    val altOfState = w.stateAlts
+    val sharedStates = w.sharedStates
     var conflicting = false
     moves.ForEach((mv) => {
         val alt = mv.Next.Alt
@@ -215,7 +250,7 @@ func sllConflict(moves Array[move]) bool {
 func (b automatonBuilder) expandState(id int) {
     val moves = b.pending.Get(id)
     // Only this expansion reads them.
-    b.pending.Set(id, EmptyArray[move]())
+    b.pending.Set(id, m.EmptyArray[move]())
     if b.finals.Get(id).IsDefined() || moves.IsEmpty() {
         return
     }
@@ -231,7 +266,7 @@ func (b automatonBuilder) expandState(id int) {
 
 // target is the state reached on the tokens of cls, or None when none is.
 func (b automatonBuilder) target(cls tokenClass) Option[int] {
-    val next = cls.Moves.Map(_.Next)
+    val next = cls.Next
     if next.Exists((c) => b.d.stacks.depths.Get(c.Stack) > dfaStackLimit) {
         return b.giveUp("stack bound")
     }
@@ -251,7 +286,7 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
     val f = b.frontier(r.Moves)
     // A final verdict goes to the shared final state; the start state is
     // never final, as ANTLR decides only after the first token.
-    sllFinal(f.Moves) match {
+    b.sllFinal(f.Moves) match {
         case sllPredicts(alt) => Some(b.final(alt))
         case sllConflicts() => b.giveUp("SLL conflict")
         case sllGoesOn() =>
@@ -262,7 +297,7 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
 
 // seed is how a decision starts: the moves of transitions that consume at
 // once, the configurations of the others, and whether a predicate comes first.
-struct seed(Moves Array[move], Starts Array[config], Predicated bool)
+struct seed(Moves Array[move], Starts Ptr[m.Array[config]], Predicated bool)
 
 func decisionSeed(g grammarInfo, dec atn.Decision, d decider) seed {
     // The decision state's i-th transition starts alternative i+1. A
@@ -285,5 +320,5 @@ func decisionSeed(g grammarInfo, dec atn.Decision, d decider) seed {
         case atn.PrecedencePredicate(_, _, _) => true
         case _ => false
     })
-    seed(moves, starts, predicated)
+    seed(moves, m.ArrayTabulate(starts.Size(), (i) => starts.Get(i)), predicated)
 }

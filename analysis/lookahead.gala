@@ -84,9 +84,10 @@ val exitSpan = int64(1) << 6
 // noParent for the empty context and, for a context of several entries,
 // manyEntries minus its index in many.
 struct contextTable(
-    // ids holds the contexts of several entries by their text, pushes those
-    // of one entry (a return state pushed on a context) by that entry.
-    ids Ptr[m.HashMap[string, int]],
+    // ids holds the contexts of several entries by a hash of their entries
+    // (see entriesHash), pushes those of one entry (a return state pushed on
+    // a context) by that entry.
+    ids Ptr[m.HashMap[int64, Ptr[m.Array[int]]]],
     tops Ptr[m.Array[int]],
     parents Ptr[m.Array[int]],
     many Ptr[m.Array[Array[Tuple[int, int]]]],
@@ -100,7 +101,7 @@ val manyEntries = -2
 
 func newContextTable() contextTable =
     contextTable(
-        m.EmptyHashMap[string, int](),
+        m.EmptyHashMap[int64, Ptr[m.Array[int]]](),
         m.ArrayOf(0),
         m.ArrayOf(noParent),
         m.EmptyArray[Array[Tuple[int, int]]](),
@@ -127,11 +128,26 @@ func (t contextTable) eachEntry(ctx int, f func(int, int)) {
 }
 
 // intern is the id of the context with these entries (sorted by return state).
-// A context of one entry is known by that entry, any other by its text.
+// A context of one entry is known by that entry, any other by its entries.
 func (t contextTable) intern(es Array[Tuple[int, int]]) int = es match {
     case Array(e) => t.push(e.V1, e.V2)
-    case _ => t.ids.GetOrElseUpdate(es.Map((e) => s"${e.V1}/${e.V2}").MkString(","), () => t.add(es))
+    case _ => {
+        val bucket = t.ids.GetOrElseUpdate(entriesHash(es), () => m.EmptyArray[int]())
+        bucket.Find((id) => t.entries(id).Equal(es)) match {
+            case Some(known) => known
+            case None() => {
+                val id = t.add(es)
+                bucket.Append(id)
+                id
+            }
+        }
+    }
 }
+
+// entriesHash hashes the entries of a context (FNV-1a over their return
+// states and parents).
+func entriesHash(es Array[Tuple[int, int]]) int64 =
+    es.FoldLeft(fnvOffset, (h, e) => (((h ^ int64(e.V1)) * fnvPrime) ^ int64(e.V2)) * fnvPrime)
 
 // add gives the context of several entries es the next id.
 func (t contextTable) add(es Array[Tuple[int, int]]) int {
@@ -168,19 +184,30 @@ func (t contextTable) merge(a int, b int) int {
         case None() => {
             val ea = t.entries(a)
             val eb = t.entries(b)
-            val rets = unique(ea.Map(_.V1).AppendAll(eb.Map(_.V1))).Sorted()
-            val merged = rets.Map((r) => {
-                val pa = ea.Find(_.V1 == r).Map(_.V2)
-                val pb = eb.Find(_.V1 == r).Map(_.V2)
-                val parent = (pa, pb) match {
-                    case (Some(x), Some(y)) => t.merge(x, y)
-                    case (Some(x), None()) => x
-                    case (_, Some(y)) => y
-                    case _ => emptyStack
+            // Both are sorted by return state, each return state once: the
+            // union goes through them side by side, and a return state in
+            // both gets the merge of its two parents.
+            val merged = m.ArrayWithCapacity[Tuple[int, int]](ea.Size() + eb.Size())
+            var i = 0
+            var j = 0
+            for i < ea.Size() || j < eb.Size() {
+                (ea.GetOption(i), eb.GetOption(j)) match {
+                    case (Some(x), Some(y)) if x.V1 == y.V1 => {
+                        merged.Append((x.V1, t.merge(x.V2, y.V2)))
+                        i = i + 1
+                        j = j + 1
+                    }
+                    case (Some(x), y) if y.ForAll((e) => x.V1 < e.V1) => {
+                        merged.Append(x)
+                        i = i + 1
+                    }
+                    case (_, y) => {
+                        merged.Append(y.Get())
+                        j = j + 1
+                    }
                 }
-                (r, parent)
-            })
-            val id = t.intern(merged)
+            }
+            val id = t.intern(frozen(merged))
             t.merges.Put(k, id)
             id
         }
@@ -201,8 +228,73 @@ func (c config) key() int64 = c.group() + int64(c.Alt) * stateSpan
 struct move(Symbols atn.IntervalSet, Group int64, Next config)
 
 // closureResult is what an epsilon closure reaches: the consuming moves, and
-// whether it passed a predicate or gave up on a runaway call stack.
-struct closureResult(Moves Array[move], Predicated bool, Overflow bool)
+// whether it passed a predicate or gave up on a runaway call stack. Moves is
+// the decider's buffer (see closureWork): it holds them until the next
+// closure.
+struct closureResult(Moves Ptr[m.Array[move]], Predicated bool, Overflow bool)
+
+// closureWork is the working memory of a decider's closures and walks, kept
+// from one to the next rather than allocated for each: a closure meets
+// thousands of configurations, and the lookahead of a decision takes
+// thousands of closures. walked, seen and taken are closure's sets (settle
+// takes walked and seen too), moves the moves it returns, and queues the
+// spare queues of walks (a walk may build follows, which walk in turn, so
+// each walk takes a queue of its own).
+//
+// A decider keeps its working memory until its decision is planned, and the
+// decisions are planned in parallel, so what one use grew past keptSize
+// elements goes to the collector instead of being kept (see reused).
+type closureWork struct {
+    var walked Ptr[m.HashSet[int64]]
+    var seen Ptr[m.HashSet[int64]]
+    var taken Ptr[m.HashSet[int64]]
+    var moves Ptr[m.Array[move]]
+    queues Ptr[m.Array[Ptr[m.Array[config]]]]
+}
+
+func newClosureWork() Ptr[closureWork] = &closureWork(
+    walked = m.EmptyHashSet[int64](),
+    seen = m.EmptyHashSet[int64](),
+    taken = m.EmptyHashSet[int64](),
+    moves = m.EmptyArray[move](),
+    queues = m.EmptyArray[Ptr[m.Array[config]]](),
+)
+
+// keptSize bounds the sets and arrays working memory keeps for the next
+// use: about a megabyte each.
+val keptSize = 1 << 14
+
+// reused is set, emptied for its next use, or a new set when it held more
+// than keptSize elements.
+func reused[T comparable](set Ptr[m.HashSet[T]]) Ptr[m.HashSet[T]] {
+    if set.Size() > keptSize {
+        return m.EmptyHashSet[T]()
+    }
+    set.Clear()
+    set
+}
+
+// reusedMap is reused for a map.
+func reusedMap[K comparable, V any](mp Ptr[m.HashMap[K, V]]) Ptr[m.HashMap[K, V]] {
+    if mp.Size() > keptSize {
+        return m.EmptyHashMap[K, V]()
+    }
+    mp.Clear()
+    mp
+}
+
+// emptied is a, emptied for its next use, or a new array when it held more
+// than keptSize elements. It removes the elements from the end, which keeps
+// the array's storage (Array.Clear lets it go).
+func emptied[T any](a Ptr[m.Array[T]]) Ptr[m.Array[T]] {
+    if a.Size() > keptSize {
+        return m.EmptyArray[T]()
+    }
+    for a.NonEmpty() {
+        a.RemoveLast()
+    }
+    a
+}
 
 // A closure is built from templates. The closure of a configuration within
 // the rule invocation it is in does not depend on its stack: it is computed
@@ -305,6 +397,7 @@ struct decider(
     followKeys Ptr[m.Array[Tuple[int, int]]],
     followBodies Ptr[m.HashMap[int, follows]],
     holders Ptr[m.HashMap[int64, Ptr[m.Array[int]]]],
+    work Ptr[closureWork],
     // trackExit records Exit on configurations leaving the decision's rule;
     // the SLL automaton does not need it.
     trackExit bool,
@@ -334,25 +427,32 @@ func newDecider(
         m.EmptyArray[Tuple[int, int]](),
         m.EmptyHashMap[int, follows](),
         m.EmptyHashMap[int64, Ptr[m.Array[int]]](),
+        newClosureWork(),
         trackExit,
         precedence,
     )
 
 // closure follows every non-consuming path from the start configurations,
 // reached after consumed tokens, and returns the consuming moves found at
-// their ends, each Next once.
-func (d decider) closure(start Array[config], consumed int) closureResult {
+// their ends, each Next once. The moves stay valid until the next closure
+// (see closureResult).
+func (d decider) closure(start Ptr[m.Array[config]], consumed int) closureResult {
     // A configuration walked before for the same alternative adds no move:
     // the Next of every move it reaches is in seen already.
-    val walked = m.EmptyHashSet[int64]()
-    val seen = m.EmptyHashSet[int64]()
-    val moves = m.EmptyArray[move]()
+    val w = d.work
+    w.walked = reused(w.walked)
+    w.seen = reused(w.seen)
+    w.taken = reused(w.taken)
+    w.moves = emptied(w.moves)
+    val walked = w.walked
+    val seen = w.seen
+    // The follows taken before for the same alternative, by id and
+    // alternative.
+    val taken = w.taken
+    val moves = w.moves
     var predicated = false
     // A closure that gives up on a runaway call stack stops there: what it
     // reached does not matter then.
-    // The follows taken before for the same alternative, by id and
-    // alternative.
-    val taken = m.EmptyHashSet[int64]()
     val complete = start.ForAll((c) => {
         val enter = (at config, t template) bool => {
             val fresh = walked.Add(at.key() + int64(c.Alt) * stateSpan)
@@ -373,7 +473,7 @@ func (d decider) closure(start Array[config], consumed int) closureResult {
         })
         d.walk(config(c.State, c.Stack, c.Exit, 0), consumed, enter, add, follow) != overflowed()
     })
-    closureResult(ArrayFromSlice(moves.ToGoSlice()), predicated, !complete)
+    closureResult(moves, predicated, !complete)
 }
 
 // walkEnd is how a walk ended: it went through the whole closure, visit
@@ -411,7 +511,9 @@ func (d decider) walk(
     visit func(move) bool,
     follow func(int) walkEnd,
 ) walkEnd {
-    val queue = m.ArrayOf(c)
+    val spare = d.work.queues
+    val queue = if (spare.NonEmpty()) spare.RemoveLast() else m.EmptyArray[config]()
+    queue.Append(c)
     var next = 0
     var end walkEnd = walkedAll()
     // A worklist: each step may queue more configurations.
@@ -421,6 +523,9 @@ func (d decider) walk(
             break
         }
         next = next + 1
+    }
+    if queue.Size() <= keptSize {
+        spare.Append(emptied(queue))
     }
     end
 }
@@ -620,7 +725,7 @@ func (d decider) newTemplate(from int, atBase bool) template {
 
 // resolved applies ANTLR's stopping rule to the configurations the moves start
 // from: the alternative that is the smallest of every group, if there is one.
-func resolved(moves Array[move]) Option[int] {
+func resolved(moves Ptr[m.Array[move]]) Option[int] {
     val smallest = m.EmptyHashMap[int64, int]()
     moves.ForEach((mv) => {
         if smallest.Get(mv.Group).GetOrElse(mv.Next.Alt + 1) > mv.Next.Alt {
@@ -635,14 +740,22 @@ func resolved(moves Array[move]) Option[int] {
 func agreed(mins Ptr[m.Array[int]]) Option[int] = mins.HeadOption().Filter((h) => mins.ForAll(_ == h))
 
 // altsOf lists the alternatives the moves belong to, in increasing order.
-func altsOf(moves Array[move]) Array[int] = unique(moves.Map(_.Next.Alt)).Sorted()
+func altsOf(moves Ptr[m.Array[move]]) Array[int] = sortedAlts(moves.Map(_.Next.Alt))
 
-// tokenClass is a set of tokens that exactly the same moves accept.
-struct tokenClass(Tokens atn.IntervalSet, Moves Array[move])
+// sortedAlts lists the alternatives in alts once each, in increasing order.
+func sortedAlts(alts Ptr[m.Array[int]]) Array[int] = frozen(alts.Distinct().Sorted())
+
+// frozen is an immutable copy of a.
+func frozen[T any](a Ptr[m.Array[T]]) Array[T] = ArrayTabulate(a.Size(), (i) => a.Get(i))
+
+// tokenClass is a set of tokens that exactly the same moves accept, and the
+// configurations those moves go to (Next), in the order of the moves.
+struct tokenClass(Tokens atn.IntervalSet, Next Ptr[m.Array[config]])
 
 // tokenClasses partitions the tokens the moves accept into classes, ordered
-// by their smallest token, each with its moves in the order of moves.
-func tokenClasses(moves Array[move]) Array[tokenClass] {
+// by their smallest token, each with the Next of its moves in the order of
+// moves.
+func tokenClasses(moves Ptr[m.Array[move]]) Array[tokenClass] {
     // The sets the moves accept, one per transition (a transition is known by
     // the state it leaves, see decider.walk); two may be equal.
     val setIndex = m.EmptyHashMap[int64, int]()
@@ -701,12 +814,12 @@ func tokenClasses(moves Array[move]) Array[tokenClass] {
             }
         }
     })
-    val classMoves = m.ArrayTabulate(ranges.Size(), (_) => m.EmptyArray[move]())
-    moves.ZipWithIndex().ForEach((p) => classesOf.Get(setOf.Get(p.V2)).ForEach((cls) => classMoves.Get(cls).Append(p.V1)))
-    ArrayTabulate(ranges.Size(), (cls) => tokenClass(
-        atn.IntervalSet(ArrayFromSlice(ranges.Get(cls).ToGoSlice())),
-        ArrayFromSlice(classMoves.Get(cls).ToGoSlice()),
-    ))
+    // Each class's configurations, allocated at their final size.
+    val counts = m.ArrayFill(ranges.Size(), 0)
+    setOf.ForEach((set) => classesOf.Get(set).ForEach((cls) => counts.Set(cls, counts.Get(cls) + 1)))
+    val classNext = m.ArrayTabulate(ranges.Size(), (cls) => m.ArrayWithCapacity[config](counts.Get(cls)))
+    stream.Range(0, moves.Size()).ForEach((i) => classesOf.Get(setOf.Get(i)).ForEach((cls) => classNext.Get(cls).Append(moves.Get(i).Next)))
+    ArrayTabulate(ranges.Size(), (cls) => tokenClass(atn.IntervalSet(frozen(ranges.Get(cls))), classNext.Get(cls)))
 }
 
 // sameMembers says whether two pieces lie in the same sets (see tokenClasses).
@@ -719,7 +832,7 @@ func sameMembers(a Ptr[m.Array[int]], b Ptr[m.Array[int]]) bool =
 func transitionOf(mv move) int64 = if (mv.Group < 0) mv.Group else mv.Group % stateSpan
 
 // decide picks among the alternatives of moves at token LA(depth).
-func (d decider) decide(moves Array[move], depth int) Lookahead {
+func (d decider) decide(moves Ptr[m.Array[move]], depth int) Lookahead {
     val alts = altsOf(moves)
     if alts.Size() == 1 {
         return Predict(alts.Head())
@@ -727,10 +840,10 @@ func (d decider) decide(moves Array[move], depth int) Lookahead {
     resolved(moves) match {
         case Some(alt) => Predict(alt)
         case None() => Switch(depth, mergeCases(tokenClasses(moves).Map((cls) => {
-            val clsAlts = altsOf(cls.Moves)
+            val clsAlts = sortedAlts(cls.Next.Map(_.Alt))
             val then Lookahead =
                 if (clsAlts.Size() == 1) Predict(clsAlts.Head())
-                else d.after(cls.Moves.Map(_.Next), depth, cls.Tokens.Contains(atn.TokenEOF))
+                else d.after(cls.Next, depth, cls.Tokens.Contains(atn.TokenEOF))
             LookaheadCase(cls.Tokens, then)
         })))
     }
@@ -756,13 +869,13 @@ func sameKeys(a Array[int64], b Array[int64]) bool =
 // Predicates met from here on are passed through: ANTLR only evaluates the
 // ones before the first token.
 // Past EOF there are no more tokens to look at: every alternative sees EOF again.
-func (d decider) after(next Array[config], depth int, atEOF bool) Lookahead {
-    val keys = unique(next.Map((c) => d.canonical(c).key())).Sorted()
+func (d decider) after(next Ptr[m.Array[config]], depth int, atEOF bool) Lookahead {
+    val keys = frozen(next.Map((c) => d.canonical(c).key()).Distinct().Sorted())
     val bucket = d.memo.GetOrElseUpdate(memoHash(keys, depth, atEOF), () => m.EmptyArray[memoEntry]())
     bucket.Find((e) => e.Depth == depth && e.AtEOF == atEOF && sameKeys(e.Keys, keys)).Map(_.Result) match {
         case Some(known) => known
         case None() => {
-            val alts = unique(next.Map(_.Alt)).Sorted()
+            val alts = sortedAlts(next.Map(_.Alt))
             val result =
                 if (atEOF || depth >= d.maxK) d.settle(next, depth, alts)
                 else {
@@ -807,15 +920,19 @@ func epsilonChainEnd(a atn.ATN, state int, budget int) int = a.State(state).Out 
 // some group, the rule predicts Y exactly when every group the other
 // configurations reach is one of Y's too, so the first that is not settles
 // it, and the rest of the closure is not walked.
-func (d decider) settle(next Array[config], consumed int, alts Array[int]) Lookahead {
+func (d decider) settle(next Ptr[m.Array[config]], consumed int, alts Array[int]) Lookahead {
     val y = alts.HeadOption().GetOrElse(0)
-    // Y's groups are groups, and those of the follows in ys.
-    val groups = m.EmptyHashSet[int64]()
+    // Y's groups are groups, and those of the follows in ys. groups and
+    // walked are closure's sets (see closureWork): no closure runs while
+    // settle does.
+    d.work.seen = reused(d.work.seen)
+    val groups = d.work.seen
     val ys = m.EmptyHashSet[int]()
     var followGroups = false
     // A configuration walked before reaches only groups of Y, or the walk
     // would have stopped there.
-    val walked = m.EmptyHashSet[int64]()
+    d.work.walked = reused(d.work.walked)
+    val walked = d.work.walked
     val enter = (at config, t template) bool => walked.Add(at.key())
     val start = (c config) => config(c.State, c.Stack, c.Exit, 0)
     val ysFollow = (id int) => d.eachFollows(id, (f) => ys.Add(f), (f) walkEnd => {
@@ -839,7 +956,7 @@ func (d decider) settle(next Array[config], consumed int, alts Array[int]) Looka
 
 // settleByGroups is settle without the shortcut: per group of the closure of
 // next, the smallest alternative reaching it.
-func (d decider) settleByGroups(next Array[config], consumed int, alts Array[int]) Lookahead {
+func (d decider) settleByGroups(next Ptr[m.Array[config]], consumed int, alts Array[int]) Lookahead {
     val smallest = m.EmptyHashMap[int64, int]()
     // The smallest alternative each configuration and follows was walked
     // with: walking it again with that or a larger one changes nothing.
@@ -925,7 +1042,15 @@ func (g grammarInfo) lookaheadTree(
     val start = decisionSeed(g, dec, d)
     val r = d.closure(start.Starts, 0)
     if (start.Predicated || r.Predicated || r.Overflow) (allAdaptive(dec), false)
-    else (d.decide(start.Moves.AppendAll(r.Moves), 1), true)
+    else (d.decide(withSeed(start.Moves, r.Moves), 1), true)
+}
+
+// withSeed is the moves of a decision's seed followed by moves.
+func withSeed(seedMoves Array[move], moves Ptr[m.Array[move]]) Ptr[m.Array[move]] {
+    val all = m.ArrayWithCapacity[move](seedMoves.Size() + moves.Size())
+    seedMoves.ForEach((mv) => all.Append(mv))
+    all.AppendFrom(moves)
+    all
 }
 
 // allAdaptive leaves every alternative of dec to adaptive prediction.

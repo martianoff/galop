@@ -63,27 +63,32 @@ func droppedOf(k int64) bool = ((k >> 40) & 1) == 1
 func altOf(k int64) int = int(k >> 41)
 
 // stackTable interns call stacks of at most limit return states (top last);
-// id 0 is the empty stack.
-struct stackTable(limit int, index Ptr[m.HashMap[string, int]], frames Ptr[m.Array[Array[int]]])
+// id 0 is the empty stack. pushes and pops remember the results of push and
+// pop, which the closures of an automaton ask for over and over.
+struct stackTable(
+    limit int,
+    index Ptr[m.HashMap[Array[int], int]],
+    frames Ptr[m.Array[Array[int]]],
+    pushes Ptr[m.HashMap[int64, Tuple[int, bool]]],
+    pops Ptr[m.HashMap[int, int]],
+)
 
 func newStackTable(limit int) stackTable {
-    val t = stackTable(limit, m.EmptyHashMap[string, int](), m.EmptyArray[Array[int]]())
+    val t = stackTable(
+        limit,
+        m.EmptyHashMap[Array[int], int](),
+        m.EmptyArray[Array[int]](),
+        m.EmptyHashMap[int64, Tuple[int, bool]](),
+        m.EmptyHashMap[int, int](),
+    )
     t.intern(EmptyArray[int]())
     t
 }
 
-func (t stackTable) intern(frames Array[int]) int {
-    val key = frames.MkString(",")
-    t.index.Get(key) match {
-        case Some(id) => id
-        case None() => {
-            val id = t.frames.Size()
-            t.index.Put(key, id)
-            t.frames.Append(frames)
-            id
-        }
-    }
-}
+func (t stackTable) intern(frames Array[int]) int = t.index.GetOrElseUpdate(frames, () => {
+    t.frames.Append(frames)
+    t.frames.Size() - 1
+})
 
 // fits says every stack id fits the 20 bits pack gives it; an automaton
 // whose stacks do not is not used.
@@ -91,10 +96,17 @@ func (t stackTable) fits() bool = t.frames.Size() < 1 << 20
 
 // push is stack id with follow on top, and whether a frame was dropped to
 // stay within the limit.
-func (t stackTable) push(id int, follow int) Tuple[int, bool] {
-    val frames = t.frames.Get(id).Append(follow)
-    if (frames.Size() > t.limit) (t.intern(frames.Drop(1)), true) else (t.intern(frames), false)
-}
+func (t stackTable) push(id int, follow int) Tuple[int, bool] =
+    t.pushes.GetOrElseUpdate((int64(id) << 32) | int64(follow), () => {
+        val frames = t.frames.Get(id).Append(follow)
+        if (frames.Size() > t.limit) (t.intern(frames.Drop(1)), true) else (t.intern(frames), false)
+    })
+
+// pop is non-empty stack id without its top frame.
+func (t stackTable) pop(id int) int = t.pops.GetOrElseUpdate(id, () => {
+    val frames = t.frames.Get(id)
+    t.intern(frames.Take(frames.Size() - 1))
+})
 
 // engine is the abstract ATN of one simulation. root is the rule a scan
 // recognizes, whose end is recorded, or -1 for a decision; follows lists, per
@@ -106,7 +118,55 @@ struct engine(
     follows Array[Array[int]],
     root int,
     stacks stackTable,
+    work Ptr[engineWork],
 )
+
+// engineWork is the working memory of an engine's closures, kept from one to
+// the next rather than allocated for each: the configurations a closure has
+// seen, those still to follow (todo), the consuming ones it found (out), and
+// the configurations a step starts the closure from. An engine keeps it
+// until its automaton is built, and automata are built in parallel, so what
+// one closure grew past keptSize elements goes to the collector instead of
+// being kept (see reused).
+type engineWork struct {
+    var seen Ptr[m.HashSet[int64]]
+    var todo Ptr[m.Array[int64]]
+    var out Ptr[m.Array[int64]]
+    var start Ptr[m.Array[int64]]
+}
+
+func newEngineWork() Ptr[engineWork] = &engineWork(
+    seen = m.EmptyHashSet[int64](),
+    todo = m.EmptyArray[int64](),
+    out = m.EmptyArray[int64](),
+    start = m.EmptyArray[int64](),
+)
+
+// keptSize bounds the sets and arrays working memory keeps for the next use.
+val keptSize = 1 << 14
+
+// reused is set, emptied for its next use, or a new set when it held more
+// than keptSize elements.
+func reused[T comparable](set Ptr[m.HashSet[T]]) Ptr[m.HashSet[T]] {
+    if set.Size() > keptSize {
+        return m.EmptyHashSet[T]()
+    }
+    set.Clear()
+    set
+}
+
+// emptied is a, emptied for its next use, or a new array when it held more
+// than keptSize elements. It removes the elements from the end, which keeps
+// the array's storage (Array.Clear lets it go).
+func emptied[T any](a Ptr[m.Array[T]]) Ptr[m.Array[T]] {
+    if a.Size() > keptSize {
+        return m.EmptyArray[T]()
+    }
+    for a.NonEmpty() {
+        a.RemoveLast()
+    }
+    a
+}
 
 // abstractEdges are the consuming steps of every state: a token not opening
 // a bracket goes to the transition's target; an opener whose transition opens
@@ -136,26 +196,29 @@ func byRule(rules int, calls Array[Tuple[int, int]]) Array[Array[int]] {
 struct closureResult(Configs Array[int64], Ends bool)
 
 // closure follows every path that consumes nothing from start.
-func (en engine) closure(start Array[int64]) closureResult {
-    val seen = m.EmptyHashSet[int64]()
-    val out = m.EmptyArray[int64]()
+func (en engine) closure(start Ptr[m.Array[int64]]) closureResult {
+    val w = en.work
+    w.seen = reused(w.seen)
+    w.out = emptied(w.out)
+    val seen = w.seen
+    val out = w.out
     var ends = false
-    var work = EmptyList[int64]()
+    // Last in, first out.
+    val work = w.todo
     val visit = (k int64) => {
         if seen.Add(k) {
-            work = work.Prepend(k)
+            work.Append(k)
         }
     }
     start.ForEach(visit)
     // A worklist: each configuration queues what it reaches without consuming.
     for work.NonEmpty() {
-        val k = work.Head()
-        work = work.Tail()
+        val k = work.RemoveLast()
         val s = en.a.State(stateOf(k))
         if s.IsRuleStop() {
             val frames = en.stacks.frames.Get(stackOf(k))
             if frames.NonEmpty() {
-                visit(pack(frames.Last(), en.stacks.intern(frames.Take(frames.Size() - 1)), droppedOf(k), altOf(k)))
+                visit(pack(frames.Last(), en.stacks.pop(stackOf(k)), droppedOf(k), altOf(k)))
             } else {
                 ends = ends || s.Rule == en.root
                 if droppedOf(k) || en.root < 0 {
@@ -191,13 +254,16 @@ func (en engine) closure(start Array[int64]) closureResult {
 }
 
 // step is the closure of what configs reach on symbol sym.
-func (en engine) step(configs Array[int64], sym int) closureResult =
-    en.closure(configs.FlatMap((k) => en.edges.Get(stateOf(k)).Collect({
-        case edge(s, target) if s == sym => pack(target, stackOf(k), droppedOf(k), altOf(k))
-    })))
-
-// keyOf is a configuration set's identity.
-func keyOf(configs Array[int64]) string = configs.Map((k) => s"$k").MkString(",")
+func (en engine) step(configs Array[int64], sym int) closureResult {
+    en.work.start = emptied(en.work.start)
+    val start = en.work.start
+    configs.ForEach((k) => en.edges.Get(stateOf(k)).ForEach((e) => {
+        if e.Symbol == sym {
+            start.Append(pack(e.Target, stackOf(k), droppedOf(k), altOf(k)))
+        }
+    }))
+    en.closure(start)
+}
 
 // symbolsOut are the symbols some configuration of configs can consume.
 func (en engine) symbolsOut(configs Array[int64]) Array[int] =

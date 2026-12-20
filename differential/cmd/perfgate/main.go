@@ -35,7 +35,9 @@
 // corpus grammars and the guard grammars of differential/perf/grammars), for
 // both targets and both flavors: the best of -gen_runs runs of each, summed
 // per grammar ("generate/<grammar>/w1/seconds") and over the corpus grammars
-// ("generate/corpus/w1/seconds").
+// ("generate/corpus/w1/seconds"). And it counts, with -genalloc, the memory
+// generating -alloc_grammar's Go parser allocates, a counter like the others
+// ("generate/<grammar>/allocated-mb").
 //
 // The baseline file's rules say how far each number may move and which are
 // only reported; a number the baseline has and the run lacks fails. Without
@@ -91,6 +93,8 @@ var (
 	galop       = flag.String("galop", "", "the galop binary, by runfiles location or path: times generating the -gen_grammars grammars")
 	genGrammars = flag.String("gen_grammars", "", "a file listing the grammars to time generating, one runfiles location or path per line")
 	genRuns     = flag.Int("gen_runs", 3, "runs per generation time (the best is kept)")
+	genalloc    = flag.String("genalloc", "", "the genalloc binary, by runfiles location or path: counts the memory generating -alloc_grammar allocates")
+	allocGram   = flag.String("alloc_grammar", "", "the grammar whose generation -genalloc counts, by runfiles location or path")
 )
 
 // galaInputs are the inputs parsed with gala.g4's parsers.
@@ -231,8 +235,42 @@ func measureCounters(files map[string]string) map[string]int64 {
 	add("milvus", "native", "milvus")
 	add("milvus", "antlrflavor", "milvus-antlr")
 	add("chain", "native", "chain")
+	if *genalloc != "" && *allocGram != "" {
+		wg.Go(func() {
+			name, mb := generationAlloc(*allocGram)
+			mu.Lock()
+			defer mu.Unlock()
+			counters["generate/"+name+"/allocated-mb"] = mb
+		})
+	}
 	wg.Wait()
 	return counters
+}
+
+// generationAlloc runs genalloc on grammar, generating its Go parser (native
+// flavor) into a temporary directory, and returns the grammar's name and the
+// megabytes the generation allocated. It runs the generator on one P: the
+// analysis then takes the decisions one at a time, and the count is the same
+// from run to run within a few kilobytes and on any machine.
+func generationAlloc(grammar string) (string, int64) {
+	dir, err := os.MkdirTemp("", "perfgate-alloc-")
+	check(err)
+	defer os.RemoveAll(dir)
+	src, err := os.ReadFile(corpus.Locate(grammar))
+	check(err)
+	file := filepath.Join(dir, filepath.Base(grammar))
+	check(os.WriteFile(file, src, 0o644))
+	cmd := exec.Command(corpus.Locate(*genalloc), "-Dflavor=native", "-o", dir, file)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=1")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	check(err)
+	var counts struct {
+		Bytes int64 `json:"bytes"`
+	}
+	check(json.Unmarshal(out, &counts))
+	return strings.TrimSuffix(filepath.Base(grammar), ".g4"), counts.Bytes >> 20
 }
 
 // timedPhases are the phases measureTimes times on an input, in the order of
