@@ -20,6 +20,18 @@ lists every merged pull request.
   The generated code is unchanged, byte for byte. The performance gate
   counts what generating `gala.g4` allocates (447 MB, 1,091 MB before).
 
+- **Fixed:** in the Go parsers, a list label on a token (`ids+=ID`) got a nil
+  element when the match failed: on `(a,` against `s : '(' ids+=ID (','
+  ids+=ID)* ')' ;`, the antlr flavor's `GetIds()` held `a` and nil, where
+  ANTLR's holds only `a`, and code that reads every element panicked.
+  ANTLR's generated code checks for an error between the match and the
+  append, so a failed match, or any token match while an error is pending,
+  appends nothing; a set's list label still appends what RecoverInline
+  returns, nil included, as in ANTLR. The native flavor's tree follows the
+  same rule. The differential tests now compare every label field, through
+  its getter, between ANTLR's contexts and the antlr flavor's. The Python
+  antlr flavor was right.
+
 ## 0.15.0
 
 - **Fixed:** the Go parsers' error-recovery code no longer names a variable

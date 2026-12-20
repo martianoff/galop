@@ -1,6 +1,7 @@
 package convert
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,5 +89,37 @@ func TestAlignmentIsPolynomial(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the alignment did not finish in 10 s")
+	}
+}
+
+// TestListLabelsOnFailedMatch checks what a list label holds after a match
+// fails, in ANTLR's parser and the antlr flavor's: ANTLR's generated code
+// returns from the rule before a token's list label appends, but appends
+// what RecoverInline returns, nil when it fails, after a set match.
+func TestListLabelsOnFailedMatch(t *testing.T) {
+	for _, tc := range []struct{ src, want string }{
+		// The match of ID fails at EOF; nothing is appended.
+		{"ids x ,", `Ids=[1"x"]`},
+		// Single-token insertion makes up the ID, which is appended.
+		{"ids x , ;", `Ids=[1"x" -1"<missing undefined>"]`},
+		{"ids x , y ;", `Ids=[1"x" 3"y"]`},
+		// The set match fails at EOF; RecoverInline's nil is appended.
+		{"sets x ,", `Ss=[1"x" nil]`},
+		{"sets x , ;", `Ss=[1"x" -1"<missing undefined>"]`},
+	} {
+		want, wantDump, _, crashed := recoverWith(tc.src, false)
+		if crashed {
+			t.Fatalf("%q: ANTLR crashed", tc.src)
+		}
+		if !strings.Contains(wantDump, tc.want) {
+			t.Errorf("%q: ANTLR's tree\n%swant labels %s", tc.src, wantDump, tc.want)
+		}
+		got, gotDump, _, _ := recoverWith(tc.src, true)
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: the antlr flavor reports\n %s\nANTLR\n %s", tc.src, strings.Join(got, "\n "), strings.Join(want, "\n "))
+		}
+		if gotDump != wantDump {
+			t.Errorf("%q: the antlr flavor's tree\n%sANTLR's\n%s", tc.src, gotDump, wantDump)
+		}
 	}
 }

@@ -621,8 +621,8 @@ func (l *observed) SyntaxError(rec antlr.Recognizer, offending interface{}, line
 }
 
 // dumpTree prints every node of an ANTLR tree: each context's type, start
-// and stop tokens and exception, each token's index and text, error nodes
-// marked.
+// and stop tokens, exception and label fields, each token's index and text,
+// error nodes marked.
 func dumpTree(t antlr.Tree) string {
 	var b strings.Builder
 	var walk func(antlr.Tree, string)
@@ -637,7 +637,7 @@ func dumpTree(t antlr.Tree) string {
 			if n.GetStop() != nil {
 				stop = n.GetStop().GetTokenIndex()
 			}
-			fmt.Fprintf(&b, "%s%T %d..%d exception %s\n", ind, n, n.GetStart().GetTokenIndex(), stop, exceptionType(n))
+			fmt.Fprintf(&b, "%s%T %d..%d exception %s%s\n", ind, n, n.GetStart().GetTokenIndex(), stop, exceptionType(n), dumpLabels(n))
 			for _, c := range n.GetChildren() {
 				walk(c, ind+"  ")
 			}
@@ -645,6 +645,66 @@ func dumpTree(t antlr.Tree) string {
 	}
 	walk(t, "")
 	return b.String()
+}
+
+var (
+	tokenType   = reflect.TypeOf((*antlr.Token)(nil)).Elem()
+	contextType = reflect.TypeOf((*antlr.ParserRuleContext)(nil)).Elem()
+)
+
+// dumpLabels prints the label fields of ctx, through the getters ANTLR's
+// generated code gives them: a token label's token (index and text), a rule
+// label's context (its type and start), a list label's every element, nil
+// included. The getters of the attributes ANTLR fills before a list label
+// appends (Get_ID, Get_tset12; see DESIGN.md) are left out.
+func dumpLabels(ctx antlr.ParserRuleContext) string {
+	var b strings.Builder
+	v := reflect.ValueOf(ctx)
+	for i := 0; i < v.NumMethod(); i++ {
+		m := v.Type().Method(i)
+		name := m.Name
+		if !strings.HasPrefix(name, "Get") || strings.HasPrefix(name, "Get_") || name == "GetStart" || name == "GetStop" ||
+			m.Type.NumIn() != 1 || m.Type.NumOut() != 1 {
+			continue
+		}
+		out := m.Type.Out(0)
+		elem := out
+		if out.Kind() == reflect.Slice {
+			elem = out.Elem()
+		}
+		if elem != tokenType && !(elem.Kind() == reflect.Interface && elem.Implements(contextType)) {
+			continue
+		}
+		val := v.Method(i).Call(nil)[0]
+		fmt.Fprintf(&b, " %s=", strings.TrimPrefix(name, "Get"))
+		if out.Kind() != reflect.Slice {
+			b.WriteString(labelValue(val))
+			continue
+		}
+		b.WriteString("[")
+		for j := 0; j < val.Len(); j++ {
+			if j > 0 {
+				b.WriteString(" ")
+			}
+			b.WriteString(labelValue(val.Index(j)))
+		}
+		b.WriteString("]")
+	}
+	return b.String()
+}
+
+// labelValue prints a label's token or context, or nil.
+func labelValue(v reflect.Value) string {
+	if v.IsNil() {
+		return "nil"
+	}
+	switch x := v.Interface().(type) {
+	case antlr.Token:
+		return fmt.Sprintf("%d%q", x.GetTokenIndex(), x.GetText())
+	case antlr.ParserRuleContext:
+		return fmt.Sprintf("%T@%d", x, x.GetStart().GetTokenIndex())
+	}
+	return "?"
 }
 
 // recoverWith parses src with ANTLR's parser or, with flavor set, galop's
