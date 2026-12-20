@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.15.0
 
 - **Fixed:** the Go parsers' error-recovery code no longer names a variable
   `isSE`, which spell checkers such as codespell flag in projects that
