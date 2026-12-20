@@ -1245,7 +1245,13 @@ token factory (`*antlr.CommonToken` by default) with ANTLR's type, channel,
 code-point start/stop, line and column; after each token the input stream sits
 where ANTLR's lexer leaves it, so `GetInputStream().LA(1)` still reads the next
 character. Token recognition errors go to the error listeners with ANTLR's message
-and position, and recovery skips the same characters.
+and position, and recovery skips the same characters. As in ANTLR, the listeners
+get the lexer's `*antlr.BaseLexer` as the recognizer, with the input, line and
+column at the character the match failed on, and lexing goes on one character
+past where they leave them: a listener that moves the input back to lex the
+failed-on character again (neilotoole/sq's does) works as with ANTLR's lexer.
+`//differential/listen` checks what listeners see and the tokens after their
+moves against ANTLR's lexer.
 
 The lexer matches the input as the stream's `LA` gives it, as ANTLR's lexer does,
 so a stream that overrides `LA` (ANTLR's documented `CaseChangingStream`, for
@@ -1295,15 +1301,30 @@ that stops early, or a syntax error), so on such input it creates tokens ANTLR's
 never does. The errors it holds back there cost only their runs, and none are
 reported.
 
+**Difference:** for the same reason, under the antlr flavor's parser an error
+listener on the lexer cannot change the tokens. When the listener runs, the
+tokens after the error are lexed already: the lexer reports the run again, as
+it lexed it, and puts the input, line, column and token start back afterwards.
+So a listener that moves the input (`Seek`, or the simulator's `Line` and
+`CharPositionInLine`) changes nothing; with ANTLR's parser, the lexer goes on
+from where the listener left the input. Lexing alone (`NextToken`, or a token
+stream with no galop parser over it) follows the move, as ANTLR's lexer does.
+Honoring it under the parser would take lexing as the parse reads, which the
+parser's whole-input prediction and repair do not allow
+(`//differential/listen` pins this).
+
 As in ANTLR's lexer, the line and column live in `Interpreter`, a
 `*antlr.LexerATNSimulator`; callers may set its `Line` and `CharPositionInLine`
 before the first token (GALA does for `ParseExpressionAt`). That simulator only
-counts: it holds no ATN, and `GetATN()` returns nil. So the lexer answers
-`GetText` itself, as ANTLR's simulator would: what `SetText` set, or the input
-from the token's start to the input's position (in an error listener, up to
-where no token matched). **Difference:** to make that answer reachable, the
-error listeners get the galop lexer as the recognizer, where ANTLR's get its
-`*antlr.BaseLexer`.
+counts. `BaseLexer.GetText` reads where it started its last match, so at each
+error the lexer has it start a match where ANTLR's failed one started (the
+token's start, or where a `more` command left the token): its ATN has no token
+rules, so that match fails at once and moves nothing. `GetATN()` returns that
+ATN. **Difference:** outside an error listener, `BaseLexer.GetText` reads the
+last error's start (before the first error it panics, as its start is -1); the
+galop lexer's own `GetText`, which the `antlr.Lexer` interface reaches, gives
+what `SetText` set, or the input from the token's start to the input's
+position.
 
 The lexer scans the input's text directly with tables indexed by class (an ASCII
 table, binary search above it). All tables are immutable package-level data, so
@@ -1710,6 +1731,14 @@ sees in a valid parse:
   outside starts at precedence 0.
 - As with the native parser, errors are those ANTLR reports in a fresh
   process (see above).
+
+**Difference:** the token stream is filled before the parse, so the lexer's
+errors are recorded as it fills and handed to the lexer's error listeners
+later, with the arguments the lexer gave. A listener that reads the lexer
+(its input's position, its token start) sees it where the input ends, not at
+the error, and one that moves the input changes no token; with ANTLR's
+parser, the lexer goes on from where the listener left it. Lexing alone
+(`nextToken`) follows ANTLR's lexer here.
 
 ### The TypeScript target
 

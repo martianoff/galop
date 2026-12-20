@@ -43,6 +43,20 @@ lists every merged pull request.
   ANTLR numbers that lexer's tokens apart from the vocabulary's, so one
   type stands for two tokens (see
   [design](docs/DESIGN.md#token-vocabularies)).
+- **Fixed:** the Go antlr flavor's lexer passed itself to the error
+  listeners as the recognizer, where ANTLR's passes its `*antlr.BaseLexer`,
+  so a listener that asks for a `*antlr.BaseLexer` (neilotoole/sq's) found
+  none. It now passes its `BaseLexer`, whose `GetText` gives ANTLR's answer
+  in the listener: its simulator now holds an ATN with no token rules, which
+  `GetATN` returns, so that the lexer can set where the failed match started.
+- **Fixed:** the Go antlr flavor's lexer went on after a token recognition
+  error from where it had stopped, whatever the error listeners did; ANTLR's
+  goes on from where they leave the input, line and column, so a listener
+  that moves the input back to lex the failed-on character again (as sq's
+  does) had no effect. Lexing alone now follows the move. Under galop's
+  antlr-flavor parsers (Go and Python), which read every token before they
+  parse, a listener still cannot change the tokens: a documented difference
+  (see [design](docs/DESIGN.md#the-go-lexer-antlr-flavor)).
 
 ## 0.15.0
 
