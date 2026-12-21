@@ -1,0 +1,64 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Flow.g4, a dataflow language whose semantic predicates decide calls and
+# names: ANTLR 4.13.1's Go parser for it and galop's antlr flavor next to it,
+# both generated at build time, and the input the performance gate parses
+# with them (//differential/cmd/perfgate).
+genrule(
+    name = "antlr_flow_go",
+    srcs = ["Flow.g4"],
+    outs = [
+        "flow_base_listener.go",
+        "flow_lexer.go",
+        "flow_listener.go",
+        "flow_parser.go",
+    ],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package flow \
+            -Xexact-output-dir -o "$$out" $(location Flow.g4)
+        cp "$$out"/*.go $(RULEDIR)/
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "galop_flow_go",
+    srcs = [
+        "//cmd/galop",
+        "Flow.g4",
+    ],
+    outs = [
+        "flow_galop_lexer.go",
+        "flow_galop_parser.go",
+    ],
+    cmd = "$(location //cmd/galop) -Dlanguage=Go -Dflavor=antlr -package flow -Xexact-output-dir -o $(RULEDIR) $(location Flow.g4)",
+)
+
+go_library(
+    name = "flow",
+    srcs = [
+        "flow.go",
+        "input.go",
+        "touches.go",
+        ":antlr_flow_go",
+        ":galop_flow_go",
+    ],
+    importpath = "github.com/martianoff/galop/differential/flow",
+    visibility = ["//differential:__subpackages__"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)
+
+# galop's antlr flavor against ANTLR's parser on the gate's input and on
+# mutants of short programs: trees, every syntax error, and the first; and
+# the gate's input settled by galop's SLL walk alone.
+go_test(
+    name = "flow_test",
+    size = "medium",
+    srcs = ["flow_test.go"],
+    embed = [":flow"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)

@@ -181,7 +181,7 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 ## The performance gate: `perfgate`
 
-`bazel run //differential/cmd/perfgate` measures seven fixed inputs:
+`bazel run //differential/cmd/perfgate` measures eight fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
 - **generated:** `//differential:samples`;
@@ -238,6 +238,19 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   the lexer's. `//differential/chain:chain_test` checks that galop builds
   ANTLR's tree for each file, that the caches hold only the contexts their
   states reach, and that bounded caches give the same trees.
+- **flow:** 40 programs of 40 top-level items each (about 140 KB, seeds 1 to
+  40) in `Flow.g4` ([`differential/flow`](../differential/flow)), a dataflow
+  language shaped like the grammars that brought semantic predicates to
+  galop: a predicate on every flow node and call says whether a name touches
+  the `(` after it, items need no separator, and alternatives match the same
+  input, so ANTLR's default LL parse settles most statements with
+  full-context prediction and takes about 15 times as long as its SLL mode.
+  galop's antlr flavor parses it (the predicates are Go code over ANTLR's
+  parser), and its SLL pass settles every program alone (see
+  [DESIGN.md](DESIGN.md#semantic-predicates)). ANTLR's side is ANTLR's
+  fastest route: SLL prediction, and LL again only after an SLL error.
+  `//differential/flow:flow_test` checks that galop builds ANTLR's tree and
+  reports ANTLR's errors on each program and on 3,000 mutants.
 
 ### Counters
 
@@ -249,7 +262,8 @@ for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files`
 `allocs-per-pass`, `files` and `accepted`, and for the antlr flavor
 `allocs-per-pass`, `files` and `accepted`; on chain, for the native flavor: `predictions`,
 `full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
-`files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
+`files` and `accepted`; on flow, for the antlr flavor: `replayed-files`,
+`predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
 antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's
 generated parser is used out of the box, is mostly what setting up a parse costs.
 
@@ -283,6 +297,9 @@ Three operations are timed on 1 and on 32 goroutines:
 - ANTLR, running the GALA compiler's strategy;
 - the native lexer alone, which is the floor every parse pays.
 
+On flow the native flavor's place is taken by the antlr flavor, and ANTLR's by its
+SLL-then-LL route.
+
 On milvus there is a fourth: ANTLR's parser as Milvus drives it (`driver`: a pooled
 lexer and parser, SLL prediction first, LL again only after an SLL error), next to
 ANTLR used out of the box (`antlr`: a fresh parser in its default LL mode, which is
@@ -307,6 +324,11 @@ times ANTLR's throughput on 32 goroutines, against both of Milvus's baselines (s
 of 0.1, whatever their baseline. Limited to four cores as on the CI runner
 (`GOMAXPROCS=4` on a 32-thread machine), galop parsed 1.81M expressions/s against 30k and 44k, about 60 and 40
 times, so the bar has a wide margin over the runner's noise.
+
+**The SLL-then-LL bar.** On a grammar with semantic predicates galop's antlr flavor
+must be no slower than ANTLR's fastest route, SLL prediction and LL only after an SLL
+error. The baseline's rules hold `flow/w1/warm/galop-vs-antlr` to a fixed bar of 1,
+whatever its baseline; its first-pass ratio is judged as the others are.
 
 Apart from the 10× bar, the ratios on 32 goroutines are only reported. The CI runner has four cores, and two
 runs of the same code differed by up to a third there. Ratios on one goroutine moved
@@ -445,6 +467,7 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "generate/*/allocated-mb", "tolerance": 0.02},
   {"pattern": "milvus/w32/warm/galop-vs-antlr", "tolerance": 0, "max": 0.1},
   {"pattern": "milvus/w32/warm/galop-vs-driver", "tolerance": 0, "max": 0.1},
+  {"pattern": "flow/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},
   {"pattern": "generate/corpus/w1/seconds", "tolerance": 1},
   {"pattern": "generate/Keywords/w1/seconds", "tolerance": 0, "max": 30},

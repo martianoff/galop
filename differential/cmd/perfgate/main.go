@@ -1,7 +1,7 @@
 // Command perfgate measures galop's generated parsers and judges the numbers
 // against a checked-in baseline (see docs/FUZZ_AND_PERF.md).
 //
-// It measures seven inputs. Five are for gala.g4: a fixed subset of the GALA
+// It measures eight inputs. Five are for gala.g4: a fixed subset of the GALA
 // corpus, sentences galop-sample generated (valid code no corpus has),
 // mutated corpus files (mostly invalid code), one large file made of the
 // subset's top-level declarations, whose first pass the search settles item
@@ -16,6 +16,12 @@
 // JLS-style expressions whose prediction makes many contexts no cached state
 // keeps (see //differential/chain): its counters are the prediction caches'
 // states, contexts and restarts, and its times only galop's and the lexer's.
+// The eighth, flow, is programs in Flow.g4, whose semantic predicates decide
+// calls and names and whose statements ANTLR's default LL parse settles with
+// full-context prediction (see //differential/flow): galop's antlr flavor,
+// whose SLL walk settles each in one pass, is timed against ANTLR's fastest
+// route, SLL prediction and LL only after an SLL error, and must not be
+// slower; its counters are the antlr flavor's work and allocations.
 // For each input it records
 //
 //   - deterministic counters, each in a fresh process so the process-wide
@@ -68,6 +74,7 @@ import (
 	"github.com/martianoff/galop/differential/antlrgala"
 	"github.com/martianoff/galop/differential/chain"
 	"github.com/martianoff/galop/differential/corpus"
+	"github.com/martianoff/galop/differential/flow"
 	"github.com/martianoff/galop/differential/gala"
 	"github.com/martianoff/galop/differential/measure"
 	"github.com/martianoff/galop/differential/milvus"
@@ -104,7 +111,7 @@ var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 // inputNames are the measured inputs. recovery is gala.g4's too, parsed
 // with error recovery by both flavors (see recoveryCounters and
 // recoveryANTLRCounters), and it has no conversion to time.
-var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain")
+var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow")
 
 // flavors are galop's two output flavors, as the counters name them.
 var flavors = []string{"native", "antlrflavor"}
@@ -237,6 +244,7 @@ func measureCounters(files map[string]string) map[string]int64 {
 	add("milvus", "native", "milvus")
 	add("milvus", "antlrflavor", "milvus-antlr")
 	add("chain", "native", "chain")
+	add("flow", "antlrflavor", "flow")
 	if *genalloc != "" && *allocGram != "" {
 		wg.Go(func() {
 			name, mb := generationAlloc(*allocGram)
@@ -434,6 +442,14 @@ func phasesOf(input string) map[string]func(string) {
 			"native": func(src string) { chain.ParseProg(chain.ChainLex(src)) },
 			"lexer":  func(src string) { chain.ChainLex(src) },
 		}
+	case "flow":
+		// galop's side is its antlr flavor, as Flow's predicates are Go
+		// code over ANTLR's parser; ANTLR's is its fastest route.
+		return map[string]func(string){
+			"native": func(src string) { flow.Galop(src) },
+			"antlr":  func(src string) { flow.SLLFirst(src) },
+			"lexer":  flow.Lex,
+		}
 	case "recovery":
 		// ANTLR's side is the GALA compiler's strategy, as on the other
 		// inputs: its LL pass recovers with the default error strategy. The
@@ -468,6 +484,9 @@ func runChild(srcs []string) {
 			return
 		case "chain":
 			check(json.NewEncoder(os.Stdout).Encode(chainCounters(srcs)))
+			return
+		case "flow":
+			check(json.NewEncoder(os.Stdout).Encode(flowCounters(srcs)))
 			return
 		case "recovery":
 			check(json.NewEncoder(os.Stdout).Encode(recoveryCounters(srcs)))
@@ -653,6 +672,32 @@ func chainCounters(srcs []string) map[string]int64 {
 	return c
 }
 
+// flowCounters parses srcs once with Flow.g4's antlr flavor parser, in a
+// fresh process, and counts its work: the files its SLL walk did not settle
+// (replayed-files, which a slower parse would show first), its predictions
+// and full-context predictions. Then warm passes count the allocations (see
+// warmAllocs).
+func flowCounters(srcs []string) map[string]int64 {
+	c := map[string]int64{"files": int64(len(srcs)), "replayed-files": 0}
+	for _, src := range srcs {
+		s, ok := flow.ParseWithStats(src)
+		if ok {
+			c["accepted"]++
+		}
+		if s.Passes > 1 {
+			c["replayed-files"]++
+		}
+		c["predictions"] += int64(s.Predictions)
+		c["full-context"] += int64(s.FullContext)
+	}
+	c["allocs-per-pass"] = warmAllocs(func() {
+		for _, src := range srcs {
+			flow.Galop(src)
+		}
+	})
+	return c
+}
+
 // minSample is the shortest warm sample: shorter ones are mostly timer and
 // scheduling noise.
 const minSample = 50 * time.Millisecond
@@ -695,7 +740,7 @@ func median(xs []float64) float64 {
 	return s[len(s)/2]
 }
 
-// loadInputs reads the inputs, and makes chain's. The corpus subset and the mutants are
+// loadInputs reads the inputs, and makes chain's and flow's. The corpus subset and the mutants are
 // fixed by -every, -mutants and the mutator's seed, so every run measures the
 // same text.
 func loadInputs() (map[string][]string, error) {
@@ -721,7 +766,7 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements)}
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "flow": flow.Input(flow.Files, flow.Items)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
 			return nil, fmt.Errorf("input %s is empty: check -every and -mutants", in)

@@ -119,17 +119,31 @@ func translated(e env, rule int, scope g4.AltScope, nodeCtx string, text string)
 func codeTables(e env) string {
     val x = e.pfx
     if !e.hasCode() {
-        return s"\n// ${x}HasCode says the grammar has code (actions, rule arguments, ...).\nconst ${x}HasCode = false\n\nvar ${x}StateAction []int32\n\nvar ${x}StateImplicit []uint16\n"
+        return s"\n// ${x}HasCode says the grammar has code (actions, rule arguments, ...).\nconst ${x}HasCode = false\n\n${onlyPredicatesConst(x, false)}var ${x}StateAction []int32\n\nvar ${x}StateImplicit []uint16\n"
     }
     val actions = e.parser.Codes.Filter((c) => !c.Predicate)
     val byState = ArrayTabulate(e.parser.States.Size(), (s) => actions.Map(_.State).IndexOf(s))
     val implicit = implicitLabels(e)
     s"\n// ${x}HasCode says the grammar has code (actions, rule arguments, ...): the\n// parser runs it while it parses (see codeParse).\nconst ${x}HasCode = true\n\n" +
+        onlyPredicatesConst(x, e.onlyPredicates()) +
         s"// ${x}StateAction is, by state, the number of the action its transition runs\n// (see runAction), -1 for none.\n" +
         goSlice(s"${x}StateAction", "int32", byState.Map((a) => s"$a")) +
         s"\n// ${x}StateImplicit is, by state, the label ANTLR's generated code stores the\n// state's token match or rule call in because code refers to it by name\n// (`_ID`, `_expr`), in setLabel's encoding; 0 for none.\n" +
         goSlice(s"${x}StateImplicit", "uint16", ArrayTabulate(e.parser.States.Size(), (s) => implicit.Find(_.V1 == s).Map((p) => s"${p.V2}").GetOrElse("0")))
 }
+
+// onlyPredicatesConst declares PFXOnlyPredicates (prefix x) as only.
+func onlyPredicatesConst(x string, only bool) string =
+    s"// ${x}OnlyPredicates says the only code the grammar runs is semantic\n// predicates: codeParse may walk in SLL mode first (see sllWalk).\nconst ${x}OnlyPredicates = $only\n\n"
+
+// onlyPredicates says whether the only code e's code grammar runs is
+// semantic predicates: it has no embedded action, and no rule declares
+// arguments, return values or locals, has an @init or @after action, or
+// passes arguments to a rule it calls. Parsing it runs nothing a second
+// pass would run again but predicates, which ANTLR's prediction itself may
+// evaluate any number of times.
+func (e env) onlyPredicates() bool =
+    e.parser.Codes.ForAll(_.Predicate) && e.code.Exists(_.Grammar.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()))
 
 // implicitCode is the setLabel code of the implicit label of rule (its
 // index) named name: numbered after the rule's explicit labels and their
@@ -373,7 +387,17 @@ func codeParts(e env) string = if (!e.hasCode()) noCodeFunctions(e) else fill(`
 // codeParse parses from the first token as rule (its index) with the
 // recovering walk, which runs the grammar's code as ANTLR's generated code
 // runs it; with stop it stops at the first syntax error and returns it.
+//
+// A grammar whose only code is semantic predicates first walks in SLL mode
+// (see sllWalk) when rule ends with EOF; the LL walk parses only input that
+// walk fails on.
 func (p *PARSER) codeParse(rule int, stop bool) (ctx antlr.ParserRuleContext, err error) {
+	if PFXOnlyPredicates && PFXRuleEndsWithEOF[rule] {
+		if ctx, ok := p.sllWalk(rule); ok {
+			return ctx, nil
+		}
+	}
+	p.stats.Passes++
 	p.stopFirst = stop
 	defer func() {
 		p.stopFirst = false
@@ -390,8 +414,33 @@ func (p *PARSER) codeParse(rule int, stop bool) (ctx antlr.ParserRuleContext, er
 			}
 		}
 	}()
-	ctx, _ = p.recoverParse(rule)
+	ctx, _ = p.recoverParse(rule, true)
 	return ctx, nil
+}
+
+// sllWalk parses as rule with the walk in SLL mode, as the fast parser's
+// first pass predicts: an SLL conflict takes its lowest alternative whose
+// predicates hold. It stops at the first syntax error and reports whether
+// it parsed the input. Where it does, its tree is ANTLR's: rule ends with
+// EOF, so the walk read the whole input, and an alternative taken at a
+// conflict that parses the whole input is the one ANTLR's full-context
+// prediction picks (see the design notes, "Why the first pass is exact").
+// The grammar runs no code but predicates, which a failed walk evaluated
+// and the LL walk evaluates again, as ANTLR's prediction may.
+func (p *PARSER) sllWalk(rule int) (ctx antlr.ParserRuleContext, ok bool) {
+	p.stats.Passes++
+	p.stopFirst = true
+	defer func() {
+		p.stopFirst = false
+		if r := recover(); r != nil {
+			if _, syntax := r.(*PFXSyntaxError); !syntax {
+				panic(r)
+			}
+			ctx, ok = nil, false
+		}
+	}()
+	ctx, _ = p.recoverParse(rule, false)
+	return ctx, true
 }
 `, "PARSER", e.parserType, "PFX", e.pfx) + codeFunctions(e)
 

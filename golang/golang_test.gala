@@ -832,6 +832,26 @@ func TestANTLRFlavorEvaluatesPredicates(t T) T {
     wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
 }
 
+func TestANTLRFlavorWalksInSLLModeFirstWithOnlyPredicates(t T) T {
+    // A grammar whose only code is predicates may walk in SLL mode first:
+    // nothing but predicates runs twice. An action, an argument or a rule
+    // action rules that out.
+    val only = parserOf(generate(predGrammar, antlrDefines))
+    val t1 = IsTrue(t, strings.Contains(only, "const AGalopOnlyPredicates = true"))
+    val t2 = IsTrue(t1, strings.Contains(only, "if AGalopOnlyPredicates && AGalopRuleEndsWithEOF[rule] {\n\t\tif ctx, ok := p.sllWalk(rule); ok {"))
+    val others = ArrayOf(
+        "grammar A;\ns : {ok()}? X {n++} EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : {ok()}? t[1] EOF ;\nt[int n] : X ;\nX : 'x' ;\n",
+        "grammar A;\ns\n@init { n++ }\n : {ok()}? X EOF ;\nX : 'x' ;\n",
+        attrGrammar,
+    )
+    others.FoldLeft(t2, (acc, src) => IsTrue(acc, strings.Contains(parserOf(generate(src, antlrDefines)), "const AGalopOnlyPredicates = false")))
+}
+
+func TestNativeFlavorWithPredicatesStartsInSLLMode(t T) T =
+    // Its first pass is SLL, as in a grammar without predicates (see llFirst).
+    IsTrue(t, strings.Contains(parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]())), "\n\tp.ll = !AGalopRuleEndsWithEOF[AGalopStateRule[start]]"))
+
 func TestNativeFlavorRejectsActionsWithPredicates(t T) T {
     // Its recovering walk runs no action, and a predicate may read what one
     // sets.

@@ -245,7 +245,9 @@ option blocked the most of the first 86 grammar directories of grammars-v4, 22 o
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
 `@init`, `@after` and attribute references) and semantic predicates run in the Go
 target's antlr flavor as ANTLR runs them; the Go native flavor runs predicates in
-grammars without actions. What blocks the most now: embedded actions and predicates
+grammars without actions. A parse of a grammar whose only code is predicates
+starts with an exact SLL pass, as one without does, so galop is faster than
+ANTLR's SLL-then-LL route on such grammars too. What blocks the most now: embedded actions and predicates
 in lexer rules, and parser code in the Go native flavor and in the Python and
 TypeScript modules.
 

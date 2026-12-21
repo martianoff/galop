@@ -732,6 +732,25 @@ second time, so its predicates should have no side effects. A grammar with
 predicates gets no converter (`nativePackage`), which picks alternatives
 without evaluating them.
 
+A parse of a grammar with predicates starts with a pass in SLL mode, as one
+without does, when its entry rule ends with EOF and the grammar runs no code
+but predicates (in the `antlr` flavor; the `native` flavor runs none): it
+takes ANTLR's LL tree, and LL mode parses only input that pass fails on (see
+[design](docs/DESIGN.md#semantic-predicates)). ANTLR's default LL mode
+settles such grammars with full-context prediction on most statements, and
+its SLL-then-LL route, the fastest it offers, can give another tree. Lex and
+parse, warm, one goroutine, Go 1.25 on the machine above:
+
+| Grammar with predicates, `antlr` flavor | ANTLR 4.13.1, LL (default) | ANTLR, SLL then LL | galop before | galop |
+|---|---:|---:|---:|---:|
+| Flow.g4, the performance gate's 40 programs (137 KB) | 602 ms | 48 ms | 92 ms | 37 ms (1.3×) |
+| Synnax's Arc grammar, its 58 test programs joined and repeated 20 times (one 52 KB input) | 175 ms | 8.7 ms | 21 ms | 7.7 ms (1.1×) |
+
+Speed-ups are against SLL then LL; "galop before" walked in LL mode from
+the start. Flow.g4's from `bazel run -c opt //differential/flow:flow_test --
+-test.run='^$' -test.bench=.`; Arc's from a harness over synnax's grammar and
+test programs, which are not in this repository.
+
 Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |

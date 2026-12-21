@@ -1257,10 +1257,40 @@ neither, and its tables are as before. The closure's busy set keys a
 configuration by its semantic context too, and by whether it is collecting.
 An SLL state that accepts or conflicts keeps its alternatives' predicates,
 and every prediction that reaches it evaluates them, as ANTLR evaluates
-them on every prediction through a predicated DFA state. A grammar with
-predicates is parsed in LL mode from the start: a guessing first pass and
-an LL rerun would evaluate predicates (and run actions) twice. The
-full-context cache skips only the start states that collect a predicate.
+them on every prediction through a predicated DFA state. The full-context
+cache skips only the start states that collect a predicate.
+
+**An SLL pass first.** A parse of a grammar with predicates starts with a
+pass in SLL mode, as a parse of one without does, when its entry rule ends
+with EOF and the only code the grammar runs is predicates; LL mode parses
+only the input that pass fails on. The pass is exact for the reason the
+first pass is (see [Why the first pass is exact](#why-the-first-pass-is-exact)):
+it evaluates a predicate where ANTLR's prediction does, with the same
+result, since nothing the pass runs changes what a predicate reads, and at
+an SLL conflict it takes the lowest alternative whose predicates hold, so a
+pass that parses the whole input took at every conflict the alternative
+full-context prediction takes. It is ANTLR's SLL-then-LL route made exact:
+ANTLR's own SLL mode can give a different tree on input it parses. Each
+flavor takes it where it can:
+
+- the native flavor's rule functions, in any grammar it accepts with
+  predicates, as it accepts no action in one. A pass that fails runs again
+  in LL mode only if it met an SLL conflict, as in a grammar without
+  predicates, and a conflict counts when its predicates leave more than one
+  alternative or none: full-context prediction may decide it otherwise;
+- the antlr flavor's walk (see [Code in parser rules](#code-in-parser-rules)),
+  in a grammar with no action, attribute declaration, `@init` or `@after`
+  action, or rule call arguments: a pass that failed would have run that
+  code, and the LL walk would run it again.
+
+The pass stops at an SLL conflict where the SLL stage of ANTLR's default
+mode stops, which with predicates is sometimes earlier than ANTLR's SLL
+mode: that mode drops the predicates of the configurations before it looks
+for a conflict, which merges some of their contexts. Where the lowest
+alternative left is then the wrong one, the pass fails and LL mode parses
+the input, with the same tree; only the time differs. A program shaped like
+the ones the performance gate's `flow` input holds (see
+[Performance](#performance)) settles in one pass.
 
 **The flavors.** In the antlr flavor a predicate is ANTLR's translation of
 its code, run in ANTLR's context: where the parse meets it, galop's own
@@ -1273,7 +1303,7 @@ no `$` references. It rejects actions in a grammar with predicates, since
 its error recovery runs no action and a predicate may read what an action
 sets; and its `Parse<Rule>WithRecovery` parses a second time after a
 syntax error, evaluating predicates again, so they should have no side
-effects. The converter to the native tree (`nativePackage`) aligns ANTLR's
+effects. So does a parse whose SLL pass fails, in either flavor. The converter to the native tree (`nativePackage`) aligns ANTLR's
 tree without evaluating predicates, so a grammar with them gets none.
 
 **Differences from ANTLR.** How often a predicate is evaluated can differ:
@@ -1292,6 +1322,11 @@ and the syntax errors on valid programs and 3,000 mutants, and
 a grammar of side-effect-free predicates, on 3,000 inputs. Synnax's Arc
 grammar, whose predicates read the token stream, gives ANTLR's tree and
 errors on the project's 167 test inputs and 835 mutants of them.
+`differential/flow` compares the antlr flavor with ANTLR on Flow.g4, a
+dataflow language whose predicates decide calls and names, where the SLL
+pass settles the parse: the tree, every syntax error and the first, on the
+performance gate's 40 programs, which the pass settles alone, and on 3,000
+mutants, most of which it leaves to LL mode.
 
 ## Lexer (`lexgen`)
 
