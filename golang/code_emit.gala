@@ -212,7 +212,7 @@ func callSites(e env) Array[callSite] = e.rules.FlatMap((ir) => {
 })
 
 // codeFunctions are the functions the walk calls to run a code grammar's
-// code (see codeWalkHooks): runAction, ruleInit, ruleAfter, newContext's
+// code (see codeWalkHooks): runAction, runInit, runAfter, newContext's
 // arguments and setImplicit. They are ANTLR's Go code for each piece, with
 // localctx the context the piece sees and p the galop parser, which embeds
 // ANTLR's.
@@ -238,12 +238,12 @@ func codeFunctions(e env) string {
         s"func (p *$p) runAction(a int32, localctx antlr.ParserRuleContext) {",
         sw(actions, "a") + "}",
         "",
-        "// ruleInit runs rule's @init action in its new context localctx.",
-        s"func (p *$p) ruleInit(rule int32, localctx antlr.ParserRuleContext) {",
+        "// runInit runs rule's @init action in its new context localctx.",
+        s"func (p *$p) runInit(rule int32, localctx antlr.ParserRuleContext) {",
         sw(ruleActions("init", ""), "rule") + "}",
         "",
-        "// ruleAfter runs rule's @after action in its context localctx.",
-        s"func (p *$p) ruleAfter(rule int32, localctx antlr.ParserRuleContext) {",
+        "// runAfter runs rule's @after action in its context localctx.",
+        s"func (p *$p) runAfter(rule int32, localctx antlr.ParserRuleContext) {",
         sw(ruleActions("after", "localctx.SetStop(p.GetTokenStream().LT(-1))\n\t\t"), "rule") + "}",
         "",
         implicitSetter(e),
@@ -357,9 +357,10 @@ ENTRY	ctx, err := p.codeParse(INDEX, true)
 }
 
 // codeParts are what a code grammar's antlr flavor parser adds to its
-// recovering walk: codeParse and the code functions; nothing for a grammar
-// without code.
-func codeParts(e env) string = if (!e.hasCode()) "" else fill(`
+// recovering walk: codeParse and the code functions. A grammar without code
+// gets the functions empty: the walk's calls of them sit in branches that
+// PFXHasCode, a false constant, rules out, but Go still compiles them.
+func codeParts(e env) string = if (!e.hasCode()) noCodeFunctions(e) else fill(`
 // codeParse parses from the first token as rule (its index) with the
 // recovering walk, which runs the grammar's code as ANTLR's generated code
 // runs it; with stop it stops at the first syntax error and returns it.
@@ -384,3 +385,16 @@ func (p *PARSER) codeParse(rule int, stop bool) (ctx antlr.ParserRuleContext, er
 	return ctx, nil
 }
 `, "PARSER", e.parserType, "PFX", e.pfx) + codeFunctions(e)
+
+// noCodeFunctions are the code functions of a grammar without code, which
+// the walk never calls.
+func noCodeFunctions(e env) string = fill(`// runAction, runInit, runAfter and setImplicit run a grammar's code; this
+// grammar has none.
+func (p *PARSER) runAction(a int32, localctx antlr.ParserRuleContext) {}
+
+func (p *PARSER) runInit(rule int32, localctx antlr.ParserRuleContext) {}
+
+func (p *PARSER) runAfter(rule int32, localctx antlr.ParserRuleContext) {}
+
+func (p *PARSER) setImplicit(ctx antlr.ParserRuleContext, label uint16, tok antlr.Token, child antlr.ParserRuleContext) {}
+`, "PARSER", e.parserType)
