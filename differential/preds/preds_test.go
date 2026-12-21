@@ -26,6 +26,9 @@ var programs = []string{
 	`kw x; x; x x; plus; x + 1 + 2; ((a)) * b / c + d; if (a) { w s t; } else n 9;`,
 	`g a b 1; g 1 2 3; w 1 stop; m 10; n 2; a b; p x, y, z w;`,
 	`c k; d k e; c k e; plus; d k e; c k e; c k; d k e e;`,
+	`c3 k; d4 k e; c3 k e; d4 k e e; c3 e; d4 e e; plus; c3 k e;`,
+	`d6 b x e ; c5 b x ; d6 b x e e ; c5 b x e ;`,
+	`a * b * c + d; plus; e * (f + g) / h;`,
 	``,
 }
 
@@ -33,6 +36,7 @@ var programs = []string{
 var insertions = []string{
 	"kw", "plus", ";", "if", "else", "{", "}", "n", "m", "w", "g", "a", "p", ".",
 	",", "(", ")", "+", "*", "/", "x", "stop", "go", "1", "4", "c", "d", "e",
+	"c3", "d4", "c5", "d6",
 }
 
 // errors records the syntax errors a parser reports, and how long Trace was

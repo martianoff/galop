@@ -1,12 +1,12 @@
 package golang
 
 import (
-    "strconv"
     "strings"
 
     . "martianoff/gala/collection_immutable"
 
     "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/g4"
 )
 
@@ -165,15 +165,18 @@ struct implicitSite(State int, Rule int, Name string)
 // ANTLR's generated code stores it in (ParserFactory.needsImplicitLabel,
 // InvokeRule): `_ID` for an unlabeled token, `_r` for any call of rule r;
 // and every token with a list label, whose `_ID` ANTLR's code fills before
-// it appends (ParserFactory.tokenRef).
+// it appends (ParserFactory.tokenRef). A call's arguments are code of its
+// alternative too.
 func implicitSites(e env) Array[implicitSite] {
     val codes = e.parser.Codes
+    val calls = callSites(e)
     e.parser.States.FlatMap((st) => {
         val rule = st.Rule
         val alt = e.parser.OuterAlts.Get(st.Id)
-        val sameAlt = (c atn.CodeSite) => c.Rule == rule && (e.recursive(rule) || c.Alt == alt)
+        val sameAlt = (r int, a int) => r == rule && (e.recursive(rule) || a == alt)
         val refs = (name string) => {
-            val texts = codes.Filter(sameAlt).Map(_.Body)
+            val texts = codes.Filter((c) => sameAlt(c.Rule, c.Alt)).Map(_.Body)
+                .AppendAll(calls.Filter((c) => sameAlt(c.Rule, c.Alt)).Map(_.Args.Text))
             if (alt < 0 && !e.recursive(rule)) false
             else g4.ImplicitLabels(e.codeScope(rule, if (alt < 0) 0 else alt), texts).Contains(name)
         }
@@ -492,14 +495,11 @@ func predicateInfo(g g4.Grammar, a atn.ATN) Array[predInfo] {
     })
 }
 
-// failMessage is the Go expression of a fail option's message: a string
-// literal's text, or the code's value, with code as code renders it.
+// failMessage is the Go expression of a fail option's message: the literal
+// ANTLR's Go target writes for a string (codegen.FailLiteral, its escapes
+// kept as text), or the code's value, with code as code renders it.
 func failMessage(fail Option[string], code func(string) string) string = fail match {
-    case Some(v) if strings.HasPrefix(v, "'") => {
-        val body = strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'")
-        val text = atn.DecodeLiteral(body).Fold((_) => body, (cps) => cps.Map((cp) => string(rune(cp))).MkString(""))
-        strconv.Quote(text)
-    }
+    case Some(v) if strings.HasPrefix(v, "'") => codegen.FailLiteral(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"))
     case Some(v) => code(strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
     case None() => "\"\""
 }

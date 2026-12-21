@@ -1191,6 +1191,8 @@ sequenceDiagram
 Implicit labels are set as ANTLR's generated code sets them: `_ID` for an
 unlabeled token that code of its outer alternative refers to, and for every
 token with a list label; `_r` for every call of a rule that code refers to.
+A call's arguments count as code of its alternative (`n[$l.text]` stores
+`l`'s context in `_l`).
 Before running code, the walk brings ANTLR's parser up to date: its state,
 current context and token stream position are those ANTLR's parser has
 there, so code that reads `p.GetTokenStream().LT(1)` or
@@ -1246,7 +1248,14 @@ evaluates it (`parser_atn_simulator.go`):
 - **Failing in the parse.** A predicate that does not hold where the parse
   meets it is ANTLR's `FailedPredicateException`: `rule r failed predicate:
   {text}?`, or the `<fail=...>` option's message (a string, or code that
-  makes one).
+  makes one). A string's message is the literal ANTLR's templates write,
+  its escapes kept as text: `<fail='too\tsmall'>` reports `too\tsmall`,
+  with a backslash, not a tab.
+- **Left recursion.** A path past an action or a predicate does not count
+  as one leading straight back to a left-recursive rule's loop entry:
+  ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` checks fixed shapes,
+  which an action ending a binary alternative breaks, so its loop entry
+  edge is kept.
 
 **The runtime.** A configuration carries a semantic context, an index into
 a table of interned conjunctions of predicate numbers (0 is none). The
