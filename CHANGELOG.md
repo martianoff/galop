@@ -5,6 +5,22 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **New:** a lexer grammar's `superClass` option (or `-DsuperClass=`), in
+  the Go and Python lexers of every flavor and the TypeScript target's
+  native lexer, where lexer code runs (as in ANTLR, a combined grammar's
+  `superClass` is its parser's; the TypeScript `antlr` flavor rejects it
+  for now, with error 505). The lexer extends the
+  class as ANTLR 4.13.1's does: in Go it embeds it, in Python and TypeScript
+  it extends it, imported from the module of its name. In the `antlr`
+  flavors the token loop is the runtime's, so a superclass that overrides
+  `NextToken`/`nextToken` or `Emit`/`emit` works as with ANTLR's lexer: the
+  lexer only replaces the simulator, which matches on galop's DFA. In the
+  native flavors the superclass adds members for the grammar's code.
+  Differential tests check the tokens, errors and what the actions and an
+  overriding superclass see against ANTLR's Go and Python runtimes. What
+  differs (a `type(T)` command is not a `SetType` call; Go errors are not held
+  back for galop's parser; the TypeScript import has the `.js` extension) is
+  listed in the [design](docs/DESIGN.md#a-lexers-superclass).
 - **New:** embedded actions `{...}` and semantic predicates `{...}?` in
   lexer rules, and the lexer's named actions (`@lexer::header`,
   `@lexer::members`, `@members` in a lexer grammar, Go's

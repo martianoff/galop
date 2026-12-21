@@ -8,6 +8,7 @@ import (
     "martianoff/gala/strings"
 
     "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/g4"
 )
 
@@ -130,6 +131,61 @@ func TestLexerNamedActions(t T) T {
     val t1 = Eq(t, named.Get("header"), Some[string]("H"))
     val t2 = Eq(t1, named.Get("members"), Some[string]("L"))
     Eq(t2, named.Size(), 2)
+}
+
+// TestLexerSuperClass checks which lexers get a superclass: a lexer
+// grammar's, from its options or a -D option, which wins; as in ANTLR, not a
+// combined grammar's lexer, whose superClass is the parser's.
+func TestLexerSuperClass(t T) T {
+    val parse = (src string) g4.Grammar => g4.Parse(src) match {
+        case Right(gr) => gr
+        case Left(d) => go_builtins.Panic(d.String())
+    }
+    val lexer = parse("lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n")
+    val combined = parse("grammar C;\noptions { superClass = Base; }\ns : A ;\nA : 'a' ;\n")
+    val opts = (g g4.Grammar, defines Array[g4.OptionEntry]) codegen.Options => codegen.Options(Defines = g.Options.AppendAll(defines))
+    val t1 = Eq(t, LexerSuperClass(lexer, opts(lexer, EmptyArray[g4.OptionEntry]())), Some[string]("Base"))
+    val t2 = Eq(t1, LexerSuperClass(lexer, opts(lexer, ArrayOf(g4.OptionEntry("superClass", "Other")))), Some[string]("Other"))
+    val t3 = Eq(t2, LexerSuperClass(combined, opts(combined, EmptyArray[g4.OptionEntry]())), None[string]())
+    Eq(t3, LexerSuperClass(combined, opts(combined, ArrayOf(g4.OptionEntry("superClass", "Other")))), None[string]())
+}
+
+// TestEmitWithSuperClass checks that each lexer with a superclass extends
+// it, as ANTLR's lexer of the target does, even without code: the antlr
+// flavors leave the token loop to the runtime's lexer, which the superclass
+// extends, and their simulator runs each match.
+func TestEmitWithSuperClass(t T) T {
+    val d = dfaOf("lexer grammar K;\nID : [a-z]+ ;\n")
+    val none = EmptyHashMap[string, string]()
+    val goSrc = EmitGoSuper(d, "k", "K", "KGalopLexer", "KBase", none)
+    val t1 = IsTrue(t, strings.Contains(goSrc, "type KGalopLexer struct {\n\tKBase\n}\n"))
+    val t2 = IsTrue(t1, strings.Contains(goSrc, "\tl.Interpreter = &galopKGalopLexerSimulator{"))
+    val t3 = IsFalse(t2, strings.Contains(goSrc, "func (l *KGalopLexer) NextToken") || strings.Contains(goSrc, "@"))
+    val nativeGo = EmitNativeGo(d, "k", "K", "K", EmptyArray[string](), none, Some("KBase"))
+    val t4 = IsTrue(t3, strings.Contains(nativeGo, "type KLexer struct {\n\t// KBase is the grammar's superclass (its superClass option).\n\tKBase\n"))
+    val py = EmitPython(d, "K", "K", EmptyArray[string](), false, none, Some("KBase"))
+    val t5 = IsTrue(t4, strings.Contains(py, "if \".\" in __name__:\n    from .KBase import KBase\nelse:\n    from KBase import KBase\n"))
+    val t6 = IsTrue(t5, strings.Contains(py, "class K(KBase):\n") && strings.Contains(py, "        self._interp = _GalopSimulator(self)\n"))
+    val t7 = IsFalse(t6, strings.Contains(py, "def nextToken") || strings.Contains(py, "@BASE@") || strings.Contains(py, "@CODEIMPORTS@"))
+    val nativePy = EmitNativePython(d, "K", EmptyArray[string](), none, false, Some("KBase"))
+    val t8 = IsTrue(t7, strings.Contains(nativePy, "class K(KBase):\n") && strings.Contains(nativePy, "    def __init__(self):\n        super().__init__()\n"))
+    val t9 = IsTrue(t8, strings.Contains(nativePy, "    from .KBase import KBase\n"))
+    val ts = EmitNativeTypeScript(d, "K", EmptyArray[string](), none, false, Some("KBase"))
+    val t10 = IsTrue(t9, strings.Contains(ts, "import KBase from \"./KBase.js\";\n") && strings.Contains(ts, "export class K extends KBase {"))
+    IsFalse(t10, strings.Contains(nativePy, "@BASE@") || strings.Contains(nativePy, "@SUPERINIT@") || strings.Contains(ts, "@EXTENDS@"))
+}
+
+// TestSuperTypeCommand checks the one command the simulator of a lexer with
+// a superclass does not run as a call: a type command, whose type the DFA
+// folds into the state's, is returned, where ANTLR's simulator calls SetType
+// and returns the rule's type (see DESIGN).
+func TestSuperTypeCommand(t T) T {
+    val d = dfaOf("lexer grammar K;\nB : 'b' ;\nA : 'a' -> type(B) ;\n")
+    val (_, codes) = codeLists(d)
+    // The state that accepts A ('a') accepts B, and has no action list to run.
+    val a = d.States.ZipWithIndex().Collect({ case (st, k) if st.Accept.Exists((acc) => acc.Prediction == 2) => k }).Head()
+    val t1 = Eq(t, codeAccepts(d).Get(a).V1, 1)
+    Eq(t1, codes.Get(a), 0)
 }
 
 // codeGrammar is a lexer grammar whose code is Go, Python and TypeScript at

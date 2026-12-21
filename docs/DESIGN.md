@@ -1768,8 +1768,74 @@ What differs from ANTLR, each covered by a test:
   `<Grammar>GalopLexer`, not ANTLR's `<Grammar>Lexer`, so code that names
   ANTLR's type does not compile; the native lexers have only the members
   above, and pass `nil`/`None`/`null` as `sempred`'s and `action`'s context,
-  as ANTLR's lexer does. `emit()`, overriding `nextToken`, and the `superClass`
-  option (which galop reads and ignores) are not supported.
+  as ANTLR's lexer does. In the native flavors, `emit()` and overriding
+  `nextToken` are not supported (see the next section).
+
+### A lexer's superclass
+
+A lexer grammar's `superClass` option (`options { superClass = Base; }`, or
+`-DsuperClass=Base`) names the class its lexer extends, as in ANTLR. As in
+ANTLR, a combined grammar's `superClass` is its parser's: its lexer has none.
+galop generates it as ANTLR 4.13.1's targets do, where lexer code runs: in
+every flavor of the Go and Python targets and in the TypeScript target's
+native flavor. The Java target and the TypeScript `antlr` flavor reject it,
+as they reject lexer code, with error 505:
+
+| | ANTLR's lexer, and galop's | the superclass is |
+|---|---|---|
+| Go `antlr` | the struct embeds `Base` in place of `*antlr.BaseLexer`; the constructor sets `l.BaseLexer` | a struct embedding `*antlr.BaseLexer`, in the lexer's package |
+| Python `antlr` | `class L(Base)`, `Base` imported with `from .Base import Base` inside a package, `from Base import Base` outside | a subclass of `antlr4.Lexer`, in the module `Base` |
+| Go `native` | the lexer type embeds `Base` | any type, in the lexer's package |
+| Python `native` | the class extends `Base`, imported as above; its `__init__` calls `super().__init__()` | a class whose `__init__` takes no arguments |
+| TypeScript `native` | the class extends `Base`, imported with `import Base from "./Base.js"` (ANTLR's has `'./Base'`; galop's modules import each other with the extension, so that Node.js runs them) | the default export of the module `Base`, constructed with no arguments |
+
+A superclass often overrides `NextToken`/`nextToken` (to insert tokens, or to
+track the last token) and calls the runtime's. So in the `antlr` flavors the
+lexer leaves the token loop to the runtime, as ANTLR's does: it has no
+`NextToken`, and replaces only the simulator, the lexer's `Interpreter`
+(Go) or `_interp` (Python). `BaseLexer.NextToken`/`Lexer.nextToken` call its
+`Match`/`match` as they call ANTLR's `LexerATNSimulator`: it runs one match on
+the DFA from the input's position, runs the token's commands, actions and
+predicates on the lexer (through its methods, so a superclass's overrides of
+them run), leaves the input, line and column at the token's end, and returns
+the rule's type, or raises ANTLR's `LexerNoViableAltException` where the match
+stopped, which the runtime reports and recovers from. Its `GetText`/`getText`
+reads from where the match started, as ANTLR's simulator's does. The
+superclass's overrides of `NextToken`, `Emit` and the rest work as with
+ANTLR's lexer, and its members are the grammar's code's. The lexer is slower
+than one without a superclass, as each token goes through the runtime's loop;
+it is still the DFA that matches.
+
+The native flavors have no runtime lexer to extend: their superclass adds
+members the grammar's code may use (fields, methods, constants), and the token
+loop stays galop's, so a superclass cannot override how tokens are made.
+
+The differential tests (`differential/superclass`, and `superclass_test` in
+`differential/python` and `differential/typescript`) generate the actions
+grammars of the previous section with a `superClass` option. In the `antlr`
+flavors the superclass overrides `NextToken`/`nextToken` to insert a token
+before each newline and to record the lexer's text, line, column and token
+start after each token; galop's tokens, errors, the actions' log and what the
+superclass recorded must be ANTLR's. The native lexers' superclass adds a
+member, and their tokens must be those of ANTLR's lexer without it. The Go
+test also lexes `differential/actions:Seek.g4` with the superclass, whose
+actions move the input.
+
+What differs from ANTLR, each covered by a test:
+
+- **Type commands.** A token whose actions are only commands has them
+  folded into its DFA state, and in the `antlr` flavors the simulator runs
+  them as the lexer's methods, as ANTLR's does (`Skip()`, `More()`,
+  `SetChannel()`, `SetMode()`, `PushMode()`, `PopMode()`; a superclass that
+  overrides `Skip` sees each skip, which `differential/superclass` checks),
+  except `type(T)`: the simulator returns `T` rather than calling
+  `SetType(T)` and returning the rule's type, which gives the same token but
+  does not call a superclass's `SetType` (`TestSuperTypeCommand`). With an
+  embedded action in the token, every command is a call, in order.
+- **Held-back errors.** galop's Go `antlr` flavor parser reads all the
+  tokens before it parses and has galop's lexer hold token recognition
+  errors back until the parse reaches them (see the Go lexer below). A lexer
+  with a superclass reports them as it lexes, as any other token source does.
 
 ### The Go lexer, `antlr` flavor
 

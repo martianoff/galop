@@ -21,7 +21,8 @@ import (
 // `lexerDepth` define (default 12), as for Go.
 func PythonLexerFile(in codegen.Input, opts codegen.Options, name string, className string) Either[Array[string], codegen.OutputFile] =
     buildDFA(in, opts).Map((d) => codegen.OutputFile(name,
-        EmitPython(d, in.Grammar.Name, className, in.Grammar.Channels, isCombined(in.Grammar), LexerNamedActions(in.Grammar))))
+        EmitPython(d, in.Grammar.Name, className, in.Grammar.Channels, isCombined(in.Grammar), LexerNamedActions(in.Grammar),
+            LexerSuperClass(in.Grammar, opts))))
 
 // isCombined reports whether g is a combined grammar (parser and lexer rules).
 func isCombined(g g4.Grammar) bool = g.Kind match {
@@ -35,25 +36,41 @@ func isCombined(g g4.Grammar) bool = g.Kind match {
 // a name only the parser's `tokens {}` declares is not one of them. A
 // grammar with code (embedded actions, predicates or the named actions
 // named) gets the class ANTLR's would run its code in (see code_python.gala).
+// A lexer grammar with a superclass (superClass) gets a class that extends
+// it and leaves the token loop to antlr4.Lexer (see super_python.gala).
 func EmitPython(d DFA, grammar string, className string, channels Array[string], combined bool,
-    named HashMap[string, string] = EmptyHashMap[string, string]()) string {
+    named HashMap[string, string] = EmptyHashMap[string, string](), superClass Option[string] = None[string]()) string {
     val (consts, names) = pyClassNames(d, grammar, channels, combined)
-    val code = d.Model.HasCode() || named.NonEmpty()
-    val head = fill(
-        pyLexerTemplate,
-        "@CLASS@", className,
-        "@GRAMMAR@", grammar,
-        "@GRAMMARFILE@", grammar + ".g4",
-        "@STATS@", dfaStats(d),
-        "@CONSTS@", consts,
-        "@NAMES@", names,
-        "@CODEIMPORTS@", if (code) pyCodeImports + "\n" + namedAction(named, "header", "") else "",
-    )
-    if code {
-        return head + namedAction(named, "members", "    ") + (if (named.Contains("members")) "\n" else "") +
-            pyCodeNextTokenTemplate + "\n" + pyCodeMethods(d) + pyTables(d, true)
+    superClass match {
+        case Some(base) => fill(
+            pySuperLexerTemplate,
+            "@CLASS@", className,
+            "@BASE@", base,
+            "@GRAMMAR@", grammar,
+            "@GRAMMARFILE@", grammar + ".g4",
+            "@STATS@", dfaStats(d),
+            "@CONSTS@", consts,
+            "@NAMES@", names,
+            "@CODEIMPORTS@", pyCodeImports + "\n" + namedAction(named, "header", "") + pySuperImport(base),
+        ) + namedAction(named, "members", "    ") + (if (named.Contains("members")) "\n" else "") +
+            pyCodeMethods(d) + pySuperSimulatorTemplate + pyTables(d, true)
+        case None() => {
+            val code = d.Model.HasCode() || named.NonEmpty()
+            val head = fill(
+                pyLexerTemplate,
+                "@CLASS@", className,
+                "@GRAMMAR@", grammar,
+                "@GRAMMARFILE@", grammar + ".g4",
+                "@STATS@", dfaStats(d),
+                "@CONSTS@", consts,
+                "@NAMES@", names,
+                "@CODEIMPORTS@", if (code) pyCodeImports + "\n" + namedAction(named, "header", "") else "",
+            )
+            if (code) head + namedAction(named, "members", "    ") + (if (named.Contains("members")) "\n" else "") +
+                pyCodeNextTokenTemplate + "\n" + pyCodeMethods(d) + pyTables(d, true)
+            else head + pyNextTokenTemplate + pyTables(d)
+        }
     }
-    head + pyNextTokenTemplate + pyTables(d)
 }
 
 // pyClassNames are the constants and name lists ANTLR's Python lexer class

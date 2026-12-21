@@ -677,8 +677,10 @@ func goActCustom(m Model, prefix string) string =
 // goCode is the methods that run d's code on lexer type lexerType: ANTLR's
 // Action and Sempred dispatch, with a method per rule, and the action
 // runner galopAct. native says the type is the native flavor's, whose
-// methods take any rather than an antlr.RuleContext.
-func goCode(d DFA, prefix string, lexerType string, native bool) string {
+// methods take any rather than an antlr.RuleContext. With sim, the type of
+// a lexer's simulator (see EmitGoSuper), galopAct is the simulator's and
+// runs the actions on its lexer.
+func goCode(d DFA, prefix string, lexerType string, native bool, sim Option[string] = None[string]()) string {
     val m = d.Model
     val ctx = if (native) "any" else "antlr.RuleContext"
     val rules = m.ATN.RuleNames
@@ -699,17 +701,21 @@ func goCode(d DFA, prefix string, lexerType string, native bool) string {
             preds.Map((rp) => s"func (p *$lexerType) ${method(rp.V1, "_Sempred")}(localctx $ctx, predIndex int) bool {\n\tswitch predIndex {\n" +
                 rp.V2.Map((ib) => s"\tcase ${ib.V1}:\n\t\treturn " + indented(gostrings.TrimSpace(ib.V2), "\t\t") + "\n").MkString("") +
                 "\tdefault:\n\t\tpanic(\"No predicate with index: \" + fmt.Sprint(predIndex))\n\t}\n}\n").MkString("\n")
+    val seeker = if (sim.IsDefined()) "s" else "l"
+    val receiver = sim.Map((t) => s"s *$t").GetOrElse(s"l *$lexerType")
+    val lexer = if (sim.IsDefined() && m.Actions.NonEmpty()) "\tl := s.l\n" else ""
     val runner = s"// galopAct runs action id of the token matched from from to end; offset is\n" +
-        "// where an embedded action was met (see galopRun).\n" +
-        s"func (l *$lexerType) galopAct(id int32, from, end ${prefix}Pos, offset int) {\n\tswitch id {\n" +
-        m.Actions.ZipWithIndex().Map((ai) => s"\tcase ${ai.V2}:\n\t\t" + goActionCall(ai.V1) + "\n").MkString("") +
+        s"// where an embedded action was met (see ${if (sim.IsDefined()) "Match" else "galopRun"}).\n" +
+        s"func ($receiver) galopAct(id int32, from, end ${prefix}Pos, offset int) {\n$lexer\tswitch id {\n" +
+        m.Actions.ZipWithIndex().Map((ai) => s"\tcase ${ai.V2}:\n\t\t" + goActionCall(ai.V1, seeker) + "\n").MkString("") +
         "\t}\n}\n"
     ArrayOf(goCodeGuards, actionPart, predPart, runner).Filter(_ != "").MkString("\n")
 }
 
 // goActionCall is the Go statement that runs a, as ANTLR's Go runtime runs
-// its lexer actions.
-func goActionCall(a Action) string = a match {
+// its lexer actions; seeker has the galopSeek that puts the input where an
+// embedded action was met.
+func goActionCall(a Action, seeker string = "l") string = a match {
     case SkipAction() => "l.Skip()"
     case MoreAction() => "l.More()"
     case TypeAction(t) => s"l.SetType($t)"
@@ -717,7 +723,7 @@ func goActionCall(a Action) string = a match {
     case ModeAction(m) => s"l.SetMode($m)"
     case PushModeAction(m) => s"l.PushMode($m)"
     case PopModeAction() => "l.PopMode()"
-    case CustomAction(r, i, _) => s"l.galopSeek(from, end, offset)\n\t\tl.Action(nil, $r, $i)"
+    case CustomAction(r, i, _) => s"$seeker.galopSeek(from, end, offset)\n\t\tl.Action(nil, $r, $i)"
 }
 
 // goNativeCodeTemplate is the native flavor's lexer for a grammar that runs
@@ -736,7 +742,7 @@ val goNativeCodeTemplate = `
 // SetText set. A lexer may lex several inputs, one at a time; @X@LexAt makes
 // a new one each time.
 type @X@Lexer struct {
-	// TokenStartCharIndex, TokenStartLine and TokenStartColumn are where the
+@SUPER@	// TokenStartCharIndex, TokenStartLine and TokenStartColumn are where the
 	// token being lexed starts: its code-point index, line and column.
 	TokenStartCharIndex, TokenStartLine, TokenStartColumn int
 

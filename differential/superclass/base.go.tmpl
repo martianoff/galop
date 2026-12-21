@@ -1,0 +1,46 @@
+package PACKAGE
+
+import (
+	"fmt"
+
+	"github.com/antlr4-go/antlr/v4"
+)
+
+// ActionsBase is the superclass of the Actions lexers here, written as a
+// grammar's superClass is for ANTLR's Go target: it embeds *antlr.BaseLexer
+// and overrides NextToken, calling BaseLexer's, as many grammars' superclasses
+// do to insert tokens.
+type ActionsBase struct {
+	*antlr.BaseLexer
+	// Seen is what NextToken saw after each token: the token's type, the
+	// lexer's text, line, column and token start.
+	Seen []string
+	// Skips counts the calls of Skip, from the grammar's skip commands and
+	// actions.
+	Skips int
+	// held is a token NextToken holds back, to return after the one it made.
+	held antlr.Token
+}
+
+// Skip counts the call and skips the token, as BaseLexer's.
+func (l *ActionsBase) Skip() {
+	l.Skips++
+	l.BaseLexer.Skip()
+}
+
+// NextToken returns BaseLexer's tokens, with a token ";" of the same type
+// before each "\n", the "\n" held back for the next call.
+func (l *ActionsBase) NextToken() antlr.Token {
+	if t := l.held; t != nil {
+		l.held = nil
+		return t
+	}
+	t := l.BaseLexer.NextToken()
+	l.Seen = append(l.Seen, fmt.Sprintf("%d %q %d:%d from %d", t.GetTokenType(), l.GetText(), l.GetLine(), l.GetCharPositionInLine(), l.TokenStartCharIndex))
+	if t.GetText() == "\n" {
+		l.held = t
+		return l.GetTokenFactory().Create(l.GetTokenSourceCharStreamPair(), t.GetTokenType(), ";", t.GetChannel(),
+			t.GetStart(), t.GetStop(), t.GetLine(), t.GetColumn())
+	}
+	return t
+}

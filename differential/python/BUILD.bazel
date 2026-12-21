@@ -57,6 +57,93 @@ py_test(
     ],
 )
 
+# PyActions.g4 with a superClass option (see superclass_test.py): with
+# PyActionsBase, which overrides nextToken, for ANTLR's lexer and galop's
+# antlr flavor; with PyActionsMembers, which only adds members, for the
+# native flavor.
+[genrule(
+    name = "superclass_" + flavor + "_grammar",
+    srcs = ["PyActions.g4"],
+    outs = ["superclass/" + flavor + "/PyActions.g4"],
+    cmd = "sed 's/^lexer grammar PyActions;/lexer grammar PyActions;\\noptions { superClass = %s; }/' $< > $@" % base,
+) for flavor, base in [
+    ("antlr", "PyActionsBase"),
+    ("native", "PyActionsMembers"),
+]]
+
+genrule(
+    name = "superclass_antlr_py",
+    srcs = [":superclass_antlr_grammar"],
+    outs = ["superclass/PyActions.py"],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/superclass_antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -no-listener \
+            -Xexact-output-dir -o "$$out" $(location :superclass_antlr_grammar)
+        cp "$$out"/PyActions.py $@
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "superclass_galop_py",
+    srcs = [
+        "//cmd/galop",
+        ":superclass_antlr_grammar",
+    ],
+    outs = ["superclass/PyActionsGalopLexer.py"],
+    cmd = "$(location //cmd/galop) -Dlanguage=Python3 -DlexerDepth=2 -Xexact-output-dir -o $(RULEDIR)/superclass $(location :superclass_antlr_grammar)",
+)
+
+genrule(
+    name = "superclass_native_py",
+    srcs = [
+        "//cmd/galop",
+        ":superclass_native_grammar",
+    ],
+    outs = ["superclass/pyactions_lexer.py"],
+    cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -DlexerDepth=2 -Xexact-output-dir -o $(RULEDIR)/superclass $(location :superclass_native_grammar)",
+)
+
+# The superclasses, next to the lexers that import them.
+[genrule(
+    name = "superclass_" + module,
+    srcs = [module + ".py"],
+    outs = ["superclass/" + module + ".py"],
+    cmd = "cp $< $@",
+) for module in [
+    "PyActionsBase",
+    "PyActionsMembers",
+]]
+
+py_library(
+    name = "superclass_lexers",
+    srcs = [
+        ":superclass_PyActionsBase",
+        ":superclass_PyActionsMembers",
+        ":superclass_antlr_py",
+        ":superclass_galop_py",
+        ":superclass_native_py",
+    ],
+    imports = ["superclass"],
+)
+
+py_test(
+    name = "superclass_test",
+    size = "medium",
+    srcs = ["superclass_test.py"],
+    args = ["$(rlocationpath //differential/actions:actions_inputs.txt)"],
+    data = ["//differential/actions:actions_inputs.txt"],
+    main = "superclass_test.py",
+    deps = [
+        ":superclass_lexers",
+        "@pypi//antlr4_python3_runtime",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # The caseInsensitive option (see //differential/caseinsensitive, which checks
 # the Go lexers): CaseInsensitive.g4 and the corpus's SQLiteLexer.g4.
 py_lexer_test(
