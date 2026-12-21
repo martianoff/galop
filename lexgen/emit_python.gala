@@ -20,7 +20,8 @@ import (
 // declaring class className. The DFA keeps rule-call stacks up to the
 // `lexerDepth` define (default 12), as for Go.
 func PythonLexerFile(in codegen.Input, opts codegen.Options, name string, className string) Either[Array[string], codegen.OutputFile] =
-    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitPython(d, in.Grammar.Name, className, in.Grammar.Channels, isCombined(in.Grammar))))
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name,
+        EmitPython(d, in.Grammar.Name, className, in.Grammar.Channels, isCombined(in.Grammar), LexerNamedActions(in.Grammar))))
 
 // isCombined reports whether g is a combined grammar (parser and lexer rules).
 func isCombined(g g4.Grammar) bool = g.Kind match {
@@ -31,8 +32,34 @@ func isCombined(g g4.Grammar) bool = g.Kind match {
 // EmitPython renders d as a Python module declaring lexer class className.
 // The lexer of a combined grammar knows only the token types its lexer rules
 // and implicit literals define, as ANTLR's lexer of a combined grammar does:
-// a name only the parser's `tokens {}` declares is not one of them.
-func EmitPython(d DFA, grammar string, className string, channels Array[string], combined bool) string {
+// a name only the parser's `tokens {}` declares is not one of them. A
+// grammar with code (embedded actions, predicates or the named actions
+// named) gets the class ANTLR's would run its code in (see code_python.gala).
+func EmitPython(d DFA, grammar string, className string, channels Array[string], combined bool,
+    named HashMap[string, string] = EmptyHashMap[string, string]()) string {
+    val (consts, names) = pyClassNames(d, grammar, channels, combined)
+    val code = d.Model.HasCode() || named.NonEmpty()
+    val head = fill(
+        pyLexerTemplate,
+        "@CLASS@", className,
+        "@GRAMMAR@", grammar,
+        "@GRAMMARFILE@", grammar + ".g4",
+        "@STATS@", dfaStats(d),
+        "@CONSTS@", consts,
+        "@NAMES@", names,
+        "@CODEIMPORTS@", if (code) pyCodeImports + "\n" + namedAction(named, "header", "") else "",
+    )
+    if code {
+        return head + namedAction(named, "members", "    ") + (if (named.Contains("members")) "\n" else "") +
+            pyCodeNextTokenTemplate + "\n" + pyCodeMethods(d) + pyTables(d, true)
+    }
+    head + pyNextTokenTemplate + pyTables(d)
+}
+
+// pyClassNames are the constants and name lists ANTLR's Python lexer class
+// declares: channels, modes and token types, then channelNames, modeNames,
+// literalNames, symbolicNames, ruleNames and grammarFileName.
+func pyClassNames(d DFA, grammar string, channels Array[string], combined bool) Tuple[string, string] {
     val m = d.Model
     val all = m.ATN.Vocab
     val vocab = if (combined) all.Copy(Names = all.Names.ZipWithIndex().Map((ni) =>
@@ -56,15 +83,7 @@ func EmitPython(d DFA, grammar string, className string, channels Array[string],
         pyList("ruleNames", m.ATN.RuleNames),
         s"    grammarFileName = ${strconv.Quote(grammar + ".g4")}\n",
     ).MkString("\n")
-    fill(
-        pyLexerTemplate,
-        "@CLASS@", className,
-        "@GRAMMAR@", grammar,
-        "@GRAMMARFILE@", grammar + ".g4",
-        "@STATS@", dfaStats(d),
-        "@CONSTS@", consts,
-        "@NAMES@", names,
-    ) + pyTables(d)
+    (consts, names)
 }
 
 // pyReserved are the words ANTLR's Python3 target escapes in names it
@@ -108,11 +127,12 @@ func pyTuple(name string, values Array[int], doc string) string =
     s"# $name $doc\n$name = (\n" + values.Grouped(16).Map((row) => "    " + row.MkString(", ") + ",").MkString("\n") + "\n)\n"
 
 // pyTables renders the DFA and, when it has dynamic edges, the lexer ATN and
-// its simulator, as module-level names after the class.
-func pyTables(d DFA) string {
+// its simulator, as module-level names after the class; with code, those of
+// a lexer that runs grammar code.
+func pyTables(d DFA, code bool = false) string {
     val m = d.Model
     val numClasses = m.Classes.Size()
-    val accepts = d.States.Map((st) => st.Accept match {
+    val accepts = if (code) codeAccepts(d) else d.States.Map((st) => st.Accept match {
         case Some(acc) => {
             val effect = m.EffectOf(acc.Actions)
             Tuple(effect.Type.GetOrElse(acc.Prediction), effect.Channel.GetOrElse(-1))
@@ -122,7 +142,7 @@ func pyTables(d DFA) string {
     val ranges = m.ClassRanges()
     val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
     val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
-    val (opLists, accModes) = modeOpLists(d)
+    val (opLists, accModes) = if (code) codeModeOps(d) else modeOpLists(d)
     val edges = "# _EDGES is the DFA, " + s"${d.States.Size()} states by $numClasses classes: _EDGES[s][c] is the\n" +
         "# next state, -1 to stop, or _DYNAMIC.\n_EDGES = (\n" +
         d.Edges.Map((row) => "    (" + row.Grouped(24).Map(_.MkString(", ")).MkString(",\n     ") + (if (row.Size() == 1) ",)," else "),")).MkString("\n") +
@@ -143,8 +163,11 @@ func pyTables(d DFA) string {
             "# (kind, mode) pairs: 1 mode(m), 2 pushMode(m), 3 popMode.\n_MODE_OPS = (\n" +
             opLists.Map((ops) => "    (" + ops.Grouped(2).Map((p) => s"(${p.Head()}, ${p.Last()}), ").MkString("") + "),").MkString("\n") + "\n)\n",
     )
+    if code {
+        return tables.MkString("\n") + "\n" + pyCodeTables(d) + pyClassesTemplate + pyCodeMatchTemplate + pyCodeSim(d)
+    }
     val sim = if (d.HasDynamicEdges()) pyATNTables(m) + pySimTemplate else pyNoSimTemplate
-    tables.MkString("\n") + pyMatchTemplate + sim
+    tables.MkString("\n") + pyClassesTemplate + pyMatchTemplate + sim
 }
 
 // pyATNTables renders the lexer ATN for the runtime simulator.
@@ -156,6 +179,7 @@ func pyATNTables(m Model) string {
         case Call(target, follow) => s"(1, $target, $follow)"
         case Consume(target, _, in) => s"(2, $target, ${sets.IndexOf(bitString(in))})"
         case Act(target, acts) => s"(3, $target, ${actLists.IndexOf(acts.MkString(","))})"
+        case Pred(target, p) => s"(4, $target, $p)"
     }))
     val flags = ArrayTabulate(m.Out.Size(), (s) =>
         (if (m.IsStop.Get(s)) 1 else 0) + (if (m.NonGreedy.Get(s)) 2 else 0) + (if (m.EpsilonOnly.Get(s)) 4 else 0)
@@ -207,7 +231,7 @@ from antlr4.Lexer import Lexer
 from antlr4.Token import Token
 from antlr4.atn.LexerATNSimulator import LexerATNSimulator
 from antlr4.error.Errors import IllegalStateException, LexerNoViableAltException
-
+@CODEIMPORTS@
 
 class @CLASS@(Lexer):
     """The lexer of the @GRAMMAR@ grammar, generated by galop.
@@ -247,7 +271,10 @@ class @CLASS@(Lexer):
         self._galop_input = None
         self._galop_direct = False
 
-    def nextToken(self):
+`
+
+// pyNextTokenTemplate is the lexer class's token loop.
+val pyNextTokenTemplate = `    def nextToken(self):
         """The next token: the longest match, the earliest rule on a tie, with
         skip, more, type and channel commands applied, as ANTLR's
         Lexer.nextToken. At the end of the input it returns EOF tokens."""
@@ -342,8 +369,8 @@ class @CLASS@(Lexer):
                 return self._token
 `
 
-// pyMatchTemplate is the DFA scan: input classes and one longest match.
-val pyMatchTemplate = `
+// pyClassesTemplate maps the input to input classes.
+val pyClassesTemplate = `
 
 class _ClassMap(dict):
     """The input class of each code point, as str.translate reads it: ASCII
@@ -375,7 +402,10 @@ def _classes(text):
     if _NUM_CLASSES <= 256:
         return text.translate(_CLASS_MAP).encode("latin-1")
     return [ord(c) for c in text.translate(_CLASS_MAP)]
+`
 
+// pyMatchTemplate is the DFA scan: one longest match.
+val pyMatchTemplate = `
 
 def _match(classes, i, n, mode=0):
     """Runs the DFA from index i in lexer mode mode: ANTLR's

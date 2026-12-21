@@ -243,8 +243,10 @@ flowchart LR
 
 Grammar features ANTLR users rely on and galop does not read yet matter as much as the
 languages: a project needs all of its grammar supported too. Lexer modes,
-`tokenVocab` (split lexer and parser grammars) and the `caseInsensitive` option
-(grammar-wide or on a rule) and Unicode property escapes (`\p{...}`) are done; the
+`tokenVocab` (split lexer and parser grammars), the `caseInsensitive` option
+(grammar-wide or on a rule), Unicode property escapes (`\p{...}`) and embedded
+actions, predicates and named actions in lexers (in the Go and Python targets and
+the TypeScript native flavor, see [design](DESIGN.md#actions-and-predicates-in-lexer-rules)) are done; the
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
 `@init`, `@after` and attribute references) and semantic predicates run in the Go
@@ -252,8 +254,7 @@ target's antlr flavor and the native Python parser as ANTLR runs them; the Go na
 flavor runs predicates in grammars without actions. A parse of a grammar whose only
 code is predicates starts with an exact SLL pass, as one without does, so galop is
 faster than ANTLR's SLL-then-LL route on such grammars too. What blocks the most now:
-embedded actions and predicates in lexer rules, parser code in the Go native flavor
-and in the TypeScript modules, and the superClass option (a parser class extending
+parser code in the Go native flavor and in the TypeScript modules, and the superClass option (a parser class extending
 ANTLR's runtime).
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it

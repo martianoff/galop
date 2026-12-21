@@ -352,8 +352,10 @@ galop options:
   tree and every error it reports (`mergeErrors` adds the lexer's). The tree
   has a class per rule and labeled alternative with ANTLR's getters, a
   listener and, with `-visitor`, a visitor ([below](#flavors)). Both pass
-  `tsc --strict`. It does not read grammars with actions or predicates (see
-  [design](docs/DESIGN.md#the-typescript-target)). `-Dflavor=antlr` writes
+  `tsc --strict`. Its parser does not read grammars with actions or predicates
+  in parser rules (see [design](docs/DESIGN.md#the-typescript-target)), and
+  its `antlr` flavor's lexer does not read lexer actions or predicates yet.
+  `-Dflavor=antlr` writes
   `<grammar>GalopLexer.ts`, a subclass of the `antlr4` runtime's `Lexer`
   that stands in for ANTLR's generated lexer, and `<grammar>GalopParser.ts`,
   which re-exports the parser module ANTLR's TypeScript target generates and
@@ -400,8 +402,9 @@ galop options:
   (a warning, as in ANTLR) tokens used but never defined. It also reports
   everything code generation for the chosen target (`-Dlanguage`, Go by
   default) and flavor would reject, as error 505 with generation's message
-  and position: lexer actions and predicates, code in parser rules
-  (predicates included) a target or flavor does not run (see
+  and position: lexer code in the Java target and the TypeScript target's
+  `antlr` flavor, code in parser rules (predicates included) a target or
+  flavor does not run (see
   [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
   without the `tokenVocab` option its native parser needs, a bad
   `lexerDepth` or `nativePackage` option, a lexer whose start state needs
@@ -693,6 +696,13 @@ sources for a `go_library`.
 - `EOF` in lexer rules, matching the end of the input (`LINE : '//' ~[\n]* ('\n' | EOF) ;`)
 - lexer modes: `mode NAME;` sections and the `mode(X)`, `pushMode(X)` and `popMode`
   commands, in the Go and Python lexers of both flavors
+- embedded actions and predicates in lexer rules, and the lexer's named actions
+  (`@lexer::header`, `@lexer::members`), in the Go and Python targets, every
+  flavor, and the TypeScript target's native flavor: the code is
+  the target language's, run as ANTLR runs it, and the native lexers give it the
+  members of ANTLR's lexer (`text`, `type`, `line`, `column`, `pushMode`, the
+  input's `LA`, ...; see
+  [design](docs/DESIGN.md#actions-and-predicates-in-lexer-rules))
 - the `caseInsensitive` option (ANTLR 4.10+), on a lexer or combined grammar
   (`options { caseInsensitive = true; }`) and on a lexer rule, overriding the
   grammar's (`ID options { caseInsensitive = false; } : [a-z]+ ;`), with ANTLR's
@@ -716,8 +726,7 @@ other than `@init` and `@after`, `throws`, `catch` and `finally`, options at
 the start of an
 alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
-(where they change how ANTLR's rewrite reads it), embedded actions and
-predicates in lexer rules,
+(where they change how ANTLR's rewrite reads it),
 in the Go target, arguments of a left-recursive rule, and the target code
 listed below.
 

@@ -1511,8 +1511,9 @@ ignored inside a called rule), and the longest accepted prefix wins.
   [below](#the-caseinsensitive-option).
 - **Unicode property escapes** (`\p{...}`, `\P{...}`) in sets become code
   point sets when the ATN is built; see [below](#unicode-property-escapes).
-- **Not supported yet:** predicates and embedded actions in lexer rules
-  (reported as errors).
+- **Code.** Embedded actions `{...}` and predicates `{...}?` in lexer rules,
+  and the lexer's named actions, are run as ANTLR runs them; see
+  [below](#actions-and-predicates-in-lexer-rules).
 
 ANTLR's Go runtime compares two lexer configurations with no actions as equal
 whenever their hashes collide, whatever their states; galop compares them in full.
@@ -1644,6 +1645,131 @@ literal has no property escapes: `'\p{L}'` is error 156 on `\p`, as in ANTLR.
 ANTLR's Go, Python and TypeScript lexers, on inputs from all planes (letters,
 digits and emoji beyond the BMP, which are surrogate pairs in JavaScript), and
 in Go on every code point outside the surrogates.
+
+### Actions and predicates in lexer rules
+
+A lexer rule may hold embedded actions (`{...}`) and semantic predicates
+(`{...}?`), written in the target's language, and the lexer gets the
+grammar's named actions: `@lexer::header` and `@lexer::members`, and in a
+lexer grammar, or for a combined grammar's lexer, the unscoped `@header` and
+`@members` too (ANTLR's `Grammar.defineAction` gives a combined grammar's
+lexer every named action of the grammar). Go also takes
+`@lexer::structmembers`, which ANTLR's Go target puts in the lexer's struct.
+galop generates them the way ANTLR 4.13.1's Go, Python3 and TypeScript
+targets do, in every flavor of the Go and Python targets and in the
+TypeScript target's native flavor (the Java target and the TypeScript
+`antlr` flavor reject them for now, as error 505): the code is pasted verbatim
+into methods of the lexer, `action` and `sempred` dispatch on the rule as
+ANTLR's do, and a method per rule (`ID_action`, `ID_sempred`; in Go
+`Id_Action`, `Id_Sempred`) switches on the action's or predicate's index,
+which ANTLR numbers across the whole grammar, each kind on its own, in rule
+order and within a rule in the order they are written. Python code is laid
+out as ANTLR's template lays it out: each line indented to the block it is
+in, keeping its indentation relative to the others. A lexer without code is
+generated exactly as before, so its speed is unchanged.
+
+**Predicates** are evaluated where ANTLR's `LexerATNSimulator` evaluates
+them: at the token's start for one the start state's closure meets, and
+after each code point for one met while matching it, with the input
+position, line and column there (its `evaluatePredicate` consumes the code
+point speculatively, then restores the input). ANTLR never caches a DFA edge
+whose closure met a predicate. galop's static DFA keeps such an edge as a
+decision tree (`PredNode`): each node names a predicate and the edge to take
+when it holds or fails, and the leaves are states. The tree is built by
+computing the closure under each outcome of the predicates in the order the
+closure meets them, so a predicate is evaluated only where its outcome
+decides which configurations are reached; outcomes that reach the same set
+collapse. A tree deeper than `MaxPredDepth` (8) predicates makes the edge
+dynamic: the token is matched on the ATN, which evaluates them as ANTLR
+does. Mode start states are decision trees too.
+
+**Actions** run once the token is matched, in order with its commands, as
+ANTLR's `LexerActionExecutor` runs them: with the line and column at the
+token's end, and the input there, or, for an action something can still be
+matched after in its rule, where the action was met (ANTLR's
+`LexerIndexedCustomAction`). `getText()` is the text from where the match
+started (after a `more`, where that command left off) up to the input, or
+what the code set. An accepting DFA state whose actions include embedded
+ones carries the whole action list, commands included, and the lexer runs
+it one by one; the type the code sets wins over the rule's, as in ANTLR. A
+token whose actions need where they were met is matched again on the ATN,
+whose configurations note that place; tokens whose actions all come at the
+end of the rule run straight from the DFA. As in ANTLR, actions in a rule
+the token's rule calls (a fragment) never run; their predicates are
+evaluated. As in ANTLR, the input goes back to the token's end after its
+actions only when the last embedded action was met before the end, so in
+the `antlr` flavors an action at the end of a rule may move the input
+(PostgreSQL's grammar gives back the dots of `1..`), and the token ends and
+lexing goes on where it left the input, with the line and column of the
+token's end (`differential/actions:Seek.g4`, `differential/python/PySeek.g4`).
+The native lexers' input has no `seek` among its members.
+
+The `antlr` flavors' lexers are ANTLR lexers, so code calls ANTLR's runtime as
+it does in ANTLR's lexer. The Go lexer overrides `SetMode`, `PushMode`,
+`PopMode` and `SetChannel` to keep the copies it scans with. The native
+flavors have no runtime; their lexer is a type with the members of ANTLR's
+lexer that make sense without one, named as ANTLR names its lexer class
+(`<Grammar>` for a lexer grammar, `<Grammar>Lexer` for a combined one; in Go
+`<Prefix>Lexer`), and the module's lex function lexes with a new one each
+time; a program that wants what the members keep makes one and calls its
+`Lex`/`lex` method. While a predicate runs, the input position, line and
+column are where it is met; while an action runs, as above. The members:
+
+| | Go `native` | Python `native` | TypeScript `native` |
+|---|---|---|---|
+| Text so far, or set | `GetText()`, `SetText(s)` | `text` (get/set) | `text` (get/set) |
+| Type | `GetType()`, `SetType(t)` | `type`, `_type` | `type`, `_type` |
+| Channel | `SetChannel(c)` | `_channel` | `_channel` |
+| Skip, more | `Skip()`, `More()` | `skip()`, `more()` | `skip()`, `more()` |
+| Modes | `SetMode`, `PushMode`, `PopMode` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `setMode`, `getMode`, `getModeStack`, `pushMode`, `popMode`, `_mode`, `_modeStack` |
+| Position | `GetLine()`, `GetCharPositionInLine()`, `GetCharIndex()` | `line`, `column`, `getCharIndex()` | `line`, `column`, `getCharIndex()` |
+| Token start | `TokenStartCharIndex`, `TokenStartLine`, `TokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` |
+| Input | `GetInputStream()`: `LA`, `Index`, `Size`, `GetText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`: `LA`, `index`, `size`, `getText` |
+| Constants | the token types (`<Prefix><Token>`) | the class's: token types, modes, channels, `SKIP`, `MORE`, `HIDDEN`, ... | the class's statics: token types, modes, `EOF`, `SKIP`, `MORE`, `HIDDEN`, ... |
+
+Positions count code points, as ANTLR's do. A text an action sets is the
+token's text in the native token arrays too (Go `Texts`/`HiddenTexts`,
+Python `texts`/`hidden_texts`, TypeScript `texts`/`hiddenTexts`), and
+`popMode` with no mode saved, from code or a command, ends lexing with the
+native lexers' located mode error, as a command's does.
+
+The differential tests generate a grammar with the same rules and its code
+in each language (`differential/actions`, `differential/python/PyActions.g4`,
+`differential/typescript/TsActions.g4`): predicates on the column, on the
+text so far, on lookahead and on a flag the actions set; actions that change
+the type, text and channel, skip, and push and pop modes; actions met before
+the end, in a loop; predicates and actions in fragments; and a recursive
+fragment with a predicate matched on the ATN. Every flavor's tokens, errors
+and the log the actions write must be ANTLR's, on the inputs and mutants of
+them.
+
+What differs from ANTLR, each covered by a test:
+
+- **Where an earlier action was met, on a cached DFA state.** ANTLR's lexer
+  DFA keeps one action executor per accepting state, made the first time the
+  state was reached. Two tokens that end in the same state but met an action
+  at different places (`TAG : '<' [a-z]+ ( '/' {...} )? '>' ;` on `<ab/>`, then
+  `<a/>`) share it, so the second runs its action at the first one's place
+  (offset 4, past its end). galop gives each token the place it met the action
+  in (`TestActionPlacesArePerToken`), which is what ANTLR gives the first.
+- **How often a predicate runs.** galop evaluates a predicate only where its
+  outcome decides the match, and ANTLR wherever its closure meets it, so a
+  predicate with side effects can run a different number of times.
+- **Predicates at the end of the input.** ANTLR fails with "cannot consume
+  EOF" when a predicate is met on the end-of-input step (`A : 'a' ({p}? EOF)? ;`
+  at the end); galop evaluates it with the input at the end
+  (`TestPredicateAtEndOfInput`).
+- **Attribute references.** ANTLR rejects `$text` and other `$` references in
+  lexer code (error 128) and turns `\$` into `$`; galop pastes the code as it is
+  (`TestEmitGoWithCode`).
+- **Warning 158** ("fragment rule F contains an action or command which can
+  never be executed") is not reported.
+- **What the code may name.** The Go `antlr` flavor's type is
+  `<Grammar>GalopLexer`, not ANTLR's `<Grammar>Lexer`, so code that names
+  ANTLR's type does not compile; the native lexers have only the members
+  above, and pass `nil`/`None`/`null` as `sempred`'s and `action`'s context,
+  as ANTLR's lexer does. `emit()`, overriding `nextToken`, and the `superClass`
+  option (which galop reads and ignores) are not supported.
 
 ### The Go lexer, `antlr` flavor
 

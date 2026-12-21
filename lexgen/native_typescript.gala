@@ -18,7 +18,8 @@ import (
 // NativeTypeScriptLexerFile generates the native TypeScript lexer of in's
 // grammar as file name.
 func NativeTypeScriptLexerFile(in codegen.Input, opts codegen.Options, name string) Either[Array[string], codegen.OutputFile] =
-    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeTypeScript(d, in.Grammar.Name, in.Grammar.Channels)))
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeTypeScript(d, in.Grammar.Name, in.Grammar.Channels,
+        LexerNamedActions(in.Grammar), isCombined(in.Grammar))))
 
 // tsNativeNames are the names the native lexer module exports itself, and
 // those of the parser module, which re-exports the lexer's: a declaration
@@ -62,7 +63,12 @@ func NativeTsName(name string) string =
 // module for the grammar named grammar, with its `channels {}` names. Like
 // the Python native lexer, it knows every token type of the grammar, the
 // parser's `tokens {}` included, and its name lists are indexed by type.
-func EmitNativeTypeScript(d DFA, grammar string, channels Array[string]) string {
+//
+// A grammar with code (embedded actions, predicates or the named actions
+// named) gets a lexer class, named as ANTLR's (combined says the grammar is
+// a combined one), for its code to run in, and lex runs a new one.
+func EmitNativeTypeScript(d DFA, grammar string, channels Array[string],
+    named HashMap[string, string] = EmptyHashMap[string, string](), combined bool = false) string {
     val vocab = d.Model.ATN.Vocab
     val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
         val lit = vocab.LiteralName(t).Map((l) => " // " + l).GetOrElse("")
@@ -76,8 +82,15 @@ func EmitNativeTypeScript(d DFA, grammar string, channels Array[string]) string 
         tsStringList("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         tsStringList("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
+    val code = d.Model.HasCode() || named.NonEmpty()
+    val className = NativeTsName(if (combined) grammar + "Lexer" else grammar)
+    val body = if (code) fill(tsNativeCodeLexerTemplate, "@HEADER@", namedAction(named, "header", "")) +
+        fill(tsNativeCodeClassTemplate, "@CLASS@", className, "@STATICS@", tsStatics(d.Model),
+            "@MEMBERS@", namedAction(named, "members", "  "), "@METHODS@", tsCodeMethods(d))
+        else tsNativeLexerTemplate + tsNativeLexTemplate
+    val tables = if (code) tsTables(d, className) else tsTables(d)
     fill(
-        tsNativeLexerTemplate,
+        body,
         "@GRAMMAR@", grammar,
         "@GRAMMARFILE@", grammar + ".g4",
         "@STATS@", dfaStats(d),
@@ -85,7 +98,7 @@ func EmitNativeTypeScript(d DFA, grammar string, channels Array[string]) string 
         "@CHANNELS@", chans.MkString("\n"),
         "@NAMES@", names,
         "@MAXTYPE@", strconv.Itoa(vocab.MaxType()),
-    ) + tsTables(d)
+    ) + tables
 }
 
 // tsStringList renders an exported, documented array of strings, eight to a line.
@@ -101,11 +114,13 @@ func TsInts(name string, values Array[int], doc string) string =
         values.Grouped(20).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n]);\n"
 
 // tsTables renders the DFA and, when it has dynamic edges, the lexer ATN and
-// its simulator.
-func tsTables(d DFA) string {
+// its simulator; with a lexer class, those of a lexer that runs grammar code
+// in it.
+func tsTables(d DFA, className string = "") string {
     val m = d.Model
     val numClasses = m.Classes.Size()
-    val accepts = d.States.Map((st) => st.Accept match {
+    val code = className != ""
+    val accepts = if (code) codeAccepts(d) else d.States.Map((st) => st.Accept match {
         case Some(acc) => {
             val effect = m.EffectOf(acc.Actions)
             Tuple(effect.Type.GetOrElse(acc.Prediction), effect.Channel.GetOrElse(-1))
@@ -115,7 +130,7 @@ func tsTables(d DFA) string {
     val ranges = m.ClassRanges()
     val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
     val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
-    val (opLists, accModes) = modeOpLists(d)
+    val (opLists, accModes) = if (code) codeModeOps(d) else modeOpLists(d)
     val tables = ArrayOf(
         s"\n// _NUM_CLASSES is the number of input classes: code points every\n// transition treats alike.\nconst _NUM_CLASSES = $numClasses;\n",
         s"// _DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n// keeps; the token is then matched on the ATN.\nconst _DYNAMIC = $DynamicEdge;\n",
@@ -133,8 +148,12 @@ func tsTables(d DFA) string {
             "// kind, mode pairs: 1 mode(m), 2 pushMode(m), 3 popMode.\nconst _MODE_OPS: readonly (readonly number[])[] = [\n" +
             opLists.Map((ops) => "  [" + ops.MkString(", ") + "],").MkString("\n") + "\n];\n",
     )
+    if code {
+        return tables.MkString("\n") + "\n" + tsCodeTables(d) + tsClassesTemplate + fill(tsCodeMatchTemplate, "@CLASS@", className) +
+            tsCodeSim(d, className)
+    }
     val sim = if (d.HasDynamicEdges()) tsATNTables(m) + tsSimTemplate else tsNoSimTemplate
-    tables.MkString("\n") + tsMatchTemplate + sim
+    tables.MkString("\n") + tsClassesTemplate + tsMatchTemplate + sim
 }
 
 // tsATNTables renders the lexer ATN for the runtime simulator.
@@ -146,6 +165,7 @@ func tsATNTables(m Model) string {
         case Call(target, follow) => s"1, $target, $follow"
         case Consume(target, _, in) => s"2, $target, ${sets.IndexOf(bitString(in))}"
         case Act(target, acts) => s"3, $target, ${actLists.IndexOf(acts.MkString(","))}"
+        case Pred(target, p) => s"4, $target, $p"
     }))
     val flags = ArrayTabulate(m.Out.Size(), (s) =>
         (if (m.IsStop.Get(s)) 1 else 0) + (if (m.NonGreedy.Get(s)) 2 else 0) + (if (m.EpsilonOnly.Get(s)) 4 else 0)
@@ -383,7 +403,10 @@ export class Tokens {
   }
 }
 
-const _SKIP = -3;
+`
+
+// tsNativeLexTemplate is the native lexer's lex function and its helpers.
+val tsNativeLexTemplate = `const _SKIP = -3;
 const _MORE = -2;
 
 // _display is s as ANTLR's JavaScript runtime shows it in a token recognition
@@ -537,8 +560,8 @@ function _slice(src: string, off: Int32Array | null, i: number, j: number): stri
 }
 `
 
-// tsMatchTemplate is the DFA scan: input classes and one longest match.
-val tsMatchTemplate = `
+// tsClassesTemplate maps the input to input classes.
+val tsClassesTemplate = `
 // _classMap caches the input class of code points above ASCII.
 const _classMap = new Map<number, number>();
 
@@ -638,7 +661,10 @@ function _classes(text: string): Int32Array {
   _newlineCount = nls;
   return out;
 }
+`
 
+// tsMatchTemplate is the DFA scan: one longest match.
+val tsMatchTemplate = `
 // What _match found: where the longest match ends (-1 for none), its token
 // type, channel and mode operations, and where the scan stopped.
 let _mEnd = -1;

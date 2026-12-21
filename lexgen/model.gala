@@ -11,7 +11,8 @@ import (
 
 // The lexer model is the lexer ATN prepared for simulation: every consuming
 // transition is resolved to the alphabet classes it matches, every lexer
-// command to an Action, and each state carries the three facts ANTLR's
+// command and embedded action to an Action, every semantic predicate to a
+// LexerPredicate, and each state carries the three facts ANTLR's
 // LexerATNSimulator asks of it (rule stop, non-greedy decision, epsilon only).
 
 // TypeSkip is the type a `skip` command gives a token (ANTLR's Lexer.SKIP).
@@ -46,7 +47,24 @@ sealed type Action {
     case PushModeAction(Mode int)
     // PopModeAction returns to the last mode saved (`popMode`).
     case PopModeAction()
+    // CustomAction is an embedded action `{...}` of rule Rule: ANTLR's
+    // LexerCustomAction. Index numbers it among the grammar's lexer actions
+    // as ANTLR numbers them (its actionIndex), and Body is its code, in the
+    // target language.
+    case CustomAction(Rule int, Index int, Body string)
 }
+
+// IsCustom reports whether a is an embedded action, code the generated lexer
+// runs, rather than a command.
+func (a Action) IsCustom() bool = a match {
+    case CustomAction(_, _, _) => true
+    case _ => false
+}
+
+// LexerPredicate is a semantic predicate `{...}?` of rule Rule. Index numbers
+// it among the grammar's lexer predicates as ANTLR numbers them (its
+// predIndex), and Body is its code, in the target language.
+struct LexerPredicate(Rule int, Index int, Body string)
 
 // Mode operations, as ModeOps lists them: kind then mode.
 val OpMode = 1
@@ -63,6 +81,7 @@ func (a Action) Key() string = a match {
     case ModeAction(m) => s"mode($m)"
     case PushModeAction(m) => s"pushMode($m)"
     case PopModeAction() => "popMode"
+    case CustomAction(_, i, _) => s"action($i)"
 }
 
 // Edge is a transition of the model.
@@ -75,6 +94,8 @@ sealed type Edge {
     case Consume(Target int, Set atn.IntervalSet, InClass Array[bool])
     // Act moves to Target and, at the outermost rule, appends Actions (ids into Model.Actions).
     case Act(Target int, Actions Array[int])
+    // Pred moves to Target when predicate Pred (an id into Model.Preds) holds.
+    case Pred(Target int, Pred int)
 }
 
 // Model is a lexer ATN prepared for DFA construction and simulation.
@@ -95,13 +116,20 @@ struct Model(
     // transition matches all of a class or none of it. When a rule matches EOF,
     // one more class, the last, holds EOF alone (see EOFClass).
     Classes Array[atn.IntervalSet],
-    // Actions are the distinct lexer actions, by id.
+    // Actions are the distinct lexer actions, by id: the commands, then the
+    // embedded actions in ANTLR's order.
     Actions Array[Action],
+    // Preds are the semantic predicates, by id, in ANTLR's order.
+    Preds Array[LexerPredicate] = EmptyArray[LexerPredicate](),
+    // Trailing marks, for each embedded action's id, that nothing can be
+    // matched after it in its rule, so that it always runs where the token
+    // ends (see NeedsPositions).
+    Trailing Array[bool] = EmptyArray[bool](),
 )
 
 // NewModel prepares the lexer ATN a. channels are the grammar's `channels {}`
-// names, numbered from 2 as ANTLR numbers them. It fails on what galop's
-// lexers do not support yet: predicates and embedded actions.
+// names, numbered from 2 as ANTLR numbers them. It fails on a lexer command
+// it cannot resolve.
 func NewModel(a atn.ATN, channels Array[string]) Either[Array[string], Model] = a.TokensStart match {
     case Some(start) => newModel(a, start, channels)
     case None() => Left(ArrayOf("not a lexer ATN: it has no tokens start state"))
@@ -118,44 +146,96 @@ func newModel(a atn.ATN, start int, channels Array[string]) Either[Array[string]
     val resolve = (c g4.LexerCommand) Either[string, Action] => resolveCommand(c, a.Vocab, channels, a.ModeNames)
     val resolved = a.States.FlatMap((st) => st.Out.Collect({ case atn.LexerActions(_, cmds) => cmds }))
         .FlatMap((cmds) => cmds.Map(resolve))
-    val errors = resolved.Collect({ case Left(msg) => msg })
-        .AppendAll(a.States.FlatMap((st) => st.Out.Collect({
-            case atn.Predicate(_, rule, _) => s"rule ${a.RuleNames.Get(rule)}: semantic predicates in lexer rules are not supported"
-            case atn.Action(_, rule, _) => s"rule ${a.RuleNames.Get(rule)}: embedded actions in lexer rules are not supported"
-        })))
-        .Distinct()
+    val errors = resolved.Collect({ case Left(msg) => msg }).Distinct()
     if errors.NonEmpty() {
         return Left(errors)
     }
-    val actions = resolved.Collect({ case Right(act) => act })
+    val commands = resolved.Collect({ case Right(act) => act })
         .FoldLeft(EmptyArray[Action](), (acc, act) => if (acc.Exists(_.Key() == act.Key())) acc else acc.Append(act))
-    val actionKeys = actions.Map(_.Key())
+    val code = codeSites(a)
+    val customs = code.Filter((s) => !s.Pred).ZipWithIndex().Map((si) => CustomAction(si.V1.Rule, si.V2, si.V1.Body))
+    val preds = code.Filter(_.Pred).ZipWithIndex().Map((si) => LexerPredicate(si.V1.Rule, si.V2, si.V1.Body))
+    val actions = commands.AppendAll(customs)
+    val actionKeys = commands.Map(_.Key())
     val actionIds = (cmds Array[g4.LexerCommand]) Array[int] =>
         cmds.Map(resolve).Collect({ case Right(act) => actionKeys.IndexOf(act.Key()) })
+    // The id of the code at a transition, by its state and place in Out.
+    val siteIds = code.Filter((s) => !s.Pred).ZipWithIndex().Map((si) => (si.V1.Site, commands.Size() + si.V2))
+        .AppendAll(code.Filter(_.Pred).ZipWithIndex().Map((si) => (si.V1.Site, si.V2)))
+        .FoldLeft(EmptyHashMap[string, int](), (acc, si) => acc.Put(si.V1, si.V2))
     val nonGreedy = a.Decisions.Collect({ case d if !d.Greedy => d.State })
+    // A grammar without code, the common case, needs no site ids.
+    val out = if (code.IsEmpty()) a.States.Map((st) => st.Out.Map((t) => toEdge(t, classes, actionIds, -1)))
+        else a.States.ZipWithIndex().Map((si) => si.V1.Out.ZipWithIndex().Map((ti) =>
+            toEdge(ti.V1, classes, actionIds, siteIds.Get(siteKey(si.V2, ti.V2)).GetOrElse(-1))))
     Right(Model(
         ATN = a,
         ModeTargets = (if (a.ModeStarts.IsEmpty()) ArrayOf(start) else a.ModeStarts).Map((s) =>
             a.State(s).Out.Collect({ case atn.Epsilon(target) => target })),
-        Out = a.States.Map((st) => st.Out.Map((t) => toEdge(t, classes, actionIds))),
+        Out = out,
         IsStop = a.States.Map(_.IsRuleStop()),
         NonGreedy = nonGreedy.FoldLeft(ArrayFill(a.States.Size(), false), (acc, s) => acc.Updated(s, true)),
         EpsilonOnly = a.States.Map(_.EpsilonOnly()),
         Classes = classes,
         Actions = actions,
+        Preds = preds,
+        Trailing = trailing(out, actions),
     ))
 }
 
-// toEdge resolves one ATN transition. Predicates and embedded actions were
-// rejected by NewModel; they are epsilon here only to keep the match exhaustive.
-func toEdge(t atn.Transition, classes Array[atn.IntervalSet], actionIds func(Array[g4.LexerCommand]) Array[int]) Edge = t match {
+// codeSite is an embedded action or predicate of the ATN: its rule, where its
+// transition is (see siteKey) and its code.
+struct codeSite(Pred bool, Rule int, State int, Site string, Body string)
+
+func siteKey(state int, index int) string = s"$state/$index"
+
+// codeSites lists the embedded actions and predicates of a in ANTLR's order:
+// by rule, then as they appear in the rule, which is the order the rule's
+// states were made in. ANTLR numbers actions and predicates apart, each from 0.
+func codeSites(a atn.ATN) Array[codeSite] =
+    if (!a.States.Exists((st) => st.Out.Exists(isCodeTransition))) EmptyArray[codeSite]()
+    else a.States.ZipWithIndex().FlatMap((si) => si.V1.Out.ZipWithIndex().Collect({
+        case (atn.Action(_, rule, body), k) => codeSite(false, rule, si.V2, siteKey(si.V2, k), body)
+        case (atn.Predicate(_, rule, body), k) => codeSite(true, rule, si.V2, siteKey(si.V2, k), body)
+    })).SortWith((x, y) => x.Rule < y.Rule || (x.Rule == y.Rule && x.State < y.State))
+
+// isCodeTransition reports whether t is an embedded action or predicate.
+func isCodeTransition(t atn.Transition) bool = t match {
+    case atn.Action(_, _, _) => true
+    case atn.Predicate(_, _, _) => true
+    case _ => false
+}
+
+// trailing marks the embedded actions after which their rule can match
+// nothing more: from the action's target, only epsilon transitions, other
+// actions and predicates lead on, up to the rule's end.
+func trailing(out Array[Array[Edge]], actions Array[Action]) Array[bool] {
+    val sites = out.FlatMap((edges) => edges.Collect({ case Act(target, ids) => ids.Map((id) => (id, target)) })).FlatMap((p) => p)
+    ArrayTabulate(actions.Size(), (id) => actions.Get(id).IsCustom() &&
+        sites.Filter(_.V1 == id).ForAll((p) => !canMatch(out, p.V2, EmptyHashSet[int]())))
+}
+
+// canMatch reports whether a transition that matches input, or a rule call,
+// can be reached from state s without matching anything first.
+func canMatch(out Array[Array[Edge]], s int, seen HashSet[int]) bool =
+    if (seen.Contains(s)) false else out.Get(s).Exists((e) => e match {
+        case Consume(_, _, _) => true
+        case Call(_, _) => true
+        case Eps(t) => canMatch(out, t, seen.Add(s))
+        case Act(t, _) => canMatch(out, t, seen.Add(s))
+        case Pred(t, _) => canMatch(out, t, seen.Add(s))
+    })
+
+// toEdge resolves one ATN transition; site is the id of the embedded action
+// or predicate it is, if it is one.
+func toEdge(t atn.Transition, classes Array[atn.IntervalSet], actionIds func(Array[g4.LexerCommand]) Array[int], site int) Edge = t match {
     case atn.Epsilon(target) => Eps(target)
     case atn.RuleCall(target, _, follow) => Call(target, follow)
     case atn.Atom(target, label) => consumeEdge(target, atn.SetOf(label), classes)
     case atn.SetMatch(target, set) => consumeEdge(target, set, classes)
     case atn.LexerActions(target, cmds) => Act(target, actionIds(cmds))
-    case atn.Predicate(target, _, _) => Eps(target)
-    case atn.Action(target, _, _) => Eps(target)
+    case atn.Predicate(target, _, _) => Pred(target, site)
+    case atn.Action(target, _, _) => Act(target, ArrayOf(site))
     // Only a parser rule is rewritten for left recursion.
     case atn.PrecedencePredicate(target, _, _) => Eps(target)
 }
@@ -205,6 +285,16 @@ func intArg(s string) Option[int] = strconv.Atoi(s).ToOption()
 // number.
 func modeNumber(name string, modes Array[string]) Option[int] =
     if (modes.Contains(name)) Some(modes.IndexOf(name)) else intArg(name)
+
+// HasCode reports whether the lexer runs code from the grammar: embedded
+// actions or predicates.
+func (m Model) HasCode() bool = m.Preds.NonEmpty() || m.Actions.Exists(_.IsCustom())
+
+// NeedsPositions reports whether the actions with ids actions include an
+// embedded action that may run before the token's end, which needs to know
+// where it was met (ANTLR's LexerIndexedCustomAction).
+func (m Model) NeedsPositions(actions Array[int]) bool =
+    actions.Exists((id) => m.Actions.Get(id).IsCustom() && !m.Trailing.Get(id))
 
 // StartTargets are the default mode's token rules' start states.
 func (m Model) StartTargets() Array[int] = m.ModeTargets.Head()

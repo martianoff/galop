@@ -5,6 +5,28 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **New:** embedded actions `{...}` and semantic predicates `{...}?` in
+  lexer rules, and the lexer's named actions (`@lexer::header`,
+  `@lexer::members`, `@members` in a lexer grammar, Go's
+  `@lexer::structmembers`), in the Go and Python lexers of every flavor and
+  the TypeScript target's native lexer (the Java target and the TypeScript
+  `antlr` flavor reject them for now). They are generated as ANTLR
+  4.13.1 generates them, with ANTLR's `action` and `sempred` methods and
+  numbering: predicates are evaluated where ANTLR's lexer evaluates them,
+  with the input, line and column there, and actions run on the accepted
+  token, in order with its commands, those met before its end with the input
+  where they were met. The native lexers run the code on a lexer type with
+  the members of ANTLR's lexer that make sense without its runtime (`text`,
+  `type`, `line`, `column`, the channel and mode methods, the input's `LA`,
+  ...), and their token arrays carry the texts actions set. The static DFA
+  holds the predicates' decisions, so a lexer with predicates still matches
+  without a runtime simulator, and a lexer without code is generated exactly
+  as before. Differential tests check the tokens, errors and what the actions
+  see against ANTLR's Go, Python and JavaScript runtimes. What differs from
+  ANTLR (where an action met before the end runs on a token ANTLR's cached
+  DFA serves, predicates at the end of the input, error 128 and warning 158)
+  is listed in the
+  [design](docs/DESIGN.md#actions-and-predicates-in-lexer-rules).
 - **Added:** code in parser rules in the native Python parser: embedded
   actions, semantic predicates (with `<fail=...>`), rule arguments, return
   values and locals, `@init` and `@after`, every `$` reference, `@header`
