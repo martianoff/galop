@@ -14,6 +14,11 @@ lists every merged pull request.
   grammar the TypeScript parser went from several times slower than ANTLR's
   SLL-then-LL route to faster than it; the TypeScript performance gate now
   measures Quint's specifications, with a fixed bar of at most ANTLR's time.
+- **Fixed:** the TypeScript `antlr` flavor stored a list label's element of a
+  rule named like a reserved word under the unescaped name: for
+  `ts+=type`, ANTLR's context has the element in `_type_`, where galop set
+  `_type` and left `_type_` null. `differential/typescript/Reserved.g4`
+  covers it, and Quint's grammar, whose `typeArgs` found it.
 - **Added:** lexer code and a lexer's superclass in the Java target's
   `antlr` flavor: embedded actions, semantic predicates, `@lexer::header`,
   `@lexer::members` and a lexer grammar's `superClass` option, which it
