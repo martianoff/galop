@@ -43,6 +43,15 @@ package python
 // adding it). Each error that ends a rule is recorded with the rule's node
 // (Tree.exceptions), reported or not, as the generated code's except clause
 // sets the context's exception.
+//
+// In the parser of a grammar with code, the walk is the whole parse, and runs
+// the code where ANTLR's generated code runs it: it builds ANTLR's contexts
+// (ctxs) beside its own tree, as ANTLR's parser builds them, and runs the
+// grammar's code through the generated parser class (p): each rule with code
+// has a generator method that holds the rule's code (_GEN), one generator a
+// rule invocation, so that the code of one invocation shares its local
+// variables as in ANTLR's rule method. Lines marked /*P*/ are only in that
+// parser, and lines marked /*p*/ only in the others (see variant).
 val recoveryTemplate = `
 class _Recovery(_Replay):
     """A parse that recovers from syntax errors as ANTLR's Python runtime does;
@@ -51,7 +60,9 @@ class _Recovery(_Replay):
     __slots__ = ("state", "recovering", "last_index", "last_states", "frames", "kids",
                  "kid_err", "labs", "errs", "node_of", "root", "rule", "alt", "start",
                  "stop", "node_kids", "node_label", "token_labels", "error_kids",
-                 "conjured", "last", "excs", "lex_at", "lex_i", "lex_points", "iters")
+/*p*/                 "conjured", "last", "excs", "lex_at", "lex_i", "lex_points", "iters")
+/*P*/                 "conjured", "last", "excs", "lex_at", "lex_i", "lex_points", "iters",
+/*P*/                 "p", "ctxs", "root_ctx", "stop_first", "at", "notes")
 
     def __init__(self, ts):
         super().__init__(ts)
@@ -61,7 +72,9 @@ class _Recovery(_Replay):
         self.last_states = []
         # frames are the rules being parsed, innermost last: [rule, invoking
         # state, first token, start of its kids, of its labels, serial, alt,
-        # the iteration of its loop begun without a new context yet].
+        # the iteration of its loop begun without a new context yet; with code,
+        # ANTLR's _parentctx and _parentState, the caller's context and the
+        # state it called from, and the rule invocation's generator].
         self.frames = []
         self.kids = []
         self.kid_err = []
@@ -91,6 +104,87 @@ class _Recovery(_Replay):
         # iters are the iterations of a left-recursive rule's loop that an
         # error ended before they made a context (see Tree.open_iterations).
         self.iters = []
+/*P*/        # p runs the grammar's code; ctxs are ANTLR's contexts of the rules
+/*P*/        # being parsed, innermost last, and root_ctx the entry rule's once it
+/*P*/        # is done. stop_first stops the parse at the first syntax error,
+/*P*/        # which it raises as a ParseError. at, while prediction evaluates a
+/*P*/        # predicate, is where ANTLR's token stream is then (-1 otherwise).
+/*P*/        # notes are the offending tokens of the errors the code reported, by
+/*P*/        # their index in errs.
+/*P*/        self.p = None
+/*P*/        self.ctxs = []
+/*P*/        self.root_ctx = None
+/*P*/        self.stop_first = False
+/*P*/        self.at = -1
+/*P*/        self.notes = {}
+/*P*/
+/*P*/    def _read(self, j):
+/*P*/        """Notes that the code read token j, as ANTLR's token stream reads
+/*P*/        ahead (and lexes, reporting the lexer's errors on the way)."""
+/*P*/        if j > self.peek:
+/*P*/            self.peek = j
+/*P*/            if self.lex_i < len(self.lex_at):
+/*P*/                self._reach(j, 0)
+/*P*/
+/*P*/    def _eval_pred(self, k, at):
+/*P*/        """Evaluates predicate k for prediction, with ANTLR's token stream at
+/*P*/        token at, in the context of the rule being parsed if the predicate
+/*P*/        reads attributes (ANTLR's isCtxDependent), or none."""
+/*P*/        saved = self.at
+/*P*/        self.at = at
+/*P*/        try:
+/*P*/            return self.p._galop_sempred(self.ctxs[-1] if _PRED_CTXDEP[k] else None, k)
+/*P*/        finally:
+/*P*/            self.at = saved
+/*P*/
+/*P*/    def _code_prec(self):
+/*P*/        """The precedence on top of ANTLR's precedence stack: that of the
+/*P*/        innermost left-recursive rule being parsed, or 0."""
+/*P*/        frames = self.frames
+/*P*/        for i in range(len(frames) - 1, -1, -1):
+/*P*/            if _RULE_REC[frames[i][0]]:
+/*P*/                return self.precs[i - 1] if i > 0 else 0
+/*P*/        return 0
+/*P*/
+/*P*/    def _notify(self, msg, tok):
+/*P*/        """Reports an error the code reports (notifyErrorListeners), in or
+/*P*/        out of error recovery mode."""
+/*P*/        raw = self.p._raw()
+/*P*/        at = raw[tok.tokenIndex] if 0 <= tok.tokenIndex < len(raw) and raw[tok.tokenIndex] >= 0 else -1
+/*P*/        if self.stop_first:
+/*P*/            e = ParseError(tok.line, tok.column, msg, token=at)
+/*P*/            e.notified = True
+/*P*/            raise e
+/*P*/        f = self.frames[-1]
+/*P*/        self.notes[len(self.errs)] = tok
+/*P*/        self.errs.append((at, msg, f[5], len(self.kids) - f[3], self.read(),
+/*P*/                          sorted(self._expected(self.state)), -1, len(self.lex_points)))
+/*P*/
+/*P*/    def _outer_alt(self, alt):
+/*P*/        """Makes the rule being parsed its labeled alternative alt, as ANTLR's
+/*P*/        generated code does before enterOuterAlt, which puts the new context
+/*P*/        in its parent's children in place of the old one."""
+/*P*/        old = self.ctxs[-1]
+/*P*/        ctx = _ALT_CLASS[self.frames[-1][0]][alt](self.p, old)
+/*P*/        if old.parentCtx is not None:
+/*P*/            old.parentCtx.removeLastChild()
+/*P*/            old.parentCtx.addChild(ctx)
+/*P*/        self.ctxs[-1] = ctx
+/*P*/
+/*P*/    def _code(self, key):
+/*P*/        """Runs the code of the rule being parsed at key (see codeKeys in
+/*P*/        galop's python/code_emit.gala) and returns its value."""
+/*P*/        return self.frames[-1][10].send((key, self.ctxs[-1]))
+/*P*/
+/*P*/    def _set(self, setter, value):
+/*P*/        """Stores value in the labels of setter (see _S_SET) of the rule
+/*P*/        being parsed, as ANTLR's generated code does."""
+/*P*/        ctx = self.ctxs[-1]
+/*P*/        fields, listed = setter
+/*P*/        for name in fields:
+/*P*/            setattr(ctx, name, value)
+/*P*/        if listed is not None:
+/*P*/            getattr(ctx, listed).append(getattr(ctx, fields[0]) if fields else value)
 
     def _la(self, i):
         j = self.pos + i - 1
@@ -137,6 +231,10 @@ class _Recovery(_Replay):
         i = self.pos
         self.kids.append(-1 - i)
         self.kid_err.append(is_err)
+/*P*/        if is_err:
+/*P*/            self.ctxs[-1].addErrorNode(self.p._token(i))
+/*P*/        else:
+/*P*/            self.ctxs[-1].addTokenNode(self.p._token(i))
         self.last = i
         if self.types[i] != EOF:
             self.pos = i + 1
@@ -148,6 +246,9 @@ class _Recovery(_Replay):
         """Reports err unless in error recovery mode, which it starts."""
         if self.recovering:
             return
+/*P*/        if self.stop_first:
+/*P*/            raise ParseError(self.ts.lines[err.at], self.ts.columns[err.at], err.msg, token=err.at, start=err.start)
+/*P*/        self.p._syntaxErrors += 1
         self.recovering = True
         if err.fills:
             self.peek = len(self.types) - 1
@@ -173,6 +274,7 @@ class _Recovery(_Replay):
         if add:
             self.kids.append(-1 - ref)
             self.kid_err.append(True)
+/*P*/            self.ctxs[-1].addErrorNode(self.p._token(ref))
         return ref
 
     def _recover_inline(self, s, nxt, add):
@@ -233,8 +335,39 @@ class _Recovery(_Replay):
         return _Replay._decide(self, d, s, from_back)
 
     def _enter(self, rule, invoking):
-        self.frames.append([rule, invoking, self.pos, len(self.kids), len(self.labs), len(self.node_of), _RULE_ALT[rule], None])
-        self.node_of.append(-1)
+/*p*/        self.frames.append([rule, invoking, self.pos, len(self.kids), len(self.labs), len(self.node_of), _RULE_ALT[rule], None])
+/*p*/        self.node_of.append(-1)
+/*P*/        # The rule's context, made with the arguments the caller's code
+/*P*/        # gives, starts at the current token and joins its parent's
+/*P*/        # children (a left-recursive rule's, when it ends); @init runs next.
+/*P*/        p = self.p
+/*P*/        parent = self.ctxs[-1] if self.ctxs else None
+/*P*/        parent_state = _ANTLR_STATE[invoking] if invoking >= 0 else -1
+/*P*/        if invoking < 0:
+/*P*/            args, kw = p._args, p._kwargs
+/*P*/        elif _S_ARGS[invoking]:
+/*P*/            args, kw = self._code(invoking)
+/*P*/        else:
+/*P*/            args, kw = (), {}
+/*P*/        ctx = _CTX_CLASS[rule](p, parent, parent_state, *args, **kw)
+/*P*/        ctx.start = p._lt(1)
+/*P*/        if parent is not None and not _RULE_REC[rule]:
+/*P*/            parent.addChild(ctx)
+/*P*/        gen = _GEN[rule]
+/*P*/        if gen is not None:
+/*P*/            # A left-recursive rule takes no arguments (see codeProblems):
+/*P*/            # its method's is the precedence, _p.
+/*P*/            gen = gen(p, ctx, self.precs[-1] if invoking >= 0 else 0) if _RULE_REC[rule] else gen(p, ctx, *args, **kw)
+/*P*/        self.frames.append([rule, invoking, self.pos, len(self.kids), len(self.labs), len(self.node_of), _RULE_ALT[rule], None,
+/*P*/                            parent, parent_state, gen])
+/*P*/        self.node_of.append(-1)
+/*P*/        self.ctxs.append(ctx)
+/*P*/        self.state = _RULE_START[rule]
+/*P*/        if gen is not None:
+/*P*/            # Its first step runs the rule's @init.
+/*P*/            next(gen)
+/*P*/        if _RULE_ALT[rule]:
+/*P*/            self._outer_alt(_RULE_ALT[rule])
 
     def _finish(self, f):
         """Adds the node of frame f, ending at the token before the current
@@ -267,6 +400,12 @@ class _Recovery(_Replay):
         or -1 after the entry rule, whose node is root."""
         f = self.frames.pop()
         node = self._finish(f)
+/*P*/        # exitRule, or a left-recursive rule's unrollRecursionContexts, which
+/*P*/        # adds the context to its parent and leaves the state as it was.
+/*P*/        ctx = self.ctxs.pop()
+/*P*/        ctx.stop = self.p._lt(-1)
+/*P*/        if not self.frames:
+/*P*/            self.root_ctx = ctx
         if not self.frames:
             self.root = node
             return -1
@@ -275,7 +414,16 @@ class _Recovery(_Replay):
         label = _S_LABEL[f[1]]
         if label:
             self.labs.append((label, node, -1))
-        self.state = f[1]
+/*p*/        self.state = f[1]
+/*P*/        if _RULE_REC[f[0]]:
+/*P*/            ctx.parentCtx = f[8]
+/*P*/            if f[8] is not None:
+/*P*/                f[8].addChild(ctx)
+/*P*/        else:
+/*P*/            self.state = f[1]
+/*P*/        setter = _S_SET.get(f[1])
+/*P*/        if setter is not None:
+/*P*/            self._set(setter, ctx)
         self.precs.pop()
         return self.stack.pop()
 
@@ -284,6 +432,8 @@ class _Recovery(_Replay):
         reportError, then recover."""
         f = self.frames[-1]
         self.excs.append((f[5], err.at, _exception_kind(err.msg), err.start))
+/*P*/        # The context's exception, as ANTLR makes it where it raises.
+/*P*/        self.ctxs[-1].exception = self.p._exception(err, self.ctxs[-1])
         if f[7] is not None:
             self.iters.append((f[5],) + f[7])
         self._report_err(err)
@@ -293,12 +443,16 @@ class _Recovery(_Replay):
         self.last_states.append(self.state)
         self._consume_until(self._recovery_set())
 
-    def _context_step(self, step):
+/*p*/    def _context_step(self, step):
+/*P*/    def _context_step(self, step, s):
         push, alt, left = step
         f = self.frames[-1]
         if not push:
             # copyFrom keeps the error nodes, the only children the rule has yet.
             f[6] = alt
+/*P*/            # recRuleReplaceContext: the alternative's context, not among the
+/*P*/            # parent's children yet.
+/*P*/            self.ctxs[-1] = _ALT_CLASS[f[0]][alt](self.p, self.ctxs[-1])
             return
         # pushNewRecursionContext: the node so far is the new one's first child.
         f[7] = None
@@ -310,6 +464,26 @@ class _Recovery(_Replay):
         f[5] = len(self.node_of)
         self.node_of.append(-1)
         f[6] = alt
+/*P*/        # The op alternative's new context, made from the rule's parent and
+/*P*/        # invoking state, whose left label gets the context so far; then
+/*P*/        # pushNewRecursionContext.
+/*P*/        p = self.p
+/*P*/        prev = self.ctxs[-1]
+/*P*/        rule_class, alt_class, label, listed = _S_RECURSION[s]
+/*P*/        ctx = rule_class(p, f[8], f[9])
+/*P*/        if alt_class is not None:
+/*P*/            ctx = alt_class(p, ctx)
+/*P*/        if label is not None:
+/*P*/            if listed:
+/*P*/                getattr(ctx, label).append(prev)
+/*P*/            else:
+/*P*/                setattr(ctx, label, prev)
+/*P*/        prev.parentCtx = ctx
+/*P*/        prev.invokingState = _ANTLR_STATE[_RULE_START[f[0]]]
+/*P*/        prev.stop = p._lt(-1)
+/*P*/        ctx.start = prev.start
+/*P*/        ctx.addChild(prev)
+/*P*/        self.ctxs[-1] = ctx
 
     def recover(self, rule):
         """Parses from the first token as rule; returns the root's index."""
@@ -323,6 +497,11 @@ class _Recovery(_Replay):
             back = False
             try:
                 if _S_STOP[s]:
+/*P*/                    if _RULE_AFTER[self.frames[-1][0]]:
+/*P*/                        # @after runs as the rule ends without an error,
+/*P*/                        # once its context's stop token is set.
+/*P*/                        self.ctxs[-1].stop = self.p._lt(-1)
+/*P*/                        self._code(-2)
                     s = self._exit()
                     if s < 0:
                         return self.root
@@ -339,6 +518,10 @@ class _Recovery(_Replay):
                             self._recover_inline(s, after, False)
                         s = after
                         continue
+/*P*/                    # A left-recursive rule's primary part ends its context
+/*P*/                    # there.
+/*P*/                    if _DEC_LOOP_ENTRY[d] and not from_back:
+/*P*/                        self.ctxs[-1].stop = self.p._lt(-1)
                     alt = self._decide(d, s, from_back)
                     if alt == 1 and _DEC_LOOP_ENTRY[d]:
                         # The generated code tells the listeners the context
@@ -348,6 +531,7 @@ class _Recovery(_Replay):
                     outer = _DEC_OUTER[d]
                     if outer:
                         self.frames[-1][6] = outer[alt - 1]
+/*P*/                        self._outer_alt(outer[alt - 1])
                     back = _DEC_KIND[d] == 3 and alt == _DEC_LOOP_ALT[d]
                     s = _TRANS[s][alt - 1][1]
                     continue
@@ -361,7 +545,8 @@ class _Recovery(_Replay):
                     self._sync(s, True)
                 step = _S_CONTEXT.get(s)
                 if step is not None:
-                    self._context_step(step)
+/*p*/                    self._context_step(step)
+/*P*/                    self._context_step(step, s)
                 kind, target, arg = _TRANS[s][0]
                 if kind == 1:
                     self.state = s
@@ -372,10 +557,26 @@ class _Recovery(_Replay):
                     if arg < self._prec():
                         self.state = s
                         raise _Report(self.pos, "rule %s failed predicate: {self.precpred(self._ctx, %d)}?" % (RULE_NAMES[_S_RULE[s]], arg))
+/*P*/                elif kind == 5:
+/*P*/                    # A semantic predicate, checked where the generated code
+/*P*/                    # checks it (as "if not <predicate>:").
+/*P*/                    self.state = s
+/*P*/                    if self._code(s):
+/*P*/                        fail = self._code(-3 - s) if _S_FAIL[s] else None
+/*P*/                        raise _Report(self.pos, "rule " + RULE_NAMES[_S_RULE[s]] + " " +
+/*P*/                                      (fail if fail is not None else "failed predicate: {" + _PRED_TEXT[arg] + "}?"))
+/*P*/                elif kind == 6:
+/*P*/                    if arg >= 0:
+/*P*/                        self._code(s)
                 elif kind == 2 or kind == 3:
                     self.state = s
                     t = types[self.pos]
                     wildcard = _S_WILDCARD[s]
+/*P*/                    setter = _S_SET.get(s)
+/*P*/                    # A set match stores the current token in its labels
+/*P*/                    # first.
+/*P*/                    if kind == 3 and not wildcard and setter is not None and setter[0]:
+/*P*/                        self._set((setter[0], None), self.p._lt(1))
                     if t != EOF if wildcard else (t == arg if kind == 2 else t in _TSETS[arg]):
                         self._report_match()
                         tok = self._take(False)
@@ -394,6 +595,8 @@ class _Recovery(_Replay):
                     label = _S_LABEL[s]
                     if label and tok >= 0:
                         self.labs.append((label, -1, tok))
+/*P*/                    if setter is not None:
+/*P*/                        self._set(setter, self.p._token(tok))
                 s = target
             except _Report as err:
                 self._error_exit(err)
@@ -422,10 +625,26 @@ class _Recovery(_Replay):
 
     def errors(self):
         ts = self.ts
-        return [ParseError(ts.lines[at], ts.columns[at], msg, token=at, node=self.node_of[serial],
-                           kids=kids, read=read, expected=expected, start=start, lexed=lexed)
-                for at, msg, serial, kids, read, expected, start, lexed in self.errs]
+/*p*/        return [ParseError(ts.lines[at], ts.columns[at], msg, token=at, node=self.node_of[serial],
+/*p*/                           kids=kids, read=read, expected=expected, start=start, lexed=lexed)
+/*p*/                for at, msg, serial, kids, read, expected, start, lexed in self.errs]
+/*P*/        out = []
+/*P*/        for i, (at, msg, serial, kids, read, expected, start, lexed) in enumerate(self.errs):
+/*P*/            tok = self.notes.get(i)
+/*P*/            if tok is None:
+/*P*/                out.append(ParseError(ts.lines[at], ts.columns[at], msg, token=at, node=self.node_of[serial],
+/*P*/                                      kids=kids, read=read, expected=expected, start=start, lexed=lexed))
+/*P*/                continue
+/*P*/            e = ParseError(tok.line, tok.column, msg, token=at, node=self.node_of[serial],
+/*P*/                           kids=kids, read=read, expected=expected, lexed=lexed)
+/*P*/            e.notified = True
+/*P*/            out.append(e)
+/*P*/        return out
+`
 
+// recoveryParseTemplate is the function every recovering entry calls; a code
+// grammar's parser class has its own (see code_runtime.gala).
+val recoveryParseTemplate = `
 
 def _parse_with_recovery(tokens, rule):
     if isinstance(tokens, str):

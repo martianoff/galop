@@ -1136,7 +1136,8 @@ ANTLR copies a grammar's code into its generated parser: embedded actions,
 rule arguments, return values and locals (fields of the rule's context),
 `@init` and `@after`, and attribute references (`$e.v`), which its
 `ActionTranslator` rewrites through the target's templates. galop reads and
-checks all of it, and the Go target's antlr flavor runs it.
+checks all of it, and the Go target's antlr flavor and the native Python
+parser run it.
 
 **Reading.** In a parser rule, `[...]` is an argument list, read with
 nested brackets and quotes as ANTLR's lexer reads `ARG_ACTION`; in a lexer
@@ -1213,12 +1214,84 @@ rule (ANTLR passes them through each recursion context); the native flavor
 runs plain actions in its rule functions, as before, and rejects the rest
 (and actions in a grammar with predicates); the Python
 antlr flavor falls back to ANTLR's own parser for such grammars, and the
-native Python and TypeScript modules reject them.
+native TypeScript modules reject them.
 
 `differential/attrs` compares the antlr flavor with ANTLR's Go target on a
 grammar with every kind of reference: what the actions see, in order, the
 tree, the return value and the syntax errors, on valid programs and 2000
 mutants, and what `Parse<Rule>` returns and runs before its error.
+
+**Running it (Python).** The native Python parser of a code grammar is
+ANTLR's Python3 target as far as the code can see, on a runtime of its own
+in the module (`python/code_runtime.gala`) that mirrors the parts of
+`antlr4-python3-runtime` the code reads:
+
+- The code is ANTLR's Python translation of it (Python3.stg): `$x` of an
+  argument, return value or local, and a label, is `localctx.x` (an implicit
+  label `localctx._ID`), `$x.text` of a token `(None if localctx.x is None
+  else localctx.x.text)`, of a rule `(None if localctx.x is None else
+  self._input.getText(localctx.x.start,localctx.x.stop))`, `$x::y`
+  `self.getInvokingContext(i).y`, `$x = e` `localctx.x = e`. A predicate is
+  tested as ANTLR tests it, `not <predicate>`, and a `<fail='...'>` message
+  is the literal ANTLR writes, its escapes kept as text (`too\tsmall`).
+- ANTLR runs a rule's code in one method, the rule's, whose local variables
+  its actions share (an action may set a variable a later one reads). So
+  each rule with code has one generator method in the parser class
+  (`_galop_r<n>(self, localctx, <arguments>)`), whose body is the rule's
+  `@init`, then a loop that runs the action, predicate, fail option, call
+  arguments or `@after` the walk names; the walk starts one generator per
+  rule invocation and sends it each key where ANTLR's generated code runs
+  that code. Prediction evaluates predicates through `_galop_sempred`, which
+  has, as ANTLR's `sempred`, no local variables of the rule.
+- The parser class is `<Grammar>Parser`, with ANTLR's token and rule
+  constants, `literalNames`, `symbolicNames`, `ruleNames`,
+  `grammarFileName`, the `@members`, and the members of ANTLR's `Parser`
+  code calls: `_input` (also `getTokenStream()`), whose `LT`, `LA`, `get`,
+  `tokens`, `getText`, `getTokens` and `getHiddenTokensToLeft/Right` read
+  the tokens as ANTLR's `CommonTokenStream` does (hidden tokens included,
+  filling the stream where ANTLR's would); `_ctx`, `state` (ANTLR's ATN state
+  number), `getCurrentToken`, `notifyErrorListeners`, `precpred`,
+  `getPrecedence`, `getInvokingContext`, `getRuleInvocationStack`,
+  `getRuleIndexMap`, `buildParseTrees` and `getNumberOfSyntaxErrors`. The
+  `@header` is at the top of the module, after the runtime, so that its
+  imports (`from antlr4 import *`) do not change what the runtime uses.
+- The contexts are classes nested in the parser class and declared as
+  ANTLR's (`ExprParser.ExprContext`, `AddContext(ExprContext)`, with the
+  attributes and labels as fields), built as ANTLR's runtime builds them,
+  with their start, stop, invoking state, error nodes and exception
+  (`NoViableAltException`, `InputMismatchException`,
+  `FailedPredicateException`). Labels and implicit labels are set as in the
+  Go target, where a call's arguments count as code of its alternative.
+- `notifyErrorListeners` reports a syntax error where the code calls it, at
+  the current token or the one it names; `parse_<rule>` stops there as at
+  any first syntax error.
+
+The walk, prediction and error recovery are those of grammars without code,
+the same templates with lines marked for code grammars only (`/*P*/`) or
+for the others (`/*p*/`), so that a grammar without code gets the module it
+got before. A grammar with code has no rule functions, decisions or first
+pass. **Rejected:** the superClass and contextSuperClass options (the
+classes they name extend ANTLR's `Parser` and `ParserRuleContext`), the
+TokenLabelType option, arguments of a left-recursive rule (for which
+ANTLR's Python3 target writes a method that does not compile), and a rule
+or alternative whose context class would be `ParserRuleContext` or
+`RuleContext`. An attribute named like a member of every context (`depth`)
+is not rejected: Python lets it replace the member, in ANTLR's contexts as
+in galop's. **Differences from ANTLR:** a set or wildcard with a list label
+(`ops+=('*'|'/')`) is appended directly, so its context has no `_tset<n>`
+field nor the `s<type>` fields ANTLR declares and never sets; an action's
+first line starts where the code goes, where ANTLR keeps the spaces before
+it (and Python then rejects ANTLR's module); and an exception the code
+raises ends the parse in both, but the errors reported before it, which
+ANTLR's listeners have seen, are lost with galop's parse.
+
+`differential/python` compares it with ANTLR's Python3 target on its own
+`Code.g4` (`code_test.py`), the TypeScript check's grammar with its code in
+Python: the trace, every context with its class, tokens, invoking state,
+exception, attributes and labels, and every error, on its programs and
+3,000 mutants, and `parse_<rule>`'s first error with the trace up to it.
+On `Code.g4`, whose actions format strings, the parse takes about 25% less
+time than ANTLR's Python parser in its default mode.
 
 ### Semantic predicates
 
@@ -1315,6 +1388,15 @@ sets; and its `Parse<Rule>WithRecovery` parses a second time after a
 syntax error, evaluating predicates again, so they should have no side
 effects. So does a parse whose SLL pass fails, in either flavor. The converter to the native tree (`nativePackage`) aligns ANTLR's
 tree without evaluating predicates, so a grammar with them gets none.
+
+**Python.** The native Python parser evaluates predicates as above, where
+ANTLR's Python runtime does (its `ParserATNSimulator` follows the Go
+runtime's logic), its prediction calling the parser class's
+`_galop_sempred` with the context ANTLR passes (the rule's, for a predicate
+that reads attributes, else none). A path past an action or a predicate does
+not count as one leading straight back to a left-recursive rule's loop entry
+(ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` checks fixed shapes that
+an action breaks).
 
 **Differences from ANTLR.** How often a predicate is evaluated can differ:
 ANTLR's closure order and busy set are not galop's, and ANTLR's Go runtime
@@ -1830,10 +1912,12 @@ about a sixth of ANTLR's time.
 For a combined grammar the native flavor also writes `<base>_parser.py`
 (`python/parser_emit.gala`). It is built in the steps of the
 [roadmap](ROADMAP.md#the-python-parser); it reports ANTLR's first syntax
-error, and recovers from errors as ANTLR does. A grammar with an action or a predicate (code in another language) gets a
-module that raises `NotImplementedError`, with the reasons, when imported, so
-that its lexer module is still written; generation and `-check` say so
-(warning 509).
+error, and recovers from errors as ANTLR does. A grammar with code in its
+parser rules gets ANTLR's parser and context classes, and its code runs as in
+ANTLR (see [code in parser rules](#code-in-parser-rules)); one with what that
+rejects gets a module that raises `NotImplementedError`, with the reasons,
+when imported, so that its lexer module is still written; generation and
+`-check` say so (warning 509).
 
 - `parse_<rule>(tokens)` takes the lexer's `Tokens` (or a string, which it
   lexes) and returns the rule's `Node`. The tree keeps its nodes in parallel
@@ -2041,9 +2125,9 @@ flowchart LR
   reported first (the rule's except clause reports it before the strategy's
   recover cancels), and its message lexes the whole input, which reports
   every lexer error before it.
-- A grammar with actions or predicates, which the native parser does not
-  read, gets a subclass that is ANTLR's parser, unchanged, with the reasons
-  in the module's docstring.
+- A grammar with code in its parser rules, which the antlr flavor does not
+  run, gets a subclass that is ANTLR's parser, unchanged, with the reasons in
+  the module's docstring (the native flavor runs it).
 - **State numbers** are ANTLR's (see [ANTLR's state
   numbers](#antlrs-state-numbers)). The antlr flavor's rule methods record
   each node a rule call makes with the call's state in ANTLR's numbers

@@ -216,13 +216,110 @@ func TestNativeParserItems(t T) T {
     IsFalse(t4, strings.Contains(noEOF, "_retry_item"))
 }
 
-// TestNativeParserNotSupported checks that a grammar with actions still gets
-// its lexer, and a parser module that says why it has no parser.
-func TestNativeParserNotSupported(t T) T {
-    val files = nativeFiles("grammar E;\ne : ID {print(1)} ;\nID : [a-z]+ ;\n")
-    val t1 = Eq(t, files.Map(_.Name), ArrayOf("e_lexer.py", "e_parser.py"))
-    val code = files.Find(_.Name == "e_parser.py").Map(_.Content).GetOrElse("")
-    IsTrue(t1, strings.Contains(code, "raise NotImplementedError(") && strings.Contains(code, "actions, predicates, rule arguments, return values, locals, @init and @after are not supported: e"))
+// nativeParserOf is the native parser module galop writes for src.
+func nativeParserOf(src string, name string) string = nativeFiles(src).Find(_.Name == name).Map(_.Content).GetOrElse("")
+
+// codeGrammar has code in its parser rules: arguments, return values,
+// locals, @init and @after, labels, actions, a predicate with a fail option,
+// left recursion with labeled alternatives, and @header and @members.
+val codeGrammar = "grammar K;\n@header { seen = [] }\n@members { count = 0 }\n" +
+    "s[n] returns [r] locals [k=1]\n@init { self.count += 1 }\n@after { seen.append($text) }\n" +
+    "  : x=ID ids+=ID* e {$r = $e.v + $n} {$k > 0}?<fail='bad\\tk'> EOF ;\n" +
+    "e returns [v] : a=e '+' b=e {$v = $a.v + $b.v} # Add | INT {$v = $INT.int} # Lit ;\n" +
+    "ID : [a-z]+ ;\nINT : [0-9]+ ;\nWS : ' '+ -> skip ;\n"
+
+// TestCodeGrammarParser checks the native parser of a code grammar: ANTLR's
+// parser and context classes, the grammar's @header and @members where ANTLR
+// puts them, the code translated as ANTLR's Python3 target translates it in
+// one generator method a rule, and the entry methods.
+func TestCodeGrammarParser(t T) T {
+    val code = nativeParserOf(codeGrammar, "k_parser.py")
+    RunCases(t, (sub, want, present) => Eq(sub, strings.Contains(code, want), present),
+        Case[string, bool](Name = "parser class", Input = "class KParser(_CodeParser):", Expected = true),
+        Case[string, bool](Name = "header", Input = "\nseen = [] \n", Expected = true),
+        Case[string, bool](Name = "members", Input = "\n    count = 0 \n    pass\n", Expected = true),
+        Case[string, bool](Name = "rule context", Input = "    class SContext(ParserRuleContext):", Expected = true),
+        Case[string, bool](Name = "context arguments", Input = "def __init__(self, parser, parent=None, invokingState=-1, n=None):", Expected = true),
+        Case[string, bool](Name = "local with its value", Input = "            self.k = 1\n", Expected = true),
+        Case[string, bool](Name = "token label", Input = "            self.x = None # Token\n", Expected = true),
+        Case[string, bool](Name = "list label", Input = "            self.ids = list()\n", Expected = true),
+        Case[string, bool](Name = "alternative context", Input = "    class AddContext(EContext):", Expected = true),
+        Case[string, bool](Name = "init", Input = "    def _galop_r0(self, localctx, n=None):\n        # The code of rule s (see ruleGenerator in galop's python/code_emit.gala).\n        self.count += 1 \n        pass\n        _galop_n, localctx = yield\n", Expected = true),
+        Case[string, bool](Name = "return value", Input = "localctx.r = localctx._e.v + localctx.n\n", Expected = true),
+        Case[string, bool](Name = "predicate", Input = "                _galop_r = not localctx.k > 0\n", Expected = true),
+        Case[string, bool](Name = "fail message", Input = "                _galop_r = \"bad\\\\tk\"\n", Expected = true),
+        Case[string, bool](Name = "after", Input = "seen.append(self._input.getText(localctx.start, self._input.LT(-1)))", Expected = true),
+        Case[string, bool](Name = "token property", Input = "localctx.v = (0 if localctx._INT is None else int(localctx._INT.text))", Expected = true),
+        Case[string, bool](Name = "labeled alternative", Input = "localctx.v = localctx.a.v + localctx.b.v", Expected = true),
+        Case[string, bool](Name = "left-recursive rule", Input = "    def _galop_r1(self, localctx, _p=0):", Expected = true),
+        Case[string, bool](Name = "prediction predicate", Input = "        if k == 0:\n            return localctx.k > 0\n", Expected = true),
+        Case[string, bool](Name = "entry method", Input = "    def parse_s(self, *args, **kw):", Expected = true),
+        Case[string, bool](Name = "entry function", Input = "def parse_s(tokens, *args, **kw):", Expected = true),
+        Case[string, bool](Name = "no rule methods", Input = "class _Parser", Expected = false),
+    )
+}
+
+// TestPlainGrammarHasNoCode checks that a grammar without code gets no code
+// runtime and no line of the code grammars' variant of the templates.
+func TestPlainGrammarHasNoCode(t T) T {
+    val code = nativeParserOf("grammar E;\ns : ID EOF ;\nID : [a-z]+ ;\n", "e_parser.py")
+    val t1 = IsTrue(t, strings.Contains(code, "class _Parser"))
+    val t2 = IsTrue(t1, !strings.Contains(code, "_CodeParser"))
+    IsTrue(t2, !strings.Contains(code, "/*P*/") && !strings.Contains(code, "/*p*/"))
+}
+
+// TestCodeProblems checks the code grammars the native Python parser
+// rejects: a lexer module and a parser module that says why.
+func TestCodeProblems(t T) T = RunCases(t, (sub, src, want) => {
+    val files = nativeFiles(src)
+    val code = files.Find(_.Name == "g_parser.py").Map(_.Content).GetOrElse("")
+    val t1 = Eq(sub, files.Map(_.Name), ArrayOf("g_lexer.py", "g_parser.py"))
+    IsTrue(t1, strings.Contains(code, "raise NotImplementedError(") && strings.Contains(code, want))
+},
+    Case[string, string](
+        Name = "superClass",
+        Input = "grammar G;\noptions { superClass = Base; }\ns : ID {f()} EOF ;\nID : [a-z]+ ;\n",
+        Expected = "the superClass option is not supported: the classes it names extend ANTLR's runtime",
+    ),
+    Case[string, string](
+        Name = "two options",
+        Input = "grammar G;\noptions { contextSuperClass = C; TokenLabelType = T; }\ns : ID {f()} EOF ;\nID : [a-z]+ ;\n",
+        Expected = "the contextSuperClass, TokenLabelType options are not supported",
+    ),
+    Case[string, string](
+        Name = "left-recursive rule with arguments",
+        Input = "grammar G;\ns : e[1] EOF ;\ne[n] : e '+' e | ID ;\nID : [a-z]+ ;\n",
+        Expected = "arguments of left-recursive rules are not supported: e",
+    ),
+    Case[string, string](
+        Name = "context named like a runtime class",
+        Input = "grammar G;\ns : rule EOF {} ;\nrule : ID ;\nID : [a-z]+ ;\n",
+        Expected = "context classes named like a class of the runtime: RuleContext",
+    ),
+)
+
+// TestFailLiteral checks the string literals ANTLR's Python3 target writes
+// for a fail option's message: escapes kept as text, other characters as
+// they are, a double quote escaped.
+func TestFailLiteral(t T) T = RunCases(t, (sub, body, want) => Eq(sub, failLiteral(body), want),
+    Case[string, string](Name = "plain", Input = "too small", Expected = "\"too small\""),
+    Case[string, string](Name = "escapes", Input = "a\\tb\\nc", Expected = "\"a\\\\tb\\\\nc\""),
+    Case[string, string](Name = "quote", Input = "it\\'s \"x\"", Expected = "\"it's \\\"x\\\"\""),
+    Case[string, string](Name = "backslash", Input = "a\\\\b", Expected = "\"a\\\\b\""),
+    Case[string, string](Name = "unicode escape", Input = "\\u00e9", Expected = "\"\\\\u00E9\""),
+    Case[string, string](Name = "non-ASCII", Input = "é", Expected = "\"\\\\u00E9\""),
+    Case[string, string](Name = "supplementary", Input = "\\u{1F600}", Expected = "\"\\\\uD83D\\uDE00\""),
+)
+
+// TestCodeImplicitLabels checks the implicit labels of a code grammar: a
+// rule code refers to through a call's arguments is stored too, a token
+// with a list label is stored in its implicit label then appended.
+func TestCodeImplicitLabels(t T) T {
+    val src = "grammar G;\ns : a b[$a.text] xs+=ID EOF ;\na : ID ;\nb[t] : ID ;\nID : [a-z]+ ;\n"
+    val code = nativeParserOf(src, "g_parser.py")
+    val t1 = IsTrue(t, strings.Contains(code, "            self._a = None # context\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "            self._ID = None # Token\n            self.xs = list()\n"))
+    IsTrue(t2, strings.Contains(code, "_galop_r = _galop_args((None if localctx._a is None else self._input.getText(localctx._a.start,localctx._a.stop)))"))
 }
 
 // TestAntlrParser checks the antlr flavor's parser module: a subclass of
@@ -413,20 +510,21 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
 )
 
 // TestShortfalls checks what the Python target leaves out of its output: the
-// native parser of a grammar with code, whose module only raises
-// NotImplementedError. The antlr flavor's parser of such a grammar is
-// ANTLR's own, which runs the code, and a grammar without code loses
-// nothing.
+// native parser of a grammar with code it rejects (codeProblems), whose
+// module only raises NotImplementedError. A grammar with code it runs, the
+// antlr flavor's parser (ANTLR's own, which runs the code) and a grammar
+// without code lose nothing.
 func TestShortfalls(t T) T = RunCases[CheckCase, Array[string]](t,
     (sub, in, want) => {
         val (g, c) = grammartest.Compile(in.Src)
         Eq(sub, Target().Shortfalls(g, c, in.Opts), want)
     },
     Case[CheckCase, Array[string]](
-        Name = "native parser of a grammar with code",
-        Input = CheckCase("grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n", nativeOptions),
-        Expected = ArrayOf("Python3 target: the native parser module raises NotImplementedError when imported: actions, predicates, rule arguments, return values, locals, @init and @after are not supported: s"),
+        Name = "native parser of a grammar with code it rejects",
+        Input = CheckCase("grammar G;\noptions { superClass = Base; }\ns : ID {x} EOF ;\nID : [a-z]+ ;\n", nativeOptions),
+        Expected = ArrayOf("Python3 target: the native parser module raises NotImplementedError when imported: the superClass option is not supported: the classes it names extend ANTLR's runtime"),
     ),
+    Case[CheckCase, Array[string]](Name = "native parser of a grammar with code", Input = CheckCase("grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n", nativeOptions), Expected = EmptyArray[string]()),
     Case[CheckCase, Array[string]](Name = "antlr flavor", Input = CheckCase("grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n"), Expected = EmptyArray[string]()),
     Case[CheckCase, Array[string]](Name = "no code", Input = CheckCase("grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n", nativeOptions), Expected = EmptyArray[string]()),
 )
