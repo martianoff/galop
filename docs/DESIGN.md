@@ -2760,8 +2760,9 @@ writes the native flavor: `<Grammar>Lexer.java` and, for a combined grammar
 or a parser grammar with `tokenVocab`, `<Grammar>Parser.java`, classes with
 no dependency, in the package `-package` names. It comes in stages, each
 checked against ANTLR's Java runtime before the next: the lexer, the native
-parser and its error recovery (done), the `antlr` flavor (a drop-in for the
-parsers ANTLR generates for Java, building its `ParserRuleContext`s), and
+parser and its error recovery (done), the `antlr` flavor (its lexer done;
+then a drop-in for the parsers ANTLR generates for Java, building its
+`ParserRuleContext`s, see [below](#the-java-antlr-flavor)), and
 the prediction speedups of the Go target where they pay on the JVM.
 
 ```mermaid
@@ -2863,9 +2864,11 @@ its tables and runtime follow the TypeScript ones; what differs is below.
 - The tables are strings decoded when the class loads, as the lexer's are;
   the token sets are tables by token type.
 - `LITERAL_NAMES` and the token names in error messages hold literal names
-  as ANTLR's Java code holds them: the grammar's escapes read (`'\n'` is a
-  newline in the string), as the Java compiler reads them in ANTLR's
-  generated class.
+  as ANTLR's Java code holds them (`lexgen.JavaLiteralValue`): the escapes
+  of `n`, `r`, `t`, `b` and `f` kept (`'\n'` is a backslash and an `n`, as
+  ANTLR's error messages show it), `\\` a backslash, and a code point given
+  as a `\u` escape, or outside printable ASCII, as `\u` and four upper-case
+  hex digits (`'\u00E9'`). `differential/java/Literals.g4` checks them.
 
 ANTLR's Java runtime reports errors and recovers as its JavaScript one does
 (a loop's sync copies the expected set, so the Python runtime's leak is not
@@ -2919,6 +2922,53 @@ of the typed API, on the recovered trees too (see the
 [differential README](../differential/README.md)).
 `differential/java/Globals.g4` names its tokens like the types the classes
 use and its rules like `Node`'s methods.
+
+### The Java antlr flavor
+
+`-Dlanguage=Java -Dflavor=antlr` writes, for code that uses the lexer and
+parser ANTLR 4.13's Java target generates on ANTLR's Java runtime,
+`<base>GalopLexer.java` (`lexgen/emit_java.gala`): `CalcGalopLexer` for
+`grammar Calc;` and for `lexer grammar CalcLexer;`. The flavor's parser,
+which builds ANTLR's contexts as the TypeScript and Python flavors' do,
+comes next; until then a program keeps the parser ANTLR generates, and
+`-check` reports that as the flavor's shortfall.
+
+```mermaid
+flowchart LR
+    G[grammar.g4] --> A["ANTLR: CalcParser.java"]
+    G --> L[galop: CalcGalopLexer.java]
+    L -->|tokens| S[CommonTokenStream] --> A
+```
+
+- **The lexer** is a public subclass of the runtime's `Lexer` that overrides
+  `nextToken`, with what ANTLR's lexer class declares: a `public static
+  final int` per token type, channel (but the first two) and mode (but the
+  first), named as ANTLR names them (a Java keyword gets a trailing
+  underscore), `channelNames`, `modeNames`, `ruleNames`, `VOCABULARY`, the
+  deprecated `tokenNames`, and their getters. It runs the native Java
+  lexer's DFA and, past the DFA's rule-call depth, its ATN simulator; the
+  two classes share that code (`javaMatchTemplate`, `javaHelpersTemplate`).
+- It reads the stream's code points through `LA`, as ANTLR's lexer does, so
+  a stream that overrides `LA` (to match case insensitively, say) works
+  unchanged. It reads them once per stream, when the stream or its size
+  changes, so the stream must support `seek` and `size`, as the runtime's
+  `CharStreams` do; an `UnbufferedCharStream` does not.
+- Lines and columns live in `_interp`, a `LexerATNSimulator` with no ATN
+  that only counts, as the TypeScript flavor's does. `getATN` returns null,
+  and the class declares none of ANTLR's ATN fields (`_serializedATN`,
+  `_ATN`, `_decisionToDFA`, `_sharedContextCache`): code that reads them
+  from the lexer class reads them from ANTLR's parser class instead.
+- A token recognition error is the runtime's `LexerNoViableAltException`,
+  reported to the lexer's error listeners with ANTLR's message and position,
+  and the lexer skips what ANTLR's skips (`Lexer.recover`); a `popMode` with
+  no saved mode throws `EmptyStackException`, as in ANTLR.
+
+`//differential/java`'s lexer tests check it beside the native lexer
+(`TokensTest.java`): on every input, the same tokens as ANTLR's lexer
+(type, channel, text, start and stop index, line and column, through EOF),
+the same errors after the same tokens, and one lexer instance reused through
+`setInputStream`; and the same constants, names, vocabulary and grammar file
+name.
 
 ## Code generation (`codegen`, `golang`)
 

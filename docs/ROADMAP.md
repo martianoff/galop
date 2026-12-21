@@ -181,7 +181,7 @@ Roughly by payoff, and not before M4 ships:
 
 ### More target languages
 
-Go, Python and TypeScript are galop's complete targets today, each in both flavors, and Java has its native lexer and parser. Projects that use ANTLR often generate one grammar
+Go, Python and TypeScript are galop's complete targets today, each in both flavors, and Java has its native lexer and parser and the `antlr` flavor's lexer. Projects that use ANTLR often generate one grammar
 into several languages, and a project whose parsers are not all in languages galop
 supports cannot adopt it: a second generator for some languages is extra work, not a
 gain. More targets therefore come next, in the order ANTLR users most need them:
@@ -190,8 +190,8 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 |---|---|---|
 | Go | done | ANTLR's Go runtime |
 | Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them, and the native flavor runs code in parser rules as ANTLR's Python3 target runs it. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
-| Java | ANTLR's reference target, the most used. In stages, each checked against ANTLR's Java runtime: the native lexer and parser (done: ANTLR's tokens, trees and first error, and the typed API; see the README for their speed), error recovery (done: ANTLR's recovered trees and every error it reports), the `antlr` flavor (ANTLR's `ParserRuleContext`s, for code that walks them), then the Go target's prediction speedups where they pay on the JVM | ANTLR's Java runtime |
-| TypeScript / JavaScript | both flavors done: ANTLR's tokens, trees, first error and error recovery, the native flavor 1.8× to 6.9× ANTLR at its fastest (see the README); the `antlr` flavor builds ANTLR's contexts for code that walks them, 0.6× to 2.8× ANTLR at its fastest, slower only on short expressions. The native flavor runs code in parser rules as ANTLR's TypeScript target runs it, on ANTLR's context classes; the antlr flavor leaves a grammar with code to ANTLR's own parser. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
+| Java | ANTLR's reference target, the most used. In stages, each checked against ANTLR's Java runtime: the native lexer and parser (done: ANTLR's tokens, trees and first error, and the typed API; see the README for their speed), error recovery (done: ANTLR's recovered trees and every error it reports), the `antlr` flavor (its lexer done, a subclass of ANTLR's `Lexer`; then its parser, ANTLR's `ParserRuleContext`s for code that walks them), then the Go target's prediction speedups where they pay on the JVM | ANTLR's Java runtime |
+| TypeScript / JavaScript | both flavors done: ANTLR's tokens, trees, first error and error recovery, the native flavor 1.8× to 6.9× ANTLR at its fastest (see the README); the `antlr` flavor builds ANTLR's contexts for code that walks them, 0.6× to 2.8× ANTLR at its fastest, slower only on short expressions. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
 | C++ | native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
 | C# | .NET projects | ANTLR's C# runtime |
 

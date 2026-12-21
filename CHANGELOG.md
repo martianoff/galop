@@ -5,6 +5,20 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Java target's `antlr` flavor lexer: `-Dlanguage=Java
+  -Dflavor=antlr` writes `<base>GalopLexer.java`, a subclass of ANTLR's Java
+  runtime's `Lexer` that runs the native Java lexer's DFA and stands in for
+  the lexer ANTLR generates, in front of ANTLR's parser. It declares ANTLR's
+  constants, names and vocabulary, and gives ANTLR's tokens (start and stop
+  indexes included) and token recognition errors; `//differential/java`'s
+  lexer tests check it beside the native lexer. The flavor's parser comes
+  next; `-check` reports its absence as the flavor's shortfall.
+- **Fixed:** the native Java classes' literal names now hold what ANTLR's
+  Java target's hold: a literal's `\n`, `\r`, `\t`, `\b` and `\f` escapes
+  kept, and a code point outside printable ASCII as a `\u` escape (`'\u00E9'`).
+  Before, they held the characters themselves, so an error's "expecting" set
+  showed a newline where ANTLR shows `'\n'`. `differential/java/Literals.g4`
+  covers it.
 - **Added:** code in parser rules in the native TypeScript parser: embedded
   actions, semantic predicates (with `<fail=...>`), rule arguments, return
   values and locals, `@init` and `@after`, every `$` reference, `@header`

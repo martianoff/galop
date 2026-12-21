@@ -380,9 +380,12 @@ galop options:
   reports. The tree has a class per rule and labeled alternative with
   ANTLR's getters, a listener and, with `-visitor`, a visitor. Any number of
   threads may lex and parse at once. Both compile with
-  `javac -Xlint:all -Werror` for Java 11 and later. The `antlr` flavor comes
-  next; a grammar with actions or predicates is an error (see
-  [design](docs/DESIGN.md#the-java-target)).
+  `javac -Xlint:all -Werror` for Java 11 and later. A grammar with actions
+  or predicates is an error (see [design](docs/DESIGN.md#the-java-target)).
+  `-Dflavor=antlr` writes `<base>GalopLexer.java` (`CalcGalopLexer`), a subclass of ANTLR's
+  Java runtime's `Lexer` that stands in for ANTLR's generated lexer in front
+  of ANTLR's parser; the flavor's parser, which builds ANTLR's contexts,
+  comes next (see [design](docs/DESIGN.md#the-java-antlr-flavor)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.

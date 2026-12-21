@@ -26,12 +26,27 @@ def galop_lexer_class(grammar_name, lexer_grammar):
         return grammar_name
     return grammar_name + "Lexer"
 
+def galop_antlr_lexer_class(grammar_name, lexer_grammar):
+    """The class galop's antlr-flavor Java lexer of a grammar is named.
+
+    Args:
+      grammar_name: the name the grammar declares.
+      lexer_grammar: whether it is a lexer grammar.
+    """
+    if lexer_grammar and grammar_name != "Lexer" and grammar_name.endswith("Lexer"):
+        return grammar_name[:-len("Lexer")] + "GalopLexer"
+    return grammar_name + "GalopLexer"
+
 def java_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = [], imports = []):
     """Generates and compiles ANTLR's Java lexer of a grammar and galop's.
 
     <name>_antlr_lib: ANTLR 4.13.1's lexer, in package antlrgen, on ANTLR's
     Java runtime; <name>_galop_lib: galop's native lexer, in package
-    galopgen, compiled with every javac lint warning an error.
+    galopgen, compiled with every javac lint warning an error;
+    <name>_galop_antlr_lib: galop's antlr-flavor lexer, in package galopgen,
+    on ANTLR's Java runtime, compiled so too.
+
+    It returns the three classes' qualified names.
 
     Args:
       name: the prefix of the targets and of the output directory.
@@ -70,6 +85,18 @@ def java_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = []
             grammar = grammar,
         ),
     )
+    flavor_class = galop_antlr_lexer_class(grammar_name, lexer_grammar)
+    native.genrule(
+        name = name + "_galop_antlr_java",
+        srcs = ["//cmd/galop", grammar] + imports,
+        outs = [name + "/galop_antlr/" + flavor_class + ".java"],
+        cmd = "$(location //cmd/galop) -Dlanguage=Java -Dflavor=antlr -package {pkg} {defines} -Xexact-output-dir -o $(RULEDIR)/{name}/galop_antlr $(location {grammar})".format(
+            pkg = GALOP_PACKAGE,
+            defines = " ".join(["-D" + d for d in defines]),
+            name = name,
+            grammar = grammar,
+        ),
+    )
     java_library(
         name = name + "_antlr_lib",
         srcs = [":" + name + "_antlr_java"],
@@ -80,12 +107,18 @@ def java_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = []
         srcs = [":" + name + "_galop_java"],
         javacopts = _GALOP_JAVACOPTS,
     )
-    return ANTLR_PACKAGE + "." + antlr_class, GALOP_PACKAGE + "." + galop_class
+    java_library(
+        name = name + "_galop_antlr_lib",
+        srcs = [":" + name + "_galop_antlr_java"],
+        javacopts = _GALOP_JAVACOPTS,
+        deps = [_RUNTIME],
+    )
+    return ANTLR_PACKAGE + "." + antlr_class, GALOP_PACKAGE + "." + galop_class, GALOP_PACKAGE + "." + flavor_class
 
 def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs = None, samples = None, sample_flags = None, start = None, corpus = None, defines = [], imports = []):
-    """Checks galop's native Java lexer of a grammar against ANTLR's.
+    """Checks galop's Java lexers of a grammar against ANTLR's.
 
-    It generates both lexers (java_lexers) and runs TokensTest.java over the
+    It generates the lexers (java_lexers) and runs TokensTest.java over the
     inputs as `<name>_test`: a lexer grammar's inputs file, or sentences
     galop-sample writes for a combined grammar, and with corpus, every file
     the corpus manifest lists.
@@ -104,9 +137,9 @@ def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
       defines: see java_lexers.
       imports: see java_lexers.
     """
-    antlr_class, galop_class = java_lexers(name, grammar, grammar_name, lexer_grammar, defines, imports)
+    antlr_class, galop_class, flavor_class = java_lexers(name, grammar, grammar_name, lexer_grammar, defines, imports)
     data = []
-    args = [antlr_class, galop_class]
+    args = [antlr_class, galop_class, flavor_class]
     if inputs:
         data.append(inputs)
         args.append("inputs:$(rlocationpath " + inputs + ")")
@@ -140,6 +173,7 @@ def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
             ":harness",
             ":" + name + "_antlr_lib",
             ":" + name + "_galop_lib",
+            ":" + name + "_galop_antlr_lib",
         ],
     )
 
