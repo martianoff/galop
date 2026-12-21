@@ -25,9 +25,9 @@ func ParseAttrDecls(text string) Array[AttrDecl] =
 // RuleAttrs are the attributes r declares: arguments, return values and
 // locals, in that order.
 func RuleAttrs(r Rule) Array[Tuple[AttrKind, AttrDecl]] =
-    r.Args.Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](ArgAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]())
-        .AppendAll(r.Returns.Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](RetAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]()))
-        .AppendAll(r.Locals.Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](LocalAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]()))
+    r.Args().Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](ArgAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]())
+        .AppendAll(r.Returns().Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](RetAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]()))
+        .AppendAll(r.Locals().Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](LocalAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]()))
 
 // AttrKind says where a rule attribute is declared.
 sealed type AttrKind {
@@ -355,12 +355,19 @@ func AttributeProblems(g Grammar) Array[diag.Diagnostic] {
     }
     val named = g.Actions.Filter((a) => a.Scope.GetOrElse("parser") == "parser").FlatMap((a) =>
         codeProblems(g, CodeScope(None[Rule](), None[AltScope]()), a.Body, bodyStart(a.BodyPos)))
+    // Most grammars have no code: a rule without any is looked at only for
+    // its calls, and only when some rule takes arguments.
+    val takesArgs = g.Rules.Exists(_.Args().IsDefined())
     val rules = g.Rules.Filter((r) => !r.IsLexer()).FlatMap((r) => {
-        val ruleWide = r.Actions.FlatMap((a) => codeProblems(g, CodeScope(Some(r), None[AltScope]()), a.Body, bodyStart(a.BodyPos)))
-        val inAlts = CodeNodes(r).FlatMap((c) =>
-            if (c.Args) argProblems(g, CodeScope(Some(r), Some(c.Scope)), c.Text, c.Start)
-            else codeProblems(g, CodeScope(Some(r), Some(c.Scope)), c.Text, c.Start))
-        ruleWide.AppendAll(inAlts).AppendAll(ruleArgProblems(g, r))
+        val calls = if (takesArgs || r.CallArgs().NonEmpty()) ruleArgProblems(g, r) else EmptyArray[diag.Diagnostic]()
+        if (!r.HasCode()) calls
+        else {
+            val ruleWide = r.Actions().FlatMap((a) => codeProblems(g, CodeScope(Some(r), None[AltScope]()), a.Body, bodyStart(a.BodyPos)))
+            val inAlts = CodeNodes(r).FlatMap((c) =>
+                if (c.Args) argProblems(g, CodeScope(Some(r), Some(c.Scope)), c.Text, c.Start)
+                else codeProblems(g, CodeScope(Some(r), Some(c.Scope)), c.Text, c.Start))
+            ruleWide.AppendAll(inAlts).AppendAll(calls)
+        }
     })
     named.AppendAll(rules)
 }
@@ -378,7 +385,7 @@ func argProblems(g Grammar, sc CodeScope, text string, start Pos) Array[diag.Dia
 // ruleArgProblems are ANTLR's errors 79 and 80 for r's rule calls.
 func ruleArgProblems(g Grammar, r Rule) Array[diag.Diagnostic] = r.Located().ZipWithIndex().Collect({
     case (Located(RuleRef(name), pos), n) if g.Rules.Exists((q) => q.Name == name) => {
-        val declares = g.Rules.Find(_.Name == name).Exists(_.Args.IsDefined())
+        val declares = g.Rules.Find(_.Name == name).Exists(_.Args().IsDefined())
         val passes = r.ArgsOf(n).IsDefined()
         if (passes && !declares) Some(At(diag.RuleHasNoArgs.New(name), pos))
         else if (!passes && declares) Some(At(diag.MissingRuleArgs.New(name), pos))
