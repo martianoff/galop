@@ -8,6 +8,7 @@ import (
 
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/diag"
     "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/lexgen"
 )
@@ -107,8 +108,11 @@ func generateNative(in codegen.Input, opts codegen.Options) Either[Array[string]
     }
 
 // generateANTLR is Generate for the antlr flavor: the lexer of a grammar
-// with lexer rules, and the parser of one with parser rules.
+// with lexer rules, and the parser of one with parser rules. It rejects a
+// lexer with code (antlrLexerCode).
 func generateANTLR(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] = in.Compiled.Lexer match {
+    case Some(_) if antlrLexerCode(in.Grammar, in.Compiled).NonEmpty() =>
+        Left(lexgen.Problems(in.Compiled, in.Grammar.Channels, opts).AppendAll(antlrLexerCode(in.Grammar, in.Compiled)))
     case Some(_) => lexgen.TypeScriptLexerFile(in, opts, antlrLexerClass(in.Grammar) + ".ts", antlrLexerClass(in.Grammar))
         .Map((l) => ArrayOf(l).AppendAll(antlrParserFile(in)))
     case None() => Right(antlrParserFile(in))
@@ -116,11 +120,12 @@ func generateANTLR(in codegen.Input, opts codegen.Options) Either[Array[string],
 
 // Check lists what Generate rejects before analyzing g, in Generate's order:
 // what the lexer uses that galop's lexers do not support (lexgen.Problems),
-// and in the native flavor a parser grammar without the tokenVocab option
-// and names the parser module would declare twice (apiClashes).
+// in the antlr flavor lexer code (antlrLexerCode), and in the native flavor
+// a parser grammar without the tokenVocab option and names the parser module
+// would declare twice (apiClashes).
 func (t typescriptTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
     val lexer = if (c.Lexer.IsDefined()) lexgen.Problems(c, g.Channels, opts) else EmptyArray[string]()
-    if (antlrFlavor(opts)) lexer
+    if (antlrFlavor(opts)) lexer.AppendAll(antlrLexerCode(g, c))
     else {
         val clashes = if (c.Parser.IsDefined()) apiClashes(c, opts) else EmptyArray[string]()
         c.Lexer match {
@@ -143,6 +148,22 @@ func (t typescriptTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.
 func stubbed(problems Array[string]) Array[string] = problems match {
     case Array() => EmptyArray[string]()
     case _ => ArrayOf(s"TypeScript target: the parser module throws an Error when imported: ${problems.MkString("; ")}")
+}
+
+// antlrLexerCode is Check's error for a lexer with code in the antlr flavor,
+// whose lexer does not run it yet: the rules with embedded actions or
+// semantic predicates, and the lexer's named actions (diag.Unsupported's
+// message, error 500).
+func antlrLexerCode(g g4.Grammar, c atn.Compiled) Array[string] {
+    val rules = c.Lexer.Map((l) => l.States.FlatMap((st) => st.Out.Collect({
+        case atn.Predicate(_, rule, _) => l.RuleNames.Get(rule)
+        case atn.Action(_, rule, _) => l.RuleNames.Get(rule)
+    })).Distinct()).GetOrElse(EmptyArray[string]())
+    val named = lexgen.LexerNamedActions(g)
+    val what = (if (rules.NonEmpty()) ArrayOf(s"rules ${rules.MkString(", ")}") else EmptyArray[string]())
+        .AppendAll(ArrayOf("header", "members").Collect({ case n if named.Contains(n) => s"@lexer::$n" }))
+    if (what.IsEmpty()) EmptyArray[string]()
+    else ArrayOf(diag.Unsupported.New(s"embedded actions, semantic predicates and named actions in lexers in the TypeScript target's antlr flavor (${what.MkString(", ")})").Message)
 }
 
 // noVocab is Generate's error for a parser grammar without the tokenVocab

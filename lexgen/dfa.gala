@@ -18,6 +18,15 @@ import (
 // stacks up to Options.MaxDepth; an edge whose target would need a deeper
 // stack is Dynamic, and a lexer that takes it re-runs the token on the ATN
 // (Sim with no depth limit), which gives the same answer at any depth.
+//
+// Semantic predicates are evaluated by the lexer as it runs, where ANTLR's
+// simulator meets them. A DFA edge, or a mode's start state, whose closure
+// meets one is a decision tree instead (PredNode): the predicates in the
+// order the closure first meets them, each with the state that follows when
+// it holds and when it fails. ANTLR's lexer never caches a DFA edge whose
+// closure met a predicate; it evaluates the predicates again each time, and
+// so does the tree. A predicate whose outcome leads to the same state either
+// way is not in the tree.
 
 // Config is one ATN configuration of the lexer simulation.
 struct Config(
@@ -30,6 +39,10 @@ struct Config(
     NonGreedy bool,
     // Actions are the lexer commands collected so far (ids into Model.Actions).
     Actions Array[int],
+    // At is, when a simulation tracks where actions were met, each action's
+    // offset from the match's start for an embedded action and -1 for a
+    // command (ANTLR's LexerIndexedCustomAction); empty otherwise.
+    At Array[int] = EmptyArray[int](),
 )
 
 // Key identifies c within a configuration set: ANTLR's lexer configurations
@@ -39,7 +52,8 @@ struct Config(
 func (c Config) Key() string =
     strconv.Itoa(c.State) + "/" + strconv.Itoa(c.Alt) + (if (c.NonGreedy) "/g/" else "//") +
         c.Stack.FoldLeft("", (acc, r) => acc + strconv.Itoa(r) + ",") + "/" +
-        c.Actions.FoldLeft("", (acc, a) => acc + strconv.Itoa(a) + ",")
+        c.Actions.FoldLeft("", (acc, a) => acc + strconv.Itoa(a) + ",") +
+        (if (c.At.IsEmpty()) "" else "@" + c.At.FoldLeft("", (acc, a) => acc + strconv.Itoa(a) + ","))
 
 // configSet is an ordered set of configurations under construction. Closure
 // adds to it in its hottest loop, so it is built in mutable collections.
@@ -53,14 +67,49 @@ type configSet struct {
     // deepest is the deepest rule-call stack a rule call needed, whether the
     // limit let it through or not.
     var deepest int
+    // decide is the outcome of a predicate the closure meets (see Decide).
+    var decide Decide
+    // need is the first predicate met that decide could not decide, or -1.
+    var need int
+    // at, when not negative, is the offset from the match's start of the
+    // closure's position: embedded actions met are recorded with it.
+    var at int
 }
 
-func newConfigSet() Ptr[configSet] = &configSet{
+// Decide decides the predicates a simulation meets, by id (Model.Preds):
+// DFA construction assumes outcomes (Assumed), a lexer evaluates them.
+sealed type Decide {
+    // Assumed holds the outcomes assumed so far; a predicate without one is
+    // undecided.
+    case Assumed(Outcomes HashMap[int, bool])
+    // Evaluated asks Eval, at the closure's position.
+    case Evaluated(Eval func(int) bool)
+}
+
+func newConfigSet(decide Decide = Assumed(EmptyHashMap[int, bool]()), at int = -1) Ptr[configSet] = &configSet{
     list: mut.EmptyArray[Config](),
     keys: mut.EmptyHashSet[string](),
     order: mut.EmptyArray[string](),
     overflow: false,
     deepest: 0,
+    decide: decide,
+    need: -1,
+    at: at,
+}
+
+// holds is whether predicate p holds, or false when it is undecided, which
+// need records.
+func (s Ptr[configSet]) holds(p int) bool = s.decide match {
+    case Evaluated(eval) => eval(p)
+    case Assumed(outcomes) => outcomes.Get(p) match {
+        case Some(v) => v
+        case None() => {
+            if s.need < 0 {
+                s.need = p
+            }
+            false
+        }
+    }
 }
 
 // configs are the configurations of s, in the order they were added.
@@ -92,7 +141,14 @@ struct Sim(M Model, MaxDepth int)
 // moved is c at target: ANTLR sets the non-greedy flag when a configuration
 // enters a non-greedy decision state, and it stays set.
 func (s Sim) moved(c Config, target int, stack List[int], actions Array[int]) Config =
-    Config(target, c.Alt, stack, c.NonGreedy || s.M.NonGreedy.Get(target), actions)
+    Config(target, c.Alt, stack, c.NonGreedy || s.M.NonGreedy.Get(target), actions, c.At)
+
+// acted is c at target with the actions acts appended, recorded where the
+// closure is when set tracks it.
+func (s Sim) acted(c Config, target int, acts Array[int], set Ptr[configSet]) Config =
+    if (set.at < 0) s.moved(c, target, c.Stack, c.Actions.AppendAll(acts))
+    else s.moved(c, target, c.Stack, c.Actions.AppendAll(acts)).Copy(
+        At = c.At.AppendAll(acts.Map((id) => if (s.M.Actions.Get(id).IsCustom()) set.at else -1)))
 
 // closure adds c and every configuration reachable from it without consuming
 // to set, in ANTLR's order, and reports whether the alternative has reached
@@ -124,16 +180,30 @@ func (s Sim) closure(c Config, set Ptr[configSet], reached bool, eof bool = fals
             s.closure(s.moved(c, target, c.Stack.Prepend(follow), c.Actions), set, r, eof)
         }
         // Commands of a rule reached through a rule call are ignored, as in ANTLR.
-        case Act(target, acts) if c.Stack.IsEmpty() => s.closure(s.moved(c, target, c.Stack, c.Actions.AppendAll(acts)), set, r, eof)
+        // An embedded action met again, in a loop, would make the DFA's
+        // action lists grow without end: past it, the token is matched on
+        // the ATN, as past the depth.
+        case Act(_, acts) if c.Stack.IsEmpty() && set.at < 0 && s.repeats(c, acts) => {
+            set.overflow = true
+            r
+        }
+        case Act(target, acts) if c.Stack.IsEmpty() => s.closure(s.acted(c, target, acts, set), set, r, eof)
         case Act(target, _) => s.closure(s.moved(c, target, c.Stack, c.Actions), set, r, eof)
+        case Pred(target, p) => if (set.holds(p)) s.closure(s.moved(c, target, c.Stack, c.Actions), set, r, eof) else r
         case Consume(target, _, in) if eof && in.Get(s.M.EOFClass()) => s.closure(s.moved(c, target, c.Stack, c.Actions), set, r, eof)
         case Consume(_, _, _) => r
     })
 }
 
-// Start is the closure of the tokens start state: one alternative per token rule.
-func (s Sim) Start(mode int = 0) Ptr[configSet] {
-    val set = newConfigSet()
+// repeats reports whether acts holds an embedded action c has met already.
+func (s Sim) repeats(c Config, acts Array[int]) bool =
+    acts.Exists((id) => s.M.Actions.Get(id).IsCustom() && c.Actions.Contains(id))
+
+// Start is the closure of the tokens start state: one alternative per token
+// rule. decide decides the predicates the closure meets; at is as in
+// configSet.
+func (s Sim) Start(mode int = 0, decide Decide = Assumed(EmptyHashMap[int, bool]()), at int = -1) Ptr[configSet] {
+    val set = newConfigSet(decide, at)
     s.M.ModeTargets.Get(mode).ZipWithIndex().ForEach((ti) => {
         s.closure(Config(ti.V1, ti.V2 + 1, EmptyList[int](), false, EmptyArray[int]()), set, false)
     })
@@ -143,9 +213,9 @@ func (s Sim) Start(mode int = 0) Ptr[configSet] {
 // Reach is the configuration set after consuming a code point of class cls
 // from configs (ANTLR's getReachableConfigSet followed by closure). Once an
 // alternative has reached its stop state, its configurations that passed a
-// non-greedy decision stop matching.
-func (s Sim) Reach(configs Array[Config], cls int) Ptr[configSet] {
-    val set = newConfigSet()
+// non-greedy decision stop matching. decide and at are as in Start.
+func (s Sim) Reach(configs Array[Config], cls int, decide Decide = Assumed(EmptyHashMap[int, bool]()), at int = -1) Ptr[configSet] {
+    val set = newConfigSet(decide, at)
     val eof = cls == s.M.EOFClass()
     configs.FoldLeft(0, (skipAlt, cfg) => {
         val reached = cfg.Alt == skipAlt
@@ -160,12 +230,13 @@ func (s Sim) Reach(configs Array[Config], cls int) Ptr[configSet] {
 }
 
 // Accept is what a DFA state accepts: the token type its first stop-state
-// configuration predicts and the lexer actions collected on the way.
-struct Accept(Prediction int, Actions Array[int])
+// configuration predicts and the lexer actions collected on the way (with
+// where they were met, when the simulation tracked it: Config.At).
+struct Accept(Prediction int, Actions Array[int], At Array[int] = EmptyArray[int]())
 
 // AcceptOf is the accept of a configuration list, as ANTLR decides it.
 func (s Sim) AcceptOf(configs Array[Config]) Option[Accept] =
-    configs.Find((c) => s.M.IsStop.Get(c.State)).Map((c) => Accept(s.M.TokenType(c.State), c.Actions))
+    configs.Find((c) => s.M.IsStop.Get(c.State)).Map((c) => Accept(s.M.TokenType(c.State), c.Actions, c.At))
 
 // ErrorEdge marks a DFA edge that leads nowhere: the token ends before the code point.
 val ErrorEdge = -1
@@ -174,18 +245,34 @@ val ErrorEdge = -1
 // than the static DFA keeps; the lexer finishes the token on the ATN.
 val DynamicEdge = -2
 
+// NodeEdge is the edge to PredNode 0; NodeEdge - k is the edge to node k.
+val NodeEdge = -3
+
+// PredNode is a decision on a semantic predicate: evaluate Pred (an id into
+// Model.Preds) and follow IfTrue or IfFalse, each a state, ErrorEdge,
+// DynamicEdge or another node, as a DFA edge is.
+struct PredNode(Pred int, IfTrue int, IfFalse int)
+
+// MaxPredDepth is the most predicates one decision tree evaluates in a row;
+// an edge that would need more is dynamic.
+val MaxPredDepth = 8
+
 // DFAState is a state of the lexer DFA.
 struct DFAState(Id int, Configs Array[Config], Accept Option[Accept])
 
 // DFA is the lexer DFA: Edges[s][c] is the state after a code point of class
-// c from state s, or ErrorEdge, or DynamicEdge. State 0 is the start state.
+// c from state s, or ErrorEdge, or DynamicEdge, or a PredNode (NodeEdge - k).
+// State 0 is the start state.
 struct DFA(
     Model Model,
     MaxDepth int,
     States Array[DFAState],
     Edges Array[Array[int]],
-    // Starts is each mode's start state, in mode order; the first mode's is 0.
+    // Starts is each mode's start state, in mode order, or the PredNode that
+    // decides it; the first mode's is 0 unless a predicate decides it.
     Starts Array[int] = ArrayOf(0),
+    // Nodes are the predicate decisions edges and starts lead to.
+    Nodes Array[PredNode] = EmptyArray[PredNode](),
 )
 
 // Options configure DFA construction.
@@ -214,14 +301,73 @@ val DefaultMaxStates = 2000
 // character, at any depth, so that DFA has no useful size.
 val CapFactor = 2
 
-// HasDynamicEdges reports whether some edge leaves the static DFA.
-func (d DFA) HasDynamicEdges() bool = d.Edges.Exists(_.Contains(DynamicEdge))
+// HasDynamicEdges reports whether some edge, or a mode's start, leaves the
+// static DFA.
+func (d DFA) HasDynamicEdges() bool =
+    d.Starts.Contains(DynamicEdge) || d.Edges.Exists(_.Contains(DynamicEdge)) ||
+        d.Nodes.Exists((n) => n.IfTrue == DynamicEdge || n.IfFalse == DynamicEdge)
+
+// NeedsATN reports whether the lexer needs the ATN simulator: for dynamic
+// edges, or to find where an accepted token's embedded actions were met.
+func (d DFA) NeedsATN() bool =
+    d.HasDynamicEdges() || d.States.Exists((st) => st.Accept.Exists((a) => d.Model.NeedsPositions(a.Actions)))
 
 // rowTarget is one computed edge before its target has a state id.
 sealed type rowTarget {
     case NoTarget()
     case Overflow()
+    // TooManyPreds is a decision past MaxPredDepth predicates: the token is
+    // matched on the ATN, which evaluates them as it meets them.
+    case TooManyPreds()
     case Reached(Configs Array[Config], Key string)
+    // Branch is a decision on a predicate. It holds a pointer, so the
+    // variant adds one word to every rowTarget, the common Reached ones too.
+    case Branch(Node Ptr[predBranch])
+}
+
+// predBranch is a Branch's decision: on predicate Pred, to IfTrue when it
+// holds and IfFalse when it fails.
+struct predBranch(Pred int, IfTrue rowTarget, IfFalse rowTarget)
+
+// sameTarget reports whether a and b lead to the same place.
+func sameTarget(a rowTarget, b rowTarget) bool = (a, b) match {
+    case (NoTarget(), NoTarget()) => true
+    case (Overflow(), Overflow()) => true
+    case (TooManyPreds(), TooManyPreds()) => true
+    case (Reached(_, k1), Reached(_, k2)) => k1 == k2
+    case (Branch(b1), Branch(b2)) => b1.Pred == b2.Pred && sameTarget(b1.IfTrue, b2.IfTrue) && sameTarget(b1.IfFalse, b2.IfFalse)
+    case _ => false
+}
+
+// decided computes a closure step with compute under every outcome of the
+// predicates it meets, in the order it meets them, and returns the decision
+// tree with the deepest rule-call stack it needed. compute makes a fresh
+// configuration set with the outcomes it is given. With start, a set that
+// reaches nothing is a state too, as a mode's start state always is.
+func decided(compute func(Decide) Ptr[configSet], assumed HashMap[int, bool], depth int, start bool = false) Tuple[rowTarget, int] {
+    val set = compute(Assumed(assumed))
+    if set.need < 0 {
+        val reached = set.configs()
+        val target = if (set.overflow) Overflow()
+            else if (reached.IsEmpty() && !start) NoTarget()
+            else Reached(reached, set.key())
+        return (target, set.deepest)
+    }
+    if depth >= MaxPredDepth {
+        return (TooManyPreds(), set.deepest)
+    }
+    val (yes, d1) = decided(compute, assumed.Put(set.need, true), depth + 1, start)
+    val (no, d2) = decided(compute, assumed.Put(set.need, false), depth + 1, start)
+    val deepest = deeper(set.deepest, deeper(d1, d2))
+    if (sameTarget(yes, no)) (yes, deepest) else (Branch(&predBranch{Pred: set.need, IfTrue: yes, IfFalse: no}), deepest)
+}
+
+// overflows reports whether some outcome of t needs a deeper stack than the
+// DFA keeps.
+func overflows(t rowTarget) bool = t match {
+    case Overflow() => true
+    case Branch(b) => overflows(b.IfTrue) || overflows(b.IfFalse)
+    case _ => false
 }
 
 // stateRow is the edges out of one state, before their targets have state
@@ -238,12 +384,9 @@ func (s Sim) row(configs Array[Config]) stateRow {
     val signature = (cls int) string => indices.Filter((i) => consumes.Get(i).Get(cls)).MkString(",")
     val sigs = ArrayTabulate(numClasses, signature)
     val (reaches, deepest) = sigs.Distinct().Filter(_ != "").FoldLeft((EmptyHashMap[string, rowTarget](), 0), (acc, sig) => {
-        val reach = s.Reach(configs, sigs.IndexOf(sig))
-        val reached = reach.configs()
-        val target = if (reach.overflow) Overflow()
-            else if (reached.IsEmpty()) NoTarget()
-            else Reached(reached, reach.key())
-        (acc.V1.Put(sig, target), deeper(acc.V2, reach.deepest))
+        val cls = sigs.IndexOf(sig)
+        val (target, d) = decided((decide) => s.Reach(configs, cls, decide), EmptyHashMap[int, bool](), 0)
+        (acc.V1.Put(sig, target), deeper(acc.V2, d))
     })
     stateRow(sigs.Map((sig) => reaches.Get(sig).GetOrElse(NoTarget())), deepest)
 }
@@ -259,10 +402,10 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
     if tooDeep.NonEmpty() {
         return Left(tooDeep)
     }
-    val empty = growth(EmptyArray[DFAState](), EmptyHashMap[string, int](), EmptyArray[Array[int]](), starts.FoldLeft(0, (d, st) => deeper(d, st.deepest)))
+    val empty = growth(EmptyArray[DFAState](), EmptyHashMap[string, int](), EmptyArray[Array[int]](), starts.FoldLeft(0, (d, st) => deeper(d, st.V2)))
     val (first, ids) = starts.FoldLeft((empty, EmptyArray[int]()), (acc, st) => {
         val (g, ids) = acc
-        val (next, id) = g.target(sim, Reached(st.configs(), st.key()), 0)
+        val (next, id) = g.target(sim, st.V1, 0)
         (next, ids.Append(id))
     })
     val done = grow(sim, opts.Parallel, opts.MaxStates, 0, first)
@@ -275,18 +418,20 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
         val same = leastSameDepth(opts.MaxDepth, done.Deepest)
         return if (same > 1) Build(m, opts.Copy(MaxDepth = same / 2)).Fold((_) => capped(m, opts, same, done, ids), (d) => Right[Array[string], DFA](d)) else capped(m, opts, same, done, ids)
     }
-    Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids))
+    Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids, done.Nodes))
 }
 
-// starts are the start states, one per mode, in mode order; modes that
-// start alike share one.
-func (s Sim) starts() Array[Ptr[configSet]] = ArrayTabulate(s.M.ModeTargets.Size(), (mode) => s.Start(mode))
+// starts are the start states, one per mode, in mode order, each with the
+// deepest rule-call stack it holds; modes that start alike share one. A
+// start state whose closure meets predicates is a decision tree.
+func (s Sim) starts() Array[Tuple[rowTarget, int]] =
+    ArrayTabulate(s.M.ModeTargets.Size(), (mode) => decided((decide) => s.Start(mode, decide), EmptyHashMap[int, bool](), 0, start = true))
 
 // startProblem is Build's error, if any, when a start state needs rule calls
 // deeper than depth, the depth it was built to. Problems reports it before
 // building.
-func startProblem(starts Array[Ptr[configSet]], depth int) Array[string] =
-    if (starts.Exists(_.overflow)) ArrayOf(s"the lexer's start state needs rule calls deeper than $depth")
+func startProblem(starts Array[Tuple[rowTarget, int]], depth int) Array[string] =
+    if (starts.Exists((st) => overflows(st.V1))) ArrayOf(s"the lexer's start state needs rule calls deeper than $depth")
     else EmptyArray[string]()
 
 // capped grows the DFA of done, which is over budget, to its cap at depth,
@@ -294,7 +439,7 @@ func startProblem(starts Array[Ptr[configSet]], depth int) Array[string] =
 // budget would have, up to the cap.
 func capped(m Model, opts Options, depth int, done growth, ids Array[int]) Either[Array[string], DFA] {
     val whole = grow(Sim(m, depth), opts.Parallel, 0, CapFactor * opts.MaxStates, done)
-    Right(DFA(m, depth, whole.States, whole.Edges, ids))
+    Right(DFA(m, depth, whole.States, whole.Edges, ids, whole.Nodes))
 }
 
 // leastSameDepth is the least of depth, depth/2, depth/4, ... that holds a
@@ -303,9 +448,9 @@ func leastSameDepth(depth int, deepest int) int =
     if (depth > 1 && depth / 2 >= deepest) leastSameDepth(depth / 2, deepest) else depth
 
 // growth is a DFA under construction: its states, their ids by
-// configuration-set key, the rows of the states processed so far, and the
-// deepest rule-call stack building them needed.
-struct growth(States Array[DFAState], Ids HashMap[string, int], Edges Array[Array[int]], Deepest int)
+// configuration-set key, the rows of the states processed so far, the
+// deepest rule-call stack building them needed, and the predicate decisions.
+struct growth(States Array[DFAState], Ids HashMap[string, int], Edges Array[Array[int]], Deepest int, Nodes Array[PredNode] = EmptyArray[PredNode]())
 
 // grow computes the rows of every state not yet processed, one frontier at a
 // time, until no new state appears or, with a positive maxStates, the states
@@ -343,6 +488,7 @@ func deeper(a int, b int) int = if (a > b) a else b
 func (g growth) target(sim Sim, t rowTarget, cap int) Tuple[growth, int] = t match {
     case NoTarget() => Tuple(g, ErrorEdge)
     case Overflow() => Tuple(g, DynamicEdge)
+    case TooManyPreds() => Tuple(g, DynamicEdge)
     case Reached(configs, key) => g.Ids.Get(key) match {
         case Some(id) => Tuple(g, id)
         case None() if cap > 0 && g.States.Size() >= cap => Tuple(g, DynamicEdge)
@@ -350,5 +496,13 @@ func (g growth) target(sim Sim, t rowTarget, cap int) Tuple[growth, int] = t mat
             val id = g.States.Size()
             Tuple(g.Copy(States = g.States.Append(DFAState(id, configs, sim.AcceptOf(configs))), Ids = g.Ids.Put(key, id)), id)
         }
+    }
+    case Branch(b) => {
+        val (g1, ifTrue) = g.target(sim, b.IfTrue, cap)
+        val (g2, ifFalse) = g1.target(sim, b.IfFalse, cap)
+        val node = PredNode(b.Pred, ifTrue, ifFalse)
+        val found = g2.Nodes.IndexOf(node)
+        if (found >= 0) Tuple(g2, NodeEdge - found)
+        else Tuple(g2.Copy(Nodes = g2.Nodes.Append(node)), NodeEdge - g2.Nodes.Size())
     }
 }

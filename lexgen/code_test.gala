@@ -1,0 +1,255 @@
+package lexgen
+
+import (
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+    "martianoff/gala/go_builtins"
+    . "martianoff/gala/go_interop"
+    "martianoff/gala/strings"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/g4"
+)
+
+// predGrammar has predicates on the column (DIRECTIVE), on the length so far
+// (ID's, at its end) and before a char in a loop (NUM's fraction).
+val predGrammar = `lexer grammar P;
+DIRECTIVE : {col0}? '#' [a-z]+ ;
+HASH : '#' ;
+ID : [a-z]+ {short}? ;
+NUM : [0-9]+ ( {frac}? '.' [0-9]+ )? ;
+DOT : '.' ;
+WS : [ \n]+ -> skip ;
+`
+
+// predOracle is predGrammar's predicates, as a lexer would evaluate them:
+// col0 at the first column, short for at most three code points, frac when
+// the code point after the dot (the input at at is the dot) is the digit 5.
+func predOracle(cps Array[int]) func(int, Position, Position) bool =
+    (p int, from Position, at Position) => p match {
+        case 0 => at.Column() == 0
+        case 1 => at.Index - from.Index <= 3
+        case _ => at.Index + 1 < cps.Size() && cps.Get(at.Index + 1) == '5'
+    }
+
+func lexWith(d DFA, input string) string {
+    val cps = ArrayFromSlice(ToRunes(input)).Map((r) => int(r))
+    val l = d.Tokenize(input, predOracle(cps))
+    l.Errors.Map((e) => s"[$e] ").MkString("") + names(d, l)
+}
+
+// TestLexerPredicates checks that predicates decide where ANTLR's lexer
+// evaluates them: at the token's start, after each code point the rule has
+// consumed, and before a code point in a loop.
+func TestLexerPredicates(t T) T {
+    val d = dfaOf(predGrammar)
+    val t1 = Eq(t, lexWith(d, "#a #b\n#c"), "DIRECTIVE:#a HASH:# ID:b DIRECTIVE:#c EOF")
+    val t2 = Eq(t1, lexWith(d, "abcdef ab"), "ID:abc ID:def ID:ab EOF")
+    val t3 = Eq(t2, lexWith(d, "1.5 1.2 12.53"), "NUM:1.5 NUM:1 DOT:. NUM:2 NUM:12.53 EOF")
+    // The DFA holds the predicates' decisions: no edge is dynamic.
+    IsFalse(t3, d.HasDynamicEdges())
+}
+
+// TestLexerPredicatesOnTheATN checks that a match on the ATN, past the DFA's
+// rule-call depth, evaluates predicates as the DFA does.
+func TestLexerPredicatesOnTheATN(t T) T {
+    val g = `lexer grammar Q;
+PAREN : '(' NEST ')' ;
+fragment NEST : ( '(' NEST ')' | {letters}? [a-z] | [0-9] )* ;
+ID : [a-z]+ ;
+WS : ' ' -> skip ;
+`
+    val d = built(g, Options(MaxDepth = 2))
+    val lexed = (input string, letters bool) string => names(d, d.Tokenize(input, (p int, from Position, at Position) => letters))
+    val t1 = IsTrue(t, d.HasDynamicEdges())
+    val t2 = Eq(t1, lexed("(a(b(c(d))))", true), "PAREN:(a(b(c(d)))) EOF")
+    Eq(t2, names(d, d.Tokenize("((((1))))", (p int, from Position, at Position) => false)), "PAREN:((((1)))) EOF")
+}
+
+// TestTooManyPredicatesGoToTheATN checks that an edge whose decision would
+// need more than MaxPredDepth predicates is left to the ATN.
+func TestTooManyPredicatesGoToTheATN(t T) T {
+    val rules = ArrayTabulate(MaxPredDepth + 1, (k) => s"T$k : {p$k}? 'x' ;").MkString("\n")
+    val d = dfaOf("lexer grammar M;\n" + rules + "\n")
+    val first = (want int) string => names(d, d.Tokenize("x", (p int, from Position, at Position) => p == want))
+    val t1 = IsTrue(t, d.HasDynamicEdges())
+    val t2 = Eq(t1, first(0), "T0:x EOF")
+    Eq(t2, first(MaxPredDepth), s"T$MaxPredDepth:x EOF")
+}
+
+// modelOf is the lexer model of src.
+func modelOf(src string) Model = g4.Parse(src) match {
+    case Right(g) => atn.Compile(g) match {
+        case Right(c) => NewModel(c.Lexer.Get(), g.Channels) match {
+            case Right(m) => m
+            case Left(errs) => go_builtins.Panic(s"lexgen: ${errs.MkString("; ")}")
+        }
+        case Left(errs) => go_builtins.Panic(s"compile: ${errs.MkString("; ")}")
+    }
+    case Left(d) => go_builtins.Panic(s"parse: ${d.String()}")
+}
+
+val numberedGrammar = `lexer grammar N;
+A : 'a' {x();} 'b' {y();} ;
+F : {p}? 'f' ;
+B : 'b' {z();} -> skip ;
+fragment G : 'g' {w();} {q}? ;
+`
+
+// TestCodeIsNumberedAsANTLRNumbersIt checks that embedded actions and
+// predicates get ANTLR's indexes: each kind numbered through the grammar, in
+// rule order and, within a rule, in the order they are written.
+func TestCodeIsNumberedAsANTLRNumbersIt(t T) T {
+    val m = modelOf(numberedGrammar)
+    val customs = m.Actions.Collect({ case CustomAction(r, i, body) => s"$r/$i:$body" }).MkString(" ")
+    val preds = m.Preds.Map((p) => s"${p.Rule}/${p.Index}:${p.Body}").MkString(" ")
+    val t1 = Eq(t, customs, "0/0:x(); 0/1:y(); 2/2:z(); 3/3:w();")
+    val t2 = Eq(t1, preds, "1/0:p 3/1:q")
+    IsTrue(t2, m.HasCode())
+}
+
+// TestPositionDependentActions checks which embedded actions need where they
+// were met: those something can be matched after in their rule (ANTLR's
+// LexerIndexedCustomAction).
+func TestPositionDependentActions(t T) T {
+    val m = modelOf(numberedGrammar)
+    val id = (body string) int => m.Actions.ZipWithIndex().Collect({ case (CustomAction(_, _, b), k) if b == body => k }).Head()
+    val t1 = IsTrue(t, m.NeedsPositions(ArrayOf(id("x();"))))
+    val t2 = IsFalse(t1, m.NeedsPositions(ArrayOf(id("y();"))))
+    IsFalse(t2, m.NeedsPositions(ArrayOf(id("z();"))))
+}
+
+// TestLexerNamedActions checks which named actions a lexer gets: unscoped
+// ones and lexer-scoped ones, not the parser's.
+func TestLexerNamedActions(t T) T {
+    val g = g4.Parse("grammar C;\n@header {H}\n@parser::members {P}\n@lexer::members {L}\ns : A ;\nA : 'a' ;\n") match {
+        case Right(gr) => gr
+        case Left(d) => go_builtins.Panic(d.String())
+    }
+    val named = LexerNamedActions(g)
+    val t1 = Eq(t, named.Get("header"), Some[string]("H"))
+    val t2 = Eq(t1, named.Get("members"), Some[string]("L"))
+    Eq(t2, named.Size(), 2)
+}
+
+// codeGrammar is a lexer grammar whose code is Go, Python and TypeScript at
+// once: an action met before the end, one at the end, a predicate, and named
+// actions. Its `$x` is copied as it is (see DESIGN on ANTLR's error 128).
+val codeGrammar = `lexer grammar Code;
+@lexer::header {HEADER_MARK}
+@lexer::members {MEMBERS_MARK}
+A : 'a' {early($x)} 'b' {late()} ;
+B : {ok()}? 'b' ;
+WS : ' ' -> skip ;
+`
+
+func TestEmitGoWithCode(t T) T {
+    val d = dfaOf(codeGrammar)
+    val named = EmptyHashMap[string, string]().Put("header", "HEADER_MARK").Put("members", "MEMBERS_MARK")
+    val src = EmitGo(d, "code", "Code", "CodeGalopLexer", named)
+    val t1 = IsTrue(t, strings.Contains(src, "func (l *CodeGalopLexer) Action(localctx antlr.RuleContext, ruleIndex, actionIndex int) {"))
+    val t2 = IsTrue(t1, strings.Contains(src, "func (p *CodeGalopLexer) B_Sempred(localctx antlr.RuleContext, predIndex int) bool {"))
+    val t3 = IsTrue(t2, strings.Contains(src, "\t\treturn ok()\n"))
+    val t4 = IsTrue(t3, strings.Contains(src, "early($x)") && strings.Contains(src, "HEADER_MARK") && strings.Contains(src, "MEMBERS_MARK"))
+    IsFalse(t4, strings.Contains(src, "@CODE") || strings.Contains(src, "@HEADER@") || strings.Contains(src, "@GETTEXT@"))
+}
+
+func TestEmitNativeGoWithCode(t T) T {
+    val src = EmitNativeGo(dfaOf(codeGrammar), "code", "Code", "Code", EmptyArray[string]())
+    val t1 = IsTrue(t, strings.Contains(src, "type CodeLexer struct {"))
+    val t2 = IsTrue(t1, strings.Contains(src, "func (l *CodeLexer) Action(localctx any, ruleIndex, actionIndex int) {"))
+    IsFalse(t2, strings.Contains(src, "@STRUCTMEMBERS@"))
+}
+
+// TestEmitWithoutCodeLeavesNoPlaceholder checks that a lexer without code
+// gets none of the code templates' placeholders or methods.
+func TestEmitWithoutCodeLeavesNoPlaceholder(t T) T {
+    val d = dfaOf("lexer grammar K;\nID : [a-z]+ ;\n")
+    val goSrc = EmitGo(d, "k", "K", "kLexer")
+    val pySrc = EmitPython(d, "K", "KLexer", EmptyArray[string](), false)
+    val tsSrc = EmitNativeTypeScript(d, "K", EmptyArray[string]())
+    val t1 = IsFalse(t, strings.Contains(goSrc, "@") || strings.Contains(goSrc, "galopRun"))
+    val t2 = IsFalse(t1, strings.Contains(pySrc, "@CODEIMPORTS@") || strings.Contains(pySrc, "_galop_run"))
+    IsFalse(t2, strings.Contains(tsSrc, "@HEADER@") || strings.Contains(tsSrc, "_galopRun"))
+}
+
+func TestEmitPythonWithCode(t T) T {
+    val d = dfaOf(codeGrammar)
+    val named = EmptyHashMap[string, string]().Put("members", "def f(self):\n    return 1")
+    val src = EmitPython(d, "Code", "CodeGalopLexer", EmptyArray[string](), false, named)
+    val t1 = IsTrue(t, strings.Contains(src, "from antlr4 import *\n"))
+    val t2 = IsTrue(t1, strings.Contains(src, "    def f(self):\n        return 1\n"))
+    val t3 = IsTrue(t2, strings.Contains(src, "    def A_action(self, localctx, actionIndex):\n        if actionIndex == 0:\n            early($x)\n"))
+    IsTrue(t3, strings.Contains(src, "    def B_sempred(self, localctx, predIndex):\n        if predIndex == 0:\n            return ok()\n"))
+}
+
+func TestEmitNativePythonWithCode(t T) T {
+    val src = EmitNativePython(dfaOf(codeGrammar), "Code", EmptyArray[string]())
+    // Every change pyNativeCodeTokensTemplate makes to Tokens took.
+    val t1 = IsTrue(t, strings.Contains(src, "texts and hidden_texts hold the texts"))
+    val t2 = IsTrue(t1, strings.Contains(src, "\"stopped\", \"texts\", \"hidden_texts\")"))
+    val t3 = IsTrue(t2, strings.Contains(src, "stopped=False, texts=None, hidden_texts=None):"))
+    val t4 = IsTrue(t3, strings.Contains(src, "        self.hidden_texts = hidden_texts or {}\n"))
+    val t5 = IsTrue(t4, strings.Contains(src, "            return self.texts[i]\n"))
+    val t6 = IsTrue(t5, strings.Contains(src, "            return self.hidden_texts[i]\n"))
+    val t7 = IsTrue(t6, strings.Contains(src, "class Code:\n"))
+    IsTrue(t7, strings.Contains(src, "    return Code().lex(src, line, column, mode, stop_at_error)\n"))
+}
+
+func TestEmitNativeTypeScriptWithCode(t T) T {
+    val named = EmptyHashMap[string, string]().Put("header", "HEADER_MARK").Put("members", "MEMBERS_MARK")
+    val src = EmitNativeTypeScript(dfaOf(codeGrammar), "Code", EmptyArray[string](), named, true)
+    // Every change tsNativeCodeLexerTemplate makes took.
+    val t1 = IsTrue(t, strings.Contains(src, " */\nHEADER_MARK\n\n// EOF and the constants below"))
+    val t2 = IsTrue(t1, strings.Contains(src, " * texts and hiddenTexts hold the texts"))
+    val t3 = IsTrue(t2, strings.Contains(src, "  readonly hiddenTexts: ReadonlyMap<number, string>;\n"))
+    val t4 = IsTrue(t3, strings.Contains(src, "hiddenTexts: ReadonlyMap<number, string> = new Map()) {"))
+    val t5 = IsTrue(t4, strings.Contains(src, "    this.hiddenTexts = hiddenTexts;\n"))
+    val t6 = IsTrue(t5, strings.Contains(src, "    const set = this.texts.get(i);\n"))
+    val t7 = IsTrue(t6, strings.Contains(src, "    const set = this.hiddenTexts.get(i);\n"))
+    // A combined grammar's lexer class is named as ANTLR names it.
+    val t8 = IsTrue(t7, strings.Contains(src, "export class CodeLexer {"))
+    IsTrue(t8, strings.Contains(src, "  MEMBERS_MARK\n"))
+}
+
+// TestPyBlock checks how action code is laid out as a Python block: its lines
+// keep their indentation relative to each other.
+func TestPyBlock(t T) T {
+    val t1 = Eq(t, pyBlock("x = 1", "    "), "    x = 1")
+    val t2 = Eq(t1, pyBlock("\n  if a:\n      b()\n\n  c()\n  ", "    "), "      if a:\n          b()\n\n      c()")
+    Eq(t2, pyBlock("  \n ", "    "), "    pass")
+}
+
+// TestActionPlacesArePerToken checks that an embedded action met before its
+// token's end gets the place it was met in that token, however long the
+// text before it. ANTLR's lexer gives a later token that ends in the same
+// DFA state the first one's place (its DFA keeps one action executor per
+// state); see DESIGN.
+func TestActionPlacesArePerToken(t T) T {
+    val d = dfaOf("lexer grammar T;\nTAG : '<' [a-z]+ ( '/' {slash()} )? '>' ;\n")
+    val place = (input string) string => {
+        val cps = ArrayFromSlice(ToRunes(input)).Map((r) => int(r))
+        d.MatchDFA(cps, Lookup(d.Model.ClassRanges()), Position(0, 1, 0)) match {
+            case Matched(acc, _) => acc.At.MkString(",")
+            case NoMatch(_) => "none"
+        }
+    }
+    val t1 = Eq(t, place("<ab/>"), "4")
+    Eq(t1, place("<a/>"), "3")
+}
+
+// TestPredicateAtEndOfInput checks that a predicate met on the end-of-input
+// step is evaluated with the input at its end. ANTLR's lexer fails there
+// instead ("cannot consume EOF"); see DESIGN.
+func TestPredicateAtEndOfInput(t T) T {
+    val d = dfaOf("lexer grammar E;\nA : 'a' ( {p}? EOF )? ;\n")
+    val at = (input string) string => {
+        var seen = ""
+        d.Tokenize(input, (p int, from Position, pos Position) => {
+            seen = s"${pos.Index}"
+            true
+        })
+        seen
+    }
+    Eq(t, at("a"), "1")
+}

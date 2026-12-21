@@ -1,0 +1,825 @@
+package lexgen
+
+import (
+    gostrings "strings"
+
+    . "martianoff/gala/collection_immutable"
+)
+
+// Python emission for a lexer that runs grammar code: embedded actions,
+// predicates or named actions. The code is pasted into methods of the lexer
+// class, as ANTLR 4.13.1's Python3 target pastes it, so it reaches the lexer
+// as self. The `antlr` flavor's class is an antlr4.Lexer; the `native`
+// flavor's class offers the members of one the code may use
+// (pyNativeCodeClassTemplate). Both run the scan of pyCodeMatchTemplate.
+
+// pyCodeImports are the imports ANTLR's generated lexer has, which code
+// may rely on.
+val pyCodeImports = "from antlr4 import *\nfrom io import StringIO\nfrom typing import TextIO\n"
+
+// pyCodeNextTokenTemplate is the antlr flavor's token loop for a lexer that
+// runs grammar code, and the methods the scan and the loop call.
+val pyCodeNextTokenTemplate = `    def nextToken(self):
+        """The next token: the longest match, the earliest rule on a tie, with
+        the token's commands and embedded actions run, as ANTLR's
+        Lexer.nextToken. At the end of the input it returns EOF tokens. As in
+        ANTLR's lexer, each token starts on the default channel with no text
+        set, and _tokenStartCharIndex, _tokenStartLine and _tokenStartColumn
+        hold its start while its predicates and actions run."""
+        input = self._input
+        if input is None:
+            raise IllegalStateException("nextToken requires a non-null input stream.")
+        text = self._galop_text
+        # ANTLR's own streams are read through their text; any other stream,
+        # such as one that overrides LA to match case insensitively, through
+        # LA (see _la_text).
+        if input is not self._galop_input or (self._galop_direct and input.strdata is not text):
+            self._galop_input = input
+            self._galop_direct = getattr(type(input), "LA", None) is InputStream.LA
+            text = input.strdata if self._galop_direct else _la_text(input)
+            self._galop_classes = _classes(text)
+            self._galop_text = text
+        classes = self._galop_classes
+        n = len(classes)
+        interp = self._interp
+        # The position is kept in locals and written to the input stream and
+        # the simulator before anything else can read it: before a token is
+        # emitted, an error reported, or the grammar's code run.
+        at = input.index
+        line, column = interp.line, interp.column
+        while True:
+            if self._hitEOF:
+                input.seek(at)
+                interp.line, interp.column = line, column
+                self.emitEOF()
+                return self._token
+            self._token = None
+            self._channel = Token.DEFAULT_CHANNEL
+            self._tokenStartCharIndex = at
+            self._tokenStartLine = line
+            self._tokenStartColumn = column
+            self._text = None
+            while True:
+                self._galop_from = at, line, column
+                # A predicate sees no type yet, as in ANTLR's nextToken.
+                self._type = Token.INVALID_TYPE
+                end, ttype, ch, stop, ops, acts = _match(classes, at, n, self._mode, self)
+                failed = False
+                if end < 0:
+                    if stop >= n and stop == at:
+                        ttype = Token.EOF
+                        end = at
+                    else:
+                        end = stop
+                        failed = True
+                start = at
+                # Count lines as ANTLR's lexer does: one after each "\n".
+                lines = text.count("\n", at, end)
+                if lines:
+                    line += lines
+                    column = end - text.rfind("\n", at, end) - 1
+                else:
+                    column += end - at
+                if failed:
+                    # ANTLR's lexer reports the error with the input at the
+                    # code point the scan stopped at, then skips that one.
+                    input.seek(stop)
+                    interp.line, interp.column = line, column
+                    interp.startIndex = at
+                    e = LexerNoViableAltException(self, input, at, None)
+                    self.notifyListeners(e)
+                    self.recover(e)
+                    at = input.index
+                    line, column = interp.line, interp.column
+                    ttype = Lexer.SKIP
+                else:
+                    at = end
+                    if acts:
+                        interp.line, interp.column = line, column
+                        ttype = self._galop_run(acts, start, end, ttype)
+                        # An action at the end of the rule may have moved
+                        # the input, as in ANTLR; the line and column stay.
+                        at = input.index
+                    else:
+                        if ch >= 0:
+                            self._channel = ch
+                        # The token's mode commands, in order.
+                        for kind, mode in ops:
+                            if kind == 1:
+                                self.mode(mode)
+                            elif kind == 2:
+                                self.pushMode(mode)
+                            else:
+                                self.popMode()
+                if at >= n:
+                    self._hitEOF = True
+                if ttype != Lexer.MORE:
+                    break
+            if ttype != Lexer.SKIP:
+                input.seek(at)
+                interp.line, interp.column = line, column
+                self._type = ttype
+                self.emit()
+                return self._token
+
+    def _galop_run(self, acts, start, end, ttype):
+        """Runs the actions of the token matched from start to end, acts as
+        (id, offset) pairs, as ANTLR's LexerActionExecutor runs them: in
+        order, with the line and column at the token's end and the input
+        there, or, for an embedded action met before the end, offset code
+        points past start. It returns the token's type: what the actions
+        set, or ttype."""
+        input = self._input
+        self._interp.startIndex = start
+        self._type = Token.INVALID_TYPE
+        # As in ANTLR, the input goes back to the end only when the last
+        # embedded action was met before it: an action at the end of the
+        # rule may move the input.
+        reseek = False
+        for a, offset in acts:
+            if offset >= 0:
+                input.seek(start + offset)
+                reseek = start + offset != end
+            elif self._galop_custom[a]:
+                input.seek(end)
+                reseek = False
+            self._galop_act(a)
+        if reseek:
+            input.seek(end)
+        return ttype if self._type == Token.INVALID_TYPE else self._type
+
+    def _galop_pred(self, p, at):
+        """Evaluates predicate p with the input, line and column at index at,
+        for the match that started at _galop_from, as ANTLR's simulator
+        evaluates it."""
+        start, line, column = self._galop_from
+        text = self._galop_text
+        interp = self._interp
+        lines = text.count("\n", start, at)
+        if lines:
+            interp.line, interp.column = line + lines, at - text.rfind("\n", start, at) - 1
+        else:
+            interp.line, interp.column = line, column + at - start
+        interp.startIndex = start
+        self._input.seek(at)
+        return self.sempred(None, _PRED_RULE[p], _PRED_INDEX[p])
+`
+
+// pyNativeCodeClassTemplate is the native flavor's lexer class for a grammar
+// that runs code. @CLASS@ is its name, ANTLR's lexer class's.
+val pyNativeCodeClassTemplate = `class _EmptyStack(Exception):
+    """popMode found no saved mode."""
+
+
+class _CharStream:
+    """The input as ANTLR's InputStream offers it to the grammar's code: LA,
+    index, size and getText."""
+
+    __slots__ = ("strdata", "index", "size")
+
+    def __init__(self, src):
+        self.strdata = src
+        self.index = 0
+        self.size = len(src)
+
+    def LA(self, offset):
+        """The code point offset code points ahead (1 is the next one, -1
+        the one before), or EOF past either end."""
+        if offset == 0:
+            return 0
+        if offset < 0:
+            offset += 1
+        pos = self.index + offset - 1
+        if pos < 0 or pos >= self.size:
+            return EOF
+        return ord(self.strdata[pos])
+
+    def LT(self, offset):
+        return self.LA(offset)
+
+    def seek(self, index):
+        self.index = min(index, self.size)
+
+    def getText(self, start, stop):
+        """The text from index start through index stop."""
+        if stop >= self.size:
+            stop = self.size - 1
+        if start >= self.size:
+            return ""
+        return self.strdata[start:stop + 1]
+
+
+class @CLASS@:
+    """The @GRAMMAR@ grammar's lexer, as the grammar's embedded actions and
+    predicates see it: they run in its methods, with the members of ANTLR's
+    Python lexer (antlr4.Lexer) that make sense without ANTLR's runtime:
+    text, type, line, column, _type, _channel, _text, _mode, _modeStack,
+    _input (LA, index, size, getText), _tokenStartCharIndex,
+    _tokenStartLine, _tokenStartColumn, getCharIndex(), skip(), more(),
+    mode(m), pushMode(m), popMode(), and the constants ANTLR's lexer class
+    declares. While a predicate runs, the input position, line and column
+    are where the predicate is met; while an action runs, the line and column
+    are at the token's end and the input position where the action was met.
+    text is the text from where the current match started (after a more
+    command, where that command left off) up to the input position, or what
+    was set. lex(src) lexes src with a new lexer; a lexer's own lex method
+    lexes with it, keeping what the grammar's members keep."""
+
+    DEFAULT_MODE = 0
+    MORE = -2
+    SKIP = -3
+    DEFAULT_TOKEN_CHANNEL = 0
+    HIDDEN = 1
+    MIN_CHAR_VALUE = 0x0000
+    MAX_CHAR_VALUE = 0x10FFFF
+
+@CONSTS@
+@NAMES@
+    def __init__(self):
+        self._input = _CharStream("")
+        self._actions = None
+        self._predicates = None
+        self._type = 0
+        self._channel = DEFAULT_CHANNEL
+        self._text = None
+        self._mode = 0
+        self._modeStack = []
+        self._tokenStartCharIndex = 0
+        self._tokenStartLine = 1
+        self._tokenStartColumn = 0
+        self._line = 1
+        self._column = 0
+        # Where the current match started: index, line and column.
+        self._galop_from = 0, 1, 0
+
+@MEMBERS@    @property
+    def text(self):
+        """The text of the current match up to the input position, or what
+        was set."""
+        if self._text is not None:
+            return self._text
+        return self._input.getText(self._galop_from[0], self._input.index - 1)
+
+    @text.setter
+    def text(self, txt):
+        self._text = txt
+
+    @property
+    def type(self):
+        """The type the token's actions set so far (0 for none)."""
+        return self._type
+
+    @type.setter
+    def type(self, t):
+        self._type = t
+
+    @property
+    def line(self):
+        """The current line, from 1."""
+        return self._line
+
+    @line.setter
+    def line(self, line):
+        self._line = line
+
+    @property
+    def column(self):
+        """The current column, in code points from 0."""
+        return self._column
+
+    @column.setter
+    def column(self, column):
+        self._column = column
+
+    def getCharIndex(self):
+        """The input position: a code-point index."""
+        return self._input.index
+
+    def skip(self):
+        self._type = self.SKIP
+
+    def more(self):
+        self._type = self.MORE
+
+    def mode(self, m):
+        self._mode = m
+
+    def pushMode(self, m):
+        self._modeStack.append(self._mode)
+        self.mode(m)
+
+    def popMode(self):
+        """Returns to the last mode saved; with none, lexing stops with a
+        LexerModeError (ANTLR's runtime raises Exception("Empty Stack"))."""
+        if len(self._modeStack) == 0:
+            raise _EmptyStack("Empty Stack")
+        self.mode(self._modeStack.pop())
+        return self._mode
+
+    def lex(self, src, line=1, column=0, mode=0, stop_at_error=False):
+        """Lexes src as the module's lex does, with this lexer."""
+        classes = _classes(src)
+        n = len(classes)
+        self._input = _CharStream(src)
+        self._mode = mode
+        self._modeStack = []
+        types = []
+        starts = []
+        ends = []
+        lines = []
+        columns = []
+        hidden = []
+        errors = []
+        error_at = []
+        # The texts the grammar's actions set, by token index.
+        texts = {}
+        hidden_texts = {}
+        at = 0
+        while at < n:
+            start, start_line, start_column = at, line, column
+            self._channel = DEFAULT_CHANNEL
+            self._text = None
+            self._tokenStartCharIndex = start
+            self._tokenStartLine = start_line
+            self._tokenStartColumn = start_column
+            ttype = _MORE
+            while ttype == _MORE:
+                self._galop_from = at, line, column
+                # A predicate sees no type yet, as in ANTLR's nextToken.
+                self._type = 0
+                end, ttype, ch, stop, ops, acts = _match(classes, at, n, self._mode, self)
+                if end >= 0:
+                    # Count lines as ANTLR's lexer does: one after each "\n".
+                    k = src.count("\n", at, end)
+                    if k:
+                        line += k
+                        column = end - src.rfind("\n", at, end) - 1
+                    else:
+                        column += end - at
+                    # popMode with no saved mode ends lexing, as in ANTLR, but
+                    # located, with the errors met before it.
+                    try:
+                        if acts:
+                            self._line, self._column = line, column
+                            ttype = self._galop_run(acts, at, end, ttype)
+                        else:
+                            if ch >= 0:
+                                self._channel = ch
+                            for kind, m in ops:
+                                if kind == 1:
+                                    self.mode(m)
+                                elif kind == 2:
+                                    self.pushMode(m)
+                                else:
+                                    self.popMode()
+                    except _EmptyStack:
+                        raise LexerModeError(errors + [LexError(
+                            start_line, start_column,
+                            "popMode with no saved mode at: '" + _display(src[start:end]) + "'")]) from None
+                    at = end
+                    continue
+                if stop >= n and stop == at:
+                    # A "more" token ran into the end of the input: ANTLR emits
+                    # EOF from where that token started.
+                    types.append(EOF)
+                    starts.append(start)
+                    ends.append(at)
+                    lines.append(start_line)
+                    columns.append(start_column)
+                    return Tokens(src, types, starts, ends, lines, columns, hidden, errors, error_at,
+                                  texts=texts, hidden_texts=hidden_texts)
+                # ANTLR reports the text from the token's start through the
+                # code point the scan stopped at, then skips that one.
+                errors.append(LexError(start_line, start_column,
+                                       "token recognition error at: '" + _display(src[start:stop + 1]) + "'"))
+                error_at.append(len(types))
+                if stop_at_error:
+                    types.append(EOF)
+                    starts.append(start)
+                    ends.append(start)
+                    lines.append(start_line)
+                    columns.append(start_column)
+                    return Tokens(src, types, starts, ends, lines, columns, hidden, errors, error_at, True,
+                                  texts=texts, hidden_texts=hidden_texts)
+                end = stop + 1 if stop < n else stop
+                ttype = _SKIP
+                k = src.count("\n", at, end)
+                if k:
+                    line += k
+                    column = end - src.rfind("\n", at, end) - 1
+                else:
+                    column += end - at
+                at = end
+            if ttype == _SKIP:
+                continue
+            if self._channel == DEFAULT_CHANNEL:
+                if self._text is not None:
+                    texts[len(types)] = self._text
+                types.append(ttype)
+                starts.append(start)
+                ends.append(at)
+                lines.append(start_line)
+                columns.append(start_column)
+            else:
+                if self._text is not None:
+                    hidden_texts[len(hidden)] = self._text
+                hidden.append(HiddenToken(ttype, start, at, start_line, start_column, self._channel, len(types)))
+        types.append(EOF)
+        starts.append(at)
+        ends.append(at)
+        lines.append(line)
+        columns.append(column)
+        return Tokens(src, types, starts, ends, lines, columns, hidden, errors, error_at,
+                      texts=texts, hidden_texts=hidden_texts)
+
+    def _galop_run(self, acts, start, end, ttype):
+        """Runs the actions of the token matched from start to end, acts as
+        (id, offset) pairs, as ANTLR's LexerActionExecutor runs them: in
+        order, with the line and column at the token's end and the input
+        there, or, for an embedded action met before the end, offset code
+        points past start. It returns the token's type: what the actions
+        set, or ttype."""
+        input = self._input
+        self._type = 0
+        for a, offset in acts:
+            input.seek(end if offset < 0 else start + offset)
+            self._galop_act(a)
+        input.seek(end)
+        return ttype if self._type == 0 else self._type
+
+    def _galop_pred(self, p, at):
+        """Evaluates predicate p with the input, line and column at index at,
+        for the match that started at _galop_from, as ANTLR's simulator
+        evaluates it."""
+        start, line, column = self._galop_from
+        src = self._input.strdata
+        lines = src.count("\n", start, at)
+        if lines:
+            self._line, self._column = line + lines, at - src.rfind("\n", start, at) - 1
+        else:
+            self._line, self._column = line, column + at - start
+        self._input.seek(at)
+        return self.sempred(None, _PRED_RULE[p], _PRED_INDEX[p])
+`
+
+// pyNativeCodeLexTemplate is the native flavor's lex function for a grammar
+// that runs code: it lexes with a new lexer (pyNativeCodeClassTemplate).
+val pyNativeCodeLexTemplate = `def _next(h):
+    return h.next
+
+
+_SKIP = -3
+_MORE = -2
+
+
+def _display(s):
+    """s as ANTLR's Python runtime shows it in an error message: newlines,
+    carriage returns and tabs escaped."""
+    return s.replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+
+
+def lex(src, line=1, column=0, mode=0, stop_at_error=False):
+    """Lexes src with a new @CLASS@, counting lines from line and the first
+    line's columns from column (for text cut from a larger input), starting
+    in lexer mode mode (one of the mode constants), as ANTLR's lexer does
+    after Lexer.mode(mode), and running the grammar's actions and predicates
+    on it (see @CLASS@).
+
+    Where no token matches, it records ANTLR's token recognition error and
+    goes on, as ANTLR's lexer does. With stop_at_error it stops at the first
+    one instead: the tokens before it, then EOF where it starts, with
+    stopped set (see Tokens). A token whose popMode finds no saved mode
+    raises LexerModeError."""
+    return @CLASS@().lex(src, line, column, mode, stop_at_error)
+
+
+`
+
+// pyCodeMatchTemplate is pyMatchTemplate for a lexer that runs grammar code:
+// the scan evaluates predicates with the lexer and reports the accepted
+// token's actions when they include embedded ones.
+val pyCodeMatchTemplate = `
+
+def _resolve(lexer, e, at):
+    """Follows e, a DFA edge or a mode's start, through its predicate
+    decisions, evaluating each predicate with the input at index at: it
+    returns a state, -1 or _DYNAMIC."""
+    while e <= _NODE_EDGE:
+        k = _NODE_EDGE - e
+        e = _NODE_TRUE[k] if lexer._galop_pred(_NODE_PRED[k], at) else _NODE_FALSE[k]
+    return e
+
+
+def _match(classes, i, n, mode, lexer):
+    """Runs the DFA from index i in lexer mode mode: ANTLR's
+    LexerATNSimulator.execATN, with lexer evaluating predicates. It returns
+    where the longest match ends (-1 for none), its token type, channel and
+    mode operations, where the scan stopped, and, when the token runs
+    embedded actions, all its actions as (id, offset) pairs (see
+    _CODE_LISTS)."""
+    start = i
+    edges = _EDGES
+    acc = _ACC_TYPE
+    s = _resolve(lexer, _MODE_STARTS[mode], i)
+    if s < 0:
+        if s == _DYNAMIC:
+            return _match_atn(classes, start, n, mode, lexer)
+        return -1, 0, -1, i, (), ()
+    best = s if acc[s] else -1
+    end = i
+    while i < n:
+        s = edges[s][classes[i]]
+        if s <= _NODE_EDGE:
+            s = _resolve(lexer, s, i + 1)
+        if s < 0:
+            if s == _DYNAMIC:
+                return _match_atn(classes, start, n, mode, lexer)
+            break
+        i += 1
+        if acc[s]:
+            best = s
+            end = i
+    else:
+        # Once the input runs out, ANTLR's lexer tries EOF, which consumes
+        # nothing, until a state accepts or none follows. A cycle of states
+        # that do not accept would make ANTLR's lexer loop forever; this
+        # stops it.
+        if _EOF_CLASS >= 0:
+            for _ in range(len(acc)):
+                s = edges[s][_EOF_CLASS]
+                if s <= _NODE_EDGE:
+                    s = _resolve(lexer, s, i)
+                if s < 0:
+                    if s == _DYNAMIC:
+                        return _match_atn(classes, start, n, mode, lexer)
+                    break
+                if acc[s]:
+                    best = s
+                    end = i
+                    break
+    if best < 0:
+        return -1, 0, -1, i, (), ()
+    code = _ACC_CODE[best]
+    if code < 0:
+        # A token whose embedded actions run before its end is matched again
+        # on the ATN, which notes where they were met.
+        return _match_atn(classes, start, n, mode, lexer)
+    return end, acc[best], _ACC_CHANNEL[best], i, _MODE_OPS[_ACC_MODES[best]], _CODE_LISTS[code - 1] if code else ()
+`
+
+// pyCodeNoSimTemplate stands in for the simulator when no token needs it.
+val pyCodeNoSimTemplate = `
+
+def _match_atn(classes, i, n, mode, lexer):
+    """Never called: this DFA has no dynamic edges, and no embedded action
+    runs before its token's end."""
+    raise RuntimeError("galop: dynamic DFA edge without an ATN")
+`
+
+// pyCodeSimTemplate is pySimTemplate for a lexer that runs grammar code: its
+// closure evaluates predicates (kind 4) and notes where embedded actions
+// were met, for LexerIndexedCustomAction. An action list is (id, offset,
+// earlier ones) or None; env is (lexer, index, offset): the lexer that
+// evaluates predicates with the input at index, offset code points past the
+// match's start.
+val pyCodeSimTemplate = `
+
+def _moved(c, target, stack, acts):
+    return (target, c[1], c[2] or _STATE_FLAGS[target] & 2 != 0, stack, acts)
+
+
+def _add(configs, seen, c):
+    if c not in seen:
+        seen.add(c)
+        configs.append(c)
+
+
+def _closure(configs, seen, c, reached, env, eof=False):
+    """ANTLR's LexerATNSimulator.closure; it reports whether the
+    configuration's alternative has reached its rule's stop state. On the
+    end-of-input step (eof) it takes transitions on EOF too, which consume
+    nothing (ANTLR's treatEofAsEpsilon)."""
+    flags = _STATE_FLAGS[c[0]]
+    if flags & 1:
+        if c[3] is None:
+            _add(configs, seen, c)
+            return True
+        return _closure(configs, seen, _moved(c, c[3][0], c[3][1], c[4]), reached, env, eof)
+    if not flags & 4 and (not reached or not c[2]):
+        _add(configs, seen, c)
+    for i in range(_TRANS_START[c[0]], _TRANS_START[c[0] + 1]):
+        kind, target, arg = _TRANS[i]
+        if kind == 0:
+            reached = _closure(configs, seen, _moved(c, target, c[3], c[4]), reached, env, eof)
+        elif kind == 1:
+            reached = _closure(configs, seen, _moved(c, target, (arg, c[3]), c[4]), reached, env, eof)
+        elif kind == 3:
+            acts = c[4]
+            if c[3] is None:
+                for a in _ACT_LISTS[arg]:
+                    acts = (a, env[2] if _ACT_CUSTOM[a] else -1, acts)
+            reached = _closure(configs, seen, _moved(c, target, c[3], acts), reached, env, eof)
+        elif kind == 4:
+            if env[0]._galop_pred(arg, env[1]):
+                reached = _closure(configs, seen, _moved(c, target, c[3], c[4]), reached, env, eof)
+        elif kind == 2 and eof and _EOF_CLASS in _SETS[arg]:
+            reached = _closure(configs, seen, _moved(c, target, c[3], c[4]), reached, env, eof)
+    return reached
+
+
+def _reach(configs, k, env):
+    """ANTLR's getReachableConfigSet: the configurations after a code point
+    of class k."""
+    out = []
+    seen = set()
+    skip_alt = 0
+    eof = k == _EOF_CLASS
+    for c in configs:
+        reached = c[1] == skip_alt
+        if reached and c[2]:
+            continue
+        for i in range(_TRANS_START[c[0]], _TRANS_START[c[0] + 1]):
+            kind, target, arg = _TRANS[i]
+            if kind == 2 and k in _SETS[arg]:
+                if _closure(out, seen, _moved(c, target, c[3], c[4]), reached, env, eof):
+                    skip_alt = c[1]
+    return out
+
+
+def _accept(configs):
+    """What configs accept: the type, channel and mode operations of the first
+    configuration at a rule stop state, after its actions, or, when they
+    include embedded ones, the rule's type and the actions as (id, offset)
+    pairs; None if none is."""
+    for c in configs:
+        if not _STATE_FLAGS[c[0]] & 1:
+            continue
+        acts = []
+        a = c[4]
+        while a is not None:
+            acts.append((a[0], a[1]))
+            a = a[2]
+        acts.reverse()
+        ttype = _STATE_TYPE[c[0]]
+        if any(_ACT_CUSTOM[a] for a, _ in acts):
+            return ttype, -1, (), tuple(acts)
+        channel, ops = -1, []
+        for a, _ in acts:
+            if _ACT_TYPE[a]:
+                ttype = _ACT_TYPE[a]
+            if _ACT_CHANNEL[a] >= 0:
+                channel = _ACT_CHANNEL[a]
+            if _ACT_MODE[a][0]:
+                ops.append(_ACT_MODE[a])
+        return ttype, channel, tuple(ops), ()
+    return None
+
+
+def _match_atn(classes, i, n, mode, lexer):
+    """Matches one token on the ATN in lexer mode mode, with no limit on
+    rule-call depth: ANTLR's execATN without a DFA cache, with lexer
+    evaluating predicates. It returns what _match returns."""
+    start = i
+    configs = []
+    seen = set()
+    env = (lexer, i, 0)
+    for alt, target in enumerate(_MODE_TARGETS[mode], 1):
+        _closure(configs, seen, (target, alt, False, None, None), False, env)
+    end, ttype, channel, ops, acts = -1, 0, -1, (), ()
+    accepted = _accept(configs)
+    if accepted is not None:
+        end = i
+        ttype, channel, ops, acts = accepted
+    while i < n:
+        reach = _reach(configs, classes[i], (lexer, i + 1, i + 1 - start))
+        if not reach:
+            break
+        i += 1
+        configs = reach
+        accepted = _accept(configs)
+        if accepted is not None:
+            end = i
+            ttype, channel, ops, acts = accepted
+    else:
+        # The end-of-input step, as in _match.
+        if _EOF_CLASS >= 0:
+            for _ in range(len(_STATE_FLAGS) + 1):
+                reach = _reach(configs, _EOF_CLASS, (lexer, i, i - start))
+                if not reach:
+                    break
+                configs = reach
+                accepted = _accept(configs)
+                if accepted is not None:
+                    end = i
+                    ttype, channel, ops, acts = accepted
+                    break
+    return end, ttype, channel, i, ops, acts
+`
+
+// pyCodeTables are the tables a lexer that runs code adds: the predicate
+// decisions, each accepting state's code (see codeLists), and each
+// predicate's rule and index.
+func pyCodeTables(d DFA) string {
+    val (lists, codes) = codeLists(d)
+    val m = d.Model
+    val pair = (l Array[int]) => "(" + l.Grouped(2).Map((p) => s"(${p.Head()}, ${p.Last()}), ").MkString("") + ")"
+    ArrayOf(
+        s"# _NODE_EDGE is the edge to predicate decision 0; _NODE_EDGE-k leads to\n# decision k.\n_NODE_EDGE = $NodeEdge\n",
+        pyTuple("_NODE_PRED", d.Nodes.Map(_.Pred), "is the predicate each decision evaluates."),
+        pyTuple("_NODE_TRUE", d.Nodes.Map(_.IfTrue), "is where each decision leads when its predicate holds, as an edge."),
+        pyTuple("_NODE_FALSE", d.Nodes.Map(_.IfFalse), "is where each decision leads when its predicate fails, as an edge."),
+        pyTuple("_ACC_CODE", codes, "is each state's action list in _CODE_LISTS, plus one, when its\n# token runs embedded actions; negative when they need where they were met\n# (0: none)."),
+        "# _CODE_LISTS are the actions of tokens that run embedded actions, in order,\n" +
+            "# as (id, offset) pairs; offset -1 is the token's end.\n_CODE_LISTS = (\n" +
+            lists.Map((l) => "    " + pair(l) + ",").MkString("\n") + "\n)\n",
+        pyTuple("_PRED_RULE", m.Preds.Map(_.Rule), "is each predicate's rule."),
+        pyTuple("_PRED_INDEX", m.Preds.Map(_.Index), "is each predicate's index, as sempred takes it."),
+    ).MkString("\n")
+}
+
+// pyCodeSim is the simulator for a lexer that runs code, or its stand-in.
+func pyCodeSim(d DFA) string = if (!d.NeedsATN()) pyCodeNoSimTemplate else
+    pyATNTables(d.Model) + "\n" + pyTuple("_ACT_CUSTOM", d.Model.Actions.Map((a) => if (a.IsCustom()) 1 else 0), "marks the embedded actions among the action ids.") +
+        pyCodeSimTemplate
+
+// pyCodeMethods are the lexer class's methods that run d's code: ANTLR's
+// action and sempred dispatch, with a method per rule, and the action runner
+// _galop_act, indented for the class body.
+func pyCodeMethods(d DFA) string {
+    val m = d.Model
+    val rules = m.ATN.RuleNames
+    val actions = ruleCode(m, false)
+    val preds = ruleCode(m, true)
+    val actionPart = if (actions.IsEmpty()) "" else
+        "    def action(self, localctx, ruleIndex, actionIndex):\n" +
+            "        if self._actions is None:\n            actions = dict()\n" +
+            actions.Map((ra) => s"            actions[${ra.V1}] = self.${rules.Get(ra.V1)}_action\n").MkString("") +
+            "            self._actions = actions\n" +
+            "        action = self._actions.get(ruleIndex, None)\n        if action is not None:\n            action(localctx, actionIndex)\n" +
+            "        else:\n            raise Exception(\"No registered action for:\" + str(ruleIndex))\n\n" +
+            actions.Map((ra) => s"    def ${rules.Get(ra.V1)}_action(self, localctx, actionIndex):\n" +
+                ra.V2.Map((ib) => s"        if actionIndex == ${ib.V1}:\n" + pyBlock(ib.V2, "            ") + "\n").MkString("") + "\n").MkString("")
+    val predPart = if (preds.IsEmpty()) "" else
+        "    def sempred(self, localctx, ruleIndex, predIndex):\n" +
+            "        if self._predicates is None:\n            preds = dict()\n" +
+            preds.Map((rp) => s"            preds[${rp.V1}] = self.${rules.Get(rp.V1)}_sempred\n").MkString("") +
+            "            self._predicates = preds\n" +
+            "        pred = self._predicates.get(ruleIndex, None)\n        if pred is not None:\n            return pred(localctx, predIndex)\n" +
+            "        else:\n            raise Exception(\"No registered predicate for:\" + str(ruleIndex))\n\n" +
+            preds.Map((rp) => s"    def ${rules.Get(rp.V1)}_sempred(self, localctx, predIndex):\n" +
+                rp.V2.Map((ib) => s"        if predIndex == ${ib.V1}:\n            return " +
+                    indented(gostrings.TrimSpace(ib.V2), "            ") + "\n").MkString("") + "\n").MkString("")
+    val custom = "    # _galop_custom marks the embedded actions among the action ids.\n    _galop_custom = (" +
+        m.Actions.Map((a) => if (a.IsCustom()) "1" else "0").MkString(", ") + (if (m.Actions.Size() == 1) ",)\n\n" else ")\n\n")
+    val runner = custom + "    def _galop_act(self, a):\n        \"\"\"Runs action a, as ANTLR's runtime runs its lexer actions.\"\"\"\n" +
+        m.Actions.ZipWithIndex().Map((ai) => (if (ai.V2 == 0) "        if" else "        elif") + s" a == ${ai.V2}:\n            " + pyActionCall(ai.V1) + "\n").MkString("")
+    actionPart + predPart + runner
+}
+
+// pyBlock is code as a Python block indented with indent: its lines keep
+// their indentation relative to each other, as ANTLR's template places them,
+// without the blank lines around them; `pass` for no code.
+func pyBlock(code string, indent string) string {
+    val blank = (l string) => gostrings.TrimSpace(l) == ""
+    val lines = ArrayFromSlice(gostrings.Split(gostrings.ReplaceAll(code, "\r\n", "\n"), "\n"))
+        .DropWhile(blank).Reverse().DropWhile(blank).Reverse()
+    if lines.IsEmpty() {
+        return indent + "pass"
+    }
+    lines.Map((l) => if (blank(l)) "" else indent + gostrings.TrimRight(l, " \t")).MkString("\n")
+}
+
+// pyActionCall is the Python statement that runs a, as ANTLR's Python
+// runtime runs its lexer actions.
+func pyActionCall(a Action) string = a match {
+    case SkipAction() => "self.skip()"
+    case MoreAction() => "self.more()"
+    case TypeAction(t) => s"self.type = $t"
+    case ChannelAction(c) => s"self._channel = $c"
+    case ModeAction(m) => s"self.mode($m)"
+    case PushModeAction(m) => s"self.pushMode($m)"
+    case PopModeAction() => "self.popMode()"
+    case CustomAction(r, i, _) => s"self.action(None, $r, $i)"
+}
+
+// pyNativeCodeTokensTemplate is pyNativeTokensTemplate for a lexer that runs
+// code: its Tokens also hold the texts the grammar's actions set.
+val pyNativeCodeTokensTemplate = replaceAll(pyNativeTokensTemplate,
+    "    A program may change token types",
+    "    texts and hidden_texts hold the texts the grammar's actions set, by\n    index in the tokens and in hidden; text and hidden_text return them.\n\n    A program may change token types",
+    "\"error_at\", \"stopped\")",
+    "\"error_at\", \"stopped\", \"texts\", \"hidden_texts\")",
+    "error_at, stopped=False):",
+    "error_at, stopped=False, texts=None, hidden_texts=None):",
+    "        self.stopped = stopped\n",
+    "        self.stopped = stopped\n        self.texts = texts or {}\n        self.hidden_texts = hidden_texts or {}\n",
+    "that token's text, as ANTLR's does.\"\"\"\n",
+    "that token's text, as ANTLR's does.\"\"\"\n        if i in self.texts:\n            return self.texts[i]\n",
+    "        h = self.hidden[i]\n        return self.src[h.start:h.end]",
+    "        if i in self.hidden_texts:\n            return self.hidden_texts[i]\n        h = self.hidden[i]\n        return self.src[h.start:h.end]",
+)
+
+// replaceAll is s with each pair of olds and news replaced (the tests check
+// that each old one is there).
+func replaceAll(s string, pairs ...string) string = ArrayFromSlice(pairs).Grouped(2).FoldLeft(s, (acc, p) =>
+    gostrings.ReplaceAll(acc, p.Head(), p.Last()))

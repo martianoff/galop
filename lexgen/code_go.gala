@@ -1,0 +1,1109 @@
+package lexgen
+
+import (
+    gostrings "strings"
+
+    . "martianoff/gala/collection_immutable"
+    "martianoff/gala/strings"
+)
+
+// Go emission for a lexer that runs grammar code: embedded actions,
+// predicates or named actions. The code is pasted into methods of the lexer
+// type, as ANTLR 4.13.1's Go target pastes it: actions run in methods whose
+// receiver is `l`, predicates in methods whose receiver is `p` (ANTLR's
+// template names them so), both of the lexer type. The `antlr` flavor's
+// lexer is an antlr.Lexer, so the code calls BaseLexer's methods; the
+// `native` flavor's lexer type offers the same methods (goNativeCodeTemplate).
+
+// goCodeImports are the imports ANTLR's generated lexer has and code may use.
+val goCodeImports = "\t\"fmt\"\n\t\"sync\"\n\t\"unicode\"\n"
+
+// goCodeGuards keep goCodeImports used, as in ANTLR's generated lexer.
+val goCodeGuards = "// Suppress unused import errors, as ANTLR's generated lexer does.\nvar _ = fmt.Printf\nvar _ = sync.Once{}\nvar _ = unicode.IsLetter\n"
+
+// goCodeFields are the antlr flavor lexer's fields for running code.
+val goCodeFields = `	// channel is the channel of the token being lexed, as BaseLexer keeps
+	// it unexported (see SetChannel).
+	channel int
+	// galopFrom is one more than the input index where the match being run
+	// started, while the grammar's code runs (see GetText); 0 otherwise.
+	galopFrom int
+	// galopReseek says the last embedded action run was met before its
+	// token's end, so the input goes back to the end (see galopSeek).
+	galopReseek bool
+`
+
+// goCodeGetText is GetText's reading while the grammar's code runs: from
+// where the match started, as ANTLR's simulator reads it.
+val goCodeGetText = `	if l.galopFrom > 0 {
+		return input.GetTextFromInterval(antlr.NewInterval(l.galopFrom-1, input.Index()-1))
+	}
+`
+
+// goCodeNextTokenTemplate is the antlr flavor's token loop for a lexer that
+// runs grammar code, and the methods the code reaches.
+val goCodeNextTokenTemplate = `// NextToken returns the next token: the longest match, the earliest rule on
+// a tie, with the token's commands and embedded actions run, as ANTLR's
+// BaseLexer.NextToken does. At the end of the input it returns EOF tokens.
+// As in ANTLR's lexer, each token starts on the default channel with no text
+// set, and TokenStartCharIndex, TokenStartLine and TokenStartColumn hold its
+// start while its predicates and actions run.
+func (l *@T@) NextToken() antlr.Token {
+	input := l.GetInputStream()
+	if input == nil {
+		panic("NextToken requires a non-nil input stream.")
+	}
+	data := l.data
+	at := l.current()
+	for {
+		if l.hitEOF {
+			l.sync(at)
+			return l.EmitEOF()
+		}
+		start := at
+		mode := l.mode
+		l.SetChannel(antlr.TokenDefaultChannel)
+		l.SetText("")
+		l.TokenStartCharIndex = start.index
+		l.TokenStartLine = start.line
+		l.TokenStartColumn = start.column()
+		ttype := antlr.LexerMore
+		// Code can change the mode and more, so held-back errors are
+		// reported one by one (see holdErrors).
+		failed, modeOps := false, true
+		var from, stop @P@Pos
+		var m @P@Result
+		for ttype == antlr.LexerMore {
+			from = at
+			// A predicate sees no type yet, as in ANTLR's NextToken.
+			l.BaseLexer.SetType(antlr.TokenInvalidType)
+			@P@Match(data, at, l.mode, &m, l)
+			switch {
+			case m.accepted:
+				at = m.end
+				ttype = int(m.ttype)
+				if m.acts != nil {
+					ttype = l.galopRun(m.acts, from, at, ttype)
+					// An action at the end of the rule may have moved the
+					// input, as in ANTLR; the line and column stay.
+					if input.Index() != at.index {
+						at = l.current()
+					}
+				} else {
+					if m.channel >= 0 {
+						l.SetChannel(int(m.channel))
+					}
+					l.runModeOps(m.ops)
+				}
+			case m.stop.off >= len(data) && m.stop.index == at.index:
+				ttype = antlr.TokenEOF
+			default:
+				failed, stop = true, m.stop
+				if l.onRun == nil {
+					at = l.report(start, from, m.stop)
+				} else {
+					at = l.past(m.stop)
+				}
+				ttype = antlr.LexerSkip
+			}
+			if at.off >= len(data) {
+				l.hitEOF = true
+			}
+		}
+		if l.onRun != nil {
+			l.holdErrors(start, from, stop, at, mode, ttype == antlr.LexerSkip, failed, modeOps)
+		}
+		if ttype != antlr.LexerSkip {
+			l.sync(at)
+			l.SetType(ttype)
+			return l.BaseLexer.Emit()
+		}
+	}
+}
+
+// runModeOps runs a token's mode commands, in order, as ANTLR's lexer runs
+// mode, pushMode and popMode.
+func (l *@T@) runModeOps(ops []int32) {
+	for i := 0; i < len(ops); i += 2 {
+		switch m := int(ops[i+1]); ops[i] {
+		case 1:
+			l.SetMode(m)
+		case 2:
+			l.PushMode(m)
+		default:
+			l.PopMode()
+		}
+	}
+}
+
+// SetMode switches the lexer to mode m, as BaseLexer's SetMode. BaseLexer
+// keeps its mode unexported, so the lexer keeps a copy.
+func (l *@T@) SetMode(m int) {
+	l.BaseLexer.SetMode(m)
+	l.mode = m
+}
+
+// PushMode saves the mode and switches to mode m, as BaseLexer's PushMode.
+func (l *@T@) PushMode(m int) {
+	l.BaseLexer.PushMode(m)
+	l.modes = append(l.modes, l.mode)
+	l.mode = m
+}
+
+// PopMode returns to the last mode saved, as BaseLexer's PopMode, which
+// panics with "Empty Stack" when none is.
+func (l *@T@) PopMode() int {
+	m := l.BaseLexer.PopMode()
+	l.mode = l.modes[len(l.modes)-1]
+	l.modes = l.modes[:len(l.modes)-1]
+	return m
+}
+
+// SetChannel sets the channel of the token being lexed, as BaseLexer's.
+func (l *@T@) SetChannel(c int) {
+	l.BaseLexer.SetChannel(c)
+	l.channel = c
+}
+
+// galopRun runs the actions of the token matched from from to end, acts as
+// (id, offset) pairs, as ANTLR's LexerActionExecutor runs them: in order,
+// with the line and column at the token's end and the input there, or, for
+// an embedded action met before the end, offset code points past from. As
+// there, the input goes back to the end after the actions only when the last
+// embedded action was met before it: an action at the end of the rule may
+// move the input. It returns the token's type: what the actions set, or
+// ttype.
+func (l *@T@) galopRun(acts []int32, from, end @P@Pos, ttype int) int {
+	l.sync(end)
+	l.galopFrom = from.index + 1
+	l.galopReseek = false
+	l.BaseLexer.SetType(antlr.TokenInvalidType)
+	for i := 0; i < len(acts); i += 2 {
+		l.galopAct(acts[i], from, end, int(acts[i+1]))
+	}
+	if l.galopReseek {
+		l.GetInputStream().Seek(end.index)
+	}
+	l.galopFrom = 0
+	if t := l.GetType(); t != antlr.TokenInvalidType {
+		return t
+	}
+	return ttype
+}
+
+// galopSeek puts the input where an embedded action of the token matched
+// from from to end was met: offset code points past from, or end for -1. It
+// notes whether the input must go back to the end after the actions, as
+// ANTLR's LexerActionExecutor does.
+func (l *@T@) galopSeek(from, end @P@Pos, offset int) {
+	if offset < 0 {
+		l.GetInputStream().Seek(end.index)
+		l.galopReseek = false
+	} else {
+		l.GetInputStream().Seek(from.index + offset)
+		l.galopReseek = from.index+offset != end.index
+	}
+}
+
+// galopPred evaluates predicate id for the match that started at from, with
+// the input, line and column at at, as ANTLR's simulator evaluates it.
+func (l *@T@) galopPred(id int, from, at @P@Pos) bool {
+	l.sync(at)
+	l.galopFrom = from.index + 1
+	ok := l.Sempred(nil, int(@P@PredRule[id]), int(@P@PredIndex[id]))
+	l.galopFrom = 0
+	return ok
+}
+`
+
+// goCodeMatchTemplate is goMatchTemplate for a lexer that runs grammar code:
+// the scan evaluates predicates with the lexer (@L@) and reports the
+// accepted token's actions when they include embedded ones.
+val goCodeMatchTemplate = `// @P@Pos is a position in the input: a code-point index and its byte offset,
+// its line, and the index the line's columns count from.
+type @P@Pos struct {
+	index, off, line, colBase int
+}
+
+func (p @P@Pos) column() int { return p.index - p.colBase }
+
+// advance is p after code point c, size bytes long. Lines are counted as
+// ANTLR's lexer counts them: after each '\n'.
+func (p @P@Pos) advance(c rune, size int) @P@Pos {
+	if c == '\n' {
+		return @P@Pos{p.index + 1, p.off + size, p.line + 1, p.index + 1}
+	}
+	return @P@Pos{p.index + 1, p.off + size, p.line, p.colBase}
+}
+
+// @P@At is the code point at byte offset off of data and its length in bytes.
+func @P@At(data string, off int) (rune, int) {
+	if c := data[off]; c < utf8.RuneSelf {
+		return rune(c), 1
+	}
+	return utf8.DecodeRuneInString(data[off:])
+}
+
+// @P@Result is the outcome of one match: the token type and channel of the
+// longest accepted match and where it ends, and where the scan stopped.
+// invalid reports that the scan read a byte that is not part of a valid
+// UTF-8 encoding.
+type @P@Result struct {
+	accepted, invalid bool
+	ttype, channel    int32
+	end, stop         @P@Pos
+	// ops are the mode operations of the accepted token's commands, as
+	// ModeOps lists them.
+	ops []int32
+	// acts, when the accepted token's actions include embedded ones, are
+	// all its actions in order, as (id, offset) pairs (see CodeLists), to be
+	// run one by one; ttype is then the rule's type, and channel and ops
+	// are empty.
+	acts []int32
+}
+
+// @P@Class is the input class of code point c.
+func @P@Class(c rune) int {
+	if c < 128 {
+		return int(@P@ClassASCII[c])
+	}
+	lo, hi := 0, len(@P@RangeLo)-1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if @P@RangeLo[mid] <= c {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return int(@P@RangeClass[lo])
+}
+
+// @P@Resolve follows e, a DFA edge or a mode's start, through its predicate
+// decisions, evaluating each predicate with the input at at for the match
+// that started at from: it returns a state, -1 or Dynamic.
+func @P@Resolve(l *@L@, e int, from, at @P@Pos) int {
+	for e <= @P@NodeEdge {
+		k := @P@NodeEdge - e
+		if l.galopPred(int(@P@NodePred[k]), from, at) {
+			e = int(@P@NodeTrue[k])
+		} else {
+			e = int(@P@NodeFalse[k])
+		}
+	}
+	return e
+}
+
+// @P@Match runs the DFA from from in lexer mode mode and stores the outcome
+// in r: ANTLR's LexerATNSimulator.execATN, with l evaluating predicates.
+func @P@Match(data string, from @P@Pos, mode int, r *@P@Result, l *@L@) {
+	s := @P@Resolve(l, int(@P@ModeStart[mode]), from, from)
+	if s < 0 {
+		if s == @P@Dynamic {
+			*r = @P@MatchATN(data, from, mode, l)
+			return
+		}
+		*r = @P@Result{end: from, stop: from}
+		return
+	}
+	accepted, ttype, channel, end, best := false, int32(0), int32(0), from, s
+	invalid := false
+	if t := @P@AccType[s]; t != 0 {
+		accepted, ttype, channel = true, int32(t), int32(@P@AccChannel[s])
+	}
+	index, off, line, colBase := from.index, from.off, from.line, from.colBase
+	for off < len(data) {
+		c, size := rune(data[off]), 1
+		var class int
+		if c < utf8.RuneSelf {
+			class = int(@P@ClassASCII[c])
+		} else {
+			c, size = utf8.DecodeRuneInString(data[off:])
+			// c is not ASCII, so a size of 1 is a byte that is not valid UTF-8.
+			invalid = invalid || size == 1
+			class = @P@Class(c)
+		}
+		next := int(@P@Edges[s*@P@NumClasses+class])
+		if next <= @P@NodeEdge {
+			next = @P@Resolve(l, next, from, @P@Pos{index, off, line, colBase}.advance(c, size))
+		}
+		if next < 0 {
+			if next == @P@Dynamic {
+				*r = @P@MatchATN(data, from, mode, l)
+				r.invalid = r.invalid || invalid
+				return
+			}
+			break
+		}
+		if c == '\n' {
+			line++
+			colBase = index + 1
+		}
+		index++
+		off += size
+		s = next
+		if t := @P@AccType[s]; t != 0 {
+			accepted, ttype, channel, best = true, int32(t), int32(@P@AccChannel[s]), s
+			end = @P@Pos{index, off, line, colBase}
+		}
+	}
+@EOF@	// A token whose embedded actions run before its end is matched again on
+	// the ATN, which notes where they were met.
+	if accepted && @P@AccCode[best] < 0 {
+		*r = @P@MatchATN(data, from, mode, l)
+		r.invalid = r.invalid || invalid
+		return
+	}
+	r.accepted, r.invalid, r.ttype, r.channel = accepted, invalid, ttype, channel
+	r.end, r.stop = end, @P@Pos{index, off, line, colBase}
+	r.ops = @P@ModeOps[@P@AccModes[best]]
+	r.acts = nil
+	if k := @P@AccCode[best]; accepted && k > 0 {
+		r.acts = @P@CodeLists[k-1]
+	}
+}
+`
+
+// goCodeEOFStep is goEOFStep for goCodeMatchTemplate.
+val goCodeEOFStep = `	for step := 0; off >= len(data) && step < len(@P@AccType); step++ {
+		next := int(@P@Edges[s*@P@NumClasses+@P@EOFClass])
+		if next <= @P@NodeEdge {
+			next = @P@Resolve(l, next, from, @P@Pos{index, off, line, colBase})
+		}
+		if next < 0 {
+			if next == @P@Dynamic {
+				*r = @P@MatchATN(data, from, mode, l)
+				r.invalid = r.invalid || invalid
+				return
+			}
+			break
+		}
+		s = next
+		if t := @P@AccType[s]; t != 0 {
+			accepted, ttype, channel, best = true, int32(t), int32(@P@AccChannel[s]), s
+			end = @P@Pos{index, off, line, colBase}
+			break
+		}
+	}
+`
+
+// goCodeNoSimTemplate stands in for the simulator when no token needs it.
+val goCodeNoSimTemplate = `
+// @P@MatchATN is never called: this DFA has no dynamic edges, and no
+// embedded action runs before its token's end.
+func @P@MatchATN(data string, from @P@Pos, mode int, l *@L@) @P@Result {
+	panic("galop: dynamic DFA edge without an ATN")
+}
+`
+
+// goCodeSimTemplate is goSimTemplate for a lexer that runs grammar code:
+// its closure evaluates predicates (kind 4) and notes where embedded actions
+// were met, for LexerIndexedCustomAction.
+val goCodeSimTemplate = `
+// @P@Transition is an ATN transition (see @P@Trans).
+type @P@Transition struct {
+	kind   uint8
+	target int32
+	arg    int32
+}
+
+// @P@Frame is a rule-call stack: the innermost return state first.
+type @P@Frame struct {
+	ret  int32
+	next *@P@Frame
+}
+
+// @P@Acts is a configuration's action list, the latest action first, each
+// with the offset from the match's start where it was met (-1 for a
+// command, which runs where the token ends).
+type @P@Acts struct {
+	id, at int32
+	prev   *@P@Acts
+}
+
+// @P@Config is a lexer ATN configuration, as in ANTLR's LexerATNConfig.
+type @P@Config struct {
+	state, alt int32
+	nonGreedy  bool
+	stack      *@P@Frame
+	acts       *@P@Acts
+}
+
+// @P@Set is an ordered configuration set without duplicates.
+type @P@Set struct {
+	configs []@P@Config
+	seen    map[string]bool
+	key     []byte
+	// eof is set on the end-of-input step, whose closure takes EOF
+	// transitions too (ANTLR's treatEofAsEpsilon).
+	eof bool
+	// l evaluates the predicates the closure meets, with the input at pos
+	// for the match that started at from; at is pos's offset from from.
+	l         *@L@
+	from, pos @P@Pos
+	at        int32
+}
+
+func @P@AppendInt(b []byte, v int32) []byte {
+	return append(b, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+}
+
+func (s *@P@Set) add(c @P@Config) {
+	k := @P@AppendInt(s.key[:0], c.state)
+	k = @P@AppendInt(k, c.alt)
+	if c.nonGreedy {
+		k = append(k, 1)
+	} else {
+		k = append(k, 0)
+	}
+	for f := c.stack; f != nil; f = f.next {
+		k = @P@AppendInt(k, f.ret)
+	}
+	k = @P@AppendInt(k, -1)
+	for a := c.acts; a != nil; a = a.prev {
+		k = @P@AppendInt(k, a.id)
+		k = @P@AppendInt(k, a.at)
+	}
+	s.key = k
+	if !s.seen[string(k)] {
+		s.seen[string(k)] = true
+		s.configs = append(s.configs, c)
+	}
+}
+
+func @P@Moved(c @P@Config, target int32, stack *@P@Frame, acts *@P@Acts) @P@Config {
+	return @P@Config{target, c.alt, c.nonGreedy || @P@StateFlags[target]&2 != 0, stack, acts}
+}
+
+// closure is ANTLR's LexerATNSimulator.closure; it reports whether the
+// configuration's alternative has reached its rule's stop state.
+func (s *@P@Set) closure(c @P@Config, reached bool) bool {
+	flags := @P@StateFlags[c.state]
+	if flags&1 != 0 {
+		if c.stack == nil {
+			s.add(c)
+			return true
+		}
+		return s.closure(@P@Moved(c, c.stack.ret, c.stack.next, c.acts), reached)
+	}
+	if flags&4 == 0 && (!reached || !c.nonGreedy) {
+		s.add(c)
+	}
+	for i := @P@TransStart[c.state]; i < @P@TransStart[c.state+1]; i++ {
+		t := @P@Trans[i]
+		switch t.kind {
+		case 0:
+			reached = s.closure(@P@Moved(c, t.target, c.stack, c.acts), reached)
+		case 1:
+			reached = s.closure(@P@Moved(c, t.target, &@P@Frame{t.arg, c.stack}, c.acts), reached)
+@SIMEOF@		case 3:
+			acts := c.acts
+			if c.stack == nil {
+				for _, id := range @P@ActLists[t.arg] {
+					at := int32(-1)
+					if @P@ActCustom[id] {
+						at = s.at
+					}
+					acts = &@P@Acts{id, at, acts}
+				}
+			}
+			reached = s.closure(@P@Moved(c, t.target, c.stack, acts), reached)
+		case 4:
+			if s.l.galopPred(int(t.arg), s.from, s.pos) {
+				reached = s.closure(@P@Moved(c, t.target, c.stack, c.acts), reached)
+			}
+		}
+	}
+	return reached
+}
+
+func @P@NewSet(l *@L@, from, pos @P@Pos) *@P@Set {
+	return &@P@Set{seen: map[string]bool{}, l: l, from: from, pos: pos, at: int32(pos.index - from.index)}
+}
+
+// @P@Reach is ANTLR's getReachableConfigSet: the configurations after a code
+// point of class class, which leaves the input at pos.
+func @P@Reach(configs []@P@Config, class int, l *@L@, from, pos @P@Pos) *@P@Set {
+	s := @P@NewSet(l, from, pos)
+@REACHEOF@
+	skipAlt := int32(0)
+	for _, c := range configs {
+		reached := c.alt == skipAlt
+		if reached && c.nonGreedy {
+			continue
+		}
+		for i := @P@TransStart[c.state]; i < @P@TransStart[c.state+1]; i++ {
+			t := @P@Trans[i]
+			if t.kind == 2 && @P@SetClasses[int(t.arg)*@P@NumClasses+class] == '1' {
+				if s.closure(@P@Moved(c, t.target, c.stack, c.acts), reached) {
+					skipAlt = c.alt
+				}
+			}
+		}
+	}
+	return s
+}
+
+// @P@Accept is what configs accept: the type, channel and mode operations
+// of the first configuration at a rule stop state, after its actions, or,
+// when they include embedded ones, the rule's type and the actions as
+// (id, offset) pairs.
+func @P@Accept(configs []@P@Config) (ok bool, ttype, channel int32, ops, acts []int32) {
+	for _, c := range configs {
+		if @P@StateFlags[c.state]&1 == 0 {
+			continue
+		}
+		var ids []*@P@Acts
+		custom := false
+		for a := c.acts; a != nil; a = a.prev {
+			ids = append(ids, a)
+			custom = custom || @P@ActCustom[a.id]
+		}
+		ttype, channel = int32(@P@StateType[c.state]), -1
+		if custom {
+			for i := len(ids) - 1; i >= 0; i-- {
+				acts = append(acts, ids[i].id, ids[i].at)
+			}
+			return true, ttype, channel, nil, acts
+		}
+		for i := len(ids) - 1; i >= 0; i-- {
+			id := ids[i].id
+			if t := @P@ActType[id]; t != 0 {
+				ttype = t
+			}
+			if ch := @P@ActChannel[id]; ch >= 0 {
+				channel = ch
+			}
+			if k := @P@ActModeKind[id]; k != 0 {
+				ops = append(ops, k, @P@ActModeArg[id])
+			}
+		}
+		return true, ttype, channel, ops, nil
+	}
+	return false, 0, 0, nil, nil
+}
+
+// @P@MatchATN matches one token on the ATN in lexer mode mode, with no
+// limit on rule-call depth: ANTLR's execATN without a DFA cache, with l
+// evaluating predicates.
+func @P@MatchATN(data string, from @P@Pos, mode int, l *@L@) @P@Result {
+	var r @P@Result
+	start := @P@NewSet(l, from, from)
+	for i, target := range @P@ModeTargets[@P@ModeTargetStart[mode]:@P@ModeTargetStart[mode+1]] {
+		start.closure(@P@Config{state: target, alt: int32(i + 1)}, false)
+	}
+	configs := start.configs
+	at := from
+	if ok, t, ch, ops, acts := @P@Accept(configs); ok {
+		r = @P@Result{accepted: true, ttype: t, channel: ch, end: at, ops: ops, acts: acts}
+	}
+	for at.off < len(data) {
+		c, size := @P@At(data, at.off)
+		r.invalid = r.invalid || c == utf8.RuneError && size == 1
+		next := at.advance(c, size)
+		reach := @P@Reach(configs, @P@Class(c), l, from, next).configs
+		if len(reach) == 0 {
+			break
+		}
+		at = next
+		configs = reach
+		if ok, t, ch, ops, acts := @P@Accept(configs); ok {
+			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, t, ch, at, ops, acts
+		}
+	}
+@SIMEOFSTEP@	r.stop = at
+	return r
+}
+`
+
+// goCodeSimEOFStep is goSimEOFStep for goCodeSimTemplate.
+val goCodeSimEOFStep = `	for step := 0; at.off >= len(data) && step < len(@P@StateFlags)+1; step++ {
+		reach := @P@Reach(configs, @P@EOFClass, l, from, at).configs
+		if len(reach) == 0 {
+			break
+		}
+		configs = reach
+		if ok, t, ch, ops, acts := @P@Accept(configs); ok {
+			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, t, ch, at, ops, acts
+			break
+		}
+	}
+`
+
+// goCodeMatch is goCodeMatchTemplate for d, with lexer type lexerType.
+func goCodeMatch(d DFA, prefix string, lexerType string) string =
+    fill(goCodeMatchTemplate, "@P@", prefix, "@L@", lexerType,
+        "@EOF@", if (d.Model.EOFClass() >= 0) fill(goCodeEOFStep, "@P@", prefix) else "")
+
+// goCodeSim is the simulator for d, or its stand-in.
+func goCodeSim(d DFA, prefix string, lexerType string) string = if (!d.NeedsATN()) fill(goCodeNoSimTemplate, "@P@", prefix, "@L@", lexerType) else {
+    val eof = d.Model.EOFClass() >= 0
+    atnTables(d.Model, prefix) + "\n" + goActCustom(d.Model, prefix) + fill(
+        goCodeSimTemplate,
+        "@P@", prefix,
+        "@L@", lexerType,
+        "@SIMEOF@", if (eof) fill(goSimEOF, "@P@", prefix) else "",
+        "@SIMEOFSTEP@", if (eof) fill(goCodeSimEOFStep, "@P@", prefix) else "",
+        "@REACHEOF@\n", if (eof) s"\ts.eof = class == ${prefix}EOFClass\n" else "",
+    )
+}
+
+// goCodeTables are the tables a lexer that runs code adds: the predicate
+// decisions, each accepting state's code (see codeLists) and each
+// predicate's rule and index.
+func goCodeTables(d DFA, prefix string) string {
+    val (lists, codes) = codeLists(d)
+    val m = d.Model
+    ArrayOf(
+        s"// ${prefix}NodeEdge is the edge to predicate decision 0; NodeEdge-k leads to\n// decision k.\nconst ${prefix}NodeEdge = $NodeEdge\n",
+        goTable(s"${prefix}NodePred", "int32", d.Nodes.Map(_.Pred), "is the predicate each decision evaluates."),
+        goTable(s"${prefix}NodeTrue", "int32", d.Nodes.Map(_.IfTrue), "is where each decision leads when its predicate holds, as an edge."),
+        goTable(s"${prefix}NodeFalse", "int32", d.Nodes.Map(_.IfFalse), "is where each decision leads when its predicate fails, as an edge."),
+        goTable(s"${prefix}AccCode", "int32", codes,
+            "is each state's action list in CodeLists, plus one, when its token runs\n// embedded actions; negative when they need where they were met (0: none)."),
+        s"// ${prefix}CodeLists are the actions of tokens that run embedded actions, in\n" +
+            "// order, as (id, offset) pairs; offset -1 is the token's end.\n" +
+            s"var ${prefix}CodeLists = [][]int32{\n" + lists.Map((l) => "\t{" + l.MkString(", ") + "},").MkString("\n") + "\n}\n",
+        goTable(s"${prefix}PredRule", "int32", m.Preds.Map(_.Rule), "is each predicate's rule."),
+        goTable(s"${prefix}PredIndex", "int32", m.Preds.Map(_.Index), "is each predicate's index, as Sempred takes it."),
+    ).MkString("\n")
+}
+
+// goActCustom is the table of which action ids are embedded actions.
+func goActCustom(m Model, prefix string) string =
+    s"// ${prefix}ActCustom marks the embedded actions among the action ids.\nvar ${prefix}ActCustom = []bool{" +
+        m.Actions.Map((a) => if (a.IsCustom()) "true" else "false").MkString(", ") + "}\n"
+
+// goCode is the methods that run d's code on lexer type lexerType: ANTLR's
+// Action and Sempred dispatch, with a method per rule, and the action
+// runner galopAct. native says the type is the native flavor's, whose
+// methods take any rather than an antlr.RuleContext.
+func goCode(d DFA, prefix string, lexerType string, native bool) string {
+    val m = d.Model
+    val ctx = if (native) "any" else "antlr.RuleContext"
+    val rules = m.ATN.RuleNames
+    val method = (r int, suffix string) string => strings.S(rules.Get(r)).Capitalize().ToString() + suffix
+    val actions = ruleCode(m, false)
+    val preds = ruleCode(m, true)
+    val actionPart = if (actions.IsEmpty()) "" else
+        s"// Action runs embedded action actionIndex of rule ruleIndex, as ANTLR's\n// generated lexer's Action does.\nfunc (l *$lexerType) Action(localctx $ctx, ruleIndex, actionIndex int) {\n\tswitch ruleIndex {\n" +
+            actions.Map((ra) => s"\tcase ${ra.V1}:\n\t\tl.${method(ra.V1, "_Action")}(localctx, actionIndex)\n").MkString("") +
+            "\tdefault:\n\t\tpanic(\"No registered action for: \" + fmt.Sprint(ruleIndex))\n\t}\n}\n\n" +
+            actions.Map((ra) => s"func (l *$lexerType) ${method(ra.V1, "_Action")}(localctx $ctx, actionIndex int) {\n\tswitch actionIndex {\n" +
+                ra.V2.Map((ib) => s"\tcase ${ib.V1}:\n\t\t" + indented(gostrings.TrimSpace(ib.V2), "\t\t") + "\n").MkString("") +
+                "\tdefault:\n\t\tpanic(\"No registered action for: \" + fmt.Sprint(actionIndex))\n\t}\n}\n").MkString("\n")
+    val predPart = if (preds.IsEmpty()) "" else
+        s"// Sempred evaluates predicate predIndex of rule ruleIndex, as ANTLR's\n// generated lexer's Sempred does.\nfunc (l *$lexerType) Sempred(localctx $ctx, ruleIndex, predIndex int) bool {\n\tswitch ruleIndex {\n" +
+            preds.Map((rp) => s"\tcase ${rp.V1}:\n\t\treturn l.${method(rp.V1, "_Sempred")}(localctx, predIndex)\n").MkString("") +
+            "\tdefault:\n\t\tpanic(\"No registered predicate for: \" + fmt.Sprint(ruleIndex))\n\t}\n}\n\n" +
+            preds.Map((rp) => s"func (p *$lexerType) ${method(rp.V1, "_Sempred")}(localctx $ctx, predIndex int) bool {\n\tswitch predIndex {\n" +
+                rp.V2.Map((ib) => s"\tcase ${ib.V1}:\n\t\treturn " + indented(gostrings.TrimSpace(ib.V2), "\t\t") + "\n").MkString("") +
+                "\tdefault:\n\t\tpanic(\"No predicate with index: \" + fmt.Sprint(predIndex))\n\t}\n}\n").MkString("\n")
+    val runner = s"// galopAct runs action id of the token matched from from to end; offset is\n" +
+        "// where an embedded action was met (see galopRun).\n" +
+        s"func (l *$lexerType) galopAct(id int32, from, end ${prefix}Pos, offset int) {\n\tswitch id {\n" +
+        m.Actions.ZipWithIndex().Map((ai) => s"\tcase ${ai.V2}:\n\t\t" + goActionCall(ai.V1) + "\n").MkString("") +
+        "\t}\n}\n"
+    ArrayOf(goCodeGuards, actionPart, predPart, runner).Filter(_ != "").MkString("\n")
+}
+
+// goActionCall is the Go statement that runs a, as ANTLR's Go runtime runs
+// its lexer actions.
+func goActionCall(a Action) string = a match {
+    case SkipAction() => "l.Skip()"
+    case MoreAction() => "l.More()"
+    case TypeAction(t) => s"l.SetType($t)"
+    case ChannelAction(c) => s"l.SetChannel($c)"
+    case ModeAction(m) => s"l.SetMode($m)"
+    case PushModeAction(m) => s"l.PushMode($m)"
+    case PopModeAction() => "l.PopMode()"
+    case CustomAction(r, i, _) => s"l.galopSeek(from, end, offset)\n\t\tl.Action(nil, $r, $i)"
+}
+
+// goNativeCodeTemplate is the native flavor's lexer for a grammar that runs
+// code: a lexer type whose methods are those of ANTLR's Go BaseLexer the code
+// may call, and the token loop over the DFA, run on it. @X@ is the exported
+// prefix, @P@ the prefix of the internal names.
+val goNativeCodeTemplate = `
+// @X@Lexer is the @GRAMMAR@ grammar's lexer, as the grammar's embedded
+// actions and predicates see it: they run in its methods, with the methods
+// of ANTLR's Go lexer (antlr.BaseLexer) that make sense without ANTLR's
+// runtime. While a predicate runs, the input position, line and column are
+// where the predicate is met; while an action runs, the line and column are
+// at the token's end and the input position where the action was met.
+// GetText is the text from where the current match started (after a more
+// command, where that command left off) up to the input position, or what
+// SetText set. A lexer may lex several inputs, one at a time; @X@LexAt makes
+// a new one each time.
+type @X@Lexer struct {
+	// TokenStartCharIndex, TokenStartLine and TokenStartColumn are where the
+	// token being lexed starts: its code-point index, line and column.
+	TokenStartCharIndex, TokenStartLine, TokenStartColumn int
+
+	galopSrc            string
+	galopFrom, galopPos @P@Pos
+	galopLine, galopCol int
+	galopType           int
+	galopChannel        int
+	galopText           string
+	galopMode           int
+	galopModes          []int
+	galopPopFailed      bool
+@STRUCTMEMBERS@}
+
+// New@X@Lexer returns a lexer for the @GRAMMAR@ grammar.
+func New@X@Lexer() *@X@Lexer { return &@X@Lexer{} }
+
+// GetText is the text of the current match up to the input position, or
+// what SetText set (an empty text sets none, as in ANTLR's Go runtime).
+func (l *@X@Lexer) GetText() string {
+	if l.galopText != "" {
+		return l.galopText
+	}
+	if l.galopPos.off < l.galopFrom.off {
+		return ""
+	}
+	return galop@X@Text(l.galopSrc[l.galopFrom.off:l.galopPos.off])
+}
+
+// SetText sets the text of the token being lexed.
+func (l *@X@Lexer) SetText(text string) { l.galopText = text }
+
+// GetType is the type the token's actions set so far (0 for none).
+func (l *@X@Lexer) GetType() int { return l.galopType }
+
+// SetType sets the token's type.
+func (l *@X@Lexer) SetType(t int) { l.galopType = t }
+
+// SetChannel sets the token's channel.
+func (l *@X@Lexer) SetChannel(c int) { l.galopChannel = c }
+
+// Skip drops the token, as the skip command does.
+func (l *@X@Lexer) Skip() { l.galopType = @P@Skip }
+
+// More keeps the token's text for the next match, as the more command does.
+func (l *@X@Lexer) More() { l.galopType = @P@More }
+
+// SetMode switches to lexer mode m.
+func (l *@X@Lexer) SetMode(m int) { l.galopMode = m }
+
+// PushMode saves the mode and switches to mode m.
+func (l *@X@Lexer) PushMode(m int) {
+	l.galopModes = append(l.galopModes, l.galopMode)
+	l.galopMode = m
+}
+
+// PopMode returns to the last mode saved and returns it. With none saved,
+// where ANTLR's lexer panics, lexing ends with a located error after the
+// token's actions (see @X@Tokens.Stopped).
+func (l *@X@Lexer) PopMode() int {
+	if len(l.galopModes) == 0 {
+		l.galopPopFailed = true
+		return l.galopMode
+	}
+	l.galopMode = l.galopModes[len(l.galopModes)-1]
+	l.galopModes = l.galopModes[:len(l.galopModes)-1]
+	return l.galopMode
+}
+
+// GetLine is the current line (from 1).
+func (l *@X@Lexer) GetLine() int { return l.galopLine }
+
+// GetCharPositionInLine is the current column (in code points, from 0).
+func (l *@X@Lexer) GetCharPositionInLine() int { return l.galopCol }
+
+// GetCharIndex is the input position, a code-point index.
+func (l *@X@Lexer) GetCharIndex() int { return l.galopPos.index }
+
+// GetInputStream is the input, read from the input position.
+func (l *@X@Lexer) GetInputStream() @X@CharStream { return @X@CharStream{l} }
+
+// @X@CharStream is the input as a lexer's actions and predicates read it,
+// as ANTLR's antlr.CharStream: code points, by index.
+type @X@CharStream struct{ l *@X@Lexer }
+
+// Index is the input position.
+func (s @X@CharStream) Index() int { return s.l.galopPos.index }
+
+// Size is the number of code points in the input.
+func (s @X@CharStream) Size() int { return utf8.RuneCountInString(s.l.galopSrc) }
+
+// LA is the code point i places from the input position: LA(1) is the one
+// at it, LA(-1) the one before; -1 (EOF) past either end, and 0 for LA(0).
+func (s @X@CharStream) LA(i int) int {
+	src, off := s.l.galopSrc, s.l.galopPos.off
+	switch {
+	case i == 0:
+		return 0
+	case i > 0:
+		for ; i > 1 && off < len(src); i-- {
+			_, size := @P@At(src, off)
+			off += size
+		}
+		if off >= len(src) {
+			return -1
+		}
+		c, _ := @P@At(src, off)
+		return int(c)
+	}
+	for ; i < -1 && off > 0; i++ {
+		_, size := utf8.DecodeLastRuneInString(src[:off])
+		off -= size
+	}
+	if off <= 0 {
+		return -1
+	}
+	c, _ := utf8.DecodeLastRuneInString(src[:off])
+	return int(c)
+}
+
+// GetText is the text of code points start through stop.
+func (s @X@CharStream) GetText(start, stop int) string {
+	src := s.l.galopSrc
+	// from stays -1 when start is past the end: then the text is empty, as
+	// in ANTLR's InputStream.
+	from, off := -1, 0
+	for i := 0; off < len(src) && i <= stop; i++ {
+		if i == start {
+			from = off
+		}
+		_, size := @P@At(src, off)
+		off += size
+	}
+	if start > stop || from < 0 {
+		return ""
+	}
+	return galop@X@Text(src[from:off])
+}
+
+// galopPred evaluates predicate id for the match that started at from, with
+// the input, line and column at at, as ANTLR's simulator evaluates it.
+func (l *@X@Lexer) galopPred(id int, from, at @P@Pos) bool {
+	l.galopFrom, l.galopPos = from, at
+	l.galopLine, l.galopCol = at.line, at.column()
+	return l.Sempred(nil, int(@P@PredRule[id]), int(@P@PredIndex[id]))
+}
+
+// galopRun runs the actions of the token matched from from to end, acts as
+// (id, offset) pairs, as ANTLR's LexerActionExecutor runs them: in order,
+// with the line and column at the token's end and the input there, or, for
+// an embedded action met before the end, offset code points past from. It
+// returns the token's type: what the actions set, or ttype.
+func (l *@X@Lexer) galopRun(acts []int32, from, end @P@Pos, ttype int) int {
+	l.galopFrom, l.galopPos = from, end
+	l.galopLine, l.galopCol = end.line, end.column()
+	l.galopType = 0
+	for i := 0; i < len(acts); i += 2 {
+		l.galopAct(acts[i], from, end, int(acts[i+1]))
+	}
+	if l.galopType != 0 {
+		return l.galopType
+	}
+	return ttype
+}
+
+// galopSeek puts the input position where an embedded action of the token
+// matched from from to end was met: offset code points past from, or end
+// for -1.
+func (l *@X@Lexer) galopSeek(from, end @P@Pos, offset int) {
+	if offset < 0 {
+		l.galopPos = end
+		return
+	}
+	at := from
+	for ; offset > 0 && at.off < len(l.galopSrc); offset-- {
+		at = at.advance(@P@At(l.galopSrc, at.off))
+	}
+	l.galopPos = at
+}
+
+// @X@Lex lexes src from line 1, column 0. See @X@LexAt.
+func @X@Lex(src string) *@X@Tokens { return @X@LexAt(src, 1, 0) }
+
+// @X@LexAt lexes src with a new @X@Lexer, counting lines from line and the
+// first line's columns from column (for text cut from a larger input). It
+// gives the tokens ANTLR 4.13.1's lexer gives, running the grammar's
+// embedded actions and predicates as ANTLR's lexer runs them, with their
+// types, channels, text, lines and columns: skipped tokens are dropped and
+// off-channel ones go to Hidden. Where no token matches it records ANTLR's
+// token recognition error and skips what ANTLR's lexer skips, so it always
+// reaches the end of the input.
+//
+// A token whose popMode finds no saved mode, where ANTLR's lexer panics with
+// "Empty Stack", ends lexing instead, with a located error after the ones met
+// before it (see @X@Tokens.Stopped).
+//
+// Matching runs a DFA computed when the code was generated (@STATS@).
+func @X@LexAt(src string, line, column int) *@X@Tokens {
+	return New@X@Lexer().LexAt(src, line, column)
+}
+
+// @X@LexStopAtError lexes src as @X@LexAt does, but stops at the first token
+// recognition error: Tokens are those before it, then EOF where it starts,
+// Errors holds that error alone, and Stopped is set.
+func @X@LexStopAtError(src string, line, column int) *@X@Tokens {
+	return New@X@Lexer().LexStopAtError(src, line, column)
+}
+
+// LexAt lexes src as @X@LexAt does, with l, from lexer mode 0.
+func (l *@X@Lexer) LexAt(src string, line, column int) *@X@Tokens {
+	ts := &@X@Tokens{Src: src}
+	l.galopLex(ts, line, column, false)
+	return ts
+}
+
+// LexStopAtError lexes src as @X@LexStopAtError does, with l.
+func (l *@X@Lexer) LexStopAtError(src string, line, column int) *@X@Tokens {
+	ts := &@X@Tokens{Src: src}
+	l.galopLex(ts, line, column, true)
+	return ts
+}
+
+// galopLex lexes ts.Src into ts, as @X@LexAt describes, stopping at the
+// first token recognition error when stopAtError is set.
+func (l *@X@Lexer) galopLex(ts *@X@Tokens, line, column int, stopAtError bool) {
+	src := ts.Src
+	l.galopSrc = src
+	l.galopMode, l.galopModes, l.galopPopFailed = 0, l.galopModes[:0], false
+	at := @P@Pos{line: line, colBase: -column}
+	var m @P@Result
+	// Every byte of src is read by some match, so the matches tell whether
+	// src is valid UTF-8 at no extra pass.
+	invalid := false
+	// texts are the texts actions set, by token: i for Tokens[i], -1-i for
+	// Hidden[i].
+	var texts map[int]string
+	defer func() {
+		if invalid || texts != nil {
+			ts.fillTexts()
+			for i, text := range texts {
+				if i >= 0 {
+					ts.Texts[i] = text
+				} else {
+					ts.HiddenTexts[-1-i] = text
+				}
+			}
+		}
+	}()
+	for at.off < len(src) {
+		start := at
+		l.TokenStartCharIndex, l.TokenStartLine, l.TokenStartColumn = start.index, start.line, start.column()
+		l.galopChannel = @X@DefaultChannel
+		l.galopText = ""
+		ttype := @P@More
+		for ttype == @P@More {
+			from := at
+			// A predicate sees no type yet, as in ANTLR's NextToken.
+			l.galopType = 0
+			@P@Match(src, at, l.galopMode, &m, l)
+			invalid = invalid || m.invalid
+			switch {
+			case m.accepted && m.acts != nil:
+				at = m.end
+				ttype = l.galopRun(m.acts, from, at, int(m.ttype))
+				if l.galopPopFailed {
+					ts.Errors = append(ts.Errors, @X@SyntaxError{start.line, start.column(), "popMode with no saved mode at: '" + galop@X@Text(src[start.off:at.off]) + "'"})
+					ts.stop(start)
+					return
+				}
+			case m.accepted:
+				at = m.end
+				ttype = int(m.ttype)
+				if m.channel >= 0 {
+					l.galopChannel = int(m.channel)
+				}
+				// The token's mode commands, in order. popMode with no saved
+				// mode ends lexing, where ANTLR's lexer panics, with a
+				// located error.
+				for i := 0; i < len(m.ops); i += 2 {
+					switch k := m.ops[i]; {
+					case k == 1:
+						l.galopMode = int(m.ops[i+1])
+					case k == 2:
+						l.PushMode(int(m.ops[i+1]))
+					case len(l.galopModes) == 0:
+						ts.Errors = append(ts.Errors, @X@SyntaxError{start.line, start.column(), "popMode with no saved mode at: '" + galop@X@Text(src[start.off:at.off]) + "'"})
+						ts.stop(start)
+						return
+					default:
+						l.PopMode()
+					}
+				}
+			case m.stop.off >= len(src) && m.stop.index == at.index:
+				// A "more" token ran into the end of the input: ANTLR emits
+				// EOF from where that token started.
+				ts.Tokens = append(ts.Tokens, @X@Token{@X@EOF, int32(start.off), int32(at.off), int32(start.line), int32(start.column())})
+				return
+			default:
+				ts.recognitionError(start, m.stop)
+				if stopAtError {
+					ts.stop(start)
+					return
+				}
+				at = m.stop
+				if at.off < len(src) {
+					at = at.advance(@P@At(src, at.off))
+				}
+				ttype = @P@Skip
+			}
+		}
+		if ttype == @P@Skip {
+			continue
+		}
+		tok := @X@Token{int32(ttype), int32(start.off), int32(at.off), int32(start.line), int32(start.column())}
+		if l.galopChannel == @X@DefaultChannel {
+			if l.galopText != "" {
+				if texts == nil {
+					texts = map[int]string{}
+				}
+				texts[len(ts.Tokens)] = l.galopText
+			}
+			ts.Tokens = append(ts.Tokens, tok)
+		} else {
+			if l.galopText != "" {
+				if texts == nil {
+					texts = map[int]string{}
+				}
+				texts[-1-len(ts.Hidden)] = l.galopText
+			}
+			ts.Hidden = append(ts.Hidden, @X@HiddenToken{tok, int32(l.galopChannel), int32(len(ts.Tokens))})
+		}
+	}
+	ts.Tokens = append(ts.Tokens, @X@Token{@X@EOF, int32(at.off), int32(at.off), int32(at.line), int32(at.column())})
+}
+
+// recognitionError records that no token starts at start, having scanned to
+// stop, with ANTLR's message: the text from start through the code point at stop.
+func (ts *@X@Tokens) recognitionError(start, stop @P@Pos) {
+	end := stop.off
+	if end < len(ts.Src) {
+		_, size := @P@At(ts.Src, end)
+		end += size
+	}
+	ts.Errors = append(ts.Errors, @X@SyntaxError{start.line, start.column(), "token recognition error at: '" + galop@X@Text(ts.Src[start.off:end]) + "'"})
+	ts.ErrorAt = append(ts.ErrorAt, int32(len(ts.Tokens)))
+}
+
+// stop ends lexing at the error just recorded, which starts at start: EOF
+// goes there, and the error is read with it.
+func (ts *@X@Tokens) stop(start @P@Pos) {
+	if len(ts.ErrorAt) < len(ts.Errors) {
+		ts.ErrorAt = append(ts.ErrorAt, int32(len(ts.Tokens)))
+	}
+	ts.Tokens = append(ts.Tokens, @X@Token{@X@EOF, int32(start.off), int32(start.off), int32(start.line), int32(start.column())})
+	ts.Stopped = true
+}
+
+// @P@Skip and @P@More are the token types of ANTLR's skip and more commands.
+const (
+	@P@Skip = -3
+	@P@More = -2
+)
+`
+
+// goNativeNoPreds stands in for Sempred in a native lexer without
+// predicates, whose scan never evaluates one.
+val goNativeNoPreds = `
+// Sempred is never called: the grammar has no predicates.
+func (l *@X@Lexer) Sempred(localctx any, ruleIndex, predIndex int) bool { return true }
+`

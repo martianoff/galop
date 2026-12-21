@@ -91,18 +91,51 @@ func (l Lookup) ClassOf(c int) int {
     l.Ranges.Get(lo).Class
 }
 
+// An oracle evaluates the lexer's predicates: oracle(p, from, at) is
+// predicate p (an id into Model.Preds) met by a match that started at from,
+// with the input at at.
+
+// AlwaysTrue is the oracle of a lexer without predicates; ANTLR's simulator
+// assumes true without a recognizer too.
+func AlwaysTrue(p int, from Position, at Position) bool = true
+
+// resolve follows edge, a DFA edge or start, through its predicate decisions
+// to a state, ErrorEdge or DynamicEdge, evaluating them at at.
+func (d DFA) resolve(edge int, oracle func(int, Position, Position) bool, from Position, at Position) int {
+    var e = edge
+    // Reason 5: a decision tree is followed node by node.
+    for e <= NodeEdge {
+        val node = d.Nodes.Get(NodeEdge - e)
+        e = if (oracle(node.Pred, from, at)) node.IfTrue else node.IfFalse
+    }
+    e
+}
+
 // MatchDFA runs the DFA from pos over cps in lexer mode mode, longest match
-// first. A dynamic edge hands the whole token over to MatchATN.
-func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position, mode int = 0) MatchResult {
-    var state = d.Starts.Get(mode)
+// first, evaluating predicates with oracle. A dynamic edge hands the whole
+// token over to MatchATN, and so does an accepted token whose embedded
+// actions need to know where they were met.
+func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position, mode int = 0, oracle func(int, Position, Position) bool = AlwaysTrue) MatchResult = d.matchDFA(cps, lookup, from, mode, oracle) match {
+    case Matched(acc, _) if acc.At.IsEmpty() && d.Model.NeedsPositions(acc.Actions) => MatchATN(Sim(d.Model, 0), cps, lookup, from, mode, oracle)
+    case other => other
+}
+
+func (d DFA) matchDFA(cps Array[int], lookup Lookup, from Position, mode int, oracle func(int, Position, Position) bool) MatchResult {
+    var state = d.resolve(d.Starts.Get(mode), oracle, from, from)
+    if state == DynamicEdge {
+        return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode, oracle)
+    }
+    if state == ErrorEdge {
+        return NoMatch(from)
+    }
     var at = from
     var accepted = d.States.Get(state).Accept.Map((a) => Matched(a, from))
     // Reason 5 (a lexer's scan loop): it stops where the DFA has no edge.
     for at.Index < cps.Size() {
         val c = cps.Get(at.Index)
-        val next = d.Edges.Get(state).Get(lookup.ClassOf(c))
+        val next = d.resolve(d.Edges.Get(state).Get(lookup.ClassOf(c)), oracle, from, at.advance(c))
         if next == DynamicEdge {
-            return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode)
+            return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode, oracle)
         }
         if next == ErrorEdge {
             break
@@ -121,9 +154,9 @@ func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position, mode int = 0
     var steps = 0
     // Reason 5: EOF steps from the state the scan ended in.
     for eof >= 0 && at.Index >= cps.Size() && steps < d.States.Size() {
-        val next = d.Edges.Get(state).Get(eof)
+        val next = d.resolve(d.Edges.Get(state).Get(eof), oracle, from, at)
         if next == DynamicEdge {
-            return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode)
+            return MatchATN(Sim(d.Model, 0), cps, lookup, from, mode, oracle)
         }
         if next == ErrorEdge {
             break
@@ -146,15 +179,18 @@ func (d DFA) MatchDFA(cps Array[int], lookup Lookup, from Position, mode int = 0
 }
 
 // MatchATN runs ANTLR's lexer simulation directly on the ATN in lexer mode
-// mode, with no limit on rule-call depth.
-func MatchATN(sim Sim, cps Array[int], lookup Lookup, from Position, mode int = 0) MatchResult {
-    var configs = sim.Start(mode).configs()
+// mode, with no limit on rule-call depth, evaluating predicates with oracle
+// and noting where each embedded action was met (Accept.At).
+func MatchATN(sim Sim, cps Array[int], lookup Lookup, from Position, mode int = 0, oracle func(int, Position, Position) bool = AlwaysTrue) MatchResult {
+    val decideAt = (pos Position) Decide => Evaluated((p) => oracle(p, from, pos))
+    var configs = sim.Start(mode, decideAt(from), 0).configs()
     var at = from
     var accepted = sim.AcceptOf(configs).Map((a) => Matched(a, from))
     // Reason 5: the same scan loop over configuration sets.
     for at.Index < cps.Size() {
         val c = cps.Get(at.Index)
-        val reach = sim.Reach(configs, lookup.ClassOf(c)).configs()
+        val next = at.advance(c)
+        val reach = sim.Reach(configs, lookup.ClassOf(c), decideAt(next), next.Index - from.Index).configs()
         if reach.IsEmpty() {
             break
         }
@@ -170,7 +206,7 @@ func MatchATN(sim Sim, cps Array[int], lookup Lookup, from Position, mode int = 
     var steps = 0
     // Reason 5: EOF steps over configuration sets.
     for eof >= 0 && at.Index >= cps.Size() && steps < cps.Size() + sim.M.Out.Size() {
-        val reach = sim.Reach(configs, eof).configs()
+        val reach = sim.Reach(configs, eof, decideAt(at), at.Index - from.Index).configs()
         if reach.IsEmpty() {
             break
         }
@@ -191,8 +227,9 @@ func MatchATN(sim Sim, cps Array[int], lookup Lookup, from Position, mode int = 
     }
 }
 
-// Tokenize lexes input with d, starting at line 1, column 0.
-func (d DFA) Tokenize(input string) Lexed {
+// Tokenize lexes input with d, starting at line 1, column 0, evaluating
+// predicates with oracle. Embedded actions do nothing here.
+func (d DFA) Tokenize(input string, oracle func(int, Position, Position) bool = AlwaysTrue) Lexed {
     val cps = ArrayFromSlice(ToRunes(input)).Map((r) => int(r))
     val lookup = Lookup(d.Model.ClassRanges())
     val n = cps.Size()
@@ -214,7 +251,7 @@ func (d DFA) Tokenize(input string) Lexed {
         var tokenType = TypeMore
         for tokenType == TypeMore {
             val segment = at
-            tokenType = d.MatchDFA(cps, lookup, segment, modes.Mode) match {
+            tokenType = d.MatchDFA(cps, lookup, segment, modes.Mode, oracle) match {
                 case Matched(acc, end) => {
                     val effect = d.Model.EffectOf(acc.Actions)
                     modes = modes.Apply(d.Model.ModeOps(acc.Actions))

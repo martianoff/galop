@@ -1,0 +1,91 @@
+package lexgen
+
+import (
+    gostrings "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/g4"
+)
+
+// What every target shares to run a grammar's code in its lexer: embedded
+// actions, semantic predicates and the lexer's named actions. A lexer with
+// code is generated with a lexer object whose methods the code calls (see
+// each target's template), and its DFA is run by a scan that evaluates
+// predicates (PredNode) and hands accepted tokens with embedded actions to
+// that object.
+
+// LexerNamedActions are the named actions ANTLR gives a grammar's lexer, by
+// name: those written without a scope and those scoped to `lexer`. ANTLR's
+// lexer of a combined grammar gets every named action of the grammar and
+// keeps the same ones (its Grammar.defineAction), so a combined grammar's
+// `@header` reaches both its parser and its lexer.
+func LexerNamedActions(g g4.Grammar) HashMap[string, string] = g.Kind match {
+    case g4.ParserOnly() => EmptyHashMap[string, string]()
+    case _ => g.Actions.Filter((a) => a.Scope.GetOrElse("lexer") == "lexer")
+        .FoldLeft(EmptyHashMap[string, string](), (acc, a) => acc.Put(a.Name, a.Body))
+}
+
+// namedAction is the body of named action name, each line after the first
+// indented with indent as ANTLR's templates indent it, or "" when there is
+// none. A body that is not empty ends with a newline.
+func namedAction(named HashMap[string, string], name string, indent string) string = named.Get(name) match {
+    case Some(body) if gostrings.TrimSpace(body) != "" => indent + indented(gostrings.Trim(body, "\n"), indent) + "\n"
+    case _ => ""
+}
+
+// indented is code with every line after the first indented with indent, as
+// ANTLR's templates (StringTemplate's auto-indentation) place code: the code
+// keeps its own indentation within that. Lines with only spaces become empty.
+func indented(code string, indent string) string =
+    ArrayFromSlice(gostrings.Split(gostrings.ReplaceAll(code, "\r\n", "\n"), "\n")).ZipWithIndex().Map((li) =>
+        if (gostrings.TrimSpace(li.V1) == "") "" else if (li.V2 == 0) li.V1 else indent + li.V1
+    ).MkString("\n")
+
+// codeLists are the distinct action lists of d's accepting states that hold
+// an embedded action, each as (id, offset) pairs with every offset -1 (the
+// token's end), and each state's code: 0 for none, k > 0 for list k-1, and
+// -k for list k-1 when its embedded actions need the places they were met
+// (the lexer then matches the token again on the ATN, see Model.NeedsPositions).
+func codeLists(d DFA) Tuple[Array[Array[int]], Array[int]] {
+    val m = d.Model
+    val lists = d.States.Map((st) => st.Accept.Map(_.Actions).GetOrElse(EmptyArray[int]()))
+    val withCode = lists.Filter((l) => l.Exists((id) => m.Actions.Get(id).IsCustom()))
+    // The first list with each key, in state order.
+    val distinct = withCode.FoldLeft(EmptyArray[Array[int]](), (acc, l) =>
+        if (acc.Exists(_.MkString(",") == l.MkString(","))) acc else acc.Append(l))
+    val keys = distinct.Map(_.MkString(","))
+    val codes = lists.Map((l) => {
+        val k = keys.IndexOf(l.MkString(","))
+        if (k < 0) 0 else if (m.NeedsPositions(l)) -(k + 1) else k + 1
+    })
+    (distinct.Map((l) => l.FlatMap((id) => ArrayOf(id, -1))), codes)
+}
+
+// codeAccepts is what each DFA state accepts as the scan reports it: the
+// token type (0 for none) and channel (-1 for none) its commands give. For a
+// state whose actions include embedded ones the channel is none: the
+// actions are run one by one (see codeLists), and the type is only where
+// the token's type comes from when they set none.
+func codeAccepts(d DFA) Array[Tuple[int, int]] = d.States.Map((st) => st.Accept match {
+    case Some(acc) => {
+        val effect = d.Model.EffectOf(acc.Actions)
+        val code = acc.Actions.Exists((id) => d.Model.Actions.Get(id).IsCustom())
+        Tuple(effect.Type.GetOrElse(acc.Prediction), if (code) -1 else effect.Channel.GetOrElse(-1))
+    }
+    case None() => Tuple(TypeInvalid, -1)
+})
+
+// codeModeOps is modeOpLists for a lexer with code: the mode operations of a
+// state whose actions include embedded ones run with them, so it has none.
+func codeModeOps(d DFA) Tuple[Array[Array[int]], Array[int]] = modeOpLists(d.Copy(States = d.States.Map((st) =>
+    st.Copy(Accept = st.Accept.Filter((acc) => !acc.Actions.Exists((id) => d.Model.Actions.Get(id).IsCustom()))))))
+
+// ruleCode groups the embedded actions (or, with preds, the predicates) of m
+// by rule, in rule order: (rule, [(index, body)]), as ANTLR's templates
+// write a function per rule.
+func ruleCode(m Model, preds bool) Array[Tuple[int, Array[Tuple[int, string]]]] {
+    val sites = if (preds) m.Preds.Map((p) => (p.Rule, p.Index, p.Body))
+        else m.Actions.Collect({ case CustomAction(r, i, body) => (r, i, body) })
+    sites.Map(_.V1).Distinct().Map((r) => (r, sites.Collect({ case (sr, i, body) if sr == r => (i, body) })))
+}

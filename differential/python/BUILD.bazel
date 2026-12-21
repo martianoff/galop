@@ -1,5 +1,5 @@
 load("@pypi//:requirements.bzl", "requirement")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load(":defs.bzl", "py_code_test", "py_lexer_test", "py_parser_test")
 
 # Commands.g4 is the TypeScript target's lexer test grammar too.
@@ -29,6 +29,32 @@ py_lexer_test(
     grammar = "//differential/modes:Modes.g4",
     grammar_name = "Modes",
     inputs = "//differential/modes:modes_inputs.txt",
+)
+
+# PyActions.g4: embedded actions and predicates in lexer rules, with Python
+# code (see //differential/actions, which checks the Go lexers). Besides
+# lexer_test.py's tokens, actions_test.py checks what the actions see.
+py_lexer_test(
+    name = "pyactions",
+    antlr_module = "PyActions",
+    defines = ["lexerDepth=2"],
+    grammar = "PyActions.g4",
+    grammar_name = "PyActions",
+    inputs = "//differential/actions:actions_inputs.txt",
+)
+
+py_test(
+    name = "pyactions_actions_test",
+    size = "medium",
+    srcs = ["actions_test.py"],
+    args = ["$(rlocationpath //differential/actions:actions_inputs.txt)"],
+    data = ["//differential/actions:actions_inputs.txt"],
+    main = "actions_test.py",
+    deps = [
+        ":pyactions_lexers",
+        "@pypi//antlr4_python3_runtime",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # The caseInsensitive option (see //differential/caseinsensitive, which checks
@@ -374,5 +400,53 @@ py_binary(
            [":%s_lexers" % name for _, name, _, _, _, _ in _BENCH] + [
         requirement("antlr4-python3-runtime"),
         "@rules_python//python/runfiles",
+    ],
+)
+
+# PySeek.g4: actions that move the input (see seek_test.py), for ANTLR's
+# lexer and galop's antlr flavor.
+genrule(
+    name = "pyseek_antlr_py",
+    srcs = ["PySeek.g4"],
+    outs = ["pyseek/PySeek.py"],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/pyseek_antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -no-listener \
+            -Xexact-output-dir -o "$$out" $(location PySeek.g4)
+        cp "$$out"/PySeek.py $@
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "pyseek_galop_py",
+    srcs = [
+        "//cmd/galop",
+        "PySeek.g4",
+    ],
+    outs = ["pyseek/PySeekGalopLexer.py"],
+    cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Xexact-output-dir -o $(RULEDIR)/pyseek $(location PySeek.g4)",
+)
+
+py_library(
+    name = "pyseek_lexers",
+    srcs = [
+        ":pyseek_antlr_py",
+        ":pyseek_galop_py",
+    ],
+    imports = ["pyseek"],
+)
+
+py_test(
+    name = "pyseek_test",
+    size = "small",
+    srcs = ["seek_test.py"],
+    main = "seek_test.py",
+    deps = [
+        ":pyseek_lexers",
+        "@pypi//antlr4_python3_runtime",
     ],
 )
