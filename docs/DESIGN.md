@@ -2966,8 +2966,10 @@ flowchart LR
   as `pushNewRecursionContext` does. A child's parent and invoking state are
   set when its parent finishes, the root's when the parse ends, so contexts
   of an SLL pass that fails or of an item the parse retries are dropped
-  without trace. Each call site stays monomorphic, which is what lets the
-  flavor keep up with ANTLR's SLL parse on short inputs.
+  without trace. Each call site stays monomorphic. Where the SLL pass fails,
+  the input mostly has a syntax error, so the LL pass builds a tree, cheaper
+  to give up than contexts; in the rare case it is valid, the replay builds
+  the contexts from it.
 - **`BailErrorStrategy`**: the bail replay finds the error, and the parser's
   own strategy throws: its `recover` for a failed prediction or predicate
   (reported first, as ANTLR's rule reports it), its `recoverInline` for a
