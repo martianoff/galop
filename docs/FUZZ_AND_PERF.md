@@ -8,9 +8,9 @@ Two harnesses guard the generated parsers.
 
 Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
-whose expression rule is left-recursive). The [Python gate](#the-python-gate) and the
-[TypeScript gate](#the-typescript-gate) hold galop's Python and TypeScript
-parsers to the same rules. The input generator works for any grammar
+whose expression rule is left-recursive). The [Python gate](#the-python-gate), the
+[TypeScript gate](#the-typescript-gate) and the [Java gate](#the-java-gate) hold
+galop's Python and TypeScript parsers and its Java lexers to the same rules. The input generator works for any grammar
 galop accepts.
 
 ```mermaid
@@ -572,3 +572,49 @@ says: allocation depends on the V8 version, so a local Node.js measures its own.
 The baseline is the median of three CI runs. On those runs galop took 0.15 to
 0.16 of the faster ANTLR runtime's time on the GALA corpus, and 0.31 to 0.36 on
 SigNoz's expressions.
+
+## The Java gate
+
+`bazel run //differential/java:perfgate` measures galop's native Java lexers
+against ANTLR's Java lexers (ANTLR 4.13.1's generated code on its Java runtime,
+4.13.2) at their fastest: ANTLR's `nextToken` loop with no error listener, its
+DFA cache shared by every lexer of the process as ANTLR shares it. The JDK is
+rules_java's (see `.bazelrc`). The parser stages of the Java target add their
+workloads as they land. The inputs:
+
+- **signoz:** SigNoz's filter expressions
+  ([`differential/signoz/exprs.json`](../differential/signoz/exprs.json)), with
+  SigNoz's `FilterQuery.g4`;
+- **signoz-1k:** the same expressions joined with `OR` into 100 queries of
+  about 1 KB;
+- **gala:** every third file of the GALA corpus.
+
+It writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
+judges it against
+[`differential/perf/java_baseline.json`](../differential/perf/java_baseline.json)
+with the [rules](#the-baselines-rules) the other gates use.
+
+- **Ratios, within 40%:** `<input>/w1/warm/native-vs-antlr`, galop's warm time
+  over ANTLR's in the same round, after a second of passes of each for the JIT
+  (the median over seven rounds of each round's ratio, each sample at least
+  50 ms). An input with a ratio worse than its baseline is timed again, and
+  judged on the better of the two. `<input>/w1/cold/native-vs-antlr` is one
+  pass in a fresh JVM, class loading and ANTLR's ATN deserialization or
+  galop's table decoding included, galop's median over ANTLR's, of seven JVMs
+  each.
+- **Counters, within 20%:** `native/<input>/bytes-per-pass`, the bytes galop's
+  lexer allocates in one warm pass, the median of seven, from the JVM's
+  per-thread allocation counter. It does not depend on the machine's speed.
+
+CI runs it in the `performance gate` job after the TypeScript gate, enforcing,
+under its own time budget (10 minutes): a cold cache skips it with a notice. Its
+numbers are in the `perf` artifact (`perf-java.json`).
+
+```sh
+bazel run //differential/java:perfgate                   # report against the baseline
+bazel run //differential/java:perfgate -- --enforce=true # exit 1 on a regression
+bazel run //differential/java:perfgate -- --update=differential/perf/java_baseline.json
+```
+
+Both kinds of number are set from CI runs (ubuntu-latest), as the baseline's note
+says.

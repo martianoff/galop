@@ -1,0 +1,1160 @@
+package lexgen
+
+import (
+    "strconv"
+    gostrings "strings"
+    galastrings "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+
+    "github.com/martianoff/galop/codegen"
+)
+
+// The Java target's `native` flavor lexer: a class with no dependency that
+// turns a string into token arrays, as the TypeScript native lexer does. It
+// runs the scanner the other targets run, from tables decoded when the class
+// loads, and reports token recognition errors as ANTLR's Java runtime words
+// them.
+
+// NativeJavaLexerFile generates the native Java lexer of in's grammar as
+// file name, declaring class className in package pkg (none when empty).
+func NativeJavaLexerFile(in codegen.Input, opts codegen.Options, name string, className string) Either[Array[string], codegen.OutputFile] =
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeJava(d, in.Grammar.Name, in.Grammar.Channels, opts.Package, className)))
+
+// javaNativeNames are the names the native lexer class declares itself, and
+// those the parser class declares next to the token constants it re-declares:
+// a token, channel or mode named like one of them (`Tokens`) gets a trailing
+// underscore.
+val javaNativeNames = ArrayOf(
+    "EOF", "Token", "Tokens", "HiddenToken", "LexError", "LexerModeError", "lex", "tokenName",
+    "LITERAL_NAMES", "SYMBOLIC_NAMES", "DEFAULT_CHANNEL", "HIDDEN_CHANNEL",
+    "Node", "Tree", "Terminal", "ParseError", "NO_VIABLE_ALT", "INPUT_MISMATCH", "FAILED_PREDICATE",
+    "RULE_NAMES", "mergeErrors",
+)
+
+// javaReserved are Java's keywords and literals, and the contextual keywords
+// a field cannot be named. Token names start with an upper-case letter, so
+// only channel and mode names can be one.
+val javaReserved = ArrayOf(
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
+    "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float",
+    "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native",
+    "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp",
+    "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void",
+    "volatile", "while", "true", "false", "null", "var", "yield", "record", "sealed", "permits", "_",
+)
+
+// JavaGlobals are the types the native lexer and parser classes name, and
+// the package their qualified names start with: a field named like one would
+// hide it where the code calls a static method (`String.valueOf`). A test
+// (java/target_test.gala) checks that the generated classes name no other.
+val JavaGlobals = ArrayOf(
+    "ArrayList", "Arrays", "BitSet", "Character", "HashMap", "HashSet", "Integer", "List", "Math", "Object",
+    "Override", "RuntimeException", "String", "StringBuilder", "System", "java",
+)
+
+// NativeJavaName is a token, channel or mode name's constant in the native
+// Java classes: with a trailing underscore when the class declares the name
+// itself, uses it as a type, the language reserves it, or it starts with an
+// underscore (the classes' private names do).
+func NativeJavaName(name string) string =
+    if (javaNativeNames.Contains(name) || JavaGlobals.Contains(name) || javaReserved.Contains(name) || gostrings.HasPrefix(name, "_")) name + "_" else name
+
+// EmitNativeJava renders d as the native flavor's Java lexer class
+// className, in package pkg, for the grammar named grammar, with its
+// `channels {}` names. Like the TypeScript native lexer, it knows every token
+// type of the grammar, the parser's `tokens {}` included, and its name lists
+// are indexed by type.
+func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, className string) string {
+    val vocab = d.Model.ATN.Vocab
+    val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
+        val lit = vocab.LiteralName(t).Filter((l) => !gostrings.Contains(l, "\\")).Map((l) => " // " + l).GetOrElse("")
+        s"  public static final int ${NativeJavaName(vocab.Names.Get(t))} = $t;$lit"
+    })
+    val chans = ArrayOf("  public static final int DEFAULT_CHANNEL = 0;", "  public static final int HIDDEN_CHANNEL = 1;")
+        .AppendAll(channels.ZipWithIndex().Map((ci) => s"  public static final int ${NativeJavaName(ci.V1)} = ${ci.V2 + 2};"))
+        // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
+        .AppendAll(modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => s"  public static final int ${NativeJavaName(mi.V1)} = ${mi.V2};"))
+    val names = ArrayOf(
+        JavaStrings("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
+        JavaStrings("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
+    ).MkString("\n")
+    fill(
+        javaNativeLexerTemplate,
+        "@PACKAGE@", JavaPackage(pkg),
+        "@CLASS@", className,
+        "@GRAMMAR@", grammar,
+        "@GRAMMARFILE@", grammar + ".g4",
+        "@STATS@", dfaStats(d),
+        "@TYPES@", types.MkString("\n"),
+        "@CHANNELS@", chans.MkString("\n"),
+        "@NAMES@", names,
+        "@MAXTYPE@", strconv.Itoa(vocab.MaxType()),
+        "@TABLES@", javaTables(d),
+        "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate,
+        "@BITSETS@", if (d.HasDynamicEdges()) javaSimHelpers else "",
+    )
+}
+
+// JavaPackage is the package declaration of a generated class, a line and a
+// blank line; none for the default package.
+func JavaPackage(pkg string) string = if (pkg == "") "" else s"package $pkg;\n\n"
+
+// JavaQuote is s as a Java string literal. Characters outside printable
+// ASCII are escaped, and never as a Unicode escape that Java would read
+// before the literal (a line break, a quote or a backslash).
+func JavaQuote(s string) string =
+    "\"" + ArrayFromSlice(ToRunes(s)).Map((r) => javaChar(int(r))).MkString("") + "\""
+
+// javaChar is code point c in a Java string literal.
+func javaChar(c int) string = c match {
+    case 0x22 => "\\\""
+    case 0x5c => "\\\\"
+    case 0x0a => "\\n"
+    case 0x0d => "\\r"
+    case 0x09 => "\\t"
+    case _ if c < 0x20 => "\\" + leftPad(strconv.FormatInt(int64(c), 8), 3)
+    case _ if c < 0x7f => string(rune(c))
+    case _ if c < 0x10000 => javaUnicode(c)
+    // A code point beyond the BMP is a surrogate pair.
+    case _ => javaUnicode(0xd800 + (c - 0x10000) / 0x400) + javaUnicode(0xdc00 + (c - 0x10000) % 0x400)
+}
+
+// javaUnicode is UTF-16 code unit u as a Java Unicode escape.
+func javaUnicode(u int) string = "\\u" + leftPad(strconv.FormatInt(int64(u), 16), 4)
+
+// leftPad pads s with zeros on the left to n characters.
+func leftPad(s string, n int) string = galastrings.S(s).PadLeft(n, '0').ToString()
+
+// JavaStrings renders a documented, public, unmodifiable list of strings,
+// decoded from one string when the class loads: Java compiles an array
+// initializer to code, and a class's initializer cannot pass 64 KB.
+func JavaStrings(name string, values Array[string], doc string) string =
+    s"  /** $name $doc */\n  public static final List<String> $name = _strings(${javaChunks(values.Map((v) => v + "\u0000").MkString(""))});\n"
+
+// javaDigits are the 64 characters JavaInts encodes numbers with: printable
+// ASCII from '0', without the backslash, so that the strings need no escape.
+// The first 32 end a number, the others carry five more bits of it.
+val javaDigits = ArrayFromSlice(gostrings.Split("0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnop", ""))
+
+// javaVarint is n (not negative) in javaDigits, five bits a digit, lowest
+// first.
+func javaVarint(n int) string = if (n < 32) javaDigits.Get(n) else javaDigits.Get(32 + n % 32) + javaVarint(n / 32)
+
+// JavaEncode is values as JavaInts stores them: each zigzag-encoded (0, -1,
+// 1, -2, ... as 0, 1, 2, 3, ...) in javaVarint.
+func JavaEncode(values Array[int]) string =
+    values.Map((v) => javaVarint(if (v >= 0) 2 * v else -2 * v - 1)).MkString("")
+
+// javaChunkSize is the most code points a string constant holds here: the
+// class file format limits one to 65,535 bytes, and a code point takes up to
+// six (a surrogate pair, three bytes each).
+val javaChunkSize = 10000
+
+// javaChunks is text, which needs no escape, as a Java array of string
+// constants (new String[] {...}) of at most javaChunkSize characters each,
+// written 100 characters to a line.
+func javaChunks(text string) string {
+    val chars = ArrayFromSlice(ToRunes(text)).Map((r) => string(r))
+    val chunks = if (chars.IsEmpty()) ArrayOf(EmptyArray[string]()) else chars.Grouped(javaChunkSize)
+    "new String[] {\n" + chunks.Map((chunk) =>
+        (if (chunk.IsEmpty()) ArrayOf(EmptyArray[string]()) else chunk.Grouped(100))
+            .Map((line) => "      " + JavaQuote(line.MkString(""))).MkString(" +\n") + ",").MkString("\n") + "\n    }"
+}
+
+// JavaInts renders a private static int array, decoded when the class loads
+// from the string JavaEncode makes of values, with its comment ("// <name>
+// <doc>"; none when doc is empty).
+func JavaInts(name string, values Array[int], doc string) string =
+    (if (doc == "") "" else "  // " + gostrings.ReplaceAll(s"$name $doc", "\n// ", "\n  // ") + "\n") +
+        s"  private static final int[] $name = _ints(${javaChunks(JavaEncode(values))});\n"
+
+// JavaIntLists renders a private static int[][], lists, stored as JavaInts
+// stores their concatenation, with where each starts.
+func JavaIntLists(name string, lists Array[Array[int]], doc string) string =
+    (if (doc == "") "" else "  // " + gostrings.ReplaceAll(s"$name $doc", "\n// ", "\n  // ") + "\n") +
+        s"  private static final int[][] $name = _split(_ints(${javaChunks(JavaEncode(lists.FlatMap((l) => l)))}),\n" +
+        s"      _ints(${javaChunks(JavaEncode(codegen.Offsets(lists.Map(_.Size()))))}));\n"
+
+// javaTables renders the DFA and, when it has dynamic edges, the lexer ATN
+// and its simulator.
+func javaTables(d DFA) string {
+    val m = d.Model
+    val numClasses = m.Classes.Size()
+    val accepts = d.States.Map((st) => st.Accept match {
+        case Some(acc) => {
+            val effect = m.EffectOf(acc.Actions)
+            Tuple(effect.Type.GetOrElse(acc.Prediction), effect.Channel.GetOrElse(-1))
+        }
+        case None() => Tuple(TypeInvalid, -1)
+    })
+    val ranges = m.ClassRanges()
+    val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
+    val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
+    val (opLists, accModes) = modeOpLists(d)
+    val tables = ArrayOf(
+        s"  // _NUM_CLASSES is the number of input classes: code points every\n  // transition treats alike.\n  private static final int _NUM_CLASSES = $numClasses;\n",
+        s"  // _DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n  // keeps; the token is then matched on the ATN.\n  private static final int _DYNAMIC = $DynamicEdge;\n",
+        s"  // _EOF_CLASS is the input class of the end of the input, -1 when no rule\n  // matches EOF.\n  private static final int _EOF_CLASS = ${m.EOFClass()};\n",
+        JavaInts("_ASCII", ascii, "is the class of each ASCII code point."),
+        JavaInts("_RANGE_LO", high.Map(_.Lo), "holds the first code point of each run of one class above ASCII."),
+        JavaInts("_RANGE_CLASS", high.Map(_.Class), "is the class of each run in _RANGE_LO."),
+        JavaInts("_EDGES", d.Edges.FlatMap((row) => row),
+            s"is the DFA, ${d.States.Size()} states by $numClasses classes: _EDGES[s * _NUM_CLASSES + c]\n// is the next state, -1 to stop, or _DYNAMIC."),
+        JavaInts("_ACC_TYPE", accepts.Map(_.V1), "is the token type each DFA state accepts (0: none); skip and more\n// are ANTLR's Lexer.SKIP and Lexer.MORE."),
+        JavaInts("_ACC_CHANNEL", accepts.Map(_.V2), "is the channel each accepting state sets, or -1."),
+        JavaInts("_MODE_STARTS", d.Starts, "is each lexer mode's start state."),
+        JavaInts("_ACC_MODES", accModes, "indexes each accepting state's mode operations in _MODE_OPS."),
+        JavaIntLists("_MODE_OPS", opLists, "are the mode operations a token's commands run, in order, as\n// kind, mode pairs: 1 mode(m), 2 pushMode(m), 3 popMode."),
+    )
+    tables.MkString("\n") + (if (d.HasDynamicEdges()) javaATNTables(m) else "")
+}
+
+// javaATNTables renders the lexer ATN for the runtime simulator.
+func javaATNTables(m Model) string {
+    val sets = m.Out.FlatMap((out) => out.Collect({ case Consume(_, _, in) => bitString(in) })).Distinct()
+    val actLists = m.Out.FlatMap((out) => out.Collect({ case Act(_, acts) => acts.MkString(",") })).Distinct()
+    val trans = m.Out.Map((out) => out.FlatMap((e) => e match {
+        case Eps(target) => ArrayOf(0, target, 0)
+        case Call(target, follow) => ArrayOf(1, target, follow)
+        case Consume(target, _, in) => ArrayOf(2, target, sets.IndexOf(bitString(in)))
+        case Act(target, acts) => ArrayOf(3, target, actLists.IndexOf(acts.MkString(",")))
+    }))
+    val flags = ArrayTabulate(m.Out.Size(), (s) =>
+        (if (m.IsStop.Get(s)) 1 else 0) + (if (m.NonGreedy.Get(s)) 2 else 0) + (if (m.EpsilonOnly.Get(s)) 4 else 0)
+    )
+    val stateType = ArrayTabulate(m.Out.Size(), (s) => if (m.IsStop.Get(s)) m.TokenType(s) else 0)
+    val actType = m.Actions.Map((a) => a match {
+        case SkipAction() => TypeSkip
+        case MoreAction() => TypeMore
+        case TypeAction(t) => t
+        case _ => 0
+    })
+    val actChannel = m.Actions.Map((a) => a match {
+        case ChannelAction(c) => c
+        case _ => -1
+    })
+    val actMode = m.Actions.ZipWithIndex().Map((ai) => m.ModeOps(ArrayOf(ai.V2)))
+    val classSets = sets.Map((b) => ArrayFromSlice(gostrings.Split(b, "")).ZipWithIndex().Collect({ case (bit, c) if bit == "1" => c }))
+    ArrayOf(
+        "",
+        JavaInts("_STATE_FLAGS", flags, "holds each ATN state's flags: 1 rule stop, 2 non-greedy decision, 4\n// epsilon only."),
+        JavaInts("_STATE_TYPE", stateType, "is the token type of each rule stop state's rule (0 for fragments)."),
+        JavaInts("_TRANS_START", codegen.Offsets(trans.Map(_.Size() / 3)), "indexes each ATN state's first transition in _TRANS, in threes."),
+        JavaInts("_TRANS", trans.FlatMap((out) => out), "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n// 1 rule call, 2 consume, 3 actions), target state, and the follow state,\n// set or action list."),
+        JavaIntLists("_SET_LISTS", classSets, "are the classes each consuming transition's set matches."),
+        "  // _SETS are _SET_LISTS as sets.\n  private static final BitSet[] _SETS = _bitSets(_SET_LISTS);\n",
+        JavaIntLists("_ACT_LISTS", actLists.Map((l) => ArrayFromSlice(gostrings.Split(l, ",")).Map((a) => intArg(a).GetOrElse(0))), "are the action ids each actions transition appends."),
+        JavaInts("_ACT_TYPE", actType, "is the type each action sets (0: none)."),
+        JavaInts("_ACT_CHANNEL", actChannel, "is the channel each action sets (-1: none)."),
+        JavaIntLists("_MODE_TARGETS", m.ModeTargets, "are each mode's token rules' start states, in priority order."),
+        JavaInts("_ACT_MODE_KIND", actMode.Map(_.HeadOption().GetOrElse(0)), "is the mode operation each action runs (0: none), as in _MODE_OPS."),
+        JavaInts("_ACT_MODE_ARG", actMode.Map(_.LastOption().GetOrElse(0)), "is the mode each action's mode operation names."),
+    ).MkString("\n")
+}
+
+// javaNativeLexerTemplate is the native lexer class.
+val javaNativeLexerTemplate = `// Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
+@PACKAGE@import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.HashSet;
+import java.util.List;
+
+/**
+ * The lexer of the @GRAMMAR@ grammar, generated by galop.
+ *
+ * <p>{@code lex(src)} gives the tokens ANTLR 4.13's Java lexer gives for src,
+ * with their types, channels, lines and columns, as parallel arrays: skipped
+ * tokens are dropped and off-channel ones go to {@code Tokens.hidden}. Where no
+ * token matches it records ANTLR's token recognition error and skips what
+ * ANTLR's lexer skips, so it always reaches the end of the input. It needs no
+ * runtime, and any number of threads may lex at once.
+ *
+ * <p>Matching runs a DFA computed when the code was generated (@STATS@).
+ */
+public final class @CLASS@ {
+  private @CLASS@() {}
+
+  // EOF and the constants below are the token types of the @GRAMMAR@ grammar,
+  // numbered as ANTLR numbers them.
+  public static final int EOF = -1;
+@TYPES@
+
+  // Token channels: a parser reads the tokens on the default channel; the
+  // others hold off-channel tokens such as comments.
+@CHANNELS@
+
+@NAMES@
+  /**
+   * tokenName is how ANTLR names token type t in messages: its literal, its
+   * symbolic name, or {@code <EOF>}.
+   */
+  public static String tokenName(int t) {
+    if (t == EOF) {
+      return "<EOF>";
+    }
+    if (t <= 0 || t > @MAXTYPE@) {
+      return "<" + t + ">";
+    }
+    String literal = LITERAL_NAMES.get(t);
+    return literal.isEmpty() ? SYMBOLIC_NAMES.get(t) : literal;
+  }
+
+  /**
+   * Token is one token: its type, the span [start, end) of its text in the
+   * source, as string indexes, and the line (from 1) and column (in code
+   * points, from 0) where it starts, as ANTLR counts them. The EOF token is
+   * empty and sits at the end of the input.
+   */
+  public static class Token {
+    public final int type;
+    public final int start;
+    public final int end;
+    public final int line;
+    public final int column;
+
+    public Token(int type, int start, int end, int line, int column) {
+      this.type = type;
+      this.start = start;
+      this.end = end;
+      this.line = line;
+      this.column = column;
+    }
+  }
+
+  /**
+   * HiddenToken is a token on a channel other than the default one, such as a
+   * comment. next is the index in Tokens of the first default-channel token
+   * after it.
+   */
+  public static final class HiddenToken extends Token {
+    public final int channel;
+    public final int next;
+
+    public HiddenToken(int type, int start, int end, int line, int column, int channel, int next) {
+      super(type, start, end, line, column);
+      this.channel = channel;
+      this.next = next;
+    }
+  }
+
+  /**
+   * LexError is a token recognition error at a line (from 1) and column (in
+   * code points, from 0), with ANTLR's message.
+   */
+  public static final class LexError {
+    public final int line;
+    public final int column;
+    public final String msg;
+
+    public LexError(int line, int column, String msg) {
+      this.line = line;
+      this.column = column;
+      this.msg = msg;
+    }
+
+    @Override
+    public String toString() {
+      return "line " + line + ":" + column + " " + msg;
+    }
+  }
+
+  /**
+   * LexerModeError says lexing stopped because a token's popMode found no
+   * saved mode (ANTLR's runtime throws EmptyStackException there). errors
+   * holds the token recognition errors lexing met before it, then the mode
+   * error itself, a LexError at the start of the token that popped, all in
+   * input order; line, column and msg are the mode error's.
+   */
+  public static final class LexerModeError extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    // transient: a List need not be serializable, and nothing serializes the error.
+    public final transient List<LexError> errors;
+    public final int line;
+    public final int column;
+    public final String msg;
+
+    public LexerModeError(List<LexError> errors) {
+      super(errors.get(errors.size() - 1).toString());
+      LexError last = errors.get(errors.size() - 1);
+      this.errors = errors;
+      this.line = last.line;
+      this.column = last.column;
+      this.msg = last.msg;
+    }
+  }
+
+  /**
+   * Tokens is a lexed input: the default-channel tokens a parser reads,
+   * ending with EOF, as parallel arrays (types, starts, ends, lines,
+   * columns); the other channels' tokens, in input order (hidden); and the
+   * token recognition errors, after each of which lexing went on. stopped is
+   * true when lex was asked to stop at the first error and met one: the
+   * tokens then end with an EOF where the error starts, and errors holds that
+   * error alone.
+   *
+   * <p>errorAt is, for each of errors, the index of the first default-channel
+   * token after it. ANTLR's lexer runs as its token stream is read, so it
+   * reports errors[i] when a parser first reads token errorAt[i].
+   *
+   * <p>A program may change token types before parsing, as long as it keeps
+   * the EOF token; a parser reads only the types.
+   */
+  public static final class Tokens {
+    public final String src;
+    public final int[] types;
+    public final int[] starts;
+    public final int[] ends;
+    public final int[] lines;
+    public final int[] columns;
+    public final List<HiddenToken> hidden;
+    public final List<LexError> errors;
+    public final int[] errorAt;
+    public final boolean stopped;
+
+    public Tokens(String src, int[] types, int[] starts, int[] ends, int[] lines, int[] columns,
+        List<HiddenToken> hidden, List<LexError> errors, int[] errorAt, boolean stopped) {
+      this.src = src;
+      this.types = types;
+      this.starts = starts;
+      this.ends = ends;
+      this.lines = lines;
+      this.columns = columns;
+      this.hidden = hidden;
+      this.errors = errors;
+      this.errorAt = errorAt;
+      this.stopped = stopped;
+    }
+
+    /** length is the number of tokens, EOF included. */
+    public int length() {
+      return types.length;
+    }
+
+    /** token is token i as a Token. */
+    public Token token(int i) {
+      return new Token(types[i], starts[i], ends[i], lines[i], columns[i]);
+    }
+
+    /**
+     * text is the text of token i: its slice of src, or "&lt;EOF&gt;" for
+     * EOF. An EOF token after a "more" token that ran into the end of the
+     * input holds that token's text, as ANTLR's does.
+     */
+    public String text(int i) {
+      if (types[i] == EOF && starts[i] == ends[i]) {
+        return "<EOF>";
+      }
+      return src.substring(starts[i], ends[i]);
+    }
+
+    /** hiddenText is the text of off-channel token i. */
+    public String hiddenText(int i) {
+      HiddenToken h = hidden.get(i);
+      return src.substring(h.start, h.end);
+    }
+
+    /**
+     * hiddenBefore lists the off-channel tokens between token i-1 and token i
+     * (all those before token 0 for i == 0): the comments in front of token i.
+     */
+    public List<HiddenToken> hiddenBefore(int i) {
+      int lo = 0;
+      int hi = hidden.size();
+      while (lo < hi) {
+        int mid = (lo + hi) >>> 1;
+        if (hidden.get(mid).next < i) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      int end = lo;
+      while (end < hidden.size() && hidden.get(end).next == i) {
+        end++;
+      }
+      return hidden.subList(lo, end);
+    }
+  }
+
+  /** lex lexes src from line 1, column 0, in the first lexer mode. */
+  public static Tokens lex(String src) {
+    return lex(src, 1, 0, 0, false);
+  }
+
+  /**
+   * lex lexes src with the @GRAMMAR@ grammar's lexer, counting lines from
+   * line and the first line's columns from column (for text cut from a larger
+   * input), starting in lexer mode mode (one of the mode constants), as
+   * ANTLR's lexer does after Lexer.mode(mode).
+   *
+   * <p>Where no token matches, it records ANTLR's token recognition error and
+   * goes on, as ANTLR's lexer does. With stopAtError it stops at the first one
+   * instead: the tokens before it, then EOF where it starts, with stopped set
+   * (see Tokens). A token whose popMode finds no saved mode throws
+   * LexerModeError.
+   */
+  public static Tokens lex(String src, int line, int column, int mode, boolean stopAtError) {
+    return new _Scanner(src).lex(line, column, mode, stopAtError);
+  }
+
+  private static final int _SKIP = -3;
+  private static final int _MORE = -2;
+
+  // _escape is s with newlines, carriage returns and tabs escaped, as
+  // ANTLR's Java runtime shows text in a token recognition error
+  // (Lexer.getErrorDisplay).
+  private static String _escape(String s) {
+    return s.replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r");
+  }
+
+  // _classOf is the input class of code point c.
+  private static int _classOf(int c) {
+    if (c < 128) {
+      return _ASCII[c];
+    }
+    int lo = 0;
+    int hi = _RANGE_LO.length;
+    while (lo < hi) {
+      int mid = (lo + hi) >>> 1;
+      if (_RANGE_LO[mid] <= c) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return _RANGE_CLASS[lo - 1];
+  }
+
+  // _Ints is a growable int array.
+  private static final class _Ints {
+    int[] a;
+    int n;
+
+    _Ints(int capacity) {
+      a = new int[capacity];
+    }
+
+    void add(int v) {
+      if (n == a.length) {
+        a = Arrays.copyOf(a, 2 * n + 1);
+      }
+      a[n++] = v;
+    }
+
+    int[] toArray() {
+      return Arrays.copyOf(a, n);
+    }
+  }
+
+  // _Scanner lexes one input: its code points' input classes, and what the
+  // last match found.
+  private static final class _Scanner {
+    final String src;
+    // classes is the input class of each code point, by index (the first n
+    // entries); off is each code point's string index and, last, the
+    // string's length, or null when every code point is one UTF-16 unit, so
+    // that the two count alike; newlines are the indexes of the code points
+    // that are newlines (the first nls entries).
+    final int[] classes;
+    int[] off;
+    int n;
+    int[] newlines = new int[64];
+    int nls;
+    // What match found: where the longest match ends (-1 for none), its
+    // token type, channel and mode operations, and where the scan stopped.
+    int mEnd = -1;
+    int mType;
+    int mChannel = -1;
+    int mStop;
+    int[] mOps = _MODE_OPS[0];
+
+    // The constructor computes the input classes. ANTLR's Java lexer reads
+    // code points, as its CharStreams.fromString decodes them; a lone
+    // surrogate is a code point of its own.
+    _Scanner(String text) {
+      src = text;
+      int len = text.length();
+      int[] out = new int[len];
+      int[] ascii = _ASCII;
+      int[] o = null;
+      int k = 0;
+      for (int i = 0; i < len; i++) {
+        char c = text.charAt(i);
+        if (c < 128) {
+          if (o != null) {
+            o[k] = i;
+          }
+          if (c == '\n') {
+            if (nls == newlines.length) {
+              newlines = Arrays.copyOf(newlines, 2 * nls);
+            }
+            newlines[nls++] = k;
+          }
+          out[k++] = ascii[c];
+          continue;
+        }
+        if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(text.charAt(i + 1))) {
+          if (o == null) {
+            o = new int[len + 1];
+            for (int j = 0; j < k; j++) {
+              o[j] = j;
+            }
+          }
+          o[k] = i;
+          out[k++] = _classOf(Character.toCodePoint(c, text.charAt(i + 1)));
+          i++;
+          continue;
+        }
+        if (o != null) {
+          o[k] = i;
+        }
+        out[k++] = _classOf(c);
+      }
+      if (o != null) {
+        o[k] = len;
+      }
+      classes = out;
+      off = o;
+      n = k;
+    }
+
+    // offset is the string index of code point i.
+    int offset(int i) {
+      return off == null ? i : off[i];
+    }
+
+    // slice is the text of code points [i, j).
+    String slice(int i, int j) {
+      return src.substring(offset(i), offset(j));
+    }
+
+    Tokens lex(int line, int column, int mode, boolean stopAtError) {
+      int nl = 0;
+      _Ints types = new _Ints(16 + n / 4);
+      _Ints starts = new _Ints(16 + n / 4);
+      _Ints ends = new _Ints(16 + n / 4);
+      _Ints lines = new _Ints(16 + n / 4);
+      _Ints columns = new _Ints(16 + n / 4);
+      List<HiddenToken> hidden = new ArrayList<>();
+      List<LexError> errors = new ArrayList<>();
+      _Ints errorAt = new _Ints(4);
+      int at = 0;
+      // The modes pushMode saved.
+      _Ints saved = new _Ints(4);
+      while (at < n) {
+        int start = at;
+        int startLine = line;
+        int startColumn = column;
+        int channel = DEFAULT_CHANNEL;
+        int ttype = _MORE;
+        while (ttype == _MORE) {
+          match(at, mode);
+          int end = mEnd;
+          ttype = mType;
+          if (end >= 0) {
+            if (mChannel >= 0) {
+              channel = mChannel;
+            }
+            // The token's mode commands, in order. popMode with no saved mode
+            // ends lexing, as in ANTLR, but located, with the errors met
+            // before it.
+            int[] ops = mOps;
+            for (int k = 0; k < ops.length; k += 2) {
+              int kind = ops[k];
+              if (kind == 1) {
+                mode = ops[k + 1];
+              } else if (kind == 2) {
+                saved.add(mode);
+                mode = ops[k + 1];
+              } else if (saved.n > 0) {
+                mode = saved.a[--saved.n];
+              } else {
+                errors.add(new LexError(startLine, startColumn,
+                    "popMode with no saved mode at: '" + _escape(slice(start, end)) + "'"));
+                throw new LexerModeError(errors);
+              }
+            }
+          } else if (mStop >= n && mStop == at) {
+            // A "more" token ran into the end of the input: ANTLR emits EOF
+            // from where that token started.
+            types.add(EOF);
+            starts.add(offset(start));
+            ends.add(offset(at));
+            lines.add(startLine);
+            columns.add(startColumn);
+            return new Tokens(src, types.toArray(), starts.toArray(), ends.toArray(), lines.toArray(),
+                columns.toArray(), hidden, errors, errorAt.toArray(), false);
+          } else {
+            // ANTLR reports the text from the token's start through the code
+            // point the scan stopped at, then skips that one.
+            int stop = mStop;
+            errors.add(new LexError(startLine, startColumn,
+                "token recognition error at: '" + _escape(slice(start, Math.min(stop + 1, n))) + "'"));
+            errorAt.add(types.n);
+            if (stopAtError) {
+              int o = offset(start);
+              types.add(EOF);
+              starts.add(o);
+              ends.add(o);
+              lines.add(startLine);
+              columns.add(startColumn);
+              List<LexError> first = new ArrayList<>();
+              first.add(errors.get(errors.size() - 1));
+              return new Tokens(src, types.toArray(), starts.toArray(), ends.toArray(), lines.toArray(),
+                  columns.toArray(), hidden, first, errorAt.toArray(), true);
+            }
+            end = stop < n ? stop + 1 : stop;
+            ttype = _SKIP;
+          }
+          // Count lines as ANTLR's lexer does: one after each "\n".
+          int last = -1;
+          while (nl < nls && newlines[nl] < end) {
+            line++;
+            last = newlines[nl++];
+          }
+          if (last >= 0) {
+            column = end - last - 1;
+          } else {
+            column += end - at;
+          }
+          at = end;
+        }
+        if (ttype == _SKIP) {
+          continue;
+        }
+        if (channel == DEFAULT_CHANNEL) {
+          types.add(ttype);
+          starts.add(offset(start));
+          ends.add(offset(at));
+          lines.add(startLine);
+          columns.add(startColumn);
+        } else {
+          hidden.add(new HiddenToken(ttype, offset(start), offset(at), startLine, startColumn, channel, types.n));
+        }
+      }
+      int o = offset(at);
+      types.add(EOF);
+      starts.add(o);
+      ends.add(o);
+      lines.add(line);
+      columns.add(column);
+      return new Tokens(src, types.toArray(), starts.toArray(), ends.toArray(), lines.toArray(),
+          columns.toArray(), hidden, errors, errorAt.toArray(), false);
+    }
+
+    // match runs the DFA from code point i in lexer mode mode: ANTLR's
+    // LexerATNSimulator.execATN. It leaves its result in mEnd, mType,
+    // mChannel, mStop and mOps.
+    void match(int i, int mode) {
+      int start = i;
+      int[] classes = this.classes;
+      int[] edges = _EDGES;
+      int[] acc = _ACC_TYPE;
+      int s = _MODE_STARTS[mode];
+      int best = acc[s] != 0 ? s : -1;
+      int end = i;
+      for (;;) {
+        if (i >= n) {
+          // Once the input runs out, ANTLR's lexer tries EOF, which consumes
+          // nothing, until a state accepts or none follows. A cycle of states
+          // that do not accept would make ANTLR's lexer loop forever; this
+          // stops it.
+          if (_EOF_CLASS >= 0) {
+            for (int k = 0; k < acc.length; k++) {
+              s = edges[s * _NUM_CLASSES + _EOF_CLASS];
+              if (s < 0) {
+                if (s == _DYNAMIC) {
+                  matchATN(start, mode);
+                  return;
+                }
+                break;
+              }
+              if (acc[s] != 0) {
+                best = s;
+                end = i;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        s = edges[s * _NUM_CLASSES + classes[i]];
+        if (s < 0) {
+          if (s == _DYNAMIC) {
+            matchATN(start, mode);
+            return;
+          }
+          break;
+        }
+        i++;
+        if (acc[s] != 0) {
+          best = s;
+          end = i;
+        }
+      }
+      mStop = i;
+      if (best < 0) {
+        mEnd = -1;
+        mType = 0;
+        mChannel = -1;
+        mOps = _MODE_OPS[0];
+        return;
+      }
+      mEnd = end;
+      mType = acc[best];
+      mChannel = _ACC_CHANNEL[best];
+      mOps = _MODE_OPS[_ACC_MODES[best]];
+    }
+@SIM@  }
+
+  // _ints decodes a table JavaEncode wrote: numbers in digits of five bits,
+  // lowest first, from '0' with the backslash left out; a digit from 32 up is
+  // followed by more. Each number is zigzag-encoded.
+  private static int[] _ints(String[] chunks) {
+    int count = 0;
+    for (String s : chunks) {
+      for (int i = 0; i < s.length(); i++) {
+        if (_digit(s.charAt(i)) < 32) {
+          count++;
+        }
+      }
+    }
+    int[] out = new int[count];
+    int k = 0;
+    int z = 0;
+    int shift = 0;
+    for (String s : chunks) {
+      for (int i = 0; i < s.length(); i++) {
+        int d = _digit(s.charAt(i));
+        if (d >= 32) {
+          z |= (d - 32) << shift;
+          shift += 5;
+        } else {
+          z |= d << shift;
+          out[k++] = (z >>> 1) ^ -(z & 1);
+          z = 0;
+          shift = 0;
+        }
+      }
+    }
+    return out;
+  }
+
+  private static int _digit(char c) {
+    return c > '\\' ? c - '1' : c - '0';
+  }
+
+  // _split cuts values into lists: list i is values[starts[i]:starts[i+1]].
+  private static int[][] _split(int[] values, int[] starts) {
+    int[][] out = new int[starts.length - 1][];
+    for (int i = 0; i < out.length; i++) {
+      out[i] = Arrays.copyOfRange(values, starts[i], starts[i + 1]);
+    }
+    return out;
+  }
+
+  // _strings decodes a list of strings, each ended by a NUL character.
+  private static List<String> _strings(String[] chunks) {
+    String all = String.join("", chunks);
+    List<String> out = new ArrayList<>();
+    int from = 0;
+    for (int i = 0; i < all.length(); i++) {
+      if (all.charAt(i) == 0) {
+        out.add(all.substring(from, i));
+        from = i + 1;
+      }
+    }
+    return List.copyOf(out);
+  }
+
+@BITSETS@@TABLES@}
+`
+
+// javaNoSimTemplate stands in for the simulator when the DFA has no dynamic
+// edge.
+val javaNoSimTemplate = `
+    // matchATN is never called: this DFA has no dynamic edges.
+    void matchATN(int i, int mode) {
+      throw new RuntimeException("galop: dynamic DFA edge without an ATN");
+    }
+`
+
+// javaSimTemplate is the runtime lexer ATN simulator: ANTLR's closure and
+// reach with unbounded rule-call stacks, used only past the DFA's depth. A
+// stack is a linked list of return states, and an action list one of action
+// ids, latest first.
+val javaSimTemplate = `
+    // matchATN matches one token on the ATN in lexer mode mode, with no limit
+    // on rule-call depth: ANTLR's execATN without a DFA cache. It leaves what
+    // match leaves.
+    void matchATN(int i, int mode) {
+      List<_Config> configs = new ArrayList<>();
+      HashSet<_Config> seen = new HashSet<>();
+      int[] targets = _MODE_TARGETS[mode];
+      for (int k = 0; k < targets.length; k++) {
+        _closure(configs, seen, new _Config(targets[k], k + 1, false, null, null), false, false);
+      }
+      mEnd = -1;
+      mType = 0;
+      mChannel = -1;
+      mOps = _MODE_OPS[0];
+      int type = 0;
+      int channel = -1;
+      int[] ops = _MODE_OPS[0];
+      if (accept(configs)) {
+        mEnd = i;
+        type = mType;
+        channel = mChannel;
+        ops = mOps;
+      }
+      int end = mEnd;
+      for (;;) {
+        if (i >= n) {
+          // The end-of-input step, as in match.
+          if (_EOF_CLASS >= 0) {
+            for (int k = 0; k <= _STATE_FLAGS.length; k++) {
+              List<_Config> reach = _reach(configs, _EOF_CLASS);
+              if (reach.isEmpty()) {
+                break;
+              }
+              configs = reach;
+              if (accept(configs)) {
+                end = i;
+                type = mType;
+                channel = mChannel;
+                ops = mOps;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        List<_Config> reach = _reach(configs, classes[i]);
+        if (reach.isEmpty()) {
+          break;
+        }
+        i++;
+        configs = reach;
+        if (accept(configs)) {
+          end = i;
+          type = mType;
+          channel = mChannel;
+          ops = mOps;
+        }
+      }
+      mEnd = end;
+      mType = type;
+      mChannel = channel;
+      mOps = ops;
+      mStop = i;
+    }
+
+    // accept sets mType, mChannel and mOps to what configs accept: the type,
+    // channel and mode operations of the first configuration at a rule stop
+    // state, after its actions; it reports whether one is.
+    boolean accept(List<_Config> configs) {
+      for (_Config c : configs) {
+        if ((_STATE_FLAGS[c.state] & 1) == 0) {
+          continue;
+        }
+        _Ints ids = new _Ints(4);
+        for (_Acts a = c.acts; a != null; a = a.next) {
+          ids.add(a.id);
+        }
+        int ttype = _STATE_TYPE[c.state];
+        int channel = -1;
+        _Ints ops = new _Ints(4);
+        for (int j = ids.n - 1; j >= 0; j--) {
+          int a = ids.a[j];
+          if (_ACT_TYPE[a] != 0) {
+            ttype = _ACT_TYPE[a];
+          }
+          if (_ACT_CHANNEL[a] >= 0) {
+            channel = _ACT_CHANNEL[a];
+          }
+          if (_ACT_MODE_KIND[a] != 0) {
+            ops.add(_ACT_MODE_KIND[a]);
+            ops.add(_ACT_MODE_ARG[a]);
+          }
+        }
+        mType = ttype;
+        mChannel = channel;
+        mOps = ops.toArray();
+        return true;
+      }
+      return false;
+    }
+`
+
+// javaSimHelpers are the simulator's types and functions outside the
+// scanner.
+val javaSimHelpers = `  // _Frame is a rule-call stack, its innermost return state first; hash
+  // covers the whole stack, so that equal stacks hash alike.
+  private static final class _Frame {
+    final int ret;
+    final _Frame next;
+    final int hash;
+
+    _Frame(int ret, _Frame next) {
+      this.ret = ret;
+      this.next = next;
+      this.hash = 31 * (next == null ? 0 : next.hash) + ret + 1;
+    }
+
+    static boolean same(_Frame a, _Frame b) {
+      for (; a != b; a = a.next, b = b.next) {
+        if (a == null || b == null || a.hash != b.hash || a.ret != b.ret) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  // _Acts is a list of action ids, the latest first, hashed as _Frame is.
+  private static final class _Acts {
+    final int id;
+    final _Acts next;
+    final int hash;
+
+    _Acts(int id, _Acts next) {
+      this.id = id;
+      this.next = next;
+      this.hash = 31 * (next == null ? 0 : next.hash) + id + 1;
+    }
+
+    static boolean same(_Acts a, _Acts b) {
+      for (; a != b; a = a.next, b = b.next) {
+        if (a == null || b == null || a.hash != b.hash || a.id != b.id) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  // _Config is a configuration of the lexer ATN simulator: equal when its
+  // state, alternative, non-greedy flag, stack and actions are.
+  private static final class _Config {
+    final int state;
+    final int alt;
+    final boolean nonGreedy;
+    final _Frame stack;
+    final _Acts acts;
+
+    _Config(int state, int alt, boolean nonGreedy, _Frame stack, _Acts acts) {
+      this.state = state;
+      this.alt = alt;
+      this.nonGreedy = nonGreedy;
+      this.stack = stack;
+      this.acts = acts;
+    }
+
+    _Config moved(int target, _Frame stack, _Acts acts) {
+      return new _Config(target, alt, nonGreedy || (_STATE_FLAGS[target] & 2) != 0, stack, acts);
+    }
+
+    @Override
+    public int hashCode() {
+      int h = state * 31 + alt;
+      h = h * 31 + (nonGreedy ? 1 : 0);
+      h = h * 31 + (stack == null ? 0 : stack.hash);
+      return h * 31 + (acts == null ? 0 : acts.hash);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (!(o instanceof _Config)) {
+        return false;
+      }
+      _Config c = (_Config) o;
+      return state == c.state && alt == c.alt && nonGreedy == c.nonGreedy && _Frame.same(stack, c.stack)
+          && _Acts.same(acts, c.acts);
+    }
+  }
+
+  private static void _add(List<_Config> configs, HashSet<_Config> seen, _Config c) {
+    if (seen.add(c)) {
+      configs.add(c);
+    }
+  }
+
+  // _closure is ANTLR's LexerATNSimulator.closure; it reports whether the
+  // configuration's alternative has reached its rule's stop state. On the
+  // end-of-input step (eof) it takes transitions on EOF too, which consume
+  // nothing (ANTLR's treatEofAsEpsilon).
+  private static boolean _closure(List<_Config> configs, HashSet<_Config> seen, _Config c, boolean reached, boolean eof) {
+    int flags = _STATE_FLAGS[c.state];
+    if ((flags & 1) != 0) {
+      if (c.stack == null) {
+        _add(configs, seen, c);
+        return true;
+      }
+      return _closure(configs, seen, c.moved(c.stack.ret, c.stack.next, c.acts), reached, eof);
+    }
+    if ((flags & 4) == 0 && (!reached || !c.nonGreedy)) {
+      _add(configs, seen, c);
+    }
+    for (int i = _TRANS_START[c.state]; i < _TRANS_START[c.state + 1]; i++) {
+      int kind = _TRANS[3 * i];
+      int target = _TRANS[3 * i + 1];
+      int arg = _TRANS[3 * i + 2];
+      if (kind == 0) {
+        reached = _closure(configs, seen, c.moved(target, c.stack, c.acts), reached, eof);
+      } else if (kind == 1) {
+        reached = _closure(configs, seen, c.moved(target, new _Frame(arg, c.stack), c.acts), reached, eof);
+      } else if (kind == 3) {
+        _Acts acts = c.acts;
+        if (c.stack == null) {
+          for (int a : _ACT_LISTS[arg]) {
+            acts = new _Acts(a, acts);
+          }
+        }
+        reached = _closure(configs, seen, c.moved(target, c.stack, acts), reached, eof);
+      } else if (kind == 2 && eof && _SETS[arg].get(_EOF_CLASS)) {
+        reached = _closure(configs, seen, c.moved(target, c.stack, c.acts), reached, eof);
+      }
+    }
+    return reached;
+  }
+
+  // _reach is ANTLR's getReachableConfigSet: the configurations after a code
+  // point of class k.
+  private static List<_Config> _reach(List<_Config> configs, int k) {
+    List<_Config> out = new ArrayList<>();
+    HashSet<_Config> seen = new HashSet<>();
+    int skipAlt = 0;
+    boolean eof = k == _EOF_CLASS;
+    for (_Config c : configs) {
+      boolean reached = c.alt == skipAlt;
+      if (reached && c.nonGreedy) {
+        continue;
+      }
+      for (int i = _TRANS_START[c.state]; i < _TRANS_START[c.state + 1]; i++) {
+        if (_TRANS[3 * i] == 2 && _SETS[_TRANS[3 * i + 2]].get(k)) {
+          if (_closure(out, seen, c.moved(_TRANS[3 * i + 1], c.stack, c.acts), reached, eof)) {
+            skipAlt = c.alt;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  // _bitSets turns lists of classes into sets.
+  private static BitSet[] _bitSets(int[][] lists) {
+    BitSet[] out = new BitSet[lists.length];
+    for (int i = 0; i < lists.length; i++) {
+      out[i] = new BitSet();
+      for (int c : lists[i]) {
+        out[i].set(c);
+      }
+    }
+    return out;
+  }
+
+`

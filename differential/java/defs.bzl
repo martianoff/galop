@@ -1,0 +1,188 @@
+"""Macros that check galop's Java target against ANTLR's and time it."""
+
+load("@rules_java//java:java_binary.bzl", "java_binary")
+load("@rules_java//java:java_library.bzl", "java_library")
+load("@rules_java//java:java_test.bzl", "java_test")
+
+_RUNTIME = "@antlr4_runtime//jar"
+
+# The packages ANTLR's generated classes and galop's are compiled in, so that
+# classes of the same name do not clash.
+ANTLR_PACKAGE = "antlrgen"
+GALOP_PACKAGE = "galopgen"
+
+# javac's options for galop's classes: every lint warning is an error, as
+# tsc --strict is for the TypeScript target's modules.
+_GALOP_JAVACOPTS = ["-Xlint:all", "-Werror"]
+
+def galop_lexer_class(grammar_name, lexer_grammar):
+    """The class galop's native Java lexer of a grammar is named.
+
+    Args:
+      grammar_name: the name the grammar declares.
+      lexer_grammar: whether it is a lexer grammar (`lexer grammar Modes;`).
+    """
+    if lexer_grammar and grammar_name != "Lexer" and grammar_name.endswith("Lexer"):
+        return grammar_name
+    return grammar_name + "Lexer"
+
+def java_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = [], imports = []):
+    """Generates and compiles ANTLR's Java lexer of a grammar and galop's.
+
+    <name>_antlr_lib: ANTLR 4.13.1's lexer, in package antlrgen, on ANTLR's
+    Java runtime; <name>_galop_lib: galop's native lexer, in package
+    galopgen, compiled with every javac lint warning an error.
+
+    Args:
+      name: the prefix of the targets and of the output directory.
+      grammar: the label of a combined or lexer grammar.
+      grammar_name: the name the grammar declares.
+      lexer_grammar: whether grammar is a lexer grammar, whose ANTLR class is
+        named as the grammar is.
+      defines: -D options for galop (`lexerDepth=2`).
+      imports: the grammars the grammar imports, next to it.
+    """
+    antlr_class = grammar_name if lexer_grammar else grammar_name + "Lexer"
+    galop_class = galop_lexer_class(grammar_name, lexer_grammar)
+    native.genrule(
+        name = name + "_antlr_java",
+        srcs = [grammar] + imports,
+        outs = [name + "/antlr/" + antlr_class + ".java"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java -package {pkg} -no-listener \
+                -Xexact-output-dir -o "$$out" $(location {grammar})
+            cp "$$out"/{cls}.java $@
+            rm -rf "$$out"
+        """.format(name = name, grammar = grammar, cls = antlr_class, pkg = ANTLR_PACKAGE),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    native.genrule(
+        name = name + "_galop_java",
+        srcs = ["//cmd/galop", grammar] + imports,
+        outs = [name + "/galop/" + galop_class + ".java"],
+        cmd = "$(location //cmd/galop) -Dlanguage=Java -package {pkg} {defines} -Xexact-output-dir -o $(RULEDIR)/{name}/galop $(location {grammar})".format(
+            pkg = GALOP_PACKAGE,
+            defines = " ".join(["-D" + d for d in defines]),
+            name = name,
+            grammar = grammar,
+        ),
+    )
+    java_library(
+        name = name + "_antlr_lib",
+        srcs = [":" + name + "_antlr_java"],
+        deps = [_RUNTIME],
+    )
+    java_library(
+        name = name + "_galop_lib",
+        srcs = [":" + name + "_galop_java"],
+        javacopts = _GALOP_JAVACOPTS,
+    )
+    return ANTLR_PACKAGE + "." + antlr_class, GALOP_PACKAGE + "." + galop_class
+
+def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs = None, samples = None, sample_flags = None, start = None, corpus = None, defines = [], imports = []):
+    """Checks galop's native Java lexer of a grammar against ANTLR's.
+
+    It generates both lexers (java_lexers) and runs TokensTest.java over the
+    inputs as `<name>_test`: a lexer grammar's inputs file, or sentences
+    galop-sample writes for a combined grammar, and with corpus, every file
+    the corpus manifest lists.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: see java_lexers.
+      grammar_name: see java_lexers.
+      lexer_grammar: see java_lexers.
+      inputs: a file of inputs, one a line, with backslash escapes.
+      samples: a file of inputs in galop-sample's format.
+      sample_flags: galop-sample's flags (count, seed, nesting, length), to
+        sample sentences of a combined grammar from rule start.
+      start: the rule galop-sample's sentences start from.
+      corpus: a corpus_manifest target whose files are lexed too.
+      defines: see java_lexers.
+      imports: see java_lexers.
+    """
+    antlr_class, galop_class = java_lexers(name, grammar, grammar_name, lexer_grammar, defines, imports)
+    data = []
+    args = [antlr_class, galop_class]
+    if inputs:
+        data.append(inputs)
+        args.append("inputs:$(rlocationpath " + inputs + ")")
+    if samples:
+        data.append(samples)
+        args.append("samples:$(rlocationpath " + samples + ")")
+    if sample_flags:
+        native.genrule(
+            name = name + "_samples",
+            srcs = ["//cmd/galop-sample", grammar] + imports,
+            outs = [name + "_samples.txt"],
+            cmd = "$(location //cmd/galop-sample) {flags} -start {start} -o $@ $(location {grammar})".format(
+                flags = sample_flags,
+                start = start,
+                grammar = grammar,
+            ),
+        )
+        data.append(":" + name + "_samples")
+        args.append("samples:$(rlocationpath :" + name + "_samples)")
+    if corpus:
+        data.append(corpus)
+        args.append("manifest:$(rlocationpath " + corpus + ")")
+    java_test(
+        name = name + "_test",
+        size = "large" if corpus else "medium",
+        main_class = "galopdiff.TokensTest",
+        use_testrunner = False,
+        args = args,
+        data = data,
+        runtime_deps = [
+            ":harness",
+            ":" + name + "_antlr_lib",
+            ":" + name + "_galop_lib",
+        ],
+    )
+
+def java_perfgate(name, baseline, lexers, workloads):
+    """`bazel run :<name>` is the Java performance gate (PerfGate.java).
+
+    Args:
+      name: the binary's name.
+      baseline: the baseline file perfjudge judges the numbers against.
+      lexers: the java_lexers names the workloads use.
+      workloads: (name, ANTLR lexer class, galop lexer class, inputs)
+        tuples, inputs as PerfGate.java reads them with a label in place of
+        the file: "json:<label>", "join:<bytes>:<n>:<label>" or
+        "nth:<n>:<corpus_manifest label>".
+    """
+    args = [
+        "--judge=$(rlocationpath //differential/cmd/perfjudge)",
+        "--baseline=$(rlocationpath " + baseline + ")",
+    ]
+    data = ["//differential/cmd/perfjudge", baseline]
+    for wname, antlr_class, galop_class, inputs in workloads:
+        kind, rest = inputs.split(":", 1)
+        prefix = ""
+        if kind == "join":
+            size, count, target = rest.split(":", 2)
+            prefix = "join:" + size + ":" + count + ":"
+        elif kind == "nth":
+            every, target = rest.split(":", 1)
+            prefix = "nth:" + every + ":"
+        else:
+            target = rest
+            prefix = kind + ":"
+        if target not in data:
+            data.append(target)
+        args += [wname, antlr_class, galop_class, prefix + "$(rlocationpath " + target + ")"]
+    java_binary(
+        name = name,
+        main_class = "galopdiff.PerfGate",
+        args = args,
+        data = data,
+        # The gate measures with the JIT's default settings, a heap large
+        # enough that collections do not dominate, and starts fresh JVMs of
+        # its own for the cold numbers.
+        jvm_flags = ["-Xms1g", "-Xmx1g"],
+        runtime_deps = [":harness"] + [":" + l + "_antlr_lib" for l in lexers] + [":" + l + "_galop_lib" for l in lexers],
+    )

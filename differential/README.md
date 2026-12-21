@@ -33,6 +33,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `lexdiff/` | galop's generated lexers (both flavors) against ANTLR's, token by token over the corpus; lexer benchmarks |
 | `python/` | galop's Python lexers and parsers, both flavors, against ANTLR's Python runtime (hermetic Python 3.12, `antlr4-python3-runtime` 4.13.1, and 4.7.2 for the antlr flavor on the oldest runtime it supports, the `_4_7_2` tests): the corpus and test grammars, `Commands.g4` for lexer commands, the GALA corpus, `bench`, the Python timing table, and `perfgate`, the Python performance gate (against `perf/python_baseline.json`) |
 | `typescript/` | galop's native TypeScript lexers and parsers against ANTLR's TypeScript target on the `antlr4` runtime (4.13.2), with a hermetic Node.js (`rules_nodejs`) and the TypeScript compiler fetched from npm: SigNoz's filter grammar, the corpus and test grammars, the lexer grammars `Commands.g4` and `Modes.g4` (`lexer_test.mjs`), `Neg.g4` (the known `~` set difference, see DESIGN) and `Globals.g4` (tokens named like JavaScript globals), the GALA corpus; `bench`, the TypeScript timing table, against `antlr4` and antlr4ng |
+| `java/` | galop's native Java lexers against ANTLR's Java lexers on ANTLR's Java runtime (4.13.2, from Maven), with rules_java's JDK (`TokensTest.java`): the corpus and test grammars on galop-sample's sentences and mutants, the lexer grammars on their inputs, the GALA corpus; `perfgate`, the Java performance gate |
 | `signoz/` | SigNoz's filter expressions (`exprs.json`, below), the TypeScript benchmark's input for `FilterQuery.g4` |
 | `cmd/treedump` | Print each file's tree (ANTLR's `ToStringTree`) |
 | `cmd/difftest` | Compare two parsers over a corpus; exit 1 on any mismatch |
@@ -71,6 +72,7 @@ bazel run -c opt //differential/python:bench       # Python timing table (Markdo
 bazel run -c opt //differential/typescript:bench   # TypeScript timing table (Markdown)
 bazel run //differential/cmd/perfgate               # the performance gate (report only)
 bazel run //differential/python:perfgate            # the Python performance gate (report only)
+bazel run //differential/java:perfgate              # the Java performance gate (report only)
 bazel run -c opt //differential/diff:diff_test -- -test.run='^$' -test.bench=. -test.benchmem
 bazel test //differential/lexdiff:lexdiff_test         # galop's lexer vs ANTLR's, token by token
 ```

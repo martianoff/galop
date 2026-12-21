@@ -20,8 +20,9 @@ ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
 > **Status: early development.** galop generates Go, Python and TypeScript
-> lexers and parsers that produce exactly ANTLR's tokens and trees, checked
-> against ANTLR's Go, Python and JavaScript runtimes on the whole GALA source
+> lexers and parsers, and Java lexers, that produce exactly ANTLR's tokens and
+> trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
+> the whole GALA source
 > corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
 > the test grammars, in two flavors (TypeScript: the native one so far):
 > its own compact tree (the default in Go, 11× to 290× faster than ANTLR) or
@@ -126,6 +127,18 @@ column. From `bazel run -c opt //differential/typescript:bench`, Node.js
 ANTLR's TypeScript parsers run in LL mode unless the program switches them to
 SLL, as SigNoz's front end does not: against that default, galop is 55× to
 110× faster on SigNoz's queries.
+
+In Java, galop writes lexers so far; its parsers come next. Against ANTLR 4.13's
+generated Java lexers on ANTLR's Java runtime, warm after a second of JIT
+warm-up (median of seven rounds) and in a fresh JVM (one pass, class loading
+included, median of seven JVMs). From `bazel run //differential/java:perfgate`,
+JDK 17, same machine:
+
+| Lex | ANTLR 4.13, warm | galop, warm | ANTLR, fresh JVM | galop, fresh JVM |
+|---|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 0.62 ms | 0.41 ms (1.5×) | 73 ms | 26 ms (2.8×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 1.39 ms | 1.22 ms (1.1×) | 75 ms | 29 ms (2.6×) |
+| GALA compiler corpus, every third file (241 inputs) | 7.1 ms | 6.4 ms (1.1×) | 117 ms | 69 ms (1.7×) |
 
 The `antlr` flavor is a drop-in: galop's lexer and parser classes in place of
 ANTLR's, the rest of the program unchanged. In a real program the gain also
@@ -302,6 +315,15 @@ galop options:
   `tsc --strict`. It does not read grammars with actions or predicates, and
   has no `antlr` flavor yet (see
   [design](docs/DESIGN.md#the-typescript-target)).
+- **Java.** `-Dlanguage=Java` writes the native flavor's lexer so far:
+  `<Grammar>Lexer.java`, a class with no dependency (in the package
+  `-package` names) whose `lex(src)` returns the tokens ANTLR's Java lexer
+  gives as arrays, its token recognition errors included. Any number of
+  threads may lex at once. It compiles with `javac -Xlint:all -Werror` for
+  Java 11 and later. The parser, error recovery and the `antlr` flavor come
+  next; until then a combined grammar gets its lexer alone, and a grammar
+  without lexer rules or with actions or predicates is an error (see
+  [design](docs/DESIGN.md#the-java-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
@@ -624,6 +646,7 @@ bazel run //differential/cmd/perfgate            # the performance gate (docs/FU
 bazel run //differential/python:perfgate         # the same gate on the Python parsers
 bazel run -c opt //differential/typescript:bench  # the TypeScript timing table
 bazel run //differential/typescript:perfgate     # the same gate on the TypeScript parsers
+bazel run //differential/java:perfgate           # the same gate on the Java lexers
 ```
 
 ## License

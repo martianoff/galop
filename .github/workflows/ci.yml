@@ -142,7 +142,8 @@ jobs:
   # ratios of galop's Go parsers for gala.g4 and Milvus's Plan.g4, judged
   # against differential/perf/baseline.json, then of its Python parsers,
   # judged against differential/perf/python_baseline.json, and of its TypeScript
-  # parsers, judged against differential/perf/typescript_baseline.json. It reports in the job summary and keeps
+  # parsers, judged against differential/perf/typescript_baseline.json, and of its Java lexers, judged against
+  # differential/perf/java_baseline.json. It reports in the job summary and keeps
   # its numbers as an artifact; with PERF_ENFORCE "true" a regression fails
   # the job. A cold cache must never turn a pull request red: the build and
   # the measurement run under a time budget, and running out of it skips the
@@ -158,6 +159,7 @@ jobs:
       PERF_BUDGET: 1500
       PY_PERF_BUDGET: 900
       TS_PERF_BUDGET: 600
+      JAVA_PERF_BUDGET: 600
     steps:
       # The runner's root disk has about 14 GB free, and Bazel's output base for
       # these builds outgrows it ("no space left on device"). Drop preinstalled
@@ -222,6 +224,19 @@ jobs:
           fi
           exit "$status"
 
+      # The same gate over galop's Java lexers, judged against
+      # differential/perf/java_baseline.json with the same rules.
+      - name: Java performance gate
+        run: |
+          set +e
+          timeout "$JAVA_PERF_BUDGET" bazel run //differential/java:perfgate --jobs=2 -- --enforce=$PERF_ENFORCE --json="$RUNNER_TEMP/perf-java.json"
+          status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "::notice::Java performance gate skipped: the build and measurement ran past ${JAVA_PERF_BUDGET}s (a cold cache)."
+            exit 0
+          fi
+          exit "$status"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -230,6 +245,7 @@ jobs:
             ${{ runner.temp }}/perf.json
             ${{ runner.temp }}/perf-python.json
             ${{ runner.temp }}/perf-typescript.json
+            ${{ runner.temp }}/perf-java.json
           if-no-files-found: ignore
 
   # Whether a pull request changes anything besides documentation. Pull

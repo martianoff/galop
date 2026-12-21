@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** a Java target, first stage: `-Dlanguage=Java` writes
+  `<Grammar>Lexer.java`, a native lexer class with no dependency whose
+  `lex(src)` gives the tokens and token recognition errors ANTLR 4.13's Java
+  lexer gives, as arrays. It is checked against ANTLR's Java runtime on the
+  corpus and test grammars and the GALA corpus, and has a performance gate
+  (`//differential/java:perfgate`). The native parser, error recovery and
+  the `antlr` flavor follow; until then a grammar without lexer rules, or
+  with embedded actions or semantic predicates, is an error for the Java
+  target (see [design](docs/DESIGN.md#the-java-target)).
 - **Added:** Unicode property escapes in lexer sets, `\p{...}` and
   `\P{...}`, for every target and flavor: general categories (`\p{Lu}`,
   `\p{Letter}`), scripts and blocks (`\p{Greek}`, `\p{Script=Latin}`,
