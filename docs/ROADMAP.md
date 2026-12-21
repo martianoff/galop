@@ -253,7 +253,9 @@ them, about one in four. Code in parser rules (rule arguments, return values, lo
 `@init`, `@after` and attribute references) and semantic predicates run in both Go
 flavors and the native Python and TypeScript parsers as ANTLR runs them. A parse of a
 grammar whose only code is predicates starts with an exact SLL pass, as one without
-does, so galop is faster than ANTLR's SLL-then-LL route on such grammars too. What
+does, so galop is faster than ANTLR's SLL-then-LL route on such grammars too, and so
+does a Go native parse of a grammar whose only code is actions that cannot see the
+parser, which runs them after the parse (deferred actions). What
 blocks the most now: the superClass option (a parser class extending ANTLR's
 runtime), in the native flavors.
 

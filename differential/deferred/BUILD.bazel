@@ -1,0 +1,75 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Two grammars derived from corpus grammars, each with one plain action
+# added, for the native flavor's deferred actions (see docs/DESIGN.md,
+# "Deferred actions"): GalaActions.g4 is gala.g4 with a count of its
+# top-level declarations (Decls), and PlanActions.g4 is Milvus's Plan.g4 with
+# a count of its field names (Names). They are made at build time from the
+# verbatim corpus copies, which stay as they are; the checks fail the build
+# if a corpus grammar changed so that an edit no longer applies.
+genrule(
+    name = "gala_actions",
+    srcs = ["//testdata/grammars:gala.g4"],
+    outs = ["GalaActions.g4"],
+    cmd = """
+        set -e
+        {
+            printf 'grammar GalaActions;\\n\\n@parser::members {\\n// Decls counts the top-level declarations parsed.\\nvar Decls int\\n}\\n'
+            sed -e '/^grammar gala;$$/d' \\
+                -e 's/^sourceFile: packageClause importDeclaration\\* topLevelDeclaration\\* EOF;$$/sourceFile: packageClause importDeclaration* (topLevelDeclaration { Decls++ })* EOF;/' $<
+        } > $@
+        grep -q 'Decls++' $@
+        ! grep -q '^grammar gala;' $@
+    """,
+    visibility = ["//differential/deferred:__subpackages__"],
+)
+
+genrule(
+    name = "plan_actions",
+    srcs = ["//testdata/grammars:Plan.g4"],
+    outs = ["PlanActions.g4"],
+    cmd = """
+        set -e
+        {
+            printf 'grammar PlanActions;\\n\\n@parser::members {\\n// Names counts the field names parsed.\\nvar Names int\\n}\\n'
+            sed -e '/^grammar Plan;$$/d' \\
+                -e 's/^fieldName:$$/fieldName: fieldNameAlts { Names++ } ;\\nfieldNameAlts:/' $<
+        } > $@
+        grep -q 'Names++' $@
+        ! grep -q '^grammar Plan;' $@
+    """,
+    visibility = ["//differential/deferred:__subpackages__"],
+)
+
+go_library(
+    name = "deferred",
+    srcs = ["deferred.go"],
+    importpath = "github.com/martianoff/galop/differential/deferred",
+    visibility = ["//differential:__subpackages__"],
+    deps = [
+        "//differential/deferred/gala/antlr",
+        "//differential/deferred/gala/native",
+        "//differential/deferred/plan/antlr",
+        "//differential/deferred/plan/native",
+        "@com_github_antlr4_go_antlr_v4//:antlr",
+    ],
+)
+
+# The native flavor runs the actions as ANTLR's default LL parse does, once
+# each: on every file of the GALA corpus and every Milvus expression, the
+# count of actions run, and whether the input parses, are ANTLR's.
+go_test(
+    name = "deferred_test",
+    size = "medium",
+    srcs = ["deferred_test.go"],
+    args = [
+        "-manifest=$(rlocationpath //differential:corpus)",
+        "-exprs=$(rlocationpath //differential/milvus:exprs.json)",
+    ],
+    data = [
+        "//differential:corpus",
+        "//differential/milvus:exprs.json",
+    ],
+    embed = [":deferred"],
+    deps = ["//differential/corpus"],
+)

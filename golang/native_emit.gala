@@ -42,7 +42,7 @@ func nativeParser(
     // groups at once.
     // A code grammar is parsed by the recovering walk alone (see
     // code_native.gala): its rules get no functions of their own.
-    val rulesF = Traverse(if (e.hasCode()) EmptyArray[atn.RuleIR]() else e.rules, (r) => Future(emitNativeRule(e, r)))
+    val rulesF = Traverse(if (e.hasCode() && !e.defers()) EmptyArray[atn.RuleIR]() else e.rules, (r) => Future(emitNativeRule(e, r)))
     val decisionsF = Traverse(e.plans, (plan) => Future(emitDecision(e, plan)))
     val handlesF = Traverse(e.rules, (r) => Future(nativeHandles(e, r)))
     val ruleCode = rulesF.Get()
@@ -257,8 +257,9 @@ func nativeParserCore(e env) string {
     // The helpers go in through one placeholder, and fill does not rescan
     // what it inserts, so their own placeholders are filled first.
     val labelHelpers = if (e.tokenLabels) fill(nativeLabelHelpers, "PARSER", e.parserType, "@X@", e.exported()) else ""
-    // A code grammar's rules have no functions (see nativeParser).
-    val ruleFuncs = if (e.hasCode()) "" else e.rules.Map((r) => s"\n\t${nativeRuleRef(e, r)},").MkString("")
+    // A code grammar's rules have no functions (see nativeParser), unless
+    // its actions are deferred (see nativeDeferredSource).
+    val ruleFuncs = if (e.hasCode() && !e.defers()) "" else e.rules.Map((r) => s"\n\t${nativeRuleRef(e, r)},").MkString("")
     val items = retriesItems(e)
     val itemHelpers = if (items) itemCode(e) else ""
     fill(codeVariant(nativeCoreTemplate, e.hasCode()), "@XP@", e.names.ParserType(), "PREDICTOR", predictor + (if (items) itemFields(e) else ""), "SCOPE", if (items) s"\n\tp.scoped, p.ss, p.items, p.itemAt = p.first && !${e.pfx}ItemsOff, ${e.pfx}Search{}, p.items[:0], 0" else "",
@@ -298,14 +299,20 @@ type PARSER struct {
 	// rec is the scratch of the parser's recovering parses (see
 	// recoverParse), kept with the parser.
 	rec *PFXRecovery
+/*P*/	// acts are the actions a pass deferred, in order (see PFXDeferred).
+/*P*/	acts []int32
 }
 
 // PFXParse parses the tokens of ts as the rule with index rule (an @X@RULE_
 // constant), SLL first and LL on a syntax error (LL from the start for a rule
 // that does not end with EOF), as the antlr flavor does.
 func PFXParse(ts *@X@Tokens, rule int) (*@X@Tree, int32, error) {
-/*P*/	// A code grammar is parsed by the recovering walk alone (see codeParse).
+/*P*/	// A code grammar is parsed by the recovering walk alone (see codeParse),
+/*P*/	// or by the rule functions where its actions are deferred.
 /*P*/	if rule >= 0 && rule < len(@X@RuleNames) {
+/*P*/		if t, root, ok := PFXDeferred(ts, rule); ok {
+/*P*/			return t, root, nil
+/*P*/		}
 /*P*/		p := New@XP@(ts)
 /*P*/		if _, err := p.codeParse(rule, true); err != nil {
 /*P*/			return nil, -1, err
@@ -393,7 +400,9 @@ func (p *PARSER) reuse(ts *@X@Tokens) {KEEPITEMS
 	types, kids, stack, pred, nodes, treeKids := p.types, p.kids[:0], p.stack[:0], p.pred, p.nodeBuf, p.kidBuf
 	*p = PARSER{kids: kids, stack: stack, pred: pred, nodeBuf: nodes, kidBuf: treeKids, rec: p.rec,
 		rp: PFXRepair{recs: p.rp.recs[:0], stacks: p.rp.stacks[:0]}, gs: PFXGuesses{pts: p.gs.pts[:0]}}
+/*P*/	acts := p.acts[:0]
 	p.init(ts, types)RESTOREITEMS
+/*P*/	p.acts = acts
 }
 
 // run parses with rule, whose start state is start; repair says whether a
@@ -430,6 +439,7 @@ func PFXNoEOF(ts *@X@Tokens) *@X@SyntaxError {
 // attempt parses once from the first token; a syntax error is returned, not panicked.
 func (p *PARSER) attempt(rule func(*PARSER) int32) (root int32, err error) {
 	p.pos = 0
+/*P*/	p.acts = p.acts[:0]
 	p.kids = p.kids[:0]
 	p.tree.Nodes = p.tree.Nodes[:0]
 	p.tree.Kids = p.tree.Kids[:0]RESETSTACKRESETLABS

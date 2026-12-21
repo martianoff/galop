@@ -89,6 +89,24 @@ lists every merged pull request.
   attributes, whose actions ran in the rule functions alone (not in error
   recovery, with `p` galop's internal parser), is now a code grammar as
   above: its actions run once, in ANTLR's order, and see ANTLR's API.
+  Where they cannot see the parser, `ParseX` and `ParseXWithRecovery` still
+  parse with the rule functions (see Fixed below).
+- **Fixed:** in the Go target, a grammar's embedded actions ran in passes
+  the parse then threw away, so they ran more often than ANTLR runs them:
+  the rule functions ran them inline, and a parse that needed a second pass
+  (an SLL pass that failed, the search's replays, the LL pass) ran the
+  actions of the failed passes too. Every release from 0.1.0 to 0.16.0 did:
+  with `gala.g4` and one action per top-level declaration, 16 of the GALA
+  corpus's 723 files ran it 87 times too often. Now a grammar whose actions
+  cannot see the parser (no predicates, attributes, `@init` or `@after`, and
+  no `p`, `localctx` or `return` in its actions) keeps the rule functions'
+  speed in the native flavor: each pass logs the actions it passes, and the
+  successful pass's actions run after the parse, once each, in ANTLR's order
+  (see [design](docs/DESIGN.md#code-in-parser-rules), "Deferred actions").
+  Any other grammar with code runs it in the walk, as above.
+  `differential/deferred` holds the actions run to ANTLR's on every GALA
+  corpus file and Milvus expression, and the performance gate's new
+  `gala-actions` and `plan-actions` inputs time it.
 - **Added:** code in parser rules in the native TypeScript parser: embedded
   actions, semantic predicates (with `<fail=...>`), rule arguments, return
   values and locals, `@init` and `@after`, every `$` reference, `@header`

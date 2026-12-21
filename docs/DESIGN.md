@@ -1299,19 +1299,63 @@ place of the `antlr.` package (`ExprParserRuleContext` for
   keeps the native flavor's rule functions, which evaluate them as plain Go
   (see [Semantic predicates](#semantic-predicates)), and gets the parser it
   got before.
+- A grammar whose only code is embedded actions that cannot see the parser
+  keeps the rule functions too, and its package functions defer the
+  actions (see "Deferred actions" below).
 
 The walk, prediction and error recovery are those of grammars without code,
 the same templates with lines marked for code grammars only (`/*P*/`) or for
 the others (`/*p*/`), so that a grammar without code gets the parser it got
-before. A grammar with code has no rule functions, decisions or first pass;
-its parse is the recovering walk in LL mode, on a pooled parser as
-`ParseWithRecovery`'s is. **Rejected:** the superClass, contextSuperClass
+before. Any other grammar with code has no rule functions, decisions or
+first pass; its parse is the recovering walk in LL mode, on a pooled parser
+as `ParseWithRecovery`'s is.
+
+**Deferred actions.** The walk runs each action once, where ANTLR runs it,
+but it is the slow route: it builds ANTLR's contexts beside the native tree,
+and its prediction simulates ANTLR's afresh on every parse (see [Reporting
+syntax errors as ANTLR does](#reporting-syntax-errors-as-antlr-does)).
+Before it, the rule functions ran a grammar's actions inline, which is wrong
+whenever a parse takes more than one pass: an SLL pass that fails, and each
+pass of the search, run the actions of the input they read, and the pass
+that succeeds runs them again (on `gala.g4` with one action per top-level
+declaration, 16 of the GALA corpus's 723 files ran it 87 times too often).
+So where it is exact, the native flavor defers the actions instead. A grammar
+defers them (`defers` in `golang/code_native.gala`) when all of its code is
+embedded actions that cannot see the parser: no predicate, no rule
+arguments, return values, locals, `@init` or `@after`, no attribute
+reference, and no name the action could reach the parser through in ANTLR's
+rule method (`p`, `localctx`, `_la`, `_alt`, the left-recursion locals, the
+`errorExit` label) or a statement that leaves the action (`return`,
+`break`, `continue`, `goto`, `fallthrough`, `defer`), read as whole words,
+in strings and comments too. Such an action reads and writes only package
+state: the `@members`, its own variables, the lexer's state. The grammar
+keeps its rule functions, and `ParseX` and `ParseXWithRecovery` parse with
+them as a grammar without code is parsed, SLL first, with the search and the
+LL pass after a failure. Each action logs its number rather than running
+(`p.acts`), and each pass starts the log over, so it holds the actions of
+the last pass alone; the grammar has actions, so it is never repaired and
+has no items, and every pass runs over the input once from its first token.
+When the parse succeeds, its last pass built ANTLR's tree (see [Why the
+first pass is exact](#why-the-first-pass-is-exact)): it went through the
+same alternatives as ANTLR's parse, so it passed the same actions in the
+same order, and `PFXRunAction` runs them in the log's order, each once. The
+actions run after the parse rather than during it, which they cannot see,
+since nothing they read changes in between. A parse that fails, or tokens
+with a lexer error, go to the walk with no action run, and the walk runs
+them as ANTLR does. The `X(args)` and `ParseX` methods, which return ANTLR's
+contexts, always use the walk. `differential/deferred` holds the actions
+run to ANTLR's on every GALA corpus file and every Milvus expression, with
+two grammars derived from the corpus copies of `gala.g4` and `Plan.g4` by
+adding one action, and the performance gate's `gala-actions` and
+`plan-actions` inputs time them. **Rejected:** the superClass, contextSuperClass
 and TokenLabelType options (the types they name extend ANTLR's runtime;
 flavor=antlr runs them) and arguments of a left-recursive rule. **Differences
 from ANTLR:** the native lexer lexes the whole input before the parse, where
 ANTLR's token stream lexes as its parser reads ahead, so a lexer action runs
 before every parser action rather than between them (the tokens and their
-text are the same); a combined grammar's native lexer has ANTLR's lexer
+text are the same): a parser action that reads state the lexer's actions
+keep sees all of the input lexed, where ANTLR's sees the tokens read so far
+(`differential/lexcode`'s `order_test` shows it on `Order.g4`); a combined grammar's native lexer has ANTLR's lexer
 constants (`ExprLexerSTRING`) for its code; the runtime has no listeners or
 error strategies to install (`AddErrorListener`), as the parse reports its
 errors in `Errors()`.

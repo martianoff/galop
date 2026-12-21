@@ -25,8 +25,9 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `mutate/` | The token-level mutants the tests and the fuzz runs use |
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
-| `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: the antlr flavor against ANTLR's Go parser (below) |
+| `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: both flavors against ANTLR's Go parser (below), and `workload/`, the performance gate's `attrs` input |
 | `preds/` | `Preds.g4`, a grammar with semantic predicates, and `Gate.g4`, one with side-effect-free predicates: the antlr and native flavors against ANTLR's Go parser (below) |
+| `lexcode/` | `LexCode.g4`, a grammar with code in its lexer and its parser rules, and `Order.g4`, which shows when lexer actions run: the native flavor against ANTLR's Go parser (below) |
 | `more/` | A split test grammar (`MoreLexer.g4`, `MoreParser.g4`) whose lexer can end the input inside a `more` token, when ANTLR's EOF token holds that token's text: both Go flavors against ANTLR's Go parser here, and the Python and TypeScript targets in `python/` and `typescript/` |
 | `caseless/` | `Caseless.g4`, a grammar written for a stream whose `LA` changes the input's case (ANTLR's `CaseChangingStream`): the antlr flavor's lexer and parser against ANTLR's Go ones, read through such streams; `//differential/python:caseless_test` does the same for the Python lexers |
 | `caseinsensitive/` | Lexer grammars with the `caseInsensitive` option: a test grammar (`CaseInsensitive.g4`) and the corpus's `SQLiteLexer.g4`, with inputs in mixed case (`caseinsensitive_inputs.txt`, `sqlite_inputs.txt`): both Go flavors against ANTLR's Go lexer here, and the Python and TypeScript lexers on the same inputs in `python/` and `typescript/` |
@@ -148,6 +149,8 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   action sees, in order, the tree, the start rule's return value and the
   syntax errors, on valid programs and on mutants, and what `ParseProg` runs
   before its first error. `BenchmarkANTLR` and `BenchmarkGalop` time both.
+  It checks the native flavor the same way, on valid programs and 3,000
+  mutants, with the native tree too; `BenchmarkNative` times it.
 - `//differential/preds:preds_test` checks the antlr flavor on
   [`preds/Preds.g4`](preds/Preds.g4), whose predicates read members, the next
   tokens, labels, attributes and state that actions change, in SLL,
@@ -155,8 +158,17 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   each action sees, in order, the tree and the syntax errors, on valid
   programs and 3,000 mutants, and `ParseProg`'s first error. It checks the
   native flavor on [`preds/Gate.g4`](preds/Gate.g4) the same way (the tree,
-  every error and `ParseGate`'s first). `BenchmarkANTLR` and `BenchmarkGalop`
-  time the antlr flavor and ANTLR.
+  every error and `ParseGate`'s first), and the native flavor on `Preds.g4`
+  as the antlr flavor, on 5,000 mutants. `BenchmarkANTLR` and
+  `BenchmarkGalop` time the antlr flavor and ANTLR.
+- `//differential/lexcode:lexcode_test` checks the native flavor on
+  [`lexcode/LexCode.g4`](lexcode/LexCode.g4), whose lexer actions change
+  tokens' text and type and whose parser's code reads them: what each action
+  sees, the trees and the syntax errors, on valid programs and 2,000
+  mutants. `//differential/lexcode:order_test` shows, on
+  [`lexcode/Order.g4`](lexcode/Order.g4), the documented difference in when
+  lexer actions run: before the parse in galop, as the parser reads ahead
+  in ANTLR.
 - `//differential/convert` checks, for the test grammars and for Milvus's, CEL's,
   SigNoz's and Grule's grammars (left-recursive rules), that ANTLR's tree converted to the native tree is native
   parsing's tree, and that native error recovery reports ANTLR's errors; see

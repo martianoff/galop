@@ -814,7 +814,23 @@ rounds:
 | Attrs.g4, the performance gate's 40 programs (179 KB), an action, `@init` or `@after` on every statement | 66 ms | 63 ms (1.05Ã—) | 58 ms (1.14Ã—) |
 
 The actions format strings on every statement, which is most of the time on
-both sides. The superClass, contextSuperClass and TokenLabelType options are
+both sides.
+
+A grammar whose only code is embedded actions that cannot see the parser
+(no predicates, attributes, `@init` or `@after`, and no `p`, `localctx` or
+`return` in them: they only touch package state, such as the `@members`)
+keeps the native parser's speed in `ParseProg(ts)` and
+`ParseProgWithRecovery(ts)`: the parse logs the actions it passes, and once
+it has succeeded runs them, each once, in ANTLR's order (see
+[design](docs/DESIGN.md#code-in-parser-rules), "Deferred actions"). The
+methods that return ANTLR's contexts run the code as above. Lex and parse,
+warm, one goroutine, on the corpus copies of `gala.g4` and Milvus's
+`Plan.g4` with one action added (`differential/deferred`):
+
+| Grammar with one plain action | ANTLR 4.13.1, SLL | ANTLR 4.13.1, LL (default) | galop `native` flavor |
+|---|---:|---:|---:|
+| gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15×) |
+| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23×) | The superClass, contextSuperClass and TokenLabelType options are
 rejected in the native flavor, since the types they name extend ANTLR's
 runtime, and so are arguments of a left-recursive rule, in both (see
 [design](docs/DESIGN.md#code-in-parser-rules)).

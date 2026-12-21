@@ -1,6 +1,7 @@
 package golang
 
 import (
+    "regexp"
     "strconv"
     "strings"
 
@@ -30,6 +31,92 @@ func nativeRunsCode(g g4.Grammar, c atn.Compiled) bool =
     HasCode(g, c) && !(c.Parser.Exists(_.Codes.ForAll((s) => s.Predicate && !g4.UsesAttributes(s.Body))) &&
         g.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()))
 
+// Deferred actions. A code grammar whose only code is embedded actions that
+// cannot see the parser keeps its rule functions (see defers), and parses as
+// a grammar without code does, SLL first, with each pass logging the actions
+// it passes rather than running them. A pass is one run over the input, which
+// starts the log over. When the parse succeeds, its last pass built ANTLR's
+// tree, and the actions of that pass run in the order of the log, each once:
+// ANTLR's order, and the actions cannot tell they ran later. On a syntax error
+// none has run, and the walk parses, running them as it goes (see
+// docs/DESIGN.md, "Deferred actions").
+
+// deferredActions are e's embedded actions, numbered as PFXStateAction
+// numbers them.
+func deferredActions(e env) Array[atn.CodeSite] = e.parser.Codes.Filter((c) => !c.Predicate)
+
+// parserNames are what an action reads the parser through in ANTLR's
+// generated rule method (its receiver, context and locals, and the label
+// it jumps to on an error), and the statements that leave the action.
+val parserNames = ArrayOf("p", "localctx", "_la", "_alt", "_x", "_p", "_parentctx", "_parentState", "_prevctx", "_startState",
+    "errorExit", "return", "break", "continue", "goto", "fallthrough", "defer")
+
+// identifier matches a Go identifier or keyword.
+val identifier = regexp.MustCompile(`[\p{L}\p{N}_]+`)
+
+// readsParser says whether Go code text may read the parser or leave the
+// code around it: it has one of parserNames as a whole word, in a string or
+// a comment too.
+func readsParser(text string) bool =
+    ArrayFromSlice(identifier.FindAllString(text, -1)).Exists((w) => parserNames.Contains(w))
+
+// defers says e is a native code grammar whose actions are deferred: its
+// code is embedded actions alone, none with an attribute reference or with
+// one of parserNames, and no rule has arguments, return values, locals,
+// @init or @after. Its first pass then runs over the input once: a grammar
+// with actions is never repaired, so it has no items to retry, and every
+// pass starts from the first token.
+func (e env) defers() bool = e.flavor match {
+    case NativeFlavor(_) => e.code match {
+        case Some(c) => deferredActions(e).NonEmpty() &&
+            e.parser.Codes.ForAll((s) => !s.Predicate && !strings.Contains(s.Body, "$") && !readsParser(s.Body)) &&
+            c.Grammar.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()) && !retriesItems(e)
+        case None() => false
+    }
+    case _ => false
+}
+
+// nativeDeferred is PFXDefers, PFXDeferred and PFXRunAction (see defers);
+// PFXDeferred reports false at once for a grammar whose actions are not
+// deferred.
+func nativeDeferred(e env) string {
+    val cases = if (e.defers()) deferredActions(e).ZipWithIndex().Map((ci) => s"\tcase ${ci.V2}:\n\t\t${strings.TrimSpace(ci.V1.Body)}") else EmptyArray[string]()
+    val run = if (cases.IsEmpty()) "" else s"\tswitch a {\n${cases.MkString("\n")}\n\t}\n"
+    fill(`// PFXDefers says the grammar's actions are deferred: they cannot see the
+// parser, so a first pass that parses the whole input logs them and runs them
+// after it (see PFXDeferred).
+const PFXDefers = DEFERS
+
+// PFXDeferred parses the tokens of ts as rule (its index) with the rule
+// functions, as PFXRun does, each pass logging the actions it passes, and
+// when the parse succeeds runs the last pass's actions in the log's order:
+// that pass built ANTLR's tree, and ANTLR runs the same actions in the same
+// order. ok is false, and no action ran, when the grammar's actions are not
+// deferred, the lexer reported an error or the parse failed; the walk parses
+// then.
+func PFXDeferred(ts *@X@Tokens, rule int) (t *@X@Tree, root int32, ok bool) {
+	if !PFXDefers || len(ts.Errors) > 0 {
+		return nil, -1, false
+	}
+	p := PFXGetParser(ts)
+	t, root, err := p.run(PFXRuleFuncs[rule], PFXRuleStartState[rule], false)
+	if err != nil {
+		p.put(nil)
+		return nil, -1, false
+	}
+	for _, a := range p.acts {
+		PFXRunAction(a)
+	}
+	p.put(t)
+	return t, root, true
+}
+
+// PFXRunAction runs deferred action a (see PFXStateAction).
+func PFXRunAction(a int32) {
+RUN}
+`, "DEFERS", if (e.defers()) "true" else "false", "RUN", run, "PFX", e.pfx, "@X@", e.exported())
+}
+
 // nativeCodeProblems are why the native flavor cannot parse code grammar g:
 // options naming classes of ANTLR's runtime, which galop's types do not
 // extend (see parserProblems).
@@ -50,6 +137,7 @@ func nativeCodeParts(e env) string = ArrayOf(
     nativeParserType(e),
     e.rules.Map((r) => ruleContexts(e, r)).MkString("\n"),
     nativeCodeFunctions(e),
+    nativeDeferred(e),
 ).MkString("\n")
 
 // symbolicNames is PFXSymbolicNames: each token type's symbolic name, as
@@ -445,7 +533,7 @@ ENTRY	ctx, err := p.codeParse(INDEX, true)
 // ParseMETHOD parses the tokens of ts as RULE with a new XP, running the
 // grammar's code, and returns the tree's root. On a syntax error it returns
 // the error and no tree (see XP.ParseMETHOD).
-func ParseMETHOD(ts *@X@TokensCOMMAPARAMS) (HANDLE, error) {
+func ParseMETHOD(ts *@X@TokensCOMMAPARAMS) (HANDLE, error) {DEFERPARSE
 	p := NewXP(ts)
 	if _, err := p.ParseMETHOD(PASS); err != nil {
 		return HANDLE{}, err
@@ -455,14 +543,17 @@ func ParseMETHOD(ts *@X@TokensCOMMAPARAMS) (HANDLE, error) {
 
 // ParseMETHODWithRecovery is ParseMETHOD that recovers from syntax errors as
 // ANTLR does, returning a tree and every error (see XP.METHOD).
-func ParseMETHODWithRecovery(ts *@X@TokensCOMMAPARAMS) (HANDLE, []@X@ParseError) {
+func ParseMETHODWithRecovery(ts *@X@TokensCOMMAPARAMS) (HANDLE, []@X@ParseError) {DEFERRECOVER
 	p := NewXP(ts)
 	p.METHOD(PASS)
 	return HANDLE{p.Root()}, p.Errors()
 }
 `, "METHOD", e.names.RuleMethod(r.Name), "IFACE", e.names.ContextInterface(r.Name), "XP", e.names.ParserType(),
         "RULE", r.Name, "INDEX", s"${r.Index}", "COMMA", if (params == "") "" else ", ", "PARAMS", params, "PASS", pass,
-        "ENTRY", entry, "HANDLE", nodeType(r.Name), "@X@", x)
+        "ENTRY", entry, "HANDLE", nodeType(r.Name),
+        "DEFERPARSE", if (e.defers()) s"\n\tif t, root, ok := ${e.pfx}Deferred(ts, ${r.Index}); ok {\n\t\treturn ${nodeType(r.Name)}{${x}NodeRef{t, root}}, nil\n\t}" else "",
+        "DEFERRECOVER", if (e.defers()) s"\n\tif t, root, ok := ${e.pfx}Deferred(ts, ${r.Index}); ok {\n\t\tt.Read = -1\n\t\treturn ${nodeType(r.Name)}{${x}NodeRef{t, root}}, nil\n\t}" else "",
+        "@X@", x)
 }
 
 // codeVariant keeps the lines of template for a code grammar's parser

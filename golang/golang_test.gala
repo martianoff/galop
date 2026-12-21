@@ -772,6 +772,36 @@ func TestNativeFlavorRunsCode(t T) T {
     IsFalse(t1, strings.Contains(code, "func (p *AGalopParser) ruleS("))
 }
 
+func TestNativeFlavorDefersPlainActions(t T) T {
+    // Actions that cannot see the parser are logged by the rule functions'
+    // passes and run once the parse has succeeded.
+    val code = parserOf(generate("grammar A;\n@parser::members {\nvar N int\n}\ns : (X {N++})* EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+    val wants = ArrayOf(
+        "const AGalopDefers = true",
+        "func (p *AGalopParser) ruleS(",
+        "p.acts = append(p.acts, 0)",
+        "func AGalopRunAction(a int32) {\n\tswitch a {\n\tcase 0:\n\t\tN++\n\t}\n}",
+        "func ParseS(ts *ATokens) (SNode, error) {\n\tif t, root, ok := AGalopDeferred(ts, 0); ok {",
+        "func (p *AGalopParser) attempt(rule func(*AGalopParser) int32) (root int32, err error) {\n\tp.pos = 0\n\tp.acts = p.acts[:0]",
+    )
+    wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+}
+
+func TestNativeFlavorDefersOnlyWhatCannotSeeTheParser(t T) T {
+    // An action that names the parser, a statement that leaves the action,
+    // an attribute or a rule's @init keeps the walk alone.
+    val grammars = ArrayOf(
+        "grammar A;\ns : (X {_ = p.GetCurrentToken()})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : (X {if true { return }})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : (x=X {_ = $x.text})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\n@parser::members {\nvar N int\n}\ns @init {N = 0} : (X {N++})* EOF ;\nX : 'x' ;\n",
+    )
+    grammars.FoldLeft(t, (acc, src) => {
+        val code = parserOf(generate(src, EmptyArray[g4.OptionEntry]()))
+        IsFalse(IsTrue(acc, strings.Contains(code, "const AGalopDefers = false")), strings.Contains(code, "func (p *AGalopParser) ruleS("))
+    })
+}
+
 func TestNativeFlavorCodeOptions(t T) T {
     // superClass and the like name types that extend ANTLR's runtime.
     val src = "grammar A;\noptions { superClass = B; contextSuperClass = C; }\ns : X {n++} EOF ;\nX : 'x' ;\n"
