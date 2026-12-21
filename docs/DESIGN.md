@@ -793,6 +793,40 @@ no brackets. A grammar that is never repaired, or none of whose entry rules
 is, gets no bracket families at all: its `repair.Plan` decides that once, and
 `-report` and code generation both follow it.
 
+**Left recursion.** A first pass over tokens alone, with no brackets, guesses
+or repair, is exact in a left-recursive grammar too: the Go native flavor runs
+one in any grammar whose entry rule ends with EOF, and the Python, TypeScript
+and Java native parsers in one whose entry rule may be repaired and whose
+grammar runs no code (`repair.Plan.SLLFirst`, their `_SLL_FIRST`). Two things
+make such a grammar's SLL prediction more than plain SLL, and neither breaks
+the argument above:
+
+- A precedence predicate met while a start state is computed is evaluated
+  there, with the precedence the rule was called with. Full-context
+  prediction evaluates it the same way, so both drop the same
+  configurations. Past the start state both treat it as passing, as ANTLR's
+  closure does.
+- A loop entry's SLL start state goes through ANTLR's precedence filter,
+  which drops a configuration of an alternative above 1 whose state and
+  context an alternative-1 configuration also has (unless its path
+  suppressed the filter). The two have the same future, so every input the
+  dropped configuration can parse, alternative 1 can parse too, and LL,
+  taking the smallest alternative that parses the rest, never takes the
+  dropped one's alternative over alternative 1. The filter hides from the
+  first pass only alternatives LL would not take.
+
+So the first pass still takes, at each decision, the smallest alternative LL
+has not ruled out, and a pass that reaches EOF has built the LL tree. On
+Quint's grammar, whose `expr` and `type` are left-recursive, the TypeScript
+parser had parsed every input in LL mode, 2.5 times ANTLR's SLL time on the
+inputs ANTLR's SLL parse accepts; with the pass it takes a quarter of it
+(see `differential/quint`, and the TypeScript gate in
+[FUZZ_AND_PERF.md](FUZZ_AND_PERF.md#the-typescript-gate)).
+`//differential/typescript:quint_test` and its siblings check the trees and
+errors against ANTLR's JavaScript runtime on Quint's specifications and 2,640
+mutants of them; the Python and Java parsers are checked on the left-recursive
+test and corpus grammars (Expr, Calc, CEL, Grule).
+
 ### Why a retry of one item is exact
 
 Both native flavors retry a failed item of an entry rule's loop over one rule
@@ -2268,9 +2302,10 @@ when imported, so that its lexer module is still written; generation and
   does, and a left-recursive rule's decisions keep a start state per
   precedence; a loop entry's SLL start state gets ANTLR's precedence filter.
 - Two speedups keep the results ANTLR's. **An SLL first pass**: where the
-  grammar's `repair.Plan` lets an entry rule be repaired (a grammar without
-  left recursion, actions or predicates, an entry rule that ends with EOF and
-  cannot be called again from inside itself; `_SLL_FIRST`), a parse first
+  grammar's `repair.Plan` allows it (a grammar without actions or
+  predicates, an entry rule that ends with EOF and cannot be called again
+  from inside itself; `_SLL_FIRST`, `repair.Plan.SLLFirst`; left recursion
+  is allowed, see [Why the first pass is exact](#why-the-first-pass-is-exact)), a parse first
   takes the smallest alternative left at an SLL conflict instead of
   predicting with full context, as ANTLR's SLL mode does. If that parses the
   whole input, it built the LL tree, by the property the Go target's first
@@ -2306,9 +2341,11 @@ when imported, so that its lexer module is still written; generation and
   tokens) took 11 ms, against prediction's 52 ms, in an 882 ms pass. That
   saves at most 5% of the parse, before the search's replays and the
   per-decision dispatch, which is not worth the plan, the automata and the
-  search in every generated module. Grule's and Plan's prediction time is in
+  search in every generated module. Grule's and Plan's prediction time was in
   precedence decisions predicted with full context, which neither speedup
-  changes.
+  changes. In Grule, whose entry rule ends with EOF, the SLL first pass now
+  runs too, left recursion and all, and takes the smallest alternative there
+  instead (the table is from before that).
 - **Threads.** Parses may run on several threads at once, into one module.
   The caches they share (the interned prediction contexts, their merges, the
   SLL DFAs and the full-context cache) are filled as parses run. Interning

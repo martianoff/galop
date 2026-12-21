@@ -218,7 +218,7 @@ def _files(name, grammar_name, antlr4ng, prefix = ""):
 def _package(name, repo):
     return ["--package", name + "=$(rlocationpath " + repo + "//:package.json)"]
 
-def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, flags = []):
+def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, flags = [], size = None):
     """Checks galop's TypeScript lexers and parsers against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
@@ -239,7 +239,9 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
       samples: a file of sentences in galop-sample's format, used instead of
         sampling.
       flags: parser_test.mjs's and antlr_parser_test.mjs's flags
-        (--negated-sets).
+        (--negated-sets; parser_test.mjs's --mutant-rounds=A-B).
+      size: the test's size, by default large with a corpus and medium
+        without.
     """
     ts_parsers(name, grammar, grammar_name, lexer, imports)
     ts_antlr_flavor(name, grammar, grammar_name, lexer, imports)
@@ -265,7 +267,7 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     files, data = _files(name, grammar_name, False)
     py_test(
         name = name + "_test",
-        size = "large" if corpus else "medium",
+        size = size or ("large" if corpus else "medium"),
         srcs = ["node_run.py"],
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
@@ -286,7 +288,7 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     files, data = _antlr_flavor_files(name, grammar_name, "a/", grammar)
     py_test(
         name = name + "_antlr_test",
-        size = "large" if corpus else "medium",
+        size = size or ("large" if corpus else "medium"),
         srcs = ["node_run.py"],
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
@@ -705,7 +707,8 @@ def _workloads(workloads):
     file: "json:<label>", "join:<bytes>:<n>:<label>", "samples:<label>",
     "manifest:<corpus_manifest label>" (every file it lists),
     "nth:<n>:<corpus_manifest label>" (every nth) or "mutants:<n>:<inputs>"
-    (n inputs with syntax errors made from those inputs; see engines.mjs).
+    (n inputs with syntax errors made from those inputs; see engines.mjs);
+    "sll:<inputs>" for perfgate.mjs keeps those ANTLR parses in SLL mode.
     """
     args = []
     data = []
@@ -729,17 +732,20 @@ def _workloads(workloads):
 def _inputs(inputs):
     """The inputs spec for workload inputs, up to the target's path, and the target."""
     kind, rest = inputs.split(":", 1)
-    mutants = ""
+    prefix = ""
+    if kind == "sll":
+        prefix = "sll:"
+        kind, rest = rest.split(":", 1)
     if kind == "mutants":
         count, inner = rest.split(":", 1)
-        mutants = "mutants:" + count + ":"
+        prefix += "mutants:" + count + ":"
         kind, rest = inner.split(":", 1)
     if kind == "join":
         size, count, target = rest.split(":", 2)
-        return mutants + "join:" + size + ":" + count + ":rloc:", target
+        return prefix + "join:" + size + ":" + count + ":rloc:", target
     if kind == "nth":
         every, target = rest.split(":", 1)
-        return mutants + "nth:" + every + ":manifest:", target
+        return prefix + "nth:" + every + ":manifest:", target
     if kind == "manifest":
-        return mutants + "files:manifest:", rest
-    return mutants + kind + ":rloc:", rest
+        return prefix + "files:manifest:", rest
+    return prefix + kind + ":rloc:", rest

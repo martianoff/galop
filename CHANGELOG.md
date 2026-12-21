@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** the native TypeScript, Python and Java parsers run their SLL
+  first pass in grammars with left recursion too, as the Go native flavor
+  does, and parse again in LL mode only where that pass fails. Before, a
+  left-recursive grammar parsed in LL mode from the start, with full-context
+  prediction at every SLL conflict. The trees and errors are ANTLR's LL ones
+  (see [design](docs/DESIGN.md#why-the-first-pass-is-exact)). On Quint's
+  grammar the TypeScript parser went from several times slower than ANTLR's
+  SLL-then-LL route to faster than it; the TypeScript performance gate now
+  measures Quint's specifications, with a fixed bar of at most ANTLR's time.
 - **Added:** lexer code and a lexer's superclass in the Java target's
   `antlr` flavor: embedded actions, semantic predicates, `@lexer::header`,
   `@lexer::members` and a lexer grammar's `superClass` option, which it
