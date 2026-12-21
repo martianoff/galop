@@ -70,15 +70,53 @@ val errorsTemplate = `
 
   // _setStr is a set of token types as ANTLR's IntervalSet.toString names
   // them: one name, or names in type order between braces.
-  private static String _setStr(Set<Integer> types) {
-    if (types.isEmpty()) {
-      return "{}";
-    }
+  private static String _setStr(_Types types) {
     ArrayList<String> names = new ArrayList<>();
-    for (int t : new TreeSet<>(types)) {
+    for (int t = types.first(); t != _Types.NONE; t = types.next(t)) {
       names.add(t == EOF ? "<EOF>" : _DISPLAY.get(t));
     }
+    if (names.isEmpty()) {
+      return "{}";
+    }
     return names.size() == 1 ? names.get(0) : "{" + String.join(", ", names) + "}";
+  }
+
+  // _Types is a set of token types, EOF among them: type t is bit t + 1 of
+  // words, as in _TSet's mask.
+  private static final class _Types {
+    static final int NONE = -2;
+    final long[] words = new long[(_DISPLAY.size() + 64) / 64];
+
+    void add(int t) {
+      words[(t + 1) >> 6] |= 1L << (t + 1);
+    }
+
+    void addAll(_TSet s) {
+      for (int i = 0; i < s.mask.length; i++) {
+        words[i] |= s.mask[i];
+      }
+    }
+
+    boolean has(int t) {
+      int i = (t + 1) >> 6;
+      return i < words.length && (words[i] & 1L << (t + 1)) != 0;
+    }
+
+    // first is the least type, EOF before the rest, or NONE.
+    int first() {
+      return next(-2);
+    }
+
+    // next is the least type above t, or NONE.
+    int next(int t) {
+      for (int b = t + 2; (b >> 6) < words.length; b = ((b >> 6) + 1) << 6) {
+        long w = words[b >> 6] & -1L << b;
+        if (w != 0) {
+          return ((b >> 6) << 6) + Long.numberOfTrailingZeros(w) - 1;
+        }
+      }
+      return NONE;
+    }
   }
 
   // _Replay is a replay of ANTLR's generated parser over the tokens of a
@@ -122,23 +160,19 @@ val errorsTemplate = `
     // _expected is ANTLR's getExpectedTokens at state s: what can follow s,
     // through the rules being parsed while their ends can be reached, and
     // EOF past the outermost.
-    TreeSet<Integer> _expected(int s) {
+    _Types _expected(int s) {
       return _expected(s, stack.a, stack.n);
     }
 
     // _expected is getExpectedTokens at state s with the call stack
     // stack[:n].
-    static TreeSet<Integer> _expected(int s, int[] stack, int n) {
-      TreeSet<Integer> x = new TreeSet<>();
-      for (int t : _ESETS[_S_NEXT[s]].vals) {
-        x.add(t);
-      }
+    static _Types _expected(int s, int[] stack, int n) {
+      _Types x = new _Types();
+      x.addAll(_ESETS[_S_NEXT[s]]);
       boolean reaches = _S_END[s] != 0;
       for (int i = n - 1; i >= 0 && reaches; i--) {
         int f = stack[i];
-        for (int t : _ESETS[_S_NEXT[f]].vals) {
-          x.add(t);
-        }
+        x.addAll(_ESETS[_S_NEXT[f]]);
         reaches = _S_END[f] != 0;
       }
       if (reaches) {
@@ -149,7 +183,7 @@ val errorsTemplate = `
 
     // _report is ANTLR's "<what> input <token> expecting <set>" at the
     // current token.
-    _Report _report(String what, Set<Integer> exp) {
+    _Report _report(String what, _Types exp) {
       return new _Report(pos, what + " input " + _quote(ts.text(pos)) + " expecting " + _setStr(exp));
     }
 
@@ -181,11 +215,11 @@ val errorsTemplate = `
     // transition leads to nxt: single-token deletion, then insertion, else a
     // mismatch, expecting what the noted state expects if one is noted.
     int _recoverInline(int s, int nxt) {
-      TreeSet<Integer> exp = _expected(s);
-      if (exp.contains(_la(2))) {
+      _Types exp = _expected(s);
+      if (exp.has(_la(2))) {
         throw _report("extraneous", exp);
       }
-      if (_expected(nxt).contains(types[pos])) {
+      if (_expected(nxt).has(types[pos])) {
         throw new _Report(pos, "missing " + _setStr(exp) + " at " + _quote(ts.text(pos)));
       }
       throw _report("mismatched", nextStack == null ? exp : _expected(nextState, nextStack, nextStack.length));
@@ -198,8 +232,8 @@ val errorsTemplate = `
         _note(s);
         return;
       }
-      TreeSet<Integer> exp = _expected(s);
-      if (blockStart && !exp.contains(_la(2))) {
+      _Types exp = _expected(s);
+      if (blockStart && !exp.has(_la(2))) {
         throw _report("mismatched", exp);
       }
       throw _report("extraneous", exp);

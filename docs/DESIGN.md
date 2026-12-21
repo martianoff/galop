@@ -2552,6 +2552,18 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   `<missing ID>` among them) have `isError` set, and reach a listener's and
   a visitor's `visitErrorNode`. `mergeErrors(recovered)` puts the lexer's
   errors among them, where ANTLR reports them.
+- A recovering parse is a first pass, SLL where the rule allows it, and a
+  recovery only where that pass fails. The recovery takes the LL pass's
+  place: until its first error it parses as the LL pass would, and where it
+  finds none it returns that pass's tree. Its expected-token sets are bit
+  sets over token types, as a set's error message lists them in type order.
+  Where a prediction fails, the replay's fallback (ANTLR's
+  `getAltThatFinishedDecisionEntryRule` over the configurations a DFA built
+  by this parse alone holds) depends only on the decision and the edges the
+  replay took from the start state, precedences and tokens; a cache under
+  the DFAs' lock keeps it by them (at most 4,096 answers), so a later parse
+  that fails the same way reads it instead of building the configurations
+  again.
 - Exceptions that stop a parse (`_Stop`, and the replay's) carry no stack
   trace, so a failed SLL first pass costs no more than in TypeScript.
 - The tables are strings decoded when the class loads, as the lexer's are;
@@ -2607,7 +2619,8 @@ inputs, and `gala.g4` on the GALA corpus; the parsers on the grammars the
 TypeScript parsers are checked on, the split grammars and the GALA corpus
 included: the tree, the first error (against a parse with fresh DFAs, as in
 a fresh process), the tree and every error of `parse<Rule>WithRecovery`
-where ANTLR reports any error, and every getter, label, walk event and visit
+on every input (where ANTLR reports an error, against a parse with fresh
+DFAs), and every getter, label, walk event and visit
 of the typed API, on the recovered trees too (see the
 [differential README](../differential/README.md)).
 `differential/java/Globals.g4` names its tokens like the types the classes

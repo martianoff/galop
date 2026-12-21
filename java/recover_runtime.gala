@@ -141,8 +141,8 @@ val recoveryTemplate = `
     // _conjure makes up the token ANTLR's getMissingSymbol makes, of the
     // first type of exp, adds it as an error node when add, and returns its
     // index.
-    int _conjure(TreeSet<Integer> exp, boolean add) {
-      int typ = exp.isEmpty() ? 0 : exp.first();
+    int _conjure(_Types exp, boolean add) {
+      int typ = exp.first() == _Types.NONE ? 0 : exp.first();
       String name = typ == 0 ? "0" : _DISPLAY.get(typ);
       int at = pos;
       if (types[at] == EOF && at > 0) {
@@ -165,14 +165,14 @@ val recoveryTemplate = `
     // one (added when add), or a thrown mismatch, expecting what the noted
     // state expects if one is noted. It returns the token's index.
     int _recoverInline(int s, int nxt, boolean add) {
-      TreeSet<Integer> exp = _expected(s);
-      if (exp.contains(_la(2))) {
+      _Types exp = _expected(s);
+      if (exp.has(_la(2))) {
         _reportErr(_report("extraneous", exp));
         _take(true);
         _reportMatch();
         return _take(false);
       }
-      if (_expected(nxt).contains(types[pos])) {
+      if (_expected(nxt).has(types[pos])) {
         _reportErr(new _Report(pos, "missing " + _setStr(exp) + " at " + _quote(ts.text(pos))));
         return _conjure(exp, add);
       }
@@ -189,9 +189,9 @@ val recoveryTemplate = `
         _note(s);
         return;
       }
-      TreeSet<Integer> exp = _expected(s);
+      _Types exp = _expected(s);
       if (blockStart) {
-        if (!exp.contains(_la(2))) {
+        if (!exp.has(_la(2))) {
           throw _report("mismatched", exp);
         }
         _reportErr(_report("extraneous", exp));
@@ -200,7 +200,7 @@ val recoveryTemplate = `
         return;
       }
       _reportErr(_report("extraneous", exp));
-      exp.addAll(_recoverySet());
+      _addRecoverySet(exp);
       _consumeUntil(exp);
     }
 
@@ -212,20 +212,16 @@ val recoveryTemplate = `
       }
     }
 
-    // _recoverySet is getErrorRecoverySet: what can follow each rule being
-    // parsed but the entry rule.
-    Set<Integer> _recoverySet() {
-      Set<Integer> x = new HashSet<>();
+    // _addRecoverySet adds getErrorRecoverySet to x: what can follow each
+    // rule being parsed but the entry rule.
+    void _addRecoverySet(_Types x) {
       for (int i = 0; i < stack.n; i++) {
-        for (int t : _ESETS[_S_NEXT[stack.a[i]]].vals) {
-          x.add(t);
-        }
+        x.addAll(_ESETS[_S_NEXT[stack.a[i]]]);
       }
-      return x;
     }
 
-    void _consumeUntil(Set<Integer> stop) {
-      while (types[pos] != EOF && !stop.contains(types[pos])) {
+    void _consumeUntil(_Types stop) {
+      while (types[pos] != EOF && !stop.has(types[pos])) {
         _take(recovering);
       }
     }
@@ -319,7 +315,9 @@ val recoveryTemplate = `
       }
       lastIndex = pos;
       lastStates.add(state);
-      _consumeUntil(_recoverySet());
+      _Types stop = new _Types();
+      _addRecoverySet(stop);
+      _consumeUntil(stop);
     }
 
     // _contextStep is a rule's step that makes a new context
