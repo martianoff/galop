@@ -2208,9 +2208,10 @@ flowchart LR
   names (`String`, `Math`, `List`; `lexgen.JavaGlobals`), a Java keyword, or
   a name starting with an underscore gets a trailing underscore (`String_`),
   in the lexer and the parser class.
-- Embedded actions and semantic predicates, in lexer or parser rules, are
-  galop's error 500 for the Java target ("galop does not support ... yet"),
-  reported as the target's error 505.
+- Embedded actions and semantic predicates, in lexer or parser rules, and
+  rule arguments, return values, locals, `@init` and `@after`, are galop's
+  error 500 for the Java target ("galop does not support ... yet"), reported
+  as the target's error 505.
 
 The parser class is a port of the TypeScript target's parser module, and
 its tables and runtime follow the TypeScript ones; what differs is below.

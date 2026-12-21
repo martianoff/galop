@@ -105,13 +105,14 @@ func parserFile(in codegen.Input, opts codegen.Options, lexerClass string) Array
         case _ => EmptyArray[codegen.OutputFile]()
     }
 
-// Check lists what Generate rejects: embedded actions and semantic
-// predicates, in the parser's rules as in the lexer's; what the lexer uses
+// Check lists what Generate rejects: code (embedded actions, semantic
+// predicates, rule arguments, return values, locals, @init and @after), in
+// the parser's rules as in the lexer's; what the lexer uses
 // that galop's lexers do not support (lexgen.Problems); a parser grammar
 // without the tokenVocab option; and names the parser class would declare
 // twice (apiClashes).
 func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
-    val code = codeRules(c)
+    val code = codeRules(g, c)
     val clashes = if (c.Parser.IsDefined()) apiClashes(c, opts) else EmptyArray[string]()
     if (code.NonEmpty()) ArrayOf(actionsUnsupported(code))
     else c.Lexer match {
@@ -125,10 +126,11 @@ func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Ar
 // option.
 val noVocab = "Java target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"
 
-// codeRules are the rules with embedded actions or semantic predicates:
-// parser rules first, then lexer rules.
-func codeRules(c atn.Compiled) Array[string] {
-    val parser = c.Rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) => r.Name })
+// codeRules are the rules with embedded actions or semantic predicates, or
+// with arguments, return values, locals, @init or @after: parser rules
+// first, then lexer rules.
+func codeRules(g g4.Grammar, c atn.Compiled) Array[string] {
+    val parser = c.Rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) || g.Rules.Exists((q) => q.Name == r.Name && q.HasCode()) => r.Name })
     val lexer = c.Lexer.Map((l) => l.States.FlatMap((st) => st.Out.Collect({
         case atn.Predicate(_, rule, _) => l.RuleNames.Get(rule)
         case atn.Action(_, rule, _) => l.RuleNames.Get(rule)
@@ -142,10 +144,10 @@ func isCode(s atn.Step) bool = s match {
     case _ => false
 }
 
-// actionsUnsupported is Check's error for rules with embedded actions or
-// semantic predicates: diag.Unsupported's message (error 500).
+// actionsUnsupported is Check's error for rules with code (see codeRules):
+// diag.Unsupported's message (error 500).
 func actionsUnsupported(rules Array[string]) string =
-    diag.Unsupported.New(s"embedded actions and semantic predicates in the Java target (rules ${rules.MkString(", ")})").Message
+    diag.Unsupported.New(s"embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules ${rules.MkString(", ")})").Message
 
 // entryClashes says which rules would get entry methods of the same name:
 // rule x's are parseX and parseXWithRecovery, so rules x and xWithRecovery
