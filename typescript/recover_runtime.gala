@@ -15,6 +15,13 @@ package typescript
 // at a loop back, which leaves the ATN's cached sets as they were (see
 // errorsTemplate), and the token single-token insertion makes up, which it
 // names from the parser's literal names alone (see recoveryTables).
+//
+// In the parser of a grammar with code, the walk is the whole parse, and
+// runs the code where ANTLR's generated code runs it: it builds ANTLR's
+// contexts (ctxs) beside its own tree, as ANTLR's parser builds them, and
+// calls the generated parser class (p) for actions, predicates, @init,
+// @after, the contexts of rule calls and labels. Lines marked /*P*/ are only
+// in that parser, and lines marked /*p*/ only in the others (see variant).
 val recoveryTemplate = `
 // _Frame is a rule being parsed: its rule, invoking state, first token, the
 // start of its kids and of its labels, its serial (its node's index in
@@ -29,6 +36,10 @@ class _Frame {
   serial: number;
   alt: number;
   iter: readonly [number, number, number] | null = null;
+/*P*/  // parent and parentState are ANTLR's _parentctx and _parentState: the
+/*P*/  // caller's context and the state it called from.
+/*P*/  parent: ParserRuleContext | null = null;
+/*P*/  parentState = -1;
 
   constructor(rule: number, invoking: number, start: number, kids: number, labs: number, serial: number, alt: number) {
     this.rule = rule;
@@ -52,6 +63,8 @@ interface _Err {
   readonly expected: readonly number[];
   readonly start: number;
   readonly lexed: number;
+/*P*/  // tok is the offending token of an error the code reported.
+/*P*/  readonly tok?: Token;
 }
 
 // _Recovery is a parse that recovers from syntax errors as ANTLR's
@@ -92,11 +105,100 @@ class _Recovery extends _Replay {
   // iters are the iterations of a left-recursive rule's loop that an error
   // ended before they made a context (see Tree.openIterations).
   iters: [number, number, number, number][] = [];
+/*P*/  // p runs the grammar's code; ctxs are ANTLR's contexts of the rules being
+/*P*/  // parsed, innermost last, and rootCtx the entry rule's once it is done.
+/*P*/  // stopFirst stops the parse at the first syntax error, which it throws as
+/*P*/  // a ParseError. at, while prediction evaluates a predicate, is where
+/*P*/  // ANTLR's token stream is then (-1 otherwise).
+/*P*/  p!: _CodeParser;
+/*P*/  ctxs: ParserRuleContext[] = [];
+/*P*/  rootCtx: ParserRuleContext | null = null;
+/*P*/  stopFirst = false;
+/*P*/  at = -1;
 
   constructor(ts: Tokens) {
     super(ts);
     this.lexAt = ts.errorAt;
   }
+/*P*/
+/*P*/  _top(): ParserRuleContext {
+/*P*/    return this.ctxs[this.ctxs.length - 1];
+/*P*/  }
+/*P*/
+/*P*/  // _read notes that the code read token j, as ANTLR's token stream reads
+/*P*/  // ahead (and lexes, reporting the lexer's errors on the way).
+/*P*/  _read(j: number): void {
+/*P*/    if (j > this.peek) {
+/*P*/      this.peek = j;
+/*P*/      if (this.lexI < this.lexAt.length) {
+/*P*/        this._reachLex(j, 0);
+/*P*/      }
+/*P*/    }
+/*P*/  }
+/*P*/
+/*P*/  // _evalPred evaluates predicate k for prediction, with ANTLR's token
+/*P*/  // stream at token at, in the context of the rule being parsed if the
+/*P*/  // predicate reads attributes (ANTLR's isCtxDependent), or none.
+/*P*/  _evalPred(k: number, at: number): boolean {
+/*P*/    const saved = this.at;
+/*P*/    this.at = at;
+/*P*/    try {
+/*P*/      return this.p._galopSempred(k, _PRED_CTXDEP[k] !== 0 ? this._top() : null);
+/*P*/    } finally {
+/*P*/      this.at = saved;
+/*P*/    }
+/*P*/  }
+/*P*/
+/*P*/  // _codePrec is the precedence ANTLR's parser has on top of its stack: that
+/*P*/  // of the innermost left-recursive rule being parsed, or 0.
+/*P*/  _codePrec(): number {
+/*P*/    for (let i = this.frames.length - 1; i >= 0; i--) {
+/*P*/      if (_RULE_REC[this.frames[i].rule] !== 0) {
+/*P*/        return i > 0 ? this.precs[i - 1] : 0;
+/*P*/      }
+/*P*/    }
+/*P*/    return 0;
+/*P*/  }
+/*P*/
+/*P*/  // _notify reports an error the code reports (notifyErrorListeners), in or
+/*P*/  // out of error recovery mode.
+/*P*/  _notify(msg: string, tok: Token): void {
+/*P*/    const at = tok.tokenIndex >= 0 && this.p._raw()[tok.tokenIndex] >= 0 ? this.p._raw()[tok.tokenIndex] : -1;
+/*P*/    if (this.stopFirst) {
+/*P*/      const e = new ParseError(tok.line, tok.column, msg, at);
+/*P*/      e.notified = true;
+/*P*/      throw e;
+/*P*/    }
+/*P*/    const f = this.frames[this.frames.length - 1];
+/*P*/    this.errs.push({
+/*P*/      at: at, msg: msg, serial: f.serial, kids: this.kids.length - f.kids, read: this.read(),
+/*P*/      expected: Array.from(this._expected(this.state)).sort((a, b) => a - b), start: -1, lexed: this.lexPoints.length, tok: tok,
+/*P*/    });
+/*P*/  }
+/*P*/
+/*P*/  // _outerAlt makes the rule being parsed its labeled alternative alt, as
+/*P*/  // ANTLR's generated code does before enterOuterAlt, which puts the new
+/*P*/  // context in its parent's children in place of the old one.
+/*P*/  _outerAlt(alt: number): void {
+/*P*/    const old = this._top();
+/*P*/    const ctx = this.p._galopAlt(old.ruleIndex, alt, old);
+/*P*/    if (old.parentCtx !== null) {
+/*P*/      old.parentCtx.removeLastChild();
+/*P*/      old.parentCtx.addChild(ctx);
+/*P*/    }
+/*P*/    this.ctxs[this.ctxs.length - 1] = ctx;
+/*P*/  }
+/*P*/
+/*P*/  // _after runs the @after action of the rule being parsed, as it ends
+/*P*/  // without an error, once its context's stop token is set.
+/*P*/  _after(): void {
+/*P*/    const f = this.frames[this.frames.length - 1];
+/*P*/    if (_HAS_AFTER[f.rule] !== 0) {
+/*P*/      const ctx = this._top();
+/*P*/      ctx.stop = this.p._lt(-1)!;
+/*P*/      this.p._galopAfter(f.rule, ctx);
+/*P*/    }
+/*P*/  }
 
   _la(i: number): number {
     const j = this.pos + i - 1;
@@ -154,6 +256,11 @@ class _Recovery extends _Replay {
     const i = this.pos;
     this.kids.push(-1 - i);
     this.kidErr.push(isErr);
+/*P*/    if (isErr) {
+/*P*/      this._top().addErrorNode(this.p._token(i));
+/*P*/    } else {
+/*P*/      this._top().addTokenNode(this.p._token(i));
+/*P*/    }
     if (this.types[i] !== EOF) {
       this.pos = i + 1;
       if (this.lexI < this.lexAt.length) {
@@ -168,6 +275,10 @@ class _Recovery extends _Replay {
     if (this.recovering) {
       return;
     }
+/*P*/    if (this.stopFirst) {
+/*P*/      throw new ParseError(this.ts.lines[err.at], this.ts.columns[err.at], err.msg, err.at, -1, 0, -1, [], err.start);
+/*P*/    }
+/*P*/    this.p._syntaxErrors++;
     this.recovering = true;
     if (err.fills) {
       this.peek = this.types.length - 1;
@@ -195,6 +306,7 @@ class _Recovery extends _Replay {
     if (add) {
       this.kids.push(-1 - ref);
       this.kidErr.push(true);
+/*P*/      this._top().addErrorNode(this.p._token(ref));
     }
     return ref;
   }
@@ -273,6 +385,23 @@ class _Recovery extends _Replay {
   _enter(rule: number, invoking: number): void {
     this.frames.push(new _Frame(rule, invoking, this.pos, this.kids.length, this.labs.length, this.nodeOf.length, _RULE_ALT[rule]));
     this.nodeOf.push(-1);
+/*P*/    // The rule's context, made by the caller (which evaluates the call's
+/*P*/    // arguments), starts at the current token and joins its parent's
+/*P*/    // children (a left-recursive rule's, when it ends); @init runs next.
+/*P*/    const f = this.frames[this.frames.length - 1];
+/*P*/    f.parent = this.ctxs.length > 0 ? this._top() : null;
+/*P*/    f.parentState = invoking >= 0 ? _ANTLR_STATE[invoking] : -1;
+/*P*/    const ctx = this.p._galopContext(rule, f.parent, f.parentState, invoking);
+/*P*/    ctx.start = this.p._lt(1)!;
+/*P*/    if (f.parent !== null && _RULE_REC[rule] === 0) {
+/*P*/      f.parent.addChild(ctx);
+/*P*/    }
+/*P*/    this.ctxs.push(ctx);
+/*P*/    this.state = _RULE_START[rule];
+/*P*/    this.p._galopInit(rule, ctx);
+/*P*/    if (_RULE_ALT[rule] !== 0) {
+/*P*/      this._outerAlt(_RULE_ALT[rule]);
+/*P*/    }
   }
 
   // _finishFrame adds the node of frame f, ending at the token before the
@@ -314,6 +443,13 @@ class _Recovery extends _Replay {
   _exit(): number {
     const f = this.frames.pop()!;
     const node = this._finishFrame(f);
+/*P*/    // exitRule, or a left-recursive rule's unrollRecursionContexts, which
+/*P*/    // adds the context to its parent and leaves the state as it was.
+/*P*/    const ctx = this.ctxs.pop()!;
+/*P*/    ctx.stop = this.p._lt(-1)!;
+/*P*/    if (this.frames.length === 0) {
+/*P*/      this.rootCtx = ctx;
+/*P*/    }
     if (this.frames.length === 0) {
       this.root = node;
       return -1;
@@ -324,7 +460,18 @@ class _Recovery extends _Replay {
     if (label !== 0) {
       this.labs.push(label, node, -1);
     }
-    this.state = f.invoking;
+/*p*/    this.state = f.invoking;
+/*P*/    if (_RULE_REC[f.rule] !== 0) {
+/*P*/      ctx.parentCtx = f.parent;
+/*P*/      if (f.parent !== null) {
+/*P*/        f.parent.addChild(ctx);
+/*P*/      }
+/*P*/    } else {
+/*P*/      this.state = f.invoking;
+/*P*/    }
+/*P*/    if (_S_SET[f.invoking] !== 0) {
+/*P*/      this.p._galopSet(f.invoking, this._top(), null, ctx);
+/*P*/    }
     this.precs.pop();
     return this.stack.pop()!;
   }
@@ -334,6 +481,12 @@ class _Recovery extends _Replay {
   _errorExit(err: _Report): void {
     const f = this.frames[this.frames.length - 1];
     this.excs.push([f.serial, err.at, _exceptionKind(err.msg), err.start]);
+/*P*/    // The context's exception, as ANTLR makes it where it throws.
+/*P*/    const kind = _exceptionKind(err.msg);
+/*P*/    const tok = this.p._token(err.at);
+/*P*/    this._top().exception = kind === NO_VIABLE_ALT ? new NoViableAltException("", this._top(), tok)
+/*P*/      : kind === FAILED_PREDICATE ? new FailedPredicateException(err.msg.slice(err.msg.indexOf(" ", 5) + 1), this._top(), tok)
+/*P*/      : new InputMismatchException("", this._top(), tok);
     if (f.iter !== null) {
       this.iters.push([f.serial, f.iter[0], f.iter[1], f.iter[2]]);
     }
@@ -346,12 +499,16 @@ class _Recovery extends _Replay {
     this._consumeUntil(this._recoverySet());
   }
 
-  _contextStep(step: readonly [boolean, number, number]): void {
+/*p*/  _contextStep(step: readonly [boolean, number, number]): void {
+/*P*/  _contextStep(step: readonly [boolean, number, number], s: number): void {
     const [push, alt, left] = step;
     const f = this.frames[this.frames.length - 1];
     if (!push) {
       // copyFrom keeps the error nodes, the only children the rule has yet.
       f.alt = alt;
+/*P*/      // recRuleReplaceContext: the alternative's context, not among the
+/*P*/      // parent's children yet.
+/*P*/      this.ctxs[this.ctxs.length - 1] = this.p._galopAlt(f.rule, alt, this._top());
       return;
     }
     // pushNewRecursionContext: the node so far is the new one's first child.
@@ -365,6 +522,17 @@ class _Recovery extends _Replay {
     f.serial = this.nodeOf.length;
     this.nodeOf.push(-1);
     f.alt = alt;
+/*P*/    // The op alternative's new context, made from the rule's parent and
+/*P*/    // invoking state, whose left label gets the context so far; then
+/*P*/    // pushNewRecursionContext.
+/*P*/    const prev = this._top();
+/*P*/    const ctx = this.p._galopRecursion(s, f.parent, f.parentState, prev);
+/*P*/    prev.parentCtx = ctx;
+/*P*/    prev.invokingState = _ANTLR_STATE[_RULE_START[f.rule]];
+/*P*/    prev.stop = this.p._lt(-1)!;
+/*P*/    ctx.start = prev.start;
+/*P*/    ctx.addChild(prev);
+/*P*/    this.ctxs[this.ctxs.length - 1] = ctx;
   }
 
   // recover parses from the first token as rule; it returns the root's index.
@@ -379,6 +547,7 @@ class _Recovery extends _Replay {
       back = false;
       try {
         if (_S_STOP[s] !== 0) {
+/*P*/          this._after();
           s = this._exit();
           if (s < 0) {
             return this.root;
@@ -399,6 +568,10 @@ class _Recovery extends _Replay {
             s = after;
             continue;
           }
+/*P*/          // A left-recursive rule's primary part ends its context there.
+/*P*/          if (_DEC_LOOP_ENTRY[d] !== 0 && !fromBack) {
+/*P*/            this._top().stop = this.p._lt(-1)!;
+/*P*/          }
           const alt = this._decide(d, s, fromBack);
           if (alt === 1 && _DEC_LOOP_ENTRY[d] !== 0) {
             // The generated code tells the listeners the context so far ends
@@ -409,6 +582,7 @@ class _Recovery extends _Replay {
           const outer = _DEC_OUTER[d];
           if (outer !== null) {
             this.frames[this.frames.length - 1].alt = outer[alt - 1];
+/*P*/            this._outerAlt(outer[alt - 1]);
           }
           back = _DEC_KIND[d] === 3 && alt === _DEC_LOOP_ALT[d];
           s = _TRANS[3 * (_TRANS_START[s] + alt - 1) + 1];
@@ -425,7 +599,8 @@ class _Recovery extends _Replay {
         }
         const step = _S_CONTEXT.get(s);
         if (step !== undefined) {
-          this._contextStep(step);
+/*p*/          this._contextStep(step);
+/*P*/          this._contextStep(step, s);
         }
         const i = _TRANS_START[s];
         const kind = _TRANS[3 * i];
@@ -441,11 +616,26 @@ class _Recovery extends _Replay {
             this.state = s;
             throw new _Report(this.pos, "rule " + RULE_NAMES[_S_RULE[s]] + " failed predicate: {this.precpred(this._ctx, " + arg + ")}?");
           }
+/*P*/        } else if (kind === 5) {
+/*P*/          // A semantic predicate, checked where the generated code checks it.
+/*P*/          this.state = s;
+/*P*/          if (!this.p._galopSempred(arg, this._top())) {
+/*P*/            const fail = this.p._galopFail(arg, this._top());
+/*P*/            throw new _Report(this.pos, "rule " + RULE_NAMES[_S_RULE[s]] + " " + (fail || "failed predicate: {" + _PRED_TEXT[arg] + "}?"));
+/*P*/          }
+/*P*/        } else if (kind === 6) {
+/*P*/          if (arg >= 0) {
+/*P*/            this.p._galopAction(arg, this._top());
+/*P*/          }
         } else if (kind === 2 || kind === 3) {
           this.state = s;
           const t = types[this.pos];
           const wildcard = _S_WILDCARD[s] !== 0;
           let tok: number;
+/*P*/          // A set match stores the current token in its labels first.
+/*P*/          if (kind === 3 && !wildcard && _S_SET[s] !== 0) {
+/*P*/            this.p._galopSet(-1 - s, this._top(), this.p._lt(1), null);
+/*P*/          }
           if (wildcard ? t !== EOF : (kind === 2 ? t === arg : _TSETS[arg].has(t))) {
             this._reportMatch();
             tok = this._take(false);
@@ -469,6 +659,9 @@ class _Recovery extends _Replay {
           if (label !== 0 && tok >= 0) {
             this.labs.push(label, -1, tok);
           }
+/*P*/          if (_S_SET[s] !== 0) {
+/*P*/            this.p._galopSet(s, this._top(), this.p._token(tok), null);
+/*P*/          }
         }
         s = target;
       } catch (e) {
@@ -522,6 +715,11 @@ class _Recovery extends _Replay {
   }
 
   _error(ts: Tokens, e: _Err): ParseError {
+/*P*/    if (e.tok !== undefined) {
+/*P*/      const n = new ParseError(e.tok.line, e.tok.column, e.msg, e.at, this.nodeOf[e.serial], e.kids, e.read, e.expected, -1, e.lexed);
+/*P*/      n.notified = true;
+/*P*/      return n;
+/*P*/    }
     return new ParseError(ts.lines[e.at], ts.columns[e.at], e.msg, e.at, this.nodeOf[e.serial],
       e.kids, e.read, e.expected, e.start, e.lexed);
   }

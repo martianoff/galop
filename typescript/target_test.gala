@@ -373,13 +373,18 @@ func TestAntlrFlavorExportsOnlyItsClass(t T) T {
 }
 
 // TestAntlrParserNotSupported checks that the antlr flavor's parser for a
-// grammar with actions is ANTLR's parser, unchanged, and says so.
-func TestAntlrParserNotSupported(t T) T {
-    val code = antlrFile("grammar E;\ne : ID {print(1)} ;\nID : [a-z]+ ;\n", "EGalopParser.ts")
-    val t1 = IsTrue(t, strings.Contains(code, "// galop cannot parse the E grammar itself, so EGalopParser is\n// EParser, unchanged:\n"))
+// grammar with code in its parser rules (an action, a predicate, an
+// argument) is ANTLR's parser, unchanged, which runs the code, and says so.
+func TestAntlrParserNotSupported(t T) T = RunCases(t, (sub, src, want) => {
+    val code = antlrFile(src, "EGalopParser.ts")
+    val t1 = IsTrue(sub, strings.Contains(code, "// galop cannot parse the E grammar itself, so EGalopParser is\n// EParser, unchanged:\n" + want))
     val t2 = IsTrue(t1, strings.Contains(code, "export default class EGalopParser extends _ANTLRParser {}\n"))
     IsTrue(t2, !strings.Contains(code, "_galopParse"))
-}
+},
+    Case[string, string](Name = "action", Input = "grammar E;\ne : ID {print(1)} ;\nID : [a-z]+ ;\n", Expected = "// code in parser rules, which ANTLR's parser runs: e\n"),
+    Case[string, string](Name = "predicate", Input = "grammar E;\ne : {true}? ID ;\nID : [a-z]+ ;\n", Expected = "// code in parser rules, which ANTLR's parser runs: e\n"),
+    Case[string, string](Name = "argument", Input = "grammar E;\ns : e[1] ;\ne[n: number] : ID ;\nID : [a-z]+ ;\n", Expected = "// code in parser rules, which ANTLR's parser runs: s, e\n"),
+)
 
 // TestAntlrLexerCode checks that the antlr flavor rejects a lexer with code,
 // or a superclass, in Check and in Generate, naming the rules with code,
@@ -422,20 +427,118 @@ func TestAntlrLexer(t T) T {
     val t4 = IsTrue(t3, strings.Contains(code, "\"'a'\", \"'\\\\n'\", \"'b'\", \"'c'\""))
     IsTrue(t4, !strings.Contains(code, "DEFAULT_MODE = "))
 }
+
 // TestShortfalls checks what the TypeScript target leaves out of its
-// output: the native parser of a grammar with code, whose module only throws
-// an Error. The antlr flavor's parser of such a grammar is ANTLR's own, and
-// a grammar without code loses nothing.
+// output: the native parser of a grammar with code it cannot run as ANTLR
+// does (see codeProblems), whose module only throws an Error. A grammar
+// whose code it runs loses nothing, nor does the antlr flavor's parser of
+// any grammar with code, which is ANTLR's own, nor a grammar without code.
 func TestShortfalls(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
         val (g, c) = grammartest.Compile(strings.TrimPrefix(src, "antlr:"))
         Eq(sub, Target().Shortfalls(g, c, if (strings.HasPrefix(src, "antlr:")) antlrOptions else codegen.Options()), want)
     },
     Case[string, Array[string]](
-        Name = "code",
-        Input = "grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("TypeScript target: the parser module throws an Error when imported: actions, predicates, rule arguments, return values, locals, @init and @after are not supported: s"),
+        Name = "code it cannot run",
+        Input = "grammar G;\noptions { superClass = Base; }\ns : ID {x} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("TypeScript target: the parser module throws an Error when imported: the superClass option is not supported: the classes it names extend ANTLR's runtime"),
     ),
+    Case[string, Array[string]](Name = "code", Input = "grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](Name = "antlr flavor", Input = "antlr:grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](Name = "no code", Input = "grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
 )
+
+// codeGrammar has code in its parser rules: arguments, return values,
+// locals, @init and @after, labels, actions, a predicate with a fail option,
+// left recursion with labeled alternatives, and @header and @members.
+val codeGrammar = "grammar K;\n@header { const seen: string[] = []; }\n@members { count = 0; }\n" +
+    "s[n: number] returns [r: number] locals [k: number = 1]\n@init { this.count++; }\n@after { seen.push($text); }\n" +
+    "  : x=ID ids+=ID* e { $r = $e.v + $n; } {$k > 0}?<fail='bad\\tk'> EOF ;\n" +
+    "e returns [v: number] : a=e '+' b=e { $v = $a.v + $b.v; } # Add | INT { $v = $INT.int; } # Lit ;\n" +
+    "ID : [a-z]+ ;\nINT : [0-9]+ ;\nWS : ' '+ -> skip ;\n"
+
+// TestCodeGrammarParser checks the parser of a code grammar: ANTLR's parser
+// and context classes, the grammar's @header and @members where ANTLR puts
+// them, and the code translated as ANTLR's TypeScript target translates it.
+func TestCodeGrammarParser(t T) T {
+    val code = fileOf(codeGrammar, "k_parser.ts")
+    RunCases(t, (sub, want, present) => Eq(sub, strings.Contains(code, want), present),
+        Case[string, bool](Name = "parser class", Input = "export class KParser extends _CodeParser {", Expected = true),
+        Case[string, bool](Name = "header", Input = " const seen: string[] = []; \n", Expected = true),
+        Case[string, bool](Name = "members", Input = " count = 0; \n", Expected = true),
+        Case[string, bool](Name = "rule context", Input = "export class SContext extends ParserRuleContext {", Expected = true),
+        Case[string, bool](Name = "argument", Input = "  public n!: number;", Expected = true),
+        Case[string, bool](Name = "local with its value", Input = "  public k: number = 1;", Expected = true),
+        Case[string, bool](Name = "token label", Input = "  public _x!: Token;", Expected = true),
+        Case[string, bool](Name = "list label", Input = "  public _ids: Token[] = [];", Expected = true),
+        Case[string, bool](Name = "alternative context", Input = "export class AddContext extends EContext {", Expected = true),
+        Case[string, bool](Name = "return value", Input = "localctx.r =  localctx._e.v + localctx.n;", Expected = true),
+        Case[string, bool](Name = "labeled alternative", Input = "(localctx as AddContext).v =  (localctx as AddContext)._a.v + (localctx as AddContext)._b.v;", Expected = true),
+        Case[string, bool](Name = "token property", Input = "((localctx as LitContext)._INT != null ? Number((localctx as LitContext)._INT.text) : 0)", Expected = true),
+        Case[string, bool](Name = "rule text", Input = "this._input.getText(new Interval(localctx.start, this._input.LT(-1)))", Expected = true),
+        Case[string, bool](Name = "predicate", Input = "return (localctx.k > 0);", Expected = true),
+        Case[string, bool](Name = "fail message", Input = "return \"bad\\\\tk\";", Expected = true),
+        Case[string, bool](Name = "entry method", Input = "parseS(n: number): SNode {", Expected = true),
+        Case[string, bool](Name = "entry function", Input = "export function parseS(tokens: Tokens | string, n: number): SNode {", Expected = true),
+        Case[string, bool](Name = "no rule methods", Input = "class _Parser ", Expected = false),
+    )
+}
+
+// TestPlainGrammarHasNoCode checks that a grammar without code gets no code
+// runtime.
+func TestPlainGrammarHasNoCode(t T) T {
+    val code = fileOf("grammar E;\ns : ID EOF ;\nID : [a-z]+ ;\n", "e_parser.ts")
+    IsTrue(IsTrue(t, strings.Contains(code, "class _Parser ")), !strings.Contains(code, "_CodeParser"))
+}
+
+// TestCodeProblems checks the code grammars the native TypeScript parser
+// rejects, with a module that says why.
+func TestCodeProblems(t T) T = RunCases(t, (sub, src, want) => IsTrue(sub, strings.Contains(fileOf(src, "g_parser.ts"), want)),
+    Case[string, string](
+        Name = "superClass",
+        Input = "grammar G;\noptions { superClass = Base; }\ns : ID {f();} EOF ;\nID : [a-z]+ ;\n",
+        Expected = "the superClass option is not supported: the classes it names extend ANTLR's runtime",
+    ),
+    Case[string, string](
+        Name = "left-recursive rule with arguments",
+        Input = "grammar G;\ns : e[1] EOF ;\ne[n: number] : e[0] '+' e[0] | ID ;\nID : [a-z]+ ;\n",
+        Expected = "arguments of left-recursive rules are not supported: e",
+    ),
+    Case[string, string](
+        Name = "attribute named like a member",
+        Input = "grammar G;\ns returns [depth: number] : ID EOF ;\nID : [a-z]+ ;\n",
+        Expected = "rule attributes named like a member of a rule context: s.depth",
+    ),
+    Case[string, string](
+        Name = "context named like a runtime class",
+        Input = "grammar G;\ns : rule EOF {} ;\nrule : ID ;\nID : [a-z]+ ;\n",
+        Expected = "context classes named like a class of the runtime: RuleContext",
+    ),
+)
+
+// TestFailLiteral checks the string literals ANTLR's TypeScript target
+// writes for a fail option's message (codegen.FailLiteral): escapes kept
+// as text, other characters as they are.
+func TestFailLiteral(t T) T = RunCases(t, (sub, body, want) => Eq(sub, codegen.FailLiteral(body), want),
+    Case[string, string](Name = "plain", Input = "too small", Expected = "\"too small\""),
+    Case[string, string](Name = "escapes", Input = "a\\tb\\nc", Expected = "\"a\\\\tb\\\\nc\""),
+    Case[string, string](Name = "quote", Input = "it\\'s \"x\"", Expected = "\"it's \\\"x\\\"\""),
+    Case[string, string](Name = "backslash", Input = "a\\\\b", Expected = "\"a\\\\b\""),
+    Case[string, string](Name = "unicode escape", Input = "\\u00e9", Expected = "\"\\\\u00E9\""),
+    Case[string, string](Name = "non-ASCII", Input = "é", Expected = "\"\\\\u00E9\""),
+    Case[string, string](Name = "supplementary", Input = "\\u{1F600}", Expected = "\"\\\\uD83D\\uDE00\""),
+)
+
+// TestCodeModuleUsesOnlyItsGlobals checks that a code grammar's parser
+// module, but for the grammar's own code, uses no global besides
+// lexgen.TsGlobals (see TestModulesUseOnlyTheirGlobals).
+func TestCodeModuleUsesOnlyItsGlobals(t T) T {
+    val src = "grammar E;\ns[n: number] : e {true}? ('x' | 'y')+ EOF {} ;\ne : e '*' e | e '+' e | x=ID | '(' e ')' ;\nID : [a-z]+ ;\n"
+    val code = filesOf(src, codegen.Options(Visitor = true)).Map(_.Content).MkString("\n")
+    val t1 = IsTrue(t, strings.Contains(code, "_CodeParser"))
+    val bare = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`).ReplaceAllString(
+        regexp.MustCompile(`//[^\n]*`).ReplaceAllString(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(code, ""), ""), "")
+    val used = ArrayFromSlice(regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`).FindAllString(bare, -1))
+        .Filter((w) => jsGlobals.Contains(w)).Distinct().Sorted()
+    Eq(t1, used.Filter((w) => !lexgen.TsGlobals.Contains(w)), EmptyArray[string]())
+}

@@ -36,12 +36,12 @@ func antlrRecognizer(g g4.Grammar) string = g.Kind match {
 }
 
 // antlrParserFile is the antlr flavor's parser module for a grammar with
-// parser rules; none otherwise. A grammar the native parser cannot parse
-// (see unsupported) gets a subclass that is ANTLR's parser, unchanged, with
-// the reasons in its comment.
+// parser rules; none otherwise. A grammar with code in its parser rules (see
+// antlrCodeRules) gets a subclass that is ANTLR's parser, unchanged, with
+// the reason in its comment.
 func antlrParserFile(in codegen.Input) Array[codegen.OutputFile] = (in.Compiled.Parser, in.Analysis) match {
     case (Some(parser), Some(an)) => {
-        val code = unsupported(in.Grammar, in.Compiled.Rules) match {
+        val code = antlrCodeRules(in.Grammar, parser) match {
             case Array() => antlrParser(penv(
                 grammar = in.Grammar.Name,
                 lexerModule = "",
@@ -57,6 +57,18 @@ func antlrParserFile(in codegen.Input) Array[codegen.OutputFile] = (in.Compiled.
         ArrayOf(codegen.OutputFile(antlrParserClass(in.Grammar) + ".ts", code))
     }
     case _ => EmptyArray[codegen.OutputFile]()
+}
+
+// antlrCodeRules lists, for the antlr flavor's fallback, the code in g's
+// parser rules: the rules with actions, predicates, arguments, return
+// values, locals, @init or @after. ANTLR's parser runs that code itself, as
+// the antlr flavor promises; galop's code grammars build contexts of their
+// own (see code_emit.gala), not the antlr4 runtime's that ANTLR's code and
+// its callers' listeners and visitors expect.
+func antlrCodeRules(g g4.Grammar, a atn.ATN) Array[string] {
+    val rules = g.Rules.Filter((r) => !r.IsLexer())
+    val names = rules.ZipWithIndex().Collect({ case (r, i) if r.HasCode() || a.Codes.Exists(_.Rule == i) => r.Name })
+    ArrayOf(When(names.NonEmpty(), s"code in parser rules, which ANTLR's parser runs: ${names.MkString(", ")}")).Collect((o) => o)
 }
 
 // antlrParser renders the antlr flavor's parser module for grammar g: the

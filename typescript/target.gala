@@ -137,11 +137,14 @@ func (t typescriptTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Optio
 }
 
 // Shortfalls is, in the native flavor, why the parser module of a grammar
-// with code only throws an Error when imported (see nativeParserFile). The
-// antlr flavor's parser of such a grammar is ANTLR's own, which runs the
+// with code the native parser cannot run as ANTLR does (see unsupported)
+// only throws an Error when imported (see nativeParserFile). The antlr
+// flavor's parser of a grammar with code is ANTLR's own, which runs the
 // code: nothing is left out there.
-func (t typescriptTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    if (!antlrFlavor(opts) && c.Parser.IsDefined()) stubbed(unsupported(g, c.Rules)) else EmptyArray[string]()
+func (t typescriptTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = c.Parser match {
+    case Some(p) if !antlrFlavor(opts) => stubbed(unsupported(g, p, c.Rules))
+    case _ => EmptyArray[string]()
+}
 
 // stubbed is Shortfalls' message for a parser module that throws with
 // problems, if any.
@@ -186,7 +189,7 @@ func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string
     (in.Compiled.Parser, in.Analysis, apiClashes(in.Compiled, opts)) match {
         case (Some(_), _, clashes) if clashes.NonEmpty() => Left(clashes)
         case (Some(p), Some(an), _) => {
-            val code = unsupported(in.Grammar, in.Compiled.Rules) match {
+            val code = unsupported(in.Grammar, p, in.Compiled.Rules) match {
                 case Array() => nativeParser(penv(
                     grammar = in.Grammar.Name,
                     lexerModule = lexerModule,
@@ -197,6 +200,7 @@ func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string
                     analysis = an,
                     listener = opts.Listener,
                     visitor = opts.Visitor,
+                    code = When(HasCode(in.Grammar, p), in.Grammar),
                 ))
                 case problems => unsupportedModule(in.Grammar.Name, problems)
             }
