@@ -159,7 +159,7 @@ func TokenVocabName(g Grammar) Option[string] = TokenVocabOption(g).Map((o) =>
 // NamedAction is a top-level `@name { ... }` or `@scope::name { ... }` block.
 // Body is the text between the braces, unchanged. Pos is where the name after
 // `@` is: the scope's, when the action has one.
-struct NamedAction(Scope Option[string], Name string, Body string, Pos Pos = NoPos)
+struct NamedAction(Scope Option[string], Name string, Body string, Pos Pos = NoPos, BodyPos Pos = NoPos)
 
 // Rule is a parser rule (lowercase name) or a lexer rule (uppercase name).
 // Pos is where the rule's name is. NodePos holds the start of every element
@@ -183,7 +183,82 @@ struct Rule(
     // reads one, caseInsensitive, on lexer rules (see RuleCaseInsensitive)
     // and warns about any other.
     Options Array[OptionEntry] = EmptyArray[OptionEntry](),
+    // Attached is the rule's code around its elements (see RuleCode): one
+    // RuleCode, or none when it has none. An Array keeps Rule small: rules
+    // are copied often, and most have no code (see AttachCode).
+    Attached Array[RuleCode] = EmptyArray[RuleCode](),
 )
+
+// RuleCode is the code a parser rule carries around its elements, in the
+// target language.
+struct RuleCode(
+    // Args, Returns and Locals are the rule's attribute declarations: its
+    // arguments (`r[int x]`), `returns [int y]` and `locals [int z]`.
+    Args Option[ArgAction] = None[ArgAction](),
+    Returns Option[ArgAction] = None[ArgAction](),
+    Locals Option[ArgAction] = None[ArgAction](),
+    // Actions are the rule's named actions, `@init {...}` and `@after
+    // {...}`, in source order (Scope is always None).
+    Actions Array[NamedAction] = EmptyArray[NamedAction](),
+    // CallArgs are the arguments written on the rule's calls of other rules
+    // (`r[5]`), in Nodes order. Like element options they are kept beside the
+    // elements: they do not change what the rule matches.
+    CallArgs Array[NodeArgs] = EmptyArray[NodeArgs](),
+)
+
+// IsEmpty says whether c holds nothing.
+func (c RuleCode) IsEmpty() bool =
+    c.Args.IsEmpty() && c.Returns.IsEmpty() && c.Locals.IsEmpty() && c.Actions.IsEmpty() && c.CallArgs.IsEmpty()
+
+// AttachCode is c as Rule.Attached: empty when c holds nothing.
+func AttachCode(c RuleCode) Array[RuleCode] = if (c.IsEmpty()) EmptyArray[RuleCode]() else ArrayOf(c)
+
+// Args is r's argument declarations, `[...]`, if any.
+func (r Rule) Args() Option[ArgAction] = r.Attached.HeadOption().FlatMap(_.Args)
+
+// Returns is r's `returns [...]`, if any.
+func (r Rule) Returns() Option[ArgAction] = r.Attached.HeadOption().FlatMap(_.Returns)
+
+// Locals is r's `locals [...]`, if any.
+func (r Rule) Locals() Option[ArgAction] = r.Attached.HeadOption().FlatMap(_.Locals)
+
+// Actions are r's `@init` and `@after` actions, in source order.
+func (r Rule) Actions() Array[NamedAction] = r.Attached.HeadOption().Map(_.Actions).GetOrElse(EmptyArray[NamedAction]())
+
+// CallArgs are the arguments written on r's rule calls, in Nodes order.
+func (r Rule) CallArgs() Array[NodeArgs] = r.Attached.HeadOption().Map(_.CallArgs).GetOrElse(EmptyArray[NodeArgs]())
+
+// ArgAction is a parser rule's `[...]`: attribute declarations
+// (`[int x, String s]`) or a rule call's arguments (`[5, "a"]`). Text is what
+// is between the brackets, unchanged, in the target language; Pos is where
+// the `[` is.
+struct ArgAction(Text string, Pos Pos = NoPos)
+
+// NodeArgs are the arguments written on rule call Node (an index in
+// Rule.Nodes).
+struct NodeArgs(Node int, Args ArgAction)
+
+// ArgsOf is the arguments written on node i of r (in Nodes order), if any were.
+func (r Rule) ArgsOf(i int) Option[ArgAction] = r.CallArgs().Find(_.Node == i).Map(_.Args)
+
+// HasCode says whether r holds code in the target language: attribute
+// declarations, rule actions, call arguments, embedded actions or predicates.
+func (r Rule) HasCode() bool =
+    r.Attached.NonEmpty() || r.Alts.Exists(altHasCode)
+
+// altHasCode says whether a holds an action or a predicate, at any depth.
+// It walks the elements without listing them: generation asks it of every
+// rule of every grammar.
+func altHasCode(a Alt) bool = a.Elements.Exists(elementHasCode)
+
+func elementHasCode(e Element) bool = e match {
+    case Action(_) | Predicate(_) => true
+    case Not(inner) => elementHasCode(inner)
+    case Block(alts) => alts.Exists(altHasCode)
+    case Repeat(inner, _) => elementHasCode(inner)
+    case Labeled(_, _, inner) => elementHasCode(inner)
+    case _ => false
+}
 
 // CaseInsensitiveOption is the option, ANTLR 4.10's, that makes lexer rules
 // match letters in either case: on the grammar, for all its lexer rules, and
@@ -285,7 +360,7 @@ func StripPositions(g Grammar) Grammar = g.Copy(
     TokensPos = EmptyArray[Pos](),
     // Sections are layout too: the formatter prints one section of each kind.
     Sections = EmptyArray[Section](),
-    Actions = g.Actions.Map(_.Copy(Pos = NoPos)),
+    Actions = g.Actions.Map(_.Copy(Pos = NoPos, BodyPos = NoPos)),
     Options = g.Options.Map(_.Copy(Pos = NoPos, ValuePos = NoPos)),
     Imports = g.Imports.Map(_.Copy(Pos = NoPos)),
     Rules = g.Rules.Map(StripRulePositions),
@@ -303,7 +378,7 @@ func InFile(g Grammar, file string) Grammar {
         OptionsPos = inFile(g.OptionsPos),
         TokensPos = g.TokensPos.Map(inFile),
         Sections = g.Sections.Map((s) => s.Copy(Pos = inFile(s.Pos))),
-        Actions = g.Actions.Map((a) => a.Copy(Pos = inFile(a.Pos))),
+        Actions = g.Actions.Map((a) => a.Copy(Pos = inFile(a.Pos), BodyPos = inFile(a.BodyPos))),
         Options = g.Options.Map((o) => o.Copy(Pos = inFile(o.Pos), ValuePos = inFile(o.ValuePos))),
         Imports = g.Imports.Map((i) => i.Copy(Pos = inFile(i.Pos))),
         Rules = g.Rules.Map((r) => r.Copy(
@@ -314,6 +389,13 @@ func InFile(g Grammar, file string) Grammar {
                 Options = n.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
             )),
             Options = r.Options.Map((o) => o.Copy(Pos = inFile(o.Pos), ValuePos = inFile(o.ValuePos))),
+            Attached = r.Attached.Map((c) => c.Copy(
+                Args = c.Args.Map((a) => a.Copy(Pos = inFile(a.Pos))),
+                Returns = c.Returns.Map((a) => a.Copy(Pos = inFile(a.Pos))),
+                Locals = c.Locals.Map((a) => a.Copy(Pos = inFile(a.Pos))),
+                Actions = c.Actions.Map((a) => a.Copy(Pos = inFile(a.Pos), BodyPos = inFile(a.BodyPos))),
+                CallArgs = c.CallArgs.Map((n) => n.Copy(Args = n.Args.Copy(Pos = inFile(n.Args.Pos)))),
+            )),
             Alts = r.Alts.Map((a) => a.Copy(
                 Options = a.Options.Map((o) => o.Copy(Pos = inFile(o.Pos))),
                 Commands = a.Commands.Map((c) => c.Copy(ArgPos = inFile(c.ArgPos))),
@@ -334,6 +416,13 @@ func StripRulePositions(r Rule) Rule = r.Copy(
     Alts = r.Alts.Map((a) => a.Copy(
         Options = a.Options.Map(_.Copy(Pos = NoPos)),
         Commands = a.Commands.Map(_.Copy(ArgPos = NoPos)),
+    )),
+    Attached = r.Attached.Map((c) => c.Copy(
+        Args = c.Args.Map(_.Copy(Pos = NoPos)),
+        Returns = c.Returns.Map(_.Copy(Pos = NoPos)),
+        Locals = c.Locals.Map(_.Copy(Pos = NoPos)),
+        Actions = c.Actions.Map(_.Copy(Pos = NoPos, BodyPos = NoPos)),
+        CallArgs = c.CallArgs.Map((n) => n.Copy(Args = n.Args.Copy(Pos = NoPos))),
     )),
 )
 

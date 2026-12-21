@@ -241,6 +241,10 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
                 // Only a first pass that may be repaired guesses (see groupsOn).
                 guessPlan = if (an.Repair.RepairableGrammar && an.Repair.RepairableEntries.NonEmpty())
                     guess.PlanFor(parser, compiled.Rules, an.Plans, an.Brackets) else guess.NoPlan(),
+                code = f match {
+                    case ANTLRFlavor() if HasCode(in.Grammar, compiled) => Some(codeInfo(in.Grammar))
+                    case _ => None[codeInfo]()
+                },
             )
             val pkg = lexgen.PackageOf(opts)
             val file = grammar + ".g4"
@@ -266,6 +270,16 @@ func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor) Array[string] {
     if c.Rules.Exists((r) => r.Alts.Exists((a) => atn.HasStep(a.Steps, isPredicate))) {
         return ArrayOf("Go target: semantic predicates are not supported yet")
     }
+    val parserRules = g.Rules.Filter((r) => !r.IsLexer())
+    val attributed = parserRules.Filter((r) => r.Args().IsDefined() || r.Returns().IsDefined() || r.Locals().IsDefined() || r.Actions().NonEmpty() ||
+        r.HasCode() && g4.CodeNodes(r).Exists((n) => g4.UsesAttributes(n.Text)))
+    if f != ANTLRFlavor() && attributed.NonEmpty() {
+        return ArrayOf(s"Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules ${attributed.Map(_.Name).MkString(", ")}); flavor=antlr does")
+    }
+    val recursiveArgs = parserRules.Filter((r) => r.Args().IsDefined() && atn.StartsWithItself(r))
+    if recursiveArgs.NonEmpty() {
+        return ArrayOf(s"Go target: arguments of a left-recursive rule are not supported yet: ${recursiveArgs.Map(_.Name).MkString(", ")}")
+    }
     // A node stores its label's number in a byte.
     val crowded = c.Rules.Collect({ case r if codegen.RuleLabels(r).Size() > maxRuleLabels => r.Name })
     if crowded.NonEmpty() {
@@ -282,7 +296,7 @@ func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor) Array[string] {
 }
 
 func isPredicate(s atn.Step) bool = s match {
-    case atn.CheckPredicate(_) => true
+    case atn.CheckPredicate(_, _) => true
     case _ => false
 }
 

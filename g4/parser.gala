@@ -9,13 +9,13 @@ import (
 // Parse reads a .g4 grammar into the grammar model, with source positions.
 // It stops at the first error: a syntax error (diag.SyntaxError,
 // diag.UnterminatedStringLiteral) or a construct outside the supported subset
-// (rule arguments, `returns`, rule actions, `catch`, alternative
-// options other than `assoc`, element options on a left-recursive rule's call
+// (`throws`, rule actions other than `@init` and `@after`, `catch` and
+// `finally`, alternative options other than `assoc`, element options on a left-recursive rule's call
 // of itself where they change ANTLR's rewrite), reported as diag.Unsupported
 // rather than ignored. The diagnostic has a position but no file.
 func Parse(src string) Either[diag.Diagnostic, Grammar] =
     Lex(src).FlatMap((toks) => {
-        val p = &parser{toks: toks, pos: 0, err: None[diag.Diagnostic](), nodePos: EmptyArray[Pos](), nodeOpts: EmptyArray[Option[NodeOptions]]()}
+        val p = &parser{toks: toks, pos: 0, err: None[diag.Diagnostic](), nodePos: EmptyArray[Pos](), nodeOpts: EmptyArray[Option[NodeOptions]](), nodeArgs: EmptyArray[Option[ArgAction]]()}
         val g = p.grammar()
         p.err match {
             case Some(d) => Left[diag.Diagnostic, Grammar](d)
@@ -32,6 +32,8 @@ type parser struct {
     // nodeOpts holds, beside nodePos, the element options written on each
     // element (their Node is set when the rule ends).
     var nodeOpts Array[Option[NodeOptions]]
+    // nodeArgs holds, beside nodePos, the arguments written on each rule call.
+    var nodeArgs Array[Option[ArgAction]]
 }
 
 // --- token helpers ---
@@ -85,6 +87,7 @@ func (p Ptr[parser]) mark() int = p.nodePos.Size()
 func (p Ptr[parser]) record(t Token) {
     p.nodePos = p.nodePos.Append(posOf(t))
     p.nodeOpts = p.nodeOpts.Append(None[NodeOptions]())
+    p.nodeArgs = p.nodeArgs.Append(None[ArgAction]())
 }
 
 // recordAround notes that an element starting at token t wraps the elements
@@ -93,12 +96,14 @@ func (p Ptr[parser]) record(t Token) {
 func (p Ptr[parser]) recordAround(mark int, t Token) {
     p.nodePos = p.nodePos.Take(mark).Append(posOf(t)).AppendAll(p.nodePos.Drop(mark))
     p.nodeOpts = p.nodeOpts.Take(mark).Append(None[NodeOptions]()).AppendAll(p.nodeOpts.Drop(mark))
+    p.nodeArgs = p.nodeArgs.Take(mark).Append(None[ArgAction]()).AppendAll(p.nodeArgs.Drop(mark))
 }
 
 func describe(t Token) string = t.Kind match {
     case TokEOF() => "end of file"
     case TokString() => s"'${t.Text}'"
     case TokSet() => s"[${t.Text}]"
+    case TokArgAction() => s"[${t.Text}]"
     case TokAction() => "an action"
     case TokPredicate() => "a predicate"
     case _ => s"'${t.Text}'"
@@ -272,7 +277,8 @@ func (p Ptr[parser]) optionsBlock() Array[OptionEntry] {
     entries
 }
 
-// optionValue reads `a.b.c`, a quoted string (kept with its quotes) or an integer.
+// optionValue reads `a.b.c`, a quoted string (kept with its quotes), an
+// integer or an action (kept with its braces: `<fail={...}>`).
 func (p Ptr[parser]) optionValue() string {
     val t = p.peek()
     t.Kind match {
@@ -283,6 +289,10 @@ func (p Ptr[parser]) optionValue() string {
         case TokInt() => {
             p.advance()
             t.Text
+        }
+        case TokAction() => {
+            p.advance()
+            s"{${t.Text}}"
         }
         case TokId() => {
             sepBy1(p, ".", () => p.expectId("an identifier")).MkString(".")
@@ -325,7 +335,7 @@ func (p Ptr[parser]) namedAction() NamedAction {
         return NamedAction(scope, name, "", at)
     }
     p.advance()
-    NamedAction(scope, name, t.Text, at)
+    NamedAction(scope, name, t.Text, at, posOf(t))
 }
 
 // --- rules ---
@@ -340,23 +350,49 @@ func (p Ptr[parser]) rule() Rule {
     if isFragment && !IsTokenName(name) {
         p.failAt(nameTok, s"fragment rule '$name' must be a lexer rule (uppercase name)")
     }
+    // A parser rule's prequel, in ANTLR's order: arguments, `returns`,
+    // `throws`, `locals`, then options sections and rule actions in any order.
+    val lexerRule = IsTokenName(name)
+    val args = if (lexerRule) None[ArgAction]() else p.argAction()
+    val returns = if (!lexerRule && p.peek().IsId("returns")) {
+        p.advance()
+        p.expectArgAction("returns")
+    } else None[ArgAction]()
+    if p.peek().IsId("throws") {
+        p.unsupported("'throws'")
+    }
+    val locals = if (!lexerRule && p.peek().IsId("locals")) {
+        p.advance()
+        p.expectArgAction("locals")
+    } else None[ArgAction]()
     p.rejectRulePrequel()
     // ANTLR's grammar takes one `options {}` section on a lexer rule, any
     // number on a parser rule, between which a parser rule may have actions.
     var ruleOptions = EmptyArray[OptionEntry]()
+    var ruleActions = EmptyArray[NamedAction]()
     var sections = 0
-    for p.ok() && p.peek().IsId("options") && p.peekAt(1).IsPunct("{") && (sections == 0 || !IsTokenName(name)) {
-        ruleOptions = ruleOptions.AppendAll(p.optionsBlock())
-        sections = sections + 1
+    for p.ok() && (p.peek().IsId("options") && p.peekAt(1).IsPunct("{") && (sections == 0 || !lexerRule) || !lexerRule && p.isPunct("@")) {
+        if p.isPunct("@") {
+            ruleActions = ruleActions.Append(p.ruleAction())
+        } else {
+            ruleOptions = ruleOptions.AppendAll(p.optionsBlock())
+            sections = sections + 1
+        }
         p.rejectRulePrequel()
     }
     p.expectPunct(":")
     p.nodePos = EmptyArray[Pos]()
     p.nodeOpts = EmptyArray[Option[NodeOptions]]()
+    p.nodeArgs = EmptyArray[Option[ArgAction]]()
     val alts = p.alternatives()
     p.expectPunct(";")
+    if p.peek().IsId("catch") || p.peek().IsId("finally") {
+        p.unsupported(s"'${p.peek().Text}'")
+    }
     val options = p.nodeOpts.ZipWithIndex().Collect({ case (Some(o), i) => o.Copy(Node = i) })
-    val r = Rule(name, isFragment, alts, posOf(nameTok), p.nodePos, ElementOptions = options, Options = ruleOptions)
+    val callArgs = p.nodeArgs.ZipWithIndex().Collect({ case (Some(a), i) => NodeArgs(i, a) })
+    val r = Rule(name, isFragment, alts, posOf(nameTok), p.nodePos, ElementOptions = options, Options = ruleOptions,
+        Attached = AttachCode(RuleCode(args, returns, locals, ruleActions, callArgs)))
     if p.ok() {
         leftRecursiveCallOptions(r).ForEach((o) =>
             p.reportAtPos(o.Pos, diag.Unsupported.New(s"element options on rule ${r.Name}'s call of itself at the start or end of its alternative")))
@@ -400,16 +436,54 @@ func leftRecursiveCallOptions(r Rule) Array[NodeOptions] {
 func (p Ptr[parser]) atModeDeclaration() bool =
     p.peek().IsId("mode") && p.peekAt(1).Kind.isTokId() && p.peekAt(2).IsPunct(";")
 
-// rejectRulePrequel reports the rule-level constructs the model does not hold yet.
+// rejectRulePrequel reports the rule-level constructs the model does not
+// hold: `throws`, and a prequel element out of ANTLR's order.
 func (p Ptr[parser]) rejectRulePrequel() {
     val t = p.peek()
-    val unsupported = t.Kind match {
-        case TokSet() => Some("rule arguments")
-        case TokId() if t.Text == "returns" || t.Text == "locals" || t.Text == "throws" => Some(s"'${t.Text}'")
-        case TokPunct() if t.Text == "@" => Some("rule actions")
-        case _ => None[string]()
+    if t.IsId("throws") {
+        p.unsupported("'throws'")
+    } else if t.IsId("returns") || t.IsId("locals") {
+        p.fail(s"'${t.Text}' came as a complete surprise to me")
+    } else if t.Kind.isTokArgAction() || t.Kind.isTokSet() {
+        p.fail(s"[${t.Text}] came as a complete surprise to me")
     }
-    unsupported.ForEach((what) => p.unsupported(what))
+}
+
+// argAction reads a `[...]` if one is next.
+func (p Ptr[parser]) argAction() Option[ArgAction] {
+    val t = p.peek()
+    if !t.Kind.isTokArgAction() {
+        return None[ArgAction]()
+    }
+    p.advance()
+    Some(ArgAction(t.Text, posOf(t)))
+}
+
+// expectArgAction reads the `[...]` that must follow keyword.
+func (p Ptr[parser]) expectArgAction(keyword string) Option[ArgAction] {
+    val a = p.argAction()
+    if a.IsEmpty() {
+        p.fail(s"expected '[' after '$keyword', found ${describe(p.peek())}")
+    }
+    a
+}
+
+// ruleAction reads a parser rule's `@name {...}`. ANTLR's code generators
+// read `@init` and `@after`; galop reports any other name as unsupported.
+func (p Ptr[parser]) ruleAction() NamedAction {
+    p.advance()
+    val nameTok = p.peek()
+    val name = p.expectId("an action name")
+    if p.ok() && name != "init" && name != "after" {
+        p.reportAt(nameTok, diag.Unsupported.New(s"the rule action @$name"))
+    }
+    val t = p.peek()
+    if !t.Kind.isTokAction() {
+        p.fail(s"expected an action block, found ${describe(t)}")
+        return NamedAction(None[string](), name, "", posOf(nameTok))
+    }
+    p.advance()
+    NamedAction(None[string](), name, t.Text, posOf(nameTok), posOf(t))
 }
 
 // alternatives reads `alt ('|' alt)*`.
@@ -453,7 +527,7 @@ func (p Ptr[parser]) altOption() OptionEntry {
 func (p Ptr[parser]) startsElement() bool {
     val t = p.peek()
     t.Kind match {
-        case TokId() | TokString() | TokSet() | TokAction() | TokPredicate() => true
+        case TokId() | TokString() | TokSet() | TokArgAction() | TokAction() | TokPredicate() => true
         case TokPunct() => t.Text == "(" || t.Text == "." || t.Text == "~"
         case _ => false
     }
@@ -544,6 +618,12 @@ func (p Ptr[parser]) atom() Element {
         case TokId() => {
             p.advance()
             p.record(t)
+            if !IsTokenName(t.Text) {
+                val args = p.argAction()
+                if args.IsDefined() {
+                    p.nodeArgs = p.nodeArgs.Updated(p.nodeArgs.Size() - 1, args)
+                }
+            }
             p.elementOptions()
             if (IsTokenName(t.Text)) TokenRef(t.Text) else RuleRef(t.Text)
         }
@@ -562,7 +642,7 @@ func (p Ptr[parser]) atom() Element {
                 Literal(t.Text)
             }
         }
-        case TokSet() => {
+        case TokSet() | TokArgAction() => {
             p.advance()
             p.record(t)
             CharSet(t.Text)

@@ -112,6 +112,13 @@ type builder struct {
     var antlr Array[int]
     var next int
     var dropRight bool
+    // codes are the actions and predicates compiled so far; outerAlt is the
+    // outer alternative being compiled (see CodeSite), and depth how many
+    // elements enclose the element being compiled.
+    var codes Array[CodeSite]
+    var altOf Array[int]
+    var outerAlt int
+    var depth int
     // rewrites is, by rule, ANTLR's rewrite of a directly left-recursive rule.
     rewrites Array[Option[Rewrite]]
     // caseInsensitive says, by rule, whether a lexer rule matches letters in
@@ -149,6 +156,10 @@ func newBuilder(
         antlr: EmptyArray[int](),
         next: 2 * rules.Size(),
         dropRight: false,
+        codes: EmptyArray[CodeSite](),
+        altOf: EmptyArray[int](),
+        outerAlt: -1,
+        depth: 0,
         rewrites: rewrites,
         caseInsensitive: caseInsensitive,
         lexer: lexer,
@@ -174,6 +185,10 @@ func (b Ptr[builder]) state(rule int, kind StateKind) int {
     b.precedences = b.precedences.Append(0)
     b.contextSteps = b.contextSteps.Append(None[Step]())
     b.antlr = b.antlr.Append(-1)
+    // Only parser code reads the outer alternatives.
+    if !b.lexer {
+        b.altOf = b.altOf.Append(b.outerAlt)
+    }
     id
 }
 
@@ -264,6 +279,8 @@ func retargetCalls(steps Array[Step], returns Array[int]) Array[Step] = steps.Ma
 func (b Ptr[builder]) finish(kind ATNKind, name string, tokensStart Option[int], tokenTypes Array[Option[int]]) ATN {
     val states = ArrayTabulate(b.kinds.Size(), (i) => State(i, b.owner.Get(i), b.kinds.Get(i), b.outs.Get(i), b.decisionOf.Get(i)))
     ATN(kind, name, states, b.names, b.ruleStart, b.ruleStop, b.decisions, b.vocab, tokensStart, tokenTypes, b.labels, b.wildcards, b.precedences, b.contextSteps,
+        Codes = b.codes,
+        OuterAlts = b.altOf,
         ANTLRStates = if (b.lexer) EmptyArray[int]() else ArrayTabulate(b.antlr.Size(), (s) => if (b.kinds.Get(s) == RuleStartState() || b.kinds.Get(s) == RuleStopState()) s else b.antlr.Get(s)))
 }
 
@@ -289,6 +306,7 @@ func (b Ptr[builder]) rule(index int, r g4.Rule) RuleIR = b.rewrites.GetOption(i
 // points, and a rule of many ranges, like a Unicode category, does not put one
 // configuration per range in every lexer DFA state.
 func (b Ptr[builder]) plainRule(index int, r g4.Rule) RuleIR {
+    b.outerAlt = -1
     val start = b.ruleStart.Get(index)
     val stop = b.ruleStop.Get(index)
     (if (b.lexer && r.Alts.Size() > 1) b.setOf(index, g4.Block(r.Alts)) else None[IntervalSet]()) match {
@@ -332,6 +350,9 @@ func (b Ptr[builder]) altsRule(index int, r g4.Rule, start int, stop int) RuleIR
 // commands. dropTail says ANTLR drops the right state of the alternative's
 // last element (see antlrSize).
 func (b Ptr[builder]) alt(rule int, a g4.Alt, dropTail bool = false) Piece {
+    if b.depth == 0 {
+        b.outerAlt = b.outerAlt + 1
+    }
     val entry = b.state(rule, BasicState())
     // ANTLR makes two states for an empty alternative.
     if a.Elements.IsEmpty() {
@@ -377,7 +398,9 @@ func (b Ptr[builder]) element(rule int, e g4.Element, label Option[LabelRef], dr
     b.current = Some(e)
     b.dropRight = drop
     val first = b.next
+    b.depth = b.depth + 1
     val p = b.compileElement(rule, e, label, drop)
+    b.depth = b.depth - 1
     // Where galop's network differs from ANTLR's (a block galop matches as
     // a set), ANTLR's block start stands for galop's set match, and the
     // states after it are numbered from where ANTLR's are.
@@ -415,8 +438,8 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
         case None() => b.block(rule, alts, drop)
     }
     case g4.Repeat(inner, q) => b.repeat(rule, inner, q)
-    case g4.Action(body) => b.passThrough(rule, Action(-1, rule, body), RunAction(body))
-    case g4.Predicate(body) => b.passThrough(rule, Predicate(-1, rule, body), CheckPredicate(body))
+    case g4.Action(body) => b.passThrough(rule, Action(-1, rule, body), (s) => RunAction(body, s))
+    case g4.Predicate(body) => b.passThrough(rule, Predicate(-1, rule, body), (s) => CheckPredicate(body, s))
     case g4.CharSet(body) if b.lexer => b.charSet(rule, body) match {
         case Right(set) => b.matchSet(rule, set, label, false)
         case Left(d) => b.empty(rule, d)
@@ -625,17 +648,23 @@ func (b Ptr[builder]) chars(rule int, body string) Piece = DecodeLiteral(body) m
 
 // passThrough compiles an action or predicate: an epsilon-like transition
 // (built with a placeholder target, filled in here) plus its IR step.
-func (b Ptr[builder]) passThrough(rule int, t Transition, step Step) Piece {
+func (b Ptr[builder]) passThrough(rule int, t Transition, step func(int) Step) Piece {
     val from = b.state(rule, BasicState())
     val to = b.state(rule, BasicState())
     b.number(from, b.take(b.antlrStates()))
     val placed = t match {
-        case Action(_, r, body) => Action(to, r, body)
-        case Predicate(_, r, body) => Predicate(to, r, body)
+        case Action(_, r, body) => {
+            b.codes = b.codes.Append(CodeSite(from, r, b.outerAlt, false, body))
+            Action(to, r, body)
+        }
+        case Predicate(_, r, body) => {
+            b.codes = b.codes.Append(CodeSite(from, r, b.outerAlt, true, body))
+            Predicate(to, r, body)
+        }
         case other => other
     }
     b.edge(from, placed)
-    Piece(Frag(from, to), ArrayOf(step))
+    Piece(Frag(from, to), ArrayOf(step(from)))
 }
 
 // empty records d and returns a piece that matches nothing, so compilation

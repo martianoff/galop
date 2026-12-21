@@ -349,7 +349,8 @@ galop options:
   what code generation for the chosen target (`-Dlanguage`, Go by default)
   and flavor would reject before analyzing the grammar, as error 505 with
   generation's message: lexer actions and predicates, semantic predicates
-  in the Go target, rules whose generated names clash, a parser grammar
+  in the Go target, code in parser rules a target or flavor does not run
+  (see [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
   without the `tokenVocab` option its native parser needs. A grammar
   `-check` accepts can still fail to generate only where generating itself
   shows the problem (a lexer DFA past its bounds).
@@ -419,7 +420,9 @@ stream that overrides it, like ANTLR's documented `CaseChangingStream` for
 case-insensitive grammars, works unchanged.
 
 `p.ParseProg()` instead returns the first syntax error and no tree, and calls
-no listener. The antlr flavor parses with galop's decisions and never with
+no listener. A grammar with code in its parser rules takes their arguments
+(`p.Prog(5)`, `p.ParseProg(5)`) and runs the code as ANTLR does (see
+[below](#code-in-parser-rules)). The antlr flavor parses with galop's decisions and never with
 ANTLR's: an error strategy, parse listeners or a prediction mode set on the
 embedded parser are not used. ATN state numbers (an error listener's
 `GetState()`, a context's invoking state, an exception's offending state) are
@@ -589,6 +592,13 @@ sources for a `go_library`.
 - `?` `*` `+` and their non-greedy forms `??` `*?` `+?`
 - element labels `x=e` and `xs+=e`
 - embedded actions `{...}` and predicates `{...}?`
+- rule arguments, return values and locals (`r[int x] returns [int v] locals [int k]`,
+  called as `r[$x + 1]`), the rule actions `@init` and `@after`, and attribute
+  references in parser code (`$x`, `$v = e;`, `$ctx`, `$text`, `$start`,
+  `$stop`, `$ID.text`, `$ID.int`, `$e.v`, `$e.text`, `$label`, `$list`,
+  `$r::x`), with ANTLR's errors for references that resolve to nothing (57,
+  63-67, 79, 80, 135); in the Go target's `antlr` flavor (see
+  [below](#code-in-parser-rules))
 - element options on terminals, rule references, `.`, actions and predicates
   (`ID<x>`, `e<p=2>`, `{...}?<fail='msg'>`), with ANTLR's warnings 83 and 157;
   as in ANTLR, they do not change what the grammar matches
@@ -614,13 +624,43 @@ sources for a `go_library`.
   (Unicode 15.0), checked name by name against its table; an unknown name is
   ANTLR's error 156 (see [design](docs/DESIGN.md#unicode-property-escapes))
 
-Not supported yet, and reported as errors rather than ignored: rule arguments,
-`returns`/`locals`, rule actions, options at the start of an
+Not supported yet, and reported as errors rather than ignored: rule actions
+other than `@init` and `@after`, `throws`, `catch` and `finally`, options at
+the start of an
 alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
 (where they change how ANTLR's rewrite reads it), embedded actions and
-predicates in lexer rules, and in the Go target, semantic predicates in parser
-rules.
+predicates in lexer rules,
+in the Go target, semantic predicates in parser rules and arguments of a
+left-recursive rule, and the target code listed below.
+
+### Code in parser rules
+
+A grammar's code in parser rules (actions, rule arguments, return values,
+locals, `@init`, `@after` and attribute references) is Go, and the Go target's
+`antlr` flavor runs it as ANTLR's generated parser does: once, in ANTLR's
+order, on valid input and on input with syntax errors. Attribute references
+are translated as ANTLR's Go target translates them (`$e.v` is
+`localctx.(*SContext).GetE().GetV()`), and the contexts are ANTLR's, so the
+code and `@members` see what they see in ANTLR. Such a grammar is parsed by
+galop's recovering parse alone, in ANTLR's default (LL) prediction mode,
+since a second pass would run the code again; it is checked against ANTLR's
+Go target on a grammar with each kind of reference
+(`differential/attrs`), where it is about 15% slower than ANTLR, most of the
+time going to the grammar's own code. The `Parse<Rule>` method stops at the
+first syntax error, once the code before it has run.
+
+Elsewhere galop rejects the grammar, with a message naming the rules:
+
+| Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
+|---|---|---|---|
+| Go, `antlr` flavor | yes | yes | not yet |
+| Go, `native` flavor | yes, run in the generated rule functions | not yet | not yet |
+| Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
+| Python and TypeScript, native | not yet | not yet | not yet |
+
+Each module galop generates names which of these it lacks. ANTLR's errors
+for conflicting names (69-76, 136-143) are not reported yet.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a
 precedence loop as ANTLR rewrites them, which `-report` shows, and both flavors

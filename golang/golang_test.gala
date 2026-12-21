@@ -727,3 +727,52 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
         Expected = ArrayOf("Go target: unknown flavor 'x' (supported: native, antlr)"),
     ),
 )
+
+// attrGrammar has rule arguments, a return value, a local, @init and
+// @after, and actions with attribute references.
+val attrGrammar = `grammar A;
+s[int depth] returns [int n] locals [int k]
+@init { k := $depth }
+@after { _ = $k }
+    : x=e[$depth + 1] ID { $n = $x.v + $ID.int; } EOF ;
+e[int d] returns [int v] : INT { $v = $INT.int * $d; } ;
+ID : [a-z]+ ; INT : [0-9]+ ;
+`
+
+func TestNativeRejectsAttributes(t T) T =
+    Eq(t, generate(attrGrammar, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)),
+        Left[Array[string], Array[string]](ArrayOf("Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules s, e); flavor=antlr does")))
+
+func TestANTLRFlavorRunsCode(t T) T {
+    // The walk parses a grammar with code, which it runs through functions
+    // in ANTLR's Go translation; the rules get no functions of their own.
+    val code = parserOf(generate(attrGrammar, antlrDefines))
+    val wants = ArrayOf(
+        "const AGalopHasCode = true",
+        "func (p *AGalopParser) S(depth int) ISContext {",
+        "func (p *AGalopParser) ParseS(depth int) (ISContext, error) {",
+        "return NewSContext(p.AParser, parent, invoking, depth)",
+        "return NewEContext(p.AParser, parent, invoking, localctx.(*SContext).depth+1)",
+        "localctx.(*SContext).SetN(localctx.(*SContext).GetX().GetV() + (func() int {",
+        "i, _ := strconv.Atoi(localctx.(*SContext).Get_ID().GetText())",
+        "k := localctx.(*SContext).depth",
+        "_ = localctx.(*SContext).k",
+        "c._ID = tok",
+    )
+    val t1 = wants.FoldLeft(t, (acc, w) => if (strings.Contains(code, w)) acc else IsTrue(acc, Eq(acc, w, "in the generated parser").Failed() && false))
+    IsTrue(t1, !strings.Contains(code, "func (p *AGalopParser) ruleS("))
+}
+
+func TestANTLRFlavorWithoutCodeHasEmptyCodeFunctions(t T) T {
+    // The walk's calls of the code functions sit in branches a false
+    // constant rules out, which Go still compiles: a grammar without code
+    // gets them empty, named apart from rule functions (`init` is ruleInit).
+    val code = parserOf(generate(`grammar A;
+s : init after EOF ;
+init : 'i' ;
+after : 'a' ;
+`, antlrDefines))
+    val defs = ArrayOf("runAction(", "runInit(", "runAfter(", "setImplicit(")
+    val t1 = defs.FoldLeft(t, (acc, d) => Eq(acc, strings.Count(code, s"func (p *AGalopParser) $d"), 1))
+    Eq(t1, strings.Count(code, "func (p *AGalopParser) ruleInit("), 1)
+}

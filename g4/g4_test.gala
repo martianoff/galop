@@ -29,6 +29,7 @@ func kinds(src string) string = Lex(src) match {
         case TokInt() => "int:" + tok.Text
         case TokString() => "str:" + tok.Text
         case TokSet() => "set:" + tok.Text
+        case TokArgAction() => "arg:" + tok.Text
         case TokAction() => "act:" + tok.Text
         case TokPredicate() => "pred:" + tok.Text
         case TokPunct() => tok.Text
@@ -41,7 +42,7 @@ func TestLexTokens(t T) T = RunCases[string, string](t,
     (sub, in, want) => Eq(sub, kinds(in), want),
     Case[string, string](Name = "rule", Input = "a : B 'x' ;", Expected = "id:a : id:B str:x ; EOF"),
     Case[string, string](Name = "comments dropped", Input = "a // c\n /* d */ b", Expected = "id:a id:b EOF"),
-    Case[string, string](Name = "escapes kept", Input = "'\\'' [\\]a]", Expected = "str:\\' set:\\]a EOF"),
+    Case[string, string](Name = "escapes kept", Input = "A : '\\'' [\\]a]", Expected = "id:A : str:\\' set:\\]a EOF"),
     Case[string, string](Name = "range and punct", Input = "'a'..'z' += -> :: ~", Expected = "str:a .. str:z += -> :: ~ EOF"),
     Case[string, string](Name = "action nests", Input = "{ a { b } \"}\" }", Expected = "act: a { b } \"}\"  EOF"),
     Case[string, string](Name = "block comment in action", Input = "{ /* } */ } B", Expected = "act: /* } */  id:B EOF"),
@@ -49,6 +50,13 @@ func TestLexTokens(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "predicate", Input = "{x > 1}? A", Expected = "pred:x > 1 id:A EOF"),
     Case[string, string](Name = "tokens block is punctuation", Input = "tokens { A, B }", Expected = "id:tokens { id:A , id:B } EOF"),
     Case[string, string](Name = "options block", Input = "options { k = 2; }", Expected = "id:options { id:k = int:2 ; } EOF"),
+    // As in ANTLR's lexer, `[...]` is an argument action until a ':' starts
+    // a lexer rule, a set after that until one starts a parser rule.
+    Case[string, string](Name = "argument action", Input = "a[int x] : b[\"]\", ']', a[0]] ;", Expected = "id:a arg:int x : id:b arg:\"]\", ']', a[0] ; EOF"),
+    Case[string, string](Name = "set in a lexer rule", Input = "A : [a\\]]+ ;", Expected = "id:A : set:a\\] + ; EOF"),
+    Case[string, string](Name = "returns and locals", Input = "a returns [int y] locals [int z] : ;", Expected = "id:a id:returns arg:int y id:locals arg:int z : ; EOF"),
+    Case[string, string](Name = "lexer rule options", Input = "A options { x = y; } : [a] ; b : c[1] ;", Expected = "id:A id:options { id:x = id:y ; } : set:a ; id:b : id:c arg:1 ; EOF"),
+    Case[string, string](Name = "subrule keeps the rule's kind", Input = "A : ( : [a] ) ; b : ( : c[1] ) ;", Expected = "id:A : ( : set:a ) ; id:b : ( : id:c arg:1 ) ; EOF"),
 )
 
 func TestLexErrors(t T) T = RunCases[string, string](t,
@@ -56,8 +64,9 @@ func TestLexErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "string", Input = "a 'b", Expected = "error: 1:3: unterminated string literal"),
     Case[string, string](Name = "string newline", Input = "'b\n'", Expected = "error: 1:1: unterminated string literal"),
     Case[string, string](Name = "comment", Input = "\n  /* x", Expected = "error: 2:3: syntax error: unterminated comment"),
-    Case[string, string](Name = "set", Input = "[abc", Expected = "error: 1:1: syntax error: unterminated character set"),
+    Case[string, string](Name = "set", Input = "A : [abc", Expected = "error: 1:5: syntax error: unterminated character set"),
     Case[string, string](Name = "action", Input = "{ { }", Expected = "error: 1:1: syntax error: unterminated action"),
+    Case[string, string](Name = "argument action", Input = "a [b [c]", Expected = "error: 1:3: syntax error: unterminated argument action"),
     Case[string, string](Name = "comment in action", Input = "{ a /* }", Expected = "error: 1:5: syntax error: unterminated comment"),
     Case[string, string](Name = "character", Input = "a $", Expected = "error: 1:3: syntax error: unexpected character '$'"),
 )
@@ -130,6 +139,13 @@ func TestParsePrintsElements(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "non-greedy comment", Input = "C: '/*' .*? '*/' -> channel(HIDDEN);", Expected = "C: '/*' .*? '*/' -> channel(HIDDEN);\n"),
     Case[string, string](Name = "commands", Input = "WS: [ \\t]+ -> skip, pushMode(X);", Expected = "WS: [ \\t]+ -> skip, pushMode(X);\n"),
     Case[string, string](Name = "actions and predicates", Input = "a: {p()}? b {act();};", Expected = "a: {p()}? b {act();};\n"),
+    Case[string, string](
+        Name = "attributes and rule actions",
+        Input = "a [int x, String s] returns [int y=0] locals [int z] @after {z++;} options { k = 1; } @init {z = 1;} : b[x, \"]\"]<p=1> {$y = $b.v;} ;",
+        Expected = "a[int x, String s] returns [int y=0] locals [int z] options { k = 1; } @after {z++;} @init {z = 1;}: b[x, \"]\"]<p=1> {$y = $b.v;};\n",
+    ),
+    Case[string, string](Name = "call arguments in a loop", Input = "a: (b[1] | c[$x])+ d=e[2]?;", Expected = "a: (b[1] | c[$x])+ d=e[2]?;\n"),
+    Case[string, string](Name = "fail option with an action", Input = "a: {p()}?<fail={msg()}> b;", Expected = "a: {p()}?<fail={msg()}> b;\n"),
     Case[string, string](Name = "fragment", Input = "fragment F: 'f';", Expected = "fragment F: 'f';\n"),
     Case[string, string](Name = "rule named mode", Input = "mode: b;", Expected = "mode: b;\n"),
     Case[string, string](
@@ -282,7 +298,7 @@ func TestRuleOptionErrors(t T) T = RunCases[string, string](t,
     (sub, in, want) => Eq(sub, errorOf("grammar g;\n" + in), want),
     Case[string, string](Name = "two sections on a lexer rule", Input = "A options { a = b; } options { c = d; } : 'a' ;", Expected = "2:22: syntax error: expected ':', found 'options'"),
     Case[string, string](Name = "missing value", Input = "A options { caseInsensitive; } : 'a' ;", Expected = "2:28: syntax error: expected '=', found ';'"),
-    Case[string, string](Name = "rule action after options", Input = "r options { a = b; } @init {} : A ;", Expected = "2:22: galop does not support rule actions yet"),
+    Case[string, string](Name = "rule action after options", Input = "r options { a = b; } @foo {} : A ;", Expected = "2:23: galop does not support the rule action @foo yet"),
 )
 
 // TestElementOptionErrors checks the element option forms ANTLR rejects, and
@@ -333,8 +349,12 @@ func TestParseErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "missing semicolon", Input = "grammar g;\na: b\nc: d;", Expected = "3:2: syntax error: expected ';', found ':'"),
     Case[string, string](Name = "unbalanced paren", Input = "grammar g;\na: (b;", Expected = "2:6: syntax error: expected ')', found ';'"),
     Case[string, string](Name = "lowercase fragment", Input = "grammar g;\nfragment a: 'x';", Expected = "2:10: syntax error: fragment rule 'a' must be a lexer rule (uppercase name)"),
-    Case[string, string](Name = "rule arguments", Input = "grammar g;\na[int x]: b;", Expected = "2:2: galop does not support rule arguments yet"),
-    Case[string, string](Name = "returns", Input = "grammar g;\na returns [int x]: b;", Expected = "2:3: galop does not support 'returns' yet"),
+    Case[string, string](Name = "throws", Input = "grammar g;\na throws E: b;", Expected = "2:3: galop does not support 'throws' yet"),
+    Case[string, string](Name = "rule action other than init and after", Input = "grammar g;\na @foo {x();}: b;", Expected = "2:4: galop does not support the rule action @foo yet"),
+    Case[string, string](Name = "catch", Input = "grammar g;\na: b; catch [E e] {}", Expected = "2:7: galop does not support 'catch' yet"),
+    Case[string, string](Name = "finally", Input = "grammar g;\na: b; finally {}", Expected = "2:7: galop does not support 'finally' yet"),
+    Case[string, string](Name = "returns out of order", Input = "grammar g;\na locals [int z] returns [int y]: b;", Expected = "2:18: syntax error: 'returns' came as a complete surprise to me"),
+    Case[string, string](Name = "returns without declarations", Input = "grammar g;\na returns: b;", Expected = "2:10: syntax error: expected '[' after 'returns', found ':'"),
     Case[string, string](Name = "element options other than assoc", Input = "grammar g;\na: <fail=x> b;", Expected = "2:5: galop does not support the element option fail yet"),
     Case[string, string](Name = "block options", Input = "grammar g;\na: (options {greedy=false;} : b);", Expected = "2:5: galop does not support block options yet"),
     Case[string, string](Name = "block actions", Input = "grammar g;\na: (@init {x();} : b);", Expected = "2:5: galop does not support actions in a block yet"),
@@ -354,7 +374,7 @@ func TestParseErrorCodes(t T) T = RunCases[string, int](t,
     }, want),
     Case[string, int](Name = "syntax error", Input = "a: b;", Expected = 50),
     Case[string, int](Name = "unterminated string", Input = "grammar g;\nA: 'a", Expected = 152),
-    Case[string, int](Name = "unsupported", Input = "grammar g;\na[int x]: b;", Expected = 500),
+    Case[string, int](Name = "unsupported", Input = "grammar g;\na throws E: b;", Expected = 500),
 )
 
 // checkText runs Check on src and renders each diagnostic as `code line:col: message`.
@@ -561,7 +581,11 @@ channels { COMMENTS }
 @header { package x }
 @parser::members { func f() { if a { b() } } }
 
-start : stmt* EOF ;
+start : stmt* sized[2] EOF ;
+sized[int n] returns [int size] locals [int seen = 0]
+@init { seen = n; }
+@after { $size = seen; }
+    : ID ;
 stmt
     : 'let' name=ID '=' expr ';'      # Let
     | exprs+=expr (',' exprs+=expr)*  # Exprs
@@ -599,7 +623,24 @@ func TestFeatureGrammarRoundTrips(t T) T {
     val t4 = Eq(t3, g.Tokens, ArrayOf("EXTRA", "MORE"))
     val t5 = Eq(t4, g.Options.Map((o) => o.Name + "=" + o.Value).MkString(" "), "language=Go tokenVocab='Lex' k=2")
     val t6 = Eq(t5, g.Actions.Map((a) => a.Scope.GetOrElse("") + ":" + a.Name).MkString(" "), ":header parser:members")
-    Eq(t6, g.Rules.Size(), 11)
+    Eq(t6, g.Rules.Size(), 12)
+}
+
+// TestParseRuleAttributes checks the model of a parser rule's attribute
+// declarations, rule actions and call arguments, with their positions.
+func TestParseRuleAttributes(t T) T {
+    val src = "grammar g;\na[int x] returns [int y] locals [int z]\n@init {z = x;}\n@after {$y = z;}\n: b[x + 1] c=b[2]* ;\nb[int v]: ;\n"
+    val (t1, g) = parseOrFail(t, src)
+    val a = g.Rules.Head()
+    val t2 = Eq(t1, a.Args(), Some(ArgAction("int x", Pos(2, 2))))
+    val t3 = Eq(t2, a.Returns(), Some(ArgAction("int y", Pos(2, 18))))
+    val t4 = Eq(t3, a.Locals(), Some(ArgAction("int z", Pos(2, 33))))
+    val t5 = Eq(t4, a.Actions(), ArrayOf(NamedAction(None[string](), "init", "z = x;", Pos(3, 2), Pos(3, 7)), NamedAction(None[string](), "after", "$y = z;", Pos(4, 2), Pos(4, 8))))
+    // Nodes: b, then the Repeat, the Labeled and its b.
+    val t6 = Eq(t5, a.CallArgs(), ArrayOf(NodeArgs(0, ArgAction("x + 1", Pos(5, 4))), NodeArgs(3, ArgAction("2", Pos(5, 15)))))
+    val t7 = Eq(t6, a.HasCode() && g.Rules.Get(1).HasCode(), true)
+    val t8 = Eq(t7, StripPositions(g).Rules.Head().CallArgs().Head().Args.Pos, NoPos)
+    Eq(t8, RoundTrip(g), None[string]())
 }
 
 func TestFormatIsCanonical(t T) T {
@@ -636,3 +677,85 @@ func TestParseTokensFile(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "CRLF and blank lines", Input = "A=1\r\n\r\n'a'=1\r\n", Expected = "A=1 | 'a'=1"),
     Case[string, string](Name = "not a tokens line", Input = "A=1\noops\n", Expected = "error: not a tokens file: oops"),
 )
+
+// chunkText renders the chunks SplitAction gives for an action's text.
+func chunkText(text string) string = SplitAction(text).Map((c) => c match {
+    case ChunkText(t) => s"T($t)"
+    case ChunkAttr(x) => s"A($x)"
+    case ChunkQualified(x, y) => s"Q($x.$y)"
+    case ChunkSetAttr(x, rhs) => s"S($x=$rhs)"
+    case ChunkNonLocal(x, y) => s"N($x::$y)"
+    case ChunkSetNonLocal(x, y, rhs) => s"SN($x::$y=$rhs)"
+}).MkString(" ")
+
+// TestSplitAction checks the chunks ANTLR's ActionSplitter makes of
+// action text, its filter-mode quirks included.
+func TestSplitAction(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, chunkText(in), want),
+    Case[string, string](Name = "text", Input = "f(1);", Expected = "T(f(1);)"),
+    Case[string, string](Name = "attribute", Input = "x = $a + $b_2;", Expected = "T(x = ) A(a) T( + ) A(b_2) T(;)"),
+    Case[string, string](Name = "qualified", Input = "$e.v * $ID.text", Expected = "Q(e.v) T( * ) Q(ID.text)"),
+    Case[string, string](Name = "method call is not qualified", Input = "$ctx.getText()", Expected = "A(ctx) T(.getText())"),
+    Case[string, string](Name = "assignment", Input = "$v = $e.v + 1; f();", Expected = "S(v= $e.v + 1) T( f();)"),
+    Case[string, string](Name = "comparison is no assignment", Input = "$v == 1", Expected = "A(v) T( == 1)"),
+    Case[string, string](Name = "assignment needs a semicolon", Input = "$v = 1", Expected = "A(v) T( = 1)"),
+    Case[string, string](Name = "non-local", Input = "$r::x + 1", Expected = "N(r::x) T( + 1)"),
+    Case[string, string](Name = "non-local assignment", Input = "$r::x\n= 2;", Expected = "SN(r::x= 2)"),
+    Case[string, string](Name = "escaped dollar", Input = "s = \"\\$x\";", Expected = "T(s = \"$x\";)"),
+    Case[string, string](Name = "dollar alone", Input = "a $ 1 $", Expected = "T(a $ 1 $)"),
+    Case[string, string](Name = "other escapes kept", Input = "\"a\\n\"", Expected = "T(\"a\\n\")"),
+    Case[string, string](Name = "comment at a chunk start", Input = "/* $x */$y", Expected = "T(/* $x */) A(y)"),
+    Case[string, string](Name = "comment inside text", Input = "a /* $x */", Expected = "T(a /* ) A(x) T( */)"),
+    Case[string, string](Name = "line comment", Input = "// $x\n$y", Expected = "T(// $x\n) A(y)"),
+    Case[string, string](Name = "line comment without a line break", Input = "$y// $x", Expected = "A(y) T(// ) A(x)"),
+)
+
+// TestAttributeChecks checks ANTLR's errors about attribute references and
+// rule arguments, with their positions.
+func TestAttributeChecks(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, checkText("grammar g;\n" + in + "\nID: [a-z]+;"), want),
+    Case[string, string](Name = "valid", Input = "a[int n] returns [int v] locals [int k]\n@init {$k = $n;}\n@after {$v = $k;}\n: x=b[$n] y+=ID {$v = $x.r + $b.r + $ID.int + len($y) + $ctx.start.GetLine() + $a::n + $text;} ;\nb[int m] returns [int r]: ID {$r = $ID.int + $m;} ;", Expected = ""),
+    Case[string, string](Name = "unknown attribute", Input = "a: ID {$x = 1;};", Expected = "63 2:9: unknown attribute reference x in $x = 1;"),
+    Case[string, string](Name = "rule without attribute", Input = "a: b {f($b);};\nb: ID;", Expected = "67 2:10: missing attribute access on rule reference b in $b"),
+    Case[string, string](Name = "own rule", Input = "a: ID {$a;};", Expected = "67 2:9: missing attribute access on rule reference a in $a"),
+    Case[string, string](Name = "unknown rule attribute", Input = "a: b {$b.foo;};\nb: ID;", Expected = "65 2:10: unknown attribute foo for rule b in $b.foo"),
+    Case[string, string](Name = "argument of a called rule", Input = "a: b[1] {$b.m;};\nb[int m]: ID;", Expected = "64 2:13: parameter m of rule b is not accessible in this scope: $b.m"),
+    Case[string, string](Name = "unknown token attribute", Input = "a: ID {$ID.foo;};", Expected = "66 2:12: attribute foo isn't a valid property in $ID.foo"),
+    Case[string, string](Name = "unknown name", Input = "a: ID\n{\n  $nope.x;\n};", Expected = "63 4:4: unknown attribute reference nope in $nope.x"),
+    Case[string, string](Name = "list label assignment", Input = "a: ids+=ID {$ids = nil;};", Expected = "135 2:14: cannot assign a value to list label ids"),
+    Case[string, string](Name = "non-local of no rule", Input = "a: ID {$c::x;};", Expected = "57 2:9: reference to undefined rule c in non-local ref $c::x"),
+    Case[string, string](Name = "non-local of no attribute", Input = "a: ID {$a::x;};", Expected = "65 2:12: unknown attribute x for rule a in $a::x"),
+    Case[string, string](Name = "rule action", Input = "a @after {$ID;}: x=ID;", Expected = "63 2:12: unknown attribute reference ID in $ID"),
+    Case[string, string](Name = "named action", Input = "@members {$x}\na: ID;", Expected = "63 2:12: unknown attribute reference x in $x"),
+    Case[string, string](Name = "missing arguments", Input = "a: b;\nb[int m]: ID;", Expected = "79 2:4: missing argument(s) on rule reference: b"),
+    Case[string, string](Name = "no parameters", Input = "a: b[1];\nb: ID;", Expected = "80 2:4: rule b has no defined parameters"),
+    Case[string, string](Name = "argument translation", Input = "a: b[$c.d];\nb[int m]: ID;", Expected = "63 2:7: unknown attribute reference c in rule"),
+)
+
+// TestResolveCode checks how code's attribute references resolve, as
+// ANTLR's ActionTranslator resolves them.
+func TestResolveCode(t T) T {
+    val src = "grammar g;\na[int n] returns [int v] locals [int k]: x=b[1] ID ids+=ID {$n $v $k $x $ID $ids $b $text $x.r $x.text $ID.line $v = $k; $a::n} # L ;\nb[int m] returns [int r]: ID ;\nID: [a-z]+;"
+    val (t1, g) = parseOrFail(t, src)
+    val r = g.Rules.Head()
+    val body = r.Alts.Head().Elements.Collect({ case Action(body) => body }).Head()
+    Eq(t1, ResolveCode(g, r, ScopeOfAlt(r.Alts.Head()), body).Map(codeChunkText).Filter(_ != "").MkString(" "),
+        "arg:n ret:v local:k label:x token:_ID list:ids label:_b this:text qret:x.r rule:x.text token:_ID.line set:v=local:k nonlocal:a/0.n")
+}
+
+func codeChunkText(c CodeChunk) string = c match {
+    case CodeText(_) => ""
+    case ArgRef(n) => "arg:" + n
+    case RetRef(n) => "ret:" + n
+    case LocalRef(n) => "local:" + n
+    case ThisRuleProp(p) => "this:" + p
+    case TokenRefChunk(l) => "token:" + l
+    case LabelRefChunk(l) => "label:" + l
+    case ListLabelRefChunk(l) => "list:" + l
+    case QRetRef(l, n) => s"qret:$l.$n"
+    case RuleProp(l, p) => s"rule:$l.$p"
+    case TokenProp(l, p) => s"token:$l.$p"
+    case SetAttrChunk(n, rhs) => s"set:$n=" + rhs.Map(codeChunkText).Filter(_ != "").MkString(",")
+    case NonLocalRef(rule, i, n) => s"nonlocal:$rule/$i.$n"
+    case SetNonLocalChunk(rule, i, n, _) => s"setnonlocal:$rule/$i.$n"
+}
