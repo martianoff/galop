@@ -615,8 +615,8 @@ about what ANTLR's whole SLL parse does.
 
 ## The Java gate
 
-`bazel run //differential/java:perfgate` measures galop's native Java lexers
-and parsers against ANTLR's Java lexers and parsers (ANTLR 4.13.1's generated
+`bazel run //differential/java:perfgate` measures galop's Java lexers and
+parsers, both flavors, against ANTLR's Java lexers and parsers (ANTLR 4.13.1's generated
 code on its Java runtime, 4.13.2). ANTLR's lexer runs at its fastest: its
 `nextToken` loop with no error listener, its DFA cache shared by every lexer of
 the process as ANTLR shares it. A parsing workload lexes and parses: ANTLR's
@@ -629,9 +629,14 @@ syntax errors: ANTLR's parser at its fastest there, SLL prediction with its
 default error strategy, which recovers and reports every error, against
 galop's `parse<Rule>WithRecovery` with the lexer's errors merged in; it
 keeps the inputs both find a syntax error in. The JDK is rules_java's (see
-`.bazelrc`). The inputs, lexed (`signoz`, `signoz-1k`, `gala`), parsed
-(`parse-signoz`, `parse-signoz-1k`, `parse-gala`) and parsed recovering
-(`parse-signoz-errors`):
+`.bazelrc`). The antlr flavor's lexer and parser run in place of ANTLR's
+classes, as ANTLR's do (SLL with `BailErrorStrategy`, then LL; or SLL with
+the default strategy, recovering), on the inputs the native parser parses
+(`antlrflavor-signoz`, `antlrflavor-signoz-1k`, `antlrflavor-gala`,
+`antlrflavor-signoz-errors`), keeping the inputs ANTLR parses without an
+error, or finds one in. The inputs, lexed (`signoz`, `signoz-1k`, `gala`),
+parsed (`parse-signoz`, `parse-signoz-1k`, `parse-gala`) and parsed
+recovering (`parse-signoz-errors`):
 
 - **signoz:** SigNoz's filter expressions
   ([`differential/signoz/exprs.json`](../differential/signoz/exprs.json)), with
@@ -648,7 +653,8 @@ judges it against
 [`differential/perf/java_baseline.json`](../differential/perf/java_baseline.json)
 with the [rules](#the-baselines-rules) the other gates use.
 
-- **Ratios, within 40%:** `<input>/w1/warm/native-vs-antlr`, galop's warm time
+- **Ratios, within 40%:** `<input>/w1/warm/native-vs-antlr` (the antlr
+  flavor's `antlrflavor-vs-antlr`), galop's warm time
   over ANTLR's in the same round, after a second of passes of each for the JIT
   (the median over seven rounds of each round's ratio, each sample at least
   50 ms). An input with a ratio worse than its baseline is timed again, and
@@ -656,7 +662,8 @@ with the [rules](#the-baselines-rules) the other gates use.
   pass in a fresh JVM, class loading and ANTLR's ATN deserialization or
   galop's table decoding included, galop's median over ANTLR's, of seven JVMs
   each.
-- **Counters, within 20%:** `native/<input>/bytes-per-pass`, the bytes galop's
+- **Counters, within 20%:** `native/<input>/bytes-per-pass` (the antlr
+  flavor's `antlrflavor/<input>/bytes-per-pass`), the bytes galop's
   lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's
   per-thread allocation counter. It does not depend on the machine's speed.
 

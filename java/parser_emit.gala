@@ -23,7 +23,9 @@ import (
 // parse<Rule>WithRecovery recovers as ANTLR does (recoveryTemplate).
 
 // penv is what emitting one grammar's parser needs; listener and visitor
-// add the typed API's listener and visitor (see typedAPI).
+// add the typed API's listener and visitor (see typedAPI); antlr says the
+// parser is the antlr flavor's, which records the state of each rule call
+// in ANTLR's numbers.
 struct penv(
     grammar string,
     lexerClass string,
@@ -36,6 +38,7 @@ struct penv(
     analysis analysis.Analysis,
     listener bool = false,
     visitor bool = false,
+    antlr bool = false,
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -96,11 +99,38 @@ func parserBody(e penv) string {
         automatonTables(e.plans),
         lexgen.JavaDecoders,
     ).MkString("\n")
-    val text = "  // The token types, as the lexer declares them.\n" + tokens + "\n\n" + ruleConsts + "\n\n" + ruleNames + treeTemplate +
-        typedAPI(e) + setsTemplate + tables + predictTemplate + errorsTemplate + recoveryTemplate + parserTemplate +
-        rulesCode + "\n" + decisionsCode + "  }\n\n" + ruleSwitch + "\n" + parseTemplate + entries
+    // The antlr flavor declares ANTLR's constants itself, has no typed API
+    // (every node is a Node) and no entry methods.
+    val head = if (e.antlr) ruleNames else "  // The token types, as the lexer declares them.\n" + tokens + "\n\n" + ruleConsts + "\n\n" + ruleNames
+    val nodes = if (e.antlr) plainNodes else typedAPI(e)
+    val parse = if (e.antlr) firstPassTemplate else parseTemplate + firstPassTemplate + entries
+    val text = head + treeTemplate + nodes + setsTemplate + tables + predictTemplate + errorsCode(e) + recoveryTemplate + parserCode(e) +
+        rulesCode + "\n" + decisionsCode + "  }\n\n" + ruleSwitch + "\n" + parse
     strings.ReplaceAll(text, "@LEXER@", e.lexerClass)
 }
+
+// plainNodes is how a node gets its class in a parser without the typed API
+// (the antlr flavor's), where every node is a Node.
+val plainNodes = "\n  // _node is node i of tree.\n  private static Node _node(Tree tree, int i) {\n    return new Node(tree, i);\n  }\n"
+
+// recordCall records, in the antlr flavor, the state of the rule call at
+// galop's state from in ANTLR's ATN as the invoking state of child's context.
+func recordCall(e penv, from int, ind string) Array[string] =
+    if (e.antlr) ArrayOf(s"${ind}_call(child, ${e.parser.ANTLRStates.Get(from)});") else EmptyArray[string]()
+
+// errorsCode is errorsTemplate; in the antlr flavor its replay also keeps
+// calls, the states of the rule calls being parsed (galop's numbers), for
+// the contexts of BailErrorStrategy's exception.
+func errorsCode(e penv) string =
+    if (e.antlr) fill(errorsTemplate, "@CALLFIELD@", "\n    final _Ints calls = new _Ints(16);", "@CALLPUSH@", "\n          calls.add(s);",
+        "@CALLPOP@", "\n          calls.pop();")
+    else fill(errorsTemplate, "@CALLFIELD@", "", "@CALLPUSH@", "", "@CALLPOP@", "")
+
+// parserCode is parserTemplate, with the antlr flavor's calls: the state, in
+// ANTLR's numbers, of the rule call that made each node (-1 for none).
+func parserCode(e penv) string =
+    if (e.antlr) fill(parserTemplate, "@CALLFIELD@", "\n    _Ints calls = new _Ints(64);\n\n    void _call(int node, int state) {\n      while (calls.n <= node) {\n        calls.add(-1);\n      }\n      calls.a[node] = state;\n    }")
+    else fill(parserTemplate, "@CALLFIELD@", "")
 
 // stepSets are the token sets steps match with MatchSet.
 func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) => s match {
@@ -178,7 +208,7 @@ func itemsIn(e penv, r atn.RuleIR) bool = e.analysis.Repair.ScopesItems(r.Index)
 // they were when it fails. When it fails, _retryItem parses it again. child
 // + 1 is the tree's node count where the item starts (see the Python
 // target's itemStep).
-func itemStep(e penv, rule int, follow int, prec int, ind string) Array[string] = ArrayOf(
+func itemStep(e penv, rule int, follow int, prec int, from int, ind string) Array[string] = ArrayOf(
     s"${ind}stack.add($follow);",
     s"$ind{",
     s"$ind  int at = pos;",
@@ -196,7 +226,7 @@ func itemStep(e penv, rule int, follow int, prec int, ind string) Array[string] 
     s"$ind}",
     s"${ind}stack.pop();",
     s"${ind}_add(child);",
-)
+).AppendAll(recordCall(e, from, ind))
 
 // ruleCall is the call of rule's method, with precedence prec when the rule
 // is left-recursive.
@@ -265,15 +295,15 @@ func steps(e penv, ss Array[atn.Step], sc scope, ind string) Array[string] = ss.
 func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
     case atn.MatchToken(t, label) => tokenStep(s"_match(${e.tokenRef(t)})", label, sc.Labels, ind)
     case atn.MatchSet(set, label, _) => tokenStep(s"_matchIn(${sc.SetName(set)})", label, sc.Labels, ind)
-    case atn.CallRule(rule, follow, _, precedence, _) if sc.ItemCall => itemStep(e, rule, follow, precedence, ind)
-    case atn.CallRule(rule, follow, label, precedence, _) => {
+    case atn.CallRule(rule, follow, _, precedence, from) if sc.ItemCall => itemStep(e, rule, follow, precedence, from, ind)
+    case atn.CallRule(rule, follow, label, precedence, from) => {
         val call = ruleCall(e, rule, precedence)
         // Full-context prediction reads the call stack.
         val store = label match {
             case Some(l) => ArrayOf(s"${ind}_add(child);", s"${ind}nodeLabel.a[child] = ${sc.Labels.IndexOf(l.Name) + 1};")
             case None() => ArrayOf(s"${ind}_add(child);")
         }
-        ArrayOf(s"${ind}stack.add($follow);", s"${ind}child = $call;", s"${ind}stack.pop();").AppendAll(store)
+        ArrayOf(s"${ind}stack.add($follow);", s"${ind}child = $call;", s"${ind}stack.pop();").AppendAll(store).AppendAll(recordCall(e, from, ind))
     }
     case atn.Choose(d, alts, exitAlt) => {
         val branches = alts.ZipWithIndex().Map((ai) => (atn.AltNumber(exitAlt, ai.V2), steps(e, ai.V1, sc, ind + "  ")))

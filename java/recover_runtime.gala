@@ -21,7 +21,8 @@ package java
 val recoveryTemplate = `
   // _Frame is a rule being parsed: its rule, invoking state, first token,
   // the start of its kids and of its labels, its serial (its node's index in
-  // nodeOf), and its alternative.
+  // nodeOf), its alternative, and the iteration of its loop begun without a
+  // new context yet (kids, errors, lexer points), or null.
   private static final class _Frame {
     final int rule;
     final int invoking;
@@ -30,6 +31,7 @@ val recoveryTemplate = `
     final int labs;
     int serial;
     int alt;
+    int[] iter;
 
     _Frame(int rule, int invoking, int start, int kids, int labs, int serial, int alt) {
       this.rule = rule;
@@ -43,24 +45,32 @@ val recoveryTemplate = `
   }
 
   // _Err is a reported syntax error: its token, message, failed
-  // prediction's first token and how far the parse had read.
+  // prediction's first token and how far the parse had read; the serial of
+  // the rule being parsed and its number of children then, and how many of
+  // the lexer's errors ANTLR reports before it.
   private static final class _Err {
     final int at;
     final String msg;
     final int start;
     final int read;
+    final int serial;
+    final int kids;
+    final int lexed;
 
-    _Err(int at, String msg, int start, int read) {
+    _Err(int at, String msg, int start, int read, int serial, int kids, int lexed) {
       this.at = at;
       this.msg = msg;
       this.start = start;
       this.read = read;
+      this.serial = serial;
+      this.kids = kids;
+      this.lexed = lexed;
     }
   }
 
   // _Recovery is a parse that recovers from syntax errors as ANTLR's Java
   // runtime does; see recoveryTemplate in galop's java/recover_runtime.gala.
-  private static final class _Recovery extends _Replay {
+  private static class _Recovery extends _Replay {
     int state = -1;
     boolean recovering;
     int lastIndex = -1;
@@ -88,10 +98,25 @@ val recoveryTemplate = `
     // conjured are the made-up tokens as Tree has them.
     final _Ints conjured = new _Ints(4);
     final ArrayList<String> conjuredText = new ArrayList<>();
+    // excs are the errors that ended a rule, four numbers each: serial,
+    // token, kind, start.
+    final _Ints excs = new _Ints(4);
+    // lexPoints are where the walk first read the token after each of the
+    // lexer's errors (see Tree.lexerPoints), three numbers each: serial,
+    // kids, how; lexAt is the token each error comes before, and lexI the
+    // next error.
+    final int[] lexAt;
+    int lexI;
+    final _Ints lexPoints = new _Ints(4);
+    // iters are the iterations of a left-recursive rule's loop that an error
+    // ended before they made a context (see Tree.openIterations), four
+    // numbers each: serial, kids, errors, lexer points.
+    final _Ints iters = new _Ints(4);
 
     _Recovery(@LEXER@.Tokens ts) {
       super(ts);
       kidStart.add(0);
+      lexAt = ts.errorAt;
     }
 
     @Override
@@ -99,8 +124,42 @@ val recoveryTemplate = `
       int j = pos + i - 1;
       if (j > peek) {
         peek = j;
+        if (lexI < lexAt.length) {
+          _reachLex(j, 0);
+        }
       }
       return j < types.length ? types[j] : types[types.length - 1];
+    }
+
+    // Prediction reads ahead without _la.
+    @Override
+    int _adaptive(int d, int prec) {
+      try {
+        return super._adaptive(d, prec);
+      } finally {
+        if (lexI < lexAt.length) {
+          _reachLex(peek, 0);
+        }
+      }
+    }
+
+    // _reachLex records the lexer's errors before token j, which the walk
+    // has just read: by looking ahead (how 0) or consuming the token before
+    // it (1).
+    void _reachLex(int j, int how) {
+      while (lexI < lexAt.length && lexAt[lexI] <= j) {
+        if (frames.isEmpty()) {
+          lexPoints.add(-1);
+          lexPoints.add(0);
+          lexPoints.add(0);
+        } else {
+          _Frame f = frames.get(frames.size() - 1);
+          lexPoints.add(f.serial);
+          lexPoints.add(kids.n - f.kids - how);
+          lexPoints.add(how);
+        }
+        lexI++;
+      }
     }
 
     // read is how far ANTLR's token stream has read: the current token, or
@@ -125,6 +184,9 @@ val recoveryTemplate = `
       kids.add(-1 - i);
       if (types[i] != EOF) {
         pos = i + 1;
+        if (lexI < lexAt.length) {
+          _reachLex(i + 1, 1);
+        }
       }
       return i;
     }
@@ -135,7 +197,8 @@ val recoveryTemplate = `
         return;
       }
       recovering = true;
-      errs.add(new _Err(err.at, err.msg, err.start, read()));
+      _Frame f = frames.get(frames.size() - 1);
+      errs.add(new _Err(err.at, err.msg, err.start, read(), f.serial, kids.n - f.kids, lexPoints.n / 3));
     }
 
     // _conjure makes up the token ANTLR's getMissingSymbol makes, of the
@@ -305,6 +368,17 @@ val recoveryTemplate = `
     // _errorExit is the generated code's catch clause: reportError, then
     // recover.
     void _errorExit(_Report err) {
+      _Frame f = frames.get(frames.size() - 1);
+      excs.add(f.serial);
+      excs.add(err.at);
+      excs.add(_exceptionKind(err.msg));
+      excs.add(err.start);
+      if (f.iter != null) {
+        iters.add(f.serial);
+        iters.add(f.iter[0]);
+        iters.add(f.iter[1]);
+        iters.add(f.iter[2]);
+      }
       _reportErr(err);
       boolean seen = false;
       for (int i = 0; i < lastStates.n; i++) {
@@ -334,6 +408,7 @@ val recoveryTemplate = `
       }
       // pushNewRecursionContext: the node so far is the new one's first
       // child.
+      f.iter = null;
       int node = _finishFrame(f);
       kids.add(node);
       if (left != 0) {
@@ -347,6 +422,7 @@ val recoveryTemplate = `
     // recover parses from the first token as rule; it returns the root's
     // index.
     int recover(int rule) {
+      _reachLex(0, 0);
       _enter(rule, -1);
       int s = _RULE_START[rule];
       boolean back = false;
@@ -376,6 +452,12 @@ val recoveryTemplate = `
               continue;
             }
             int alt = _decide(d, s, fromBack);
+            if (alt == 1 && _DEC_LOOP_ENTRY[d] != 0) {
+              // The generated code tells the listeners the context so far
+              // ends as the iteration begins.
+              _Frame f = frames.get(frames.size() - 1);
+              f.iter = new int[] {kids.n - f.kids, errs.size(), lexPoints.n / 3};
+            }
             int[] outer = _DEC_OUTER[d];
             if (outer.length > 0) {
               frames.get(frames.size() - 1).alt = outer[alt - 1];
@@ -454,13 +536,31 @@ val recoveryTemplate = `
           kidList.toArray(), nodeLabel.toArray(), tokenLabels.toArray(), errorKids, conjured.toArray(),
           conjuredText.toArray(new String[0]));
       t.read = read();
+      int[] exceptions = excs.toArray();
+      for (int i = 0; i < exceptions.length; i += 4) {
+        exceptions[i] = nodeOf.a[exceptions[i]];
+      }
+      t.exceptions = exceptions;
+      int[] points = lexPoints.toArray();
+      for (int i = 0; i < points.length; i += 3) {
+        if (points[i] >= 0) {
+          points[i] = nodeOf.a[points[i]];
+        }
+      }
+      t.lexerPoints = points;
+      int[] open = iters.toArray();
+      for (int i = 0; i < open.length; i += 4) {
+        open[i] = nodeOf.a[open[i]];
+      }
+      t.openIterations = open;
       return t;
     }
 
     List<ParseError> errors() {
       List<ParseError> out = new ArrayList<>(errs.size());
       for (_Err e : errs) {
-        out.add(new ParseError(ts.lines[e.at], ts.columns[e.at], e.msg, e.at, e.start, e.read, false));
+        out.add(new ParseError(ts.lines[e.at], ts.columns[e.at], e.msg, e.at, e.start, e.read, false,
+            nodeOf.a[e.serial], e.kids, e.lexed));
       }
       return out;
     }

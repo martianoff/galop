@@ -1,0 +1,1223 @@
+package java
+
+// antlrRuntimeTemplate is the antlr flavor's parser runtime, the TypeScript
+// flavor's (typescript/antlr_runtime.gala) in Java: the parse runs as the
+// native parser's does, on the default-channel tokens of ANTLR's token
+// stream, and then builds ANTLR's contexts. Where something can observe how
+// (a syntax or lexer error, a parse listener, a parser class that overrides
+// a tree-building method) it replays the tree through the parser's own
+// tree-building methods (enterRule, enterOuterAlt, exitRule and the
+// left-recursion ones), which build ANTLR's contexts, tell its parse
+// listeners, and leave the parser and its token stream as ANTLR's parse
+// leaves them; errors go to the parser's error listeners at the point of the
+// replay where ANTLR's parse reports them, and the lexer's, which filling
+// the token stream records instead of reporting, to the lexer's, where
+// ANTLR's stream would read the token after them. Otherwise it sets the
+// contexts' fields directly (see DESIGN.md, "The Java antlr flavor").
+//
+// ANTLR's Java target makes a rule method final, so the class extends the
+// runtime's Parser, not ANTLR's generated parser: it makes ANTLR's context
+// classes with their constructors (_newContext, _newAltContext) and sets
+// their label fields by reflection (_setLabel).
+val antlrRuntimeTemplate = `
+  // HiddenToken is an off-channel token between default-channel tokens: its
+  // text's span in Tokens.src, and the index of the default-channel token
+  // after it.
+  static final class HiddenToken {
+    final int start;
+    final int end;
+    final int next;
+
+    HiddenToken(int start, int end, int next) {
+      this.start = start;
+      this.end = end;
+      this.next = next;
+    }
+  }
+
+  // _LexerCall is a lexer error filling the stream recorded: the arguments
+  // the lexer gave its error listeners.
+  private static final class _LexerCall {
+    final Recognizer<?, ?> recognizer;
+    final Object offending;
+    final int line;
+    final int column;
+    final String msg;
+    final RecognitionException e;
+
+    _LexerCall(Recognizer<?, ?> recognizer, Object offending, int line, int column, String msg, RecognitionException e) {
+      this.recognizer = recognizer;
+      this.offending = offending;
+      this.line = line;
+      this.column = column;
+      this.msg = msg;
+      this.e = e;
+    }
+
+    void report() {
+      recognizer.getErrorListenerDispatch().syntaxError(recognizer, offending, line, column, msg, e);
+    }
+  }
+
+  // Tokens is what the native parse reads of an ANTLR token stream, as the
+  // native lexer's Tokens has it: the default-channel tokens from the
+  // stream's position to EOF (antlr holds ANTLR's), their types, lines and
+  // columns, and the lexer's errors, recorded while the stream filled, each
+  // with the index of the first default-channel token after it (errorAt).
+  // What only a "no viable alternative" message reads is worked out when
+  // hiddenBefore is first called: src, the tokens' text joined, as
+  // BufferedTokenStream.getText reads it, and the off-channel tokens between
+  // the default-channel ones.
+  static final class Tokens {
+    final List<Token> tokens;
+    final Token[] antlr;
+    final int[] types;
+    final int[] lines;
+    final int[] columns;
+    final boolean all;
+    final List<_LexerCall> errors = new ArrayList<>();
+    int[] errorAt = new int[0];
+    String src = "";
+    private List<HiddenToken> hidden;
+
+    // tokens are all of the stream's tokens from its position to EOF, antlr
+    // those the parser reads; all says they are the same.
+    Tokens(List<Token> tokens, Token[] antlr, boolean all) {
+      this.tokens = tokens;
+      this.antlr = antlr;
+      this.all = all;
+      int n = antlr.length;
+      types = new int[n];
+      lines = new int[n];
+      columns = new int[n];
+      for (int i = 0; i < n; i++) {
+        Token t = antlr[i];
+        types[i] = t.getType();
+        lines[i] = t.getLine();
+        columns[i] = t.getCharPositionInLine();
+      }
+    }
+
+    // text is token i's text as ANTLR's error messages show it, before
+    // escaping (DefaultErrorStrategy.getTokenErrorDisplay).
+    String text(int i) {
+      String s = antlr[i].getText();
+      if (s == null) {
+        return types[i] == EOF ? "<EOF>" : "<" + types[i] + ">";
+      }
+      return s;
+    }
+
+    // hiddenBefore lists the off-channel tokens between token i-1 and token
+    // i.
+    List<HiddenToken> hiddenBefore(int i) {
+      if (hidden == null) {
+        hidden = new ArrayList<>();
+        StringBuilder b = new StringBuilder();
+        int k = 0;
+        for (Token t : tokens) {
+          // BufferedTokenStream.getText stops at EOF.
+          if (t.getType() == EOF) {
+            break;
+          }
+          String text = t.getText();
+          if (text == null) {
+            text = "";
+          }
+          if (k < antlr.length && antlr[k] == t) {
+            k++;
+          } else {
+            hidden.add(new HiddenToken(b.length(), b.length() + text.length(), k));
+          }
+          b.append(text);
+        }
+        src = b.toString();
+      }
+      List<HiddenToken> out = new ArrayList<>();
+      for (HiddenToken h : hidden) {
+        if (h.next == i) {
+          out.add(h);
+        }
+      }
+      return out;
+    }
+  }
+
+  // _streamTokens fills the parser's token stream and returns its Tokens
+  // from its position. A stream that is not a BufferedTokenStream is read
+  // through LT, without its off-channel tokens.
+  private static Tokens _streamTokens(Parser parser) {
+    TokenStream stream = parser.getInputStream();
+    stream.LT(1);
+    int first = stream.index();
+    TokenSource source = stream.getTokenSource();
+    // The lexer's errors are recorded while the stream fills, each with how
+    // many tokens the stream held then, and reported later.
+    List<_LexerCall> calls = new ArrayList<>();
+    List<Integer> held = new ArrayList<>();
+    Recognizer<?, ?> lexer = source instanceof Recognizer ? (Recognizer<?, ?>) source : null;
+    List<ANTLRErrorListener> listeners = null;
+    if (lexer != null) {
+      listeners = new ArrayList<>(lexer.getErrorListeners());
+      lexer.removeErrorListeners();
+      lexer.addErrorListener(new BaseErrorListener() {
+        @Override
+        public void syntaxError(Recognizer<?, ?> r, Object offending, int line, int column, String msg, RecognitionException e) {
+          calls.add(new _LexerCall(r, offending, line, column, msg, e));
+          held.add(stream instanceof BufferedTokenStream ? ((BufferedTokenStream) stream).size() : 0);
+        }
+      });
+    }
+    List<Token> tokens;
+    Token[] antlr;
+    boolean all;
+    try {
+      if (stream instanceof BufferedTokenStream) {
+        BufferedTokenStream buffered = (BufferedTokenStream) stream;
+        buffered.fill();
+        tokens = buffered.getTokens().subList(first, buffered.size());
+        Token at = stream.LT(1);
+        all = !(stream instanceof CommonTokenStream);
+        if (!all && at.getType() == EOF) {
+          antlr = new Token[] {tokens.get(tokens.size() - 1)};
+          all = tokens.size() == 1;
+        } else {
+          // CommonTokenStream reads the tokens of the channel of its first.
+          int channel = at.getChannel();
+          List<Token> on = new ArrayList<>(tokens.size());
+          for (Token t : tokens) {
+            if (all || t.getChannel() == channel || t.getType() == EOF) {
+              on.add(t);
+            }
+          }
+          all = on.size() == tokens.size();
+          antlr = on.toArray(new Token[0]);
+        }
+      } else {
+        List<Token> on = new ArrayList<>();
+        for (int k = 1;; k++) {
+          Token t = stream.LT(k);
+          on.add(t);
+          if (t.getType() == EOF) {
+            break;
+          }
+        }
+        tokens = on;
+        antlr = on.toArray(new Token[0]);
+        all = true;
+      }
+    } finally {
+      if (lexer != null) {
+        lexer.removeErrorListeners();
+        for (ANTLRErrorListener l : listeners) {
+          lexer.addErrorListener(l);
+        }
+      }
+    }
+    Tokens ts = new Tokens(tokens, antlr, all);
+    // The lexer reported an error made while the stream held n tokens when
+    // the stream read token n.
+    int[] at = new int[calls.size()];
+    int k = 0;
+    for (int i = 0; i < calls.size(); i++) {
+      int n = held.get(i);
+      while (k < antlr.length - 1 && antlr[k].getTokenIndex() < n) {
+        k++;
+      }
+      ts.errors.add(calls.get(i));
+      at[i] = k;
+    }
+    ts.errorAt = at;
+    return ts;
+  }
+
+  // _TREE_METHODS are the Parser methods that build the tree, with their
+  // parameter types; a parser class that overrides one is replayed through
+  // them. The listener triggers are not among them: ANTLR calls them only
+  // with parse listeners, which are replayed anyway.
+  private static final Object[][] _TREE_METHODS = {
+    {"enterRule", ParserRuleContext.class, int.class, int.class},
+    {"exitRule"},
+    {"enterOuterAlt", ParserRuleContext.class, int.class},
+    {"enterRecursionRule", ParserRuleContext.class, int.class, int.class, int.class},
+    {"pushNewRecursionContext", ParserRuleContext.class, int.class, int.class},
+    {"unrollRecursionContexts", ParserRuleContext.class},
+    {"consume"},
+    {"addContextToParseTree"},
+    {"match", int.class},
+    {"matchWildcard"},
+    {"createTerminalNode", ParserRuleContext.class, Token.class},
+    {"createErrorNode", ParserRuleContext.class, Token.class},
+  };
+
+  // _DIRECT says whether a parser class builds contexts with the runtime's
+  // own methods, so that _Direct may build them without calling them: no
+  // class between it and Parser declares one of them. Some are protected, so
+  // each class's declared methods are searched.
+  private static final ClassValue<Boolean> _DIRECT = new ClassValue<Boolean>() {
+    @Override
+    protected Boolean computeValue(Class<?> c) {
+      for (Object[] m : _TREE_METHODS) {
+        Class<?>[] params = new Class<?>[m.length - 1];
+        for (int i = 1; i < m.length; i++) {
+          params[i - 1] = (Class<?>) m[i];
+        }
+        for (Class<?> k = c; k != Parser.class; k = k.getSuperclass()) {
+          for (java.lang.reflect.Method d : k.getDeclaredMethods()) {
+            if (d.getName().equals(m[0]) && java.util.Arrays.equals(d.getParameterTypes(), params)) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    }
+  };
+
+  // _RULE_STARTS are each rule's start state in ANTLR's ATN.
+  private static final int[] _RULE_STARTS = _ruleStarts();
+
+  private static int[] _ruleStarts() {
+    int[] out = new int[_ATN.ruleToStartState.length];
+    for (int r = 0; r < out.length; r++) {
+      out[r] = _ATN.ruleToStartState[r].stateNumber;
+    }
+    return out;
+  }
+
+  // _FIELDS caches the public fields of context classes by name; a class
+  // that declares none of a name maps it to _NO_FIELD.
+  private static final ClassValue<ConcurrentHashMap<String, Field>> _FIELDS = new ClassValue<ConcurrentHashMap<String, Field>>() {
+    @Override
+    protected ConcurrentHashMap<String, Field> computeValue(Class<?> c) {
+      return new ConcurrentHashMap<>();
+    }
+  };
+
+  private static final Field _NO_FIELD = _noField();
+
+  private static Field _noField() {
+    try {
+      return HiddenToken.class.getDeclaredField("start");
+    } catch (NoSuchFieldException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  // _field is the public field name of ctx's class, or null.
+  private static Field _field(Object ctx, String name) {
+    Field f = _FIELDS.get(ctx.getClass()).computeIfAbsent(name, (n) -> {
+      try {
+        return ctx.getClass().getField(n);
+      } catch (NoSuchFieldException e) {
+        return _NO_FIELD;
+      }
+    });
+    return f == _NO_FIELD ? null : f;
+  }
+
+  // _setLabel stores value under label number of rule in ctx, as ANTLR's
+  // generated code does: a negative number is the current token, before a
+  // set match that threw.
+  @SuppressWarnings("unchecked")
+  private static void _setLabel(Parser p, ParserRuleContext ctx, int rule, int number, Object value) {
+    try {
+      if (number < 0) {
+        int k = -number - 1;
+        Field f = _LABEL_LIST[rule][k] == 0 ? _field(ctx, _LABEL_NAMES[rule][k]) : null;
+        if (f != null) {
+          f.set(ctx, value);
+        }
+        return;
+      }
+      int k = number - 1;
+      Field f = _field(ctx, _LABEL_NAMES[rule][k]);
+      if (f == null) {
+        return;
+      }
+      if (_LABEL_LIST[rule][k] == 0) {
+        f.set(ctx, value);
+        return;
+      }
+      if (_LABEL_TEMPS[rule][k] != 0) {
+        Field temp = _tempField(p, ctx, value);
+        if (temp != null) {
+          temp.set(ctx, value);
+        }
+      }
+      ((List<Object>) f.get(ctx)).add(value);
+    } catch (IllegalAccessException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  // _tempField is the field ANTLR's generated code stores value, of a list
+  // label, in first: the rule's name, s<type> for a token the grammar names
+  // by its literal, the token's name for one it names by that, where ctx's
+  // class declares it; null where it declares none.
+  private static Field _tempField(Parser p, ParserRuleContext ctx, Object value) {
+    if (value instanceof ParserRuleContext) {
+      return _field(ctx, p.getRuleNames()[((ParserRuleContext) value).getRuleIndex()]);
+    }
+    int type = ((Token) value).getType();
+    Field f = _field(ctx, "s" + type);
+    if (f == null) {
+      String symbolic = p.getVocabulary().getSymbolicName(type);
+      if (symbolic != null) {
+        f = _field(ctx, symbolic);
+      }
+    }
+    return f;
+  }
+
+  // _labelsByNode groups a tree's token labels by node: token, label pairs.
+  private static HashMap<Integer, _Ints> _labelsByNode(Tree tree) {
+    HashMap<Integer, _Ints> labels = new HashMap<>();
+    int[] tl = tree.tokenLabels;
+    for (int i = 0; i < tl.length; i += 3) {
+      _Ints list = labels.computeIfAbsent(tl[i], (k) -> new _Ints(4));
+      list.add(tl[i + 1]);
+      list.add(tl[i + 2]);
+    }
+    return labels;
+  }
+
+  // _chain is a left-recursive node's chain of nodes, the first the primary
+  // alternative's, each the first child of the next, node last.
+  private static int[] _chain(Tree tree, int node, int rule) {
+    _Ints chain = new _Ints(4);
+    chain.add(node);
+    for (;;) {
+      int last = chain.a[chain.n - 1];
+      int first = tree.kidStart[last];
+      if (first < tree.kidStart[last + 1]) {
+        int k = tree.kidList[first];
+        if (k >= 0 && tree.rule[k] == rule) {
+          chain.add(k);
+          continue;
+        }
+      }
+      break;
+    }
+    int[] out = new int[chain.n];
+    for (int i = 0; i < chain.n; i++) {
+      out[i] = chain.a[chain.n - 1 - i];
+    }
+    return out;
+  }
+
+  // _exitEvent is what the generated code of a left-recursive rule does as
+  // a loop iteration begins: it tells the parse listeners, if there are any,
+  // that the context so far ends.
+  void _exitEvent() {
+    if (_parseListeners != null) {
+      triggerExitRuleEvent();
+    }
+  }
+
+  // _context is a rule's context, or its labeled alternative's (alt > 0),
+  // made from the rule's as ANTLR's code makes it.
+  private static ParserRuleContext _context(int rule, int alt, ParserRuleContext parent, int invoking) {
+    ParserRuleContext ctx = _newContext(rule, parent, invoking);
+    return alt == 0 ? ctx : _newAltContext(rule, alt, ctx);
+  }
+
+  // _Direct builds ANTLR's contexts for a native tree without syntax
+  // errors, for a parser without parse listeners: the contexts and their
+  // fields are what _Build leaves, without calling the parser's methods for
+  // each node and token. calls holds each node a rule call made's invoking
+  // state; state is the parser's state after the outermost rule, if it is
+  // left-recursive.
+  private static final class _Direct {
+    final @CLASS@ p;
+    final int[] starts;
+    final Tree tree;
+    final int[] calls;
+    final Token[] antlr;
+    final HashMap<Integer, _Ints> labels;
+    // before is the token before the parse's first, the stop token of a
+    // node that ends before it.
+    final Token before;
+    int state;
+    // matchedEOF is the parser's matchedEOF as the build goes: once a rule
+    // has matched EOF, exitRule makes EOF the stop token of each context it
+    // ends.
+    boolean matchedEOF;
+
+    _Direct(@CLASS@ parser, int[] starts, Tree tree, int[] calls) {
+      p = parser;
+      this.starts = starts;
+      this.tree = tree;
+      this.calls = calls;
+      antlr = tree.tokens.antlr;
+      labels = _labelsByNode(tree);
+      before = parser.getInputStream().LT(-1);
+      state = parser.getState();
+      matchedEOF = parser.matchedEOF;
+    }
+
+    // exitStop is the stop token exitRule gives node's context.
+    Token exitStop(int node) {
+      return matchedEOF ? antlr[antlr.length - 1] : stop(node);
+    }
+
+    Token stop(int node) {
+      int i = tree.stop[node];
+      return i >= 0 ? antlr[i] : before;
+    }
+
+    int call(int node) {
+      return node < calls.length ? calls[node] : -1;
+    }
+
+    void kids(int node, ParserRuleContext ctx, int first) {
+      int rule = tree.rule[node];
+      _Ints labs = labels.get(node);
+      int[] list = tree.kidList;
+      for (int j = tree.kidStart[node] + first; j < tree.kidStart[node + 1]; j++) {
+        int k = list[j];
+        if (k >= 0) {
+          ParserRuleContext child = build(k, ctx, call(k));
+          if (tree.nodeLabel[k] != 0) {
+            _setLabel(p, ctx, rule, tree.nodeLabel[k], child);
+          }
+          continue;
+        }
+        Token tok = antlr[-1 - k];
+        if (tok.getType() == EOF) {
+          matchedEOF = true;
+        }
+        ctx.addChild(p.createTerminalNode(ctx, tok));
+        if (labs != null) {
+          for (int i = 0; i < labs.n; i += 2) {
+            if (labs.a[i] == -1 - k) {
+              _setLabel(p, ctx, rule, labs.a[i + 1], tok);
+            }
+          }
+        }
+      }
+    }
+
+    ParserRuleContext build(int node, ParserRuleContext parent, int invoking) {
+      int rule = tree.rule[node];
+      if (_RECURSIVE[rule] != 0) {
+        return buildRecursive(node, rule, parent, invoking);
+      }
+      ParserRuleContext ctx = _context(rule, tree.alt[node], parent, invoking);
+      ctx.start = antlr[tree.start[node]];
+      if (parent != null) {
+        parent.addChild(ctx);
+      }
+      kids(node, ctx, 0);
+      ctx.stop = exitStop(node);
+      return ctx;
+    }
+
+    ParserRuleContext buildRecursive(int node, int rule, ParserRuleContext parent, int parentState) {
+      int[] chain = _chain(tree, node, rule);
+      int start = starts[rule];
+      int primary = chain[0];
+      ParserRuleContext ctx = _context(rule, tree.alt[primary], parent, parentState);
+      ctx.start = antlr[tree.start[primary]];
+      kids(primary, ctx, 0);
+      ctx.stop = stop(primary);
+      for (int i = 1; i < chain.length; i++) {
+        int n = chain[i];
+        ParserRuleContext prev = ctx;
+        ctx = _context(rule, tree.alt[n], parent, parentState);
+        int left = tree.nodeLabel[chain[i - 1]];
+        if (left != 0) {
+          _setLabel(p, ctx, rule, left, prev);
+        }
+        // pushNewRecursionContext
+        prev.parent = ctx;
+        prev.invokingState = start;
+        prev.stop = stop(chain[i - 1]);
+        ctx.start = prev.start;
+        ctx.addChild(prev);
+        kids(n, ctx, 1);
+      }
+      // unrollRecursionContexts
+      ctx.stop = stop(chain[chain.length - 1]);
+      ctx.parent = parent;
+      if (parent != null) {
+        parent.addChild(ctx);
+      }
+      // The generated code's last state: the loop's, at its last decision
+      // (its entry, or its loop back after an iteration).
+      state = _LOOP_STATES[rule][chain.length > 1 ? 1 : 0];
+      return ctx;
+    }
+  }
+
+  // _Event is an error to report as the build reaches it: a syntax error
+  // (with the parser's state then, in ANTLR's numbers), a lexer error, or
+  // (neither) the start of a left-recursive rule's loop iteration that an
+  // error ended before it made a context. It is reported while node has
+  // kids children (how 0), or as consuming child kids moves the token
+  // stream on (how 1). A mismatch recoverInline throws after a sync noted a
+  // state has that state and the node of the context then (see _Walk's
+  // notes); otherwise both are -1.
+  private static final class _Event {
+    final int node;
+    final int kids;
+    final int how;
+    final ParseError err;
+    final int state;
+    final _LexerCall call;
+    final int notedState;
+    final int notedNode;
+
+    _Event(int node, int kids, int how, ParseError err, int state, _LexerCall call, int notedState, int notedNode) {
+      this.node = node;
+      this.kids = kids;
+      this.how = how;
+      this.err = err;
+      this.state = state;
+      this.call = call;
+      this.notedState = notedState;
+      this.notedNode = notedNode;
+    }
+  }
+
+  // _Build builds ANTLR's contexts for a native tree with the parser's own
+  // tree-building methods. events are the errors to report, in order. calls
+  // holds each node a rule call made's invoking state; excStates are the
+  // parser's states at the tree's exceptions, in ANTLR's state numbers, and
+  // excNotes their noted states and nodes, two numbers each (see _Event).
+  private static final class _Build {
+    final @CLASS@ p;
+    // inline are the tokens recoverInline's single-token deletion matched,
+    // which do not set the parser's matchedEOF.
+    final BitSet inline;
+    final int[] starts;
+    final Tree tree;
+    final Tokens ts;
+    final List<_Event> events;
+    final int[] calls;
+    int nextEvent;
+    final HashMap<Integer, Token> conjured = new HashMap<>();
+    final HashMap<Long, RecognitionException> reported = new HashMap<>();
+    final HashMap<Integer, _Ints> labels;
+    // exceptions are the tree's exceptions by node, six numbers each:
+    // token, kind, start, state, noted state and noted node.
+    final HashMap<Integer, _Ints> exceptions = new HashMap<>();
+    // contexts holds each node's context, once the build has made it.
+    final HashMap<Integer, ParserRuleContext> contexts = new HashMap<>();
+    // iterating holds the left-recursive nodes whose loop began an iteration
+    // that an error ended, with their number of children then.
+    final HashMap<Integer, Integer> iterating = new HashMap<>();
+
+    _Build(@CLASS@ parser, int[] starts, Tree tree, List<_Event> events, int[] calls, int[] excStates, int[] excNotes,
+        BitSet inline) {
+      p = parser;
+      this.inline = inline;
+      this.starts = starts;
+      this.tree = tree;
+      ts = tree.tokens;
+      this.events = events;
+      this.calls = calls;
+      labels = _labelsByNode(tree);
+      int[] ex = tree.exceptions;
+      for (int i = 0; i < ex.length; i += 4) {
+        _Ints list = exceptions.computeIfAbsent(ex[i], (k) -> new _Ints(4));
+        list.add(ex[i + 1]);
+        list.add(ex[i + 2]);
+        list.add(ex[i + 3]);
+        list.add(excStates[i / 4]);
+        list.add(excNotes[i / 2]);
+        list.add(excNotes[i / 2 + 1]);
+      }
+      int[] open = tree.openIterations;
+      for (int i = 0; i < open.length; i += 4) {
+        iterating.put(open[i], open[i + 1]);
+      }
+    }
+
+    int call(int node) {
+      return node < calls.length ? calls[node] : -1;
+    }
+
+    // flush reports the errors ANTLR reports at this point of the build.
+    void flush(int node, int kids, int how) {
+      int i = nextEvent;
+      while (i < events.size() && events.get(i).node == node && events.get(i).kids == kids && events.get(i).how == how) {
+        report(events.get(i));
+        i++;
+      }
+      nextEvent = i;
+    }
+
+    // finish reports any errors left.
+    void finish() {
+      while (nextEvent < events.size()) {
+        report(events.get(nextEvent++));
+      }
+    }
+
+    void report(_Event ev) {
+      if (ev.call != null) {
+        ev.call.report();
+        return;
+      }
+      if (ev.err == null) {
+        // A loop iteration of a left-recursive rule begins.
+        p._exitEvent();
+        return;
+      }
+      ParseError err = ev.err;
+      RecognitionException e = null;
+      if (err.kind() != 0) {
+        e = exception(err.kind(), err.token, err.start, err.msg, ev.state, ev.notedState, ev.notedNode);
+        reported.put(((long) err.node << 32) | (err.token & 0xffffffffL), e);
+      }
+      p.setState(ev.state);
+      p.notifyErrorListeners(token(err.token), err.msg, e);
+    }
+
+    // exception is the RecognitionException ANTLR throws for an error of
+    // kind at token at, in ANTLR's state state: recoverInline's mismatch
+    // after a sync noted a state is in the noted state and context.
+    RecognitionException exception(int kind, int at, int start, String msg, int state, int notedState, int notedNode) {
+      p.setState(state);
+      Token tok = token(at);
+      if (kind == NO_VIABLE_ALT) {
+        return new NoViableAltException(p, p.getInputStream(), start >= 0 ? token(start) : tok, tok, null, p.getContext());
+      }
+      ParserRuleContext noted = notedNode >= 0 ? contexts.get(notedNode) : null;
+      return _exceptionAt(p, kind, tok, msg, notedState, noted);
+    }
+
+    // setException sets the exception of node's context, ctx, if an error
+    // ended it.
+    void setException(int node, ParserRuleContext ctx) {
+      _Ints list = exceptions.get(node);
+      if (list == null) {
+        return;
+      }
+      for (int i = 0; i < list.n; i += 6) {
+        int at = list.a[i];
+        RecognitionException e = reported.get(((long) node << 32) | (at & 0xffffffffL));
+        ctx.exception = e != null ? e : exception(list.a[i + 1], at, list.a[i + 2], "{}?", list.a[i + 3], list.a[i + 4], list.a[i + 5]);
+      }
+    }
+
+    // token is ANTLR's token i; past the tokens, the one the recovery made
+    // up, made as ANTLR's getMissingSymbol makes it.
+    Token token(int i) {
+      if (i < ts.types.length) {
+        return ts.antlr[i];
+      }
+      Token t = conjured.get(i);
+      if (t == null) {
+        Token cur = p.getCurrentToken();
+        Token back = p.getInputStream().LT(-1);
+        if (cur.getType() == EOF && back != null) {
+          cur = back;
+        }
+        t = p.getTokenFactory().create(new Pair<TokenSource, CharStream>(cur.getTokenSource(), cur.getTokenSource().getInputStream()),
+            tree._type(i), tree._text(i), Token.DEFAULT_CHANNEL, -1, -1, tree._line(i), tree._column(i));
+        conjured.put(i, t);
+      }
+      return t;
+    }
+
+    // kids adds node's children from first to the parser's context; the
+    // caller then reports the errors after them (end). loop is where the
+    // loop of a left-recursive rule begins among a primary node's children,
+    // whose stop token the generated code sets then.
+    void kids(int node, int first, int loop) {
+      _Ints labs = labels.get(node);
+      int base = tree.kidStart[node];
+      int count = tree.kidStart[node + 1] - base;
+      int rule = tree.rule[node];
+      int n = ts.types.length;
+      TokenStream input = p.getInputStream();
+      for (int j = first; j < count; j++) {
+        if (j == loop) {
+          p.getContext().stop = input.LT(-1);
+        }
+        flush(node, j, 0);
+        int k = tree.kidList[base + j];
+        if (k >= 0) {
+          // The generated code sets the call's state before the call.
+          p.setState(call(k));
+          ParserRuleContext child = build(k);
+          if (tree.nodeLabel[k] != 0) {
+            _setLabel(p, p.getContext(), rule, tree.nodeLabel[k], child);
+          }
+          continue;
+        }
+        int i = -1 - k;
+        if (i < n) {
+          // Parser.consume: the stream moves on, reading the next token,
+          // before the node is added and the listeners hear of it.
+          Token o = p.getCurrentToken();
+          if (o.getType() != EOF) {
+            input.consume();
+            flush(node, j, 1);
+          } else if (!tree.errorKids.get(base + j) && !inline.get(i)) {
+            // Parser.match, or the generated code of a set match, has
+            // matched EOF.
+            p.matchedEOF = true;
+          }
+          List<ParseTreeListener> listeners = p.getParseListeners();
+          boolean listening = !listeners.isEmpty();
+          if (p.getBuildParseTree() || listening) {
+            ParserRuleContext ctx = p.getContext();
+            if (tree.errorKids.get(base + j)) {
+              ErrorNode tn = ctx.addErrorNode(p.createErrorNode(ctx, o));
+              for (ParseTreeListener l : listeners) {
+                l.visitErrorNode(tn);
+              }
+            } else {
+              TerminalNode tn = ctx.addChild(p.createTerminalNode(ctx, o));
+              for (ParseTreeListener l : listeners) {
+                l.visitTerminal(tn);
+              }
+            }
+          }
+        } else if (p.getBuildParseTree()) {
+          // Parser.match adds the token single-token insertion made up.
+          ParserRuleContext ctx = p.getContext();
+          ctx.addErrorNode(p.createErrorNode(ctx, token(i)));
+        }
+        if (labs != null) {
+          for (int q = 0; q < labs.n; q += 2) {
+            if (labs.a[q] == i) {
+              _setLabel(p, p.getContext(), rule, labs.a[q + 1], token(i));
+            }
+          }
+        }
+      }
+      if (loop == count) {
+        p.getContext().stop = input.LT(-1);
+      }
+      if (labs != null) {
+        // Labels of tokens that are not children: the token a set match
+        // made up, or the current token when it threw.
+        for (int q = 0; q < labs.n; q += 2) {
+          boolean child = false;
+          for (int j = 0; j < count && !child; j++) {
+            child = tree.kidList[base + j] == -1 - labs.a[q];
+          }
+          if (!child) {
+            _setLabel(p, p.getContext(), rule, labs.a[q + 1], token(labs.a[q]));
+          }
+        }
+      }
+    }
+
+    // end reports the errors after node's children.
+    void end(int node) {
+      flush(node, tree.kidStart[node + 1] - tree.kidStart[node], 0);
+    }
+
+    // build builds node's context as ANTLR's rule method does, and returns
+    // it.
+    ParserRuleContext build(int node) {
+      int rule = tree.rule[node];
+      if (_RECURSIVE[rule] != 0) {
+        return buildRecursive(node, rule);
+      }
+      ParserRuleContext ctx = _newContext(rule, p.getContext(), p.getState());
+      p.enterRule(ctx, starts[rule], rule);
+      int alt = tree.alt[node];
+      if (alt != 0) {
+        ctx = _newAltContext(rule, alt, ctx);
+        p.enterOuterAlt(ctx, alt);
+      } else if (_ALT_CONTEXTS[rule] == 0) {
+        p.enterOuterAlt(ctx, 1);
+      }
+      contexts.put(node, ctx);
+      kids(node, 0, -1);
+      end(node);
+      setException(node, ctx);
+      p.exitRule();
+      return ctx;
+    }
+
+    // buildRecursive is build for a left-recursive rule: node is the last
+    // of a chain of contexts, each the first child of the next.
+    ParserRuleContext buildRecursive(int node, int rule) {
+      int[] chain = _chain(tree, node, rule);
+      ParserRuleContext parent = p.getContext();
+      int parentState = p.getState();
+      int start = starts[rule];
+      ParserRuleContext ctx = _newContext(rule, parent, parentState);
+      p.enterRecursionRule(ctx, start, rule, 0);
+      p.enterOuterAlt(ctx, 1);
+      int primary = chain[0];
+      if (tree.alt[primary] != 0) {
+        ctx = _newAltContext(rule, tree.alt[primary], ctx);
+        p.setContext(ctx);
+      }
+      contexts.put(primary, ctx);
+      // The generated code sets the stop token as the loop begins: after
+      // the primary alternative, unless it threw.
+      int loop = -1;
+      Integer iter = iterating.get(primary);
+      if (iter != null) {
+        loop = iter;
+      } else if (!exceptions.containsKey(primary)) {
+        loop = tree.kidStart[primary + 1] - tree.kidStart[primary];
+      }
+      kids(primary, 0, loop);
+      end(primary);
+      setException(primary, ctx);
+      for (int i = 1; i < chain.length; i++) {
+        int n = chain[i];
+        p._exitEvent();
+        ParserRuleContext prev = ctx;
+        ctx = _context(rule, tree.alt[n], parent, parentState);
+        int left = tree.nodeLabel[chain[i - 1]];
+        if (left != 0) {
+          _setLabel(p, ctx, rule, left, prev);
+        }
+        p.pushNewRecursionContext(ctx, start, rule);
+        contexts.put(n, ctx);
+        kids(n, 1, -1);
+        end(n);
+        setException(n, ctx);
+      }
+      // The generated code's last state: the loop's, at its last decision,
+      // unless an error ended the rule.
+      int last = chain[chain.length - 1];
+      if (!exceptions.containsKey(last)) {
+        p.setState(_LOOP_STATES[rule][last != primary ? 1 : 0]);
+      }
+      p.unrollRecursionContexts(parent);
+      return ctx;
+    }
+  }
+
+  // _exceptionAt is the InputMismatchException or FailedPredicateException
+  // ANTLR's parse makes at token tok, the parser's state set: their
+  // constructors read the current token, so the stream is moved to tok
+  // while they run. msg is a failed predicate's message; an
+  // InputMismatchException with a noted context (not null) is in it and in
+  // the noted state, as recoverInline makes it.
+  private static RecognitionException _exceptionAt(@CLASS@ p, int kind, Token tok, String msg, int notedState,
+      ParserRuleContext noted) {
+    TokenStream input = p.getInputStream();
+    int at = input.index();
+    if (tok.getTokenIndex() >= 0) {
+      input.seek(tok.getTokenIndex());
+    }
+    try {
+      if (kind == INPUT_MISMATCH) {
+        return noted != null ? new InputMismatchException(p, notedState, noted) : new InputMismatchException(p);
+      }
+      return new FailedPredicateException(p, msg.substring(msg.indexOf('{') + 1, Math.max(msg.indexOf('{') + 1, msg.lastIndexOf("}?"))));
+    } finally {
+      input.seek(at);
+    }
+  }
+
+  // _antlrState is the number of galop's state s in ANTLR's ATN (see
+  // ANTLRStates in galop's atn/atn.gala); -1 for none.
+  private static int _antlrState(int s) {
+    return s >= 0 ? _ANTLR_STATE[s] : -1;
+  }
+
+  // _Walk is the recovering walk, recording what it does in ANTLR's state
+  // numbers: each node a rule call made, with its context's invoking state
+  // (nodeCalls); the parser's state at each error it reports (errStates) and at
+  // each error that ends a rule (excStates, as Tree.exceptions).
+  //
+  // ANTLR's Java runtime makes a mismatch recoverInline throws after a sync
+  // noted a state in the noted state and context: the walk records, for
+  // each error reported (errNotes) and each that ends a rule (excNotes), the
+  // noted state, in ANTLR's numbers, and the serial of the context noted
+  // (-1, -1 for none).
+  private static final class _Walk extends _Recovery {
+    final _Ints nodeCalls = new _Ints(64);
+    final _Ints errStates = new _Ints(4);
+    final _Ints excStates = new _Ints(4);
+    final _Ints errNotes = new _Ints(8);
+    final _Ints excNotes = new _Ints(8);
+    final BitSet inline = new BitSet();
+    // notedSerial is the serial of the frame a sync noted nextState in;
+    // pending the noted state and serial of a mismatch recoverInline threw.
+    int notedSerial = -1;
+    int[] pending;
+
+    _Walk(Tokens ts) {
+      super(ts);
+    }
+
+    // nodeOf is the node of the frame of serial, or -1.
+    int nodeOf(int serial) {
+      return serial >= 0 ? nodeOf.a[serial] : -1;
+    }
+
+    @Override
+    void _note(int s) {
+      boolean none = nextStack == null;
+      super._note(s);
+      if (none && nextStack != null) {
+        notedSerial = frames.get(frames.size() - 1).serial;
+      }
+    }
+
+    @Override
+    int _recoverInline(int s, int nxt, boolean add) {
+      // Single-token deletion, as _Recovery's recoverInline decides it.
+      boolean deletes = _expected(s).has(_la(2));
+      int[] noted = nextStack == null ? null : new int[] {_antlrState(nextState), notedSerial};
+      int tok;
+      try {
+        tok = super._recoverInline(s, nxt, add);
+      } catch (_Report e) {
+        pending = noted;
+        throw e;
+      }
+      if (deletes) {
+        inline.set(tok);
+      }
+      return tok;
+    }
+
+    @Override
+    int _finishFrame(_Frame f) {
+      int node = super._finishFrame(f);
+      while (nodeCalls.n <= node) {
+        nodeCalls.add(-1);
+      }
+      nodeCalls.a[node] = _antlrState(f.invoking);
+      return node;
+    }
+
+    @Override
+    void _reportErr(_Report err) {
+      int n = errs.size();
+      super._reportErr(err);
+      if (errs.size() > n) {
+        errStates.add(_antlrState(state));
+        errNotes.add(pending != null ? pending[0] : -1);
+        errNotes.add(pending != null ? pending[1] : -1);
+      }
+    }
+
+    @Override
+    void _errorExit(_Report err) {
+      excStates.add(_antlrState(state));
+      excNotes.add(pending != null ? pending[0] : -1);
+      excNotes.add(pending != null ? pending[1] : -1);
+      super._errorExit(err);
+      pending = null;
+    }
+  }
+
+  // _BailReplay is the first-error replay under BailErrorStrategy, whose
+  // sync does nothing and whose recoverInline throws at once; peek is how
+  // far it read. state is the parser's state as the generated code sets it,
+  // and pred the state an alternative the last decision took starts at: a
+  // precedence predicate's in an op alternative of a left-recursive rule
+  // (galop's numbers).
+  private static final class _BailReplay extends _Replay {
+    int state = -1;
+    int pred = -1;
+
+    _BailReplay(Tokens ts) {
+      super(ts);
+    }
+
+    @Override
+    int _la(int i) {
+      int j = pos + i - 1;
+      if (j > peek) {
+        peek = j;
+      }
+      return j < types.length ? types[j] : types[types.length - 1];
+    }
+
+    @Override
+    void _sync(int s, boolean blockStart) {
+      state = s;
+    }
+
+    @Override
+    int _decide(int d, int s, boolean fromBack) {
+      // A star loop's next iteration decides at its loop back's state.
+      if (!(_DEC_KIND[d] == 2 && fromBack)) {
+        state = s;
+      }
+      int alt = super._decide(d, s, fromBack);
+      pred = _TRANS[3 * (_TRANS_START[s] + alt - 1) + 1];
+      return alt;
+    }
+
+    @Override
+    int _recoverInline(int s, int nxt) {
+      state = s;
+      throw new _Report(pos, "mismatched input");
+    }
+  }
+
+  // _bail is BailErrorStrategy: ANTLR's first syntax error ends the parse
+  // with the strategy's ParseCancellationException. A failed prediction or
+  // precedence predicate throws in a rule, whose generated code reports it
+  // before the strategy's recover cancels; a failed match cancels
+  // unreported, in the strategy's recoverInline. The lexer's errors are
+  // reported up to the token the parse read. It returns what the strategy
+  // throws.
+  private static RuntimeException _bail(@CLASS@ parser, Tokens ts, int rule) {
+    _BailReplay r = new _BailReplay(ts);
+    _Report err;
+    try {
+      r.run(_RULE_START[rule]);
+      // No error where the native parse failed: a bug; report the first
+      // error.
+      ParseError pe = _syntaxError(ts, rule);
+      err = new _Report(Math.max(pe.token, 0), pe.msg, pe.start);
+    } catch (_Report e) {
+      err = e;
+    }
+    int kind = _exceptionKind(err.msg);
+    int read = Math.min(Math.max(r.pos, r.peek), ts.types.length - 1);
+    for (int i = 0; i < ts.errors.size(); i++) {
+      if (ts.errorAt[i] <= read) {
+        ts.errors.get(i).report();
+      }
+    }
+    Token tok = ts.antlr[err.at];
+    // The contexts of the rules being parsed, as ANTLR's code has entered
+    // them, for the exception and the listeners: their classes, parents and
+    // invoking states.
+    ParserRuleContext outer = parser.getContext();
+    int outerState = parser.getState();
+    ParserRuleContext ctx = _newContext(rule, outer, outerState);
+    _Ints frames = new _Ints(8);
+    frames.add(rule);
+    frames.add(ctx.invokingState);
+    for (int i = 0; i < r.calls.n; i++) {
+      int c = r.calls.a[i];
+      int callee = _S_RULE[_TRANS[3 * _TRANS_START[c] + 1]];
+      ctx = _newContext(callee, ctx, _antlrState(c));
+      frames.add(callee);
+      frames.add(ctx.invokingState);
+    }
+    parser.setContext(ctx);
+    parser.setState(_antlrState(kind == FAILED_PREDICATE ? r.pred : r.state));
+    // The stream is where ANTLR's parse left it: a failed prediction back at
+    // the decision's first token, otherwise at the token that failed.
+    parser.getInputStream().seek(ts.antlr[kind == NO_VIABLE_ALT && err.start >= 0 ? err.start : err.at].getTokenIndex());
+    RuntimeException cancel = null;
+    try {
+      if (kind == INPUT_MISMATCH) {
+        // The failed match: the strategy's recoverInline makes the
+        // exception.
+        parser.getErrorHandler().recoverInline(parser);
+      } else {
+        RecognitionException e;
+        if (kind == NO_VIABLE_ALT) {
+          e = new NoViableAltException(parser, parser.getInputStream(), err.start >= 0 ? ts.antlr[err.start] : tok, tok, null, parser.getContext());
+        } else {
+          e = _exceptionAt(parser, FAILED_PREDICATE, tok, err.msg, -1, null);
+        }
+        parser.notifyErrorListeners(tok, err.msg, e);
+        parser.getErrorHandler().recover(parser, e);
+      }
+    } catch (RuntimeException x) {
+      cancel = x;
+    }
+    // The rules end as the exception leaves them: exitRule sets the state to
+    // the context's invoking state, a left-recursive rule's unrolling does
+    // not.
+    for (int i = frames.n - 2; i >= 0; i -= 2) {
+      if (_RECURSIVE[frames.a[i]] == 0) {
+        parser.setState(frames.a[i + 1]);
+      }
+    }
+    parser.setContext(outer);
+    return cancel != null ? cancel : new ParseCancellationException();
+  }
+
+  // _galopParse parses parser's token stream as rule and returns rule's
+  // context, as ANTLR's rule method does.
+  private static ParserRuleContext _galopParse(@CLASS@ parser, int rule) {
+    Tokens ts = _streamTokens(parser);
+    _Parser np = null;
+    try {
+      np = _firstPass(ts, rule);
+    } catch (_Stop e) {
+      // np stays null: the parse has a syntax error.
+    }
+    if (np == null && parser.getErrorHandler() instanceof BailErrorStrategy) {
+      throw _bail(parser, ts, rule);
+    }
+    int[] starts = _RULE_STARTS;
+    boolean direct = _DIRECT.get(parser.getClass());
+    if (np != null && ts.errors.isEmpty() && direct && parser.getParseListeners().isEmpty() && parser.getBuildParseTree()) {
+      _Direct d = new _Direct(parser, starts, np._tree(), np.calls.toArray());
+      ParserRuleContext ctx = d.build(np.root, parser.getContext(), parser.getState());
+      parser.matchedEOF = d.matchedEOF;
+      parser.setState(_RECURSIVE[rule] != 0 ? d.state : ctx.invokingState);
+      // The stream is past the tokens the parse consumed, as consume leaves
+      // it.
+      parser.getInputStream().seek(ts.antlr[np.pos].getTokenIndex());
+      return ctx;
+    }
+    List<_Event> events = new ArrayList<>();
+    Tree tree;
+    int root;
+    int[] calls;
+    int[] excStates = new int[0];
+    int[] excNotes = new int[0];
+    BitSet inline = new BitSet();
+    if (np != null && ts.errors.isEmpty()) {
+      tree = np._tree();
+      root = np.root;
+      calls = np.calls.toArray();
+    } else {
+      // The recovering walk, also for a valid parse with lexer errors: it
+      // finds where ANTLR reads the token after each.
+      _Walk r = new _Walk(ts);
+      root = r.recover(rule);
+      tree = r.tree();
+      calls = r.nodeCalls.toArray();
+      excStates = r.excStates.toArray();
+      excNotes = r.excNotes.toArray();
+      for (int i = 1; i < excNotes.length; i += 2) {
+        excNotes[i] = r.nodeOf(excNotes[i]);
+      }
+      inline = r.inline;
+      int[] points = tree.lexerPoints;
+      // Where each error and lexer error is in events, to place iterations.
+      _Ints atError = new _Ints(4);
+      atError.add(-1);
+      _Ints atLexed = new _Ints(4);
+      atLexed.add(-1);
+      List<ParseError> errors = r.errors();
+      for (int i = 0; i < errors.size(); i++) {
+        ParseError e = errors.get(i);
+        while (atLexed.n <= e.lexed) {
+          _lexed(events, atLexed, points, ts);
+        }
+        events.add(new _Event(e.node, e.kids, 0, e, r.errStates.a[i], null, r.errNotes.a[2 * i], r.nodeOf(r.errNotes.a[2 * i + 1])));
+        atError.add(events.size() - 1);
+      }
+      while (atLexed.n <= points.length / 3) {
+        _lexed(events, atLexed, points, ts);
+      }
+      int[] open = tree.openIterations;
+      for (int i = open.length - 4; i >= 0; i -= 4) {
+        int at = Math.max(atError.a[open[i + 2]], atLexed.a[open[i + 3]]) + 1;
+        events.add(at, new _Event(open[i], open[i + 1], 0, null, -1, null, -1, -1));
+      }
+    }
+    _Build b = new _Build(parser, starts, tree, events, calls, excStates, excNotes, inline);
+    b.flush(-1, 0, 0);
+    ParserRuleContext ctx = b.build(root);
+    b.finish();
+    return ctx;
+  }
+
+  // _lexed adds the event of the next lexer error, at its point.
+  private static void _lexed(List<_Event> events, _Ints atLexed, int[] points, Tokens ts) {
+    int i = atLexed.n - 1;
+    events.add(new _Event(points[3 * i], points[3 * i + 1], points[3 * i + 2], null, -1, ts.errors.get(i), -1, -1));
+    atLexed.add(events.size() - 1);
+  }
+`

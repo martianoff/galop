@@ -64,6 +64,11 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  * parse&lt;Rule&gt;WithRecovery with the lexer's errors merged in
  * (mergeErrors); it keeps the inputs both find a syntax error in.
  *
+ * <p>A galop class "flavor:&lt;prefix&gt;#&lt;rule&gt;" is galop's antlr
+ * flavor (prefix + Lexer and Parser: antlrflavor.FilterQueryGalop#query),
+ * which runs as ANTLR's classes do, in place of them; its numbers are
+ * "antlrflavor" where the native flavor's are "native".
+ *
  * <ul>
  *   <li>Ratio "&lt;name&gt;/w1/warm/native-vs-antlr": galop's warm time over
  *       ANTLR's in the same round, the median over rounds, after a second of
@@ -217,7 +222,7 @@ public final class PerfGate {
   /**
    * hasSyntaxErrors says whether ANTLR's parser prefix + Parser finds a
    * syntax error parsing text as rule, and galop's parser galopPrefix +
-   * Parser too.
+   * Parser too (unless galopPrefix is null).
    */
   static boolean hasSyntaxErrors(String prefix, String galopPrefix, String rule, String text) throws Throwable {
     Lexer l = (Lexer) Class.forName(prefix + "Lexer").getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
@@ -227,6 +232,9 @@ public final class PerfGate {
     p.getClass().getMethod(rule).invoke(p);
     if (p.getNumberOfSyntaxErrors() == 0) {
       return false;
+    }
+    if (galopPrefix == null) {
+      return true;
     }
     try {
       galopParse(galopPrefix, rule).run(text);
@@ -239,7 +247,8 @@ public final class PerfGate {
   /**
    * parsesCleanly says whether ANTLR's parser prefix + Parser parses text as
    * rule without a syntax error, its lexer without a token recognition
-   * error, and galop's parser galopPrefix + Parser too.
+   * error, and galop's parser galopPrefix + Parser too (unless galopPrefix
+   * is null).
    */
   static boolean parsesCleanly(String prefix, String galopPrefix, String rule, String text) throws Throwable {
     int[] errors = {0};
@@ -258,6 +267,9 @@ public final class PerfGate {
     p.getClass().getMethod(rule).invoke(p);
     if (errors[0] > 0) {
       return false;
+    }
+    if (galopPrefix == null) {
+      return true;
     }
     try {
       galopParse(galopPrefix, rule).run(text);
@@ -284,6 +296,12 @@ public final class PerfGate {
         return antlrRecover(prefix, rule);
       case "native-recover":
         return galopRecover(prefix, rule);
+      case "antlrflavor":
+        // galop's antlr flavor stands in for ANTLR's classes, and runs as
+        // they do.
+        return antlrParse(prefix, rule, true);
+      case "antlrflavor-recover":
+        return antlrRecover(prefix, rule);
       default:
         return galopParse(prefix, rule);
     }
@@ -349,14 +367,14 @@ public final class PerfGate {
     return out;
   }
 
-  static void measureWarm(String name, Map<String, Engine> engines, List<String> texts, int rounds,
+  static void measureWarm(String name, String label, Map<String, Engine> engines, List<String> texts, int rounds,
       Map<String, Double> ratios, Map<String, Double> info) throws Throwable {
     Map<String, List<Double>> t = warm(engines, texts, rounds);
     List<Double> rs = new ArrayList<>();
     for (int k = 0; k < rounds; k++) {
-      rs.add(t.get("native").get(k) / t.get("antlr").get(k));
+      rs.add(t.get(label).get(k) / t.get("antlr").get(k));
     }
-    ratios.put(name + "/w1/warm/native-vs-antlr", median(rs));
+    ratios.put(name + "/w1/warm/" + label + "-vs-antlr", median(rs));
     for (Map.Entry<String, List<Double>> e : t.entrySet()) {
       info.put(name + "/w1/warm/" + e.getKey() + "-ms", median(e.getValue()));
     }
@@ -527,6 +545,10 @@ public final class PerfGate {
       String name = workloads.get(i);
       String antlrClass = workloads.get(i + 1);
       String galopClass = workloads.get(i + 2);
+      // A galop class "flavor:<prefix>#rule" is the antlr flavor's lexer and
+      // parser, prefix + Lexer and Parser.
+      String label = galopClass.startsWith("flavor:") ? "antlrflavor" : "native";
+      galopClass = galopClass.substring(galopClass.indexOf(':') + 1);
       List<String> texts = inputsOf(workloads.get(i + 3));
       boolean recovering = workloads.get(i + 3).startsWith("mutants:");
       // A parsing workload keeps the inputs both parse without an error, or,
@@ -534,7 +556,7 @@ public final class PerfGate {
       if (antlrClass.contains("#")) {
         String rule = antlrClass.substring(antlrClass.indexOf('#') + 1);
         String antlrPrefix = antlrClass.substring(0, antlrClass.indexOf('#'));
-        String galopPrefix = galopClass.substring(0, galopClass.indexOf('#'));
+        String galopPrefix = label.equals("native") ? galopClass.substring(0, galopClass.indexOf('#')) : null;
         List<String> kept = new ArrayList<>();
         for (String t : texts) {
           if (recovering ? hasSyntaxErrors(antlrPrefix, galopPrefix, rule, t) : parsesCleanly(antlrPrefix, galopPrefix, rule, t)) {
@@ -544,15 +566,15 @@ public final class PerfGate {
         texts = kept;
       }
       String antlrKind = recovering ? "antlr-recover" : "antlr";
-      String galopKind = recovering ? "native-recover" : "native";
+      String galopKind = recovering ? label + "-recover" : label;
       Map<String, Engine> engines = new LinkedHashMap<>();
       engines.put("antlr", engine(antlrKind, antlrClass));
-      engines.put("native", engine(galopKind, galopClass));
+      engines.put(label, engine(galopKind, galopClass));
       if (antlrClass.contains("#") && !recovering) {
         // ANTLR's parser as it runs by default, for the record.
         engines.put("antlr-ll", engine("antlr-ll", antlrClass));
       }
-      counters.put("native/" + name + "/files", (long) texts.size());
+      counters.put(label + "/" + name + "/files", (long) texts.size());
 
       // The cold runs first, while this JVM is idle.
       Path samples = writeSamples(texts);
@@ -562,25 +584,25 @@ public final class PerfGate {
         antlrCold.add(cold(antlrKind, antlrClass, samples));
         galopCold.add(cold(galopKind, galopClass, samples));
       }
-      ratios.put(name + "/w1/cold/native-vs-antlr", median(galopCold) / median(antlrCold));
+      ratios.put(name + "/w1/cold/" + label + "-vs-antlr", median(galopCold) / median(antlrCold));
       info.put(name + "/w1/cold/antlr-ms", median(antlrCold));
-      info.put(name + "/w1/cold/native-ms", median(galopCold));
+      info.put(name + "/w1/cold/" + label + "-ms", median(galopCold));
 
-      measureWarm(name, engines, texts, rounds, ratios, info);
-      String key = name + "/w1/warm/native-vs-antlr";
+      measureWarm(name, label, engines, texts, rounds, ratios, info);
+      String key = name + "/w1/warm/" + label + "-vs-antlr";
       double base = baselineRatio(baseline, key);
       if (ratios.get(key) > base) {
         Map<String, Double> again = new LinkedHashMap<>();
-        measureWarm(name, engines, texts, rounds, again, new LinkedHashMap<>());
+        measureWarm(name, label, engines, texts, rounds, again, new LinkedHashMap<>());
         ratios.put(key, Math.min(ratios.get(key), again.get(key)));
         info.put(name + "/timed-again", 1.0);
       }
 
       List<Double> bytes = new ArrayList<>();
       for (int k = 0; k < ALLOC_SAMPLES; k++) {
-        bytes.add((double) allocated(engines.get("native"), texts));
+        bytes.add((double) allocated(engines.get(label), texts));
       }
-      counters.put("native/" + name + "/bytes-per-pass", Math.round(median(bytes)));
+      counters.put(label + "/" + name + "/bytes-per-pass", Math.round(median(bytes)));
     }
 
     String report = "{\n  \"counters\": " + json(counters) + ",\n  \"ratios\": " + json(ratios)

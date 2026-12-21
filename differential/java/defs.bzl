@@ -269,13 +269,14 @@ def java_flavor_lexer_test(name, grammar, grammar_name, inputs, alphabet, define
         ] + base_deps,
     )
 
-def java_perfgate(name, baseline, parsers, workloads):
+def java_perfgate(name, baseline, parsers, workloads, flavors = []):
     """`bazel run :<name>` is the Java performance gate (PerfGate.java).
 
     Args:
       name: the binary's name.
       baseline: the baseline file perfjudge judges the numbers against.
       parsers: the java_parsers names the workloads use.
+      flavors: the java_antlr_flavor names the workloads use.
       workloads: (name, ANTLR class, galop class, inputs) tuples: a lexer
         class, or for a parsing workload prefix#rule (see PerfGate.java);
         inputs as PerfGate.java reads them with a label in place of the
@@ -315,7 +316,8 @@ def java_perfgate(name, baseline, parsers, workloads):
         # enough that collections do not dominate, and starts fresh JVMs of
         # its own for the cold numbers.
         jvm_flags = ["-Xms1g", "-Xmx1g"],
-        runtime_deps = [":harness"] + [":" + p + "_antlr_lib" for p in parsers] + [":" + p + "_galop_lib" for p in parsers],
+        runtime_deps = [":harness"] + [":" + p + "_antlr_lib" for p in parsers] + [":" + p + "_galop_lib" for p in parsers] +
+                       [":" + f + "_flavor_antlr_lib" for f in flavors] + [":" + f + "_flavor_galop_lib" for f in flavors],
     )
 
 def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
@@ -381,11 +383,91 @@ def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
         javacopts = _GALOP_JAVACOPTS,
     )
 
-def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None):
-    """Checks galop's native Java parser against ANTLR's Java parser.
+# The package ANTLR's classes with its listener and visitor, and galop's
+# antlr-flavor classes, which name ANTLR's contexts, are compiled in.
+FLAVOR_PACKAGE = "antlrflavor"
 
-    It generates both (java_parsers), sentences from galop-sample (or
-    samples), and runs ParserTest.java over them as `<name>_test`.
+def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], api = None, deps = []):
+    """Generates and compiles ANTLR's Java classes and galop's antlr flavor.
+
+    <name>_flavor_antlr_lib: ANTLR 4.13.1's lexer, parser, listener and
+    visitor; <name>_flavor_galop_lib: galop's antlr-flavor lexer and parser
+    (<grammar_name>GalopLexer, <grammar_name>GalopParser), compiled with every
+    javac lint warning an error; both in package antlrflavor, on ANTLR's Java
+    runtime.
+
+    It returns the name ANTLR's listener and visitor start with.
+
+    Args:
+      name: the prefix of the targets and of the output directory.
+      grammar: see java_parsers.
+      grammar_name: see java_parsers.
+      lexer: see java_parsers.
+      imports: see java_parsers.
+      api: the name ANTLR's listener and visitor start with: by default the
+        grammar's name, grammar_name, or with lexer, grammar_name + "Parser".
+      deps: what the classes need besides ANTLR's runtime: a lexer's
+        superclass.
+    """
+    grammars = [grammar] + ([lexer] if lexer else [])
+    locations = " ".join(["$(location " + g + ")" for g in grammars])
+    if not api:
+        api = grammar_name + "Parser" if lexer else grammar_name
+    classes = [grammar_name + "Lexer.java", grammar_name + "Parser.java"] + [
+        api + suffix + ".java"
+        for suffix in ["Listener", "BaseListener", "Visitor", "BaseVisitor"]
+    ]
+    native.genrule(
+        name = name + "_flavor_antlr_java",
+        srcs = grammars + imports,
+        outs = [name + "/flavor_antlr/" + c for c in classes],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_flavor_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java -package {pkg} -visitor \
+                -Xexact-output-dir -o "$$out" {grammars}
+            cp {files} $(RULEDIR)/{name}/flavor_antlr/
+            rm -rf "$$out"
+        """.format(
+            name = name,
+            pkg = FLAVOR_PACKAGE,
+            grammars = locations,
+            files = " ".join(['"$$out"/' + c for c in classes]),
+        ),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    galop_classes = [grammar_name + "GalopLexer.java", grammar_name + "GalopParser.java"]
+    native.genrule(
+        name = name + "_flavor_galop_java",
+        srcs = ["//cmd/galop"] + grammars + imports,
+        outs = [name + "/flavor_galop/" + c for c in galop_classes],
+        cmd = "$(location //cmd/galop) -Dlanguage=Java -Dflavor=antlr -package {pkg} -Xexact-output-dir -o $(RULEDIR)/{name}/flavor_galop {grammars}".format(
+            pkg = FLAVOR_PACKAGE,
+            name = name,
+            grammars = locations,
+        ),
+    )
+    java_library(
+        name = name + "_flavor_antlr_lib",
+        srcs = [":" + name + "_flavor_antlr_java"],
+        deps = [_RUNTIME] + deps,
+    )
+    java_library(
+        name = name + "_flavor_galop_lib",
+        srcs = [":" + name + "_flavor_galop_java"],
+        javacopts = _GALOP_JAVACOPTS,
+        deps = [":" + name + "_flavor_antlr_lib", _RUNTIME] + deps,
+    )
+    return api
+
+def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, api = None, native_flavor = True, deps = []):
+    """Checks galop's Java parsers against ANTLR's Java parser.
+
+    It generates them (java_parsers, java_antlr_flavor), sentences from
+    galop-sample (or samples), and runs ParserTest.java over them as
+    `<name>_test`, for the native flavor, and AntlrParserTest.java as
+    `<name>_antlr_test`, for the antlr flavor.
 
     Args:
       name: the test's name, also the prefix of the generated targets.
@@ -398,8 +480,13 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
       lexer: see java_parsers.
       samples: a file of sentences in galop-sample's format, used instead of
         sampling.
+      api: see java_antlr_flavor.
+      native_flavor: whether to test the native flavor too; it rejects
+        grammars with code.
+      deps: see java_antlr_flavor.
     """
-    java_parsers(name, grammar, grammar_name, lexer, imports)
+    if native_flavor:
+        java_parsers(name, grammar, grammar_name, lexer, imports)
     if not samples:
         native.genrule(
             name = name + "_samples",
@@ -419,16 +506,32 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
         start,
         "samples:$(rlocationpath " + samples + ")",
     ] + (["manifest:$(rlocationpath " + corpus + ")"] if corpus else [])
+    if native_flavor:
+        java_test(
+            name = name + "_test",
+            size = "large" if corpus else "medium",
+            main_class = "galopdiff.ParserTest",
+            use_testrunner = False,
+            args = args,
+            data = data,
+            runtime_deps = [
+                ":harness",
+                ":" + name + "_antlr_lib",
+                ":" + name + "_galop_lib",
+            ],
+        )
+    api = java_antlr_flavor(name, grammar, grammar_name, lexer, imports, api, deps)
     java_test(
-        name = name + "_test",
+        name = name + "_antlr_test",
         size = "large" if corpus else "medium",
-        main_class = "galopdiff.ParserTest",
+        main_class = "galopdiff.AntlrParserTest",
         use_testrunner = False,
-        args = args,
+        args = [FLAVOR_PACKAGE, grammar_name, api, start, "samples:$(rlocationpath " + samples + ")"] +
+               (["manifest:$(rlocationpath " + corpus + ")"] if corpus else []),
         data = data,
         runtime_deps = [
             ":harness",
-            ":" + name + "_antlr_lib",
-            ":" + name + "_galop_lib",
+            ":" + name + "_flavor_antlr_lib",
+            ":" + name + "_flavor_galop_lib",
         ],
     )
