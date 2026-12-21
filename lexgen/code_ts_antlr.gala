@@ -1,0 +1,498 @@
+package lexgen
+
+import (
+    . "martianoff/gala/collection_immutable"
+)
+
+// The TypeScript target's `antlr` flavor lexer for a grammar with code
+// (embedded actions, predicates or named actions) or a lexer grammar with a
+// superClass option. As ANTLR 4.13's TypeScript target does, the lexer
+// class gets the grammar's code as its action and sempred methods and its
+// members, and extends the superclass, imported from the module of its name.
+// Without a superclass the class runs the grammar's code in its own token
+// loop (tsAntlrCodeNextTokenTemplate); with one it leaves the token loop to
+// the runtime's Lexer, which the superclass may override, and replaces only
+// its _interp (tsAntlrSimulatorTemplate), as the Python target does.
+
+// tsAntlrDeclares declares the members of the runtime's Lexer that the
+// grammar's code may use and the antlr4 package's declarations leave out, so
+// that the code compiles with TypeScript's strict checks; `declare` adds no
+// field, so the runtime's own stay.
+val tsAntlrDeclares = `  // Members of the runtime's Lexer that the grammar's code may use, which the
+  // antlr4 package's declarations leave out.
+  declare _channel: number;
+  declare _text: string | null;
+  declare _mode: number;
+  declare _modeStack: number[];
+  declare type: number;
+  declare getCharIndex: () => number;
+`
+
+// tsAntlrCodeHeadTemplate is tsLexerHeadTemplate for a lexer that runs
+// grammar code: it imports what ANTLR's generated lexer imports, the
+// lexer's header after them, extends @BASE@ (the runtime's Lexer) and
+// declares the members the code may use, then the grammar's members.
+val tsAntlrCodeHeadTemplate = replaceAll(tsLexerHeadTemplate,
+    "import { CharStream, Lexer, LexerATNSimulator, RecognitionException, Token } from \"antlr4\";\n",
+    "import { CharStream, Lexer, LexerATNSimulator, RecognitionException, Token } from \"antlr4\";\n" +
+        "// The rest of what ANTLR's generated lexer imports, which the grammar's code\n// may use.\n" +
+        "import { ATN, ATNDeserializer, DecisionState, DFA, PredictionContextCache, RuleContext } from \"antlr4\";\n@HEADER@",
+    " * Matching runs a DFA computed when the code was generated (@STATS@).\n",
+    " * The grammar's embedded actions and predicates run in its action and\n" +
+        " * sempred methods, as in ANTLR's lexer, while it matches: predicates where\n" +
+        " * ANTLR's simulator evaluates them, actions once the token is matched.\n" +
+        " *\n * Matching runs a DFA computed when the code was generated (@STATS@).\n",
+    "export default class @CLASS@ extends Lexer {\n",
+    "export default class @CLASS@ extends @BASE@ {\n",
+    "@NAMES@\n",
+    "@NAMES@\n@DECLARES@@MEMBERS@",
+)
+
+// tsAntlrSuperHeadTemplate is tsAntlrCodeHeadTemplate for a lexer grammar
+// with a superclass: its _interp is a _GalopSimulator, which reads the input.
+val tsAntlrSuperHeadTemplate = replaceAll(tsAntlrCodeHeadTemplate,
+    " * runtime's Lexer, so it stands in for ANTLR's lexer anywhere: in a\n" +
+        " * CommonTokenStream, in front of ANTLR's parser. As in ANTLR's lexer, the\n" +
+        " * current line and column live in _interp, a LexerATNSimulator that only\n" +
+        " * counts: it holds no ATN.\n",
+    " * runtime's Lexer through the grammar's superclass, @BASE@, as ANTLR's\n" +
+        " * lexer does, so it stands in for ANTLR's lexer anywhere: in a\n" +
+        " * CommonTokenStream, in front of ANTLR's parser. The token loop is Lexer's\n" +
+        " * nextToken, or the superclass's own; each match runs in _interp, a\n" +
+        " * _GalopSimulator, where ANTLR's runs in a LexerATNSimulator: it matches,\n" +
+        " * runs the token's commands, actions and predicates on the lexer, and\n" +
+        " * keeps the current line and column.\n",
+    "  // The input classes of the stream's code points, the stream they were read\n" +
+        "  // from, and the code points they were read from (null when read through LA).\n" +
+        "  private _galopClasses: Int32Array = new Int32Array(0);\n" +
+        "  private _galopInput: _Input | null = null;\n" +
+        "  private _galopData: number[] | null = null;\n\n",
+    "",
+    "    this._interp = new LexerATNSimulator(this, null!, [], null!);\n",
+    "    this._interp = new _GalopSimulator(this);\n",
+)
+
+// tsAntlrSuperTailTemplate is tsLexerTailTemplate without the lexer's
+// _galopCodePoint, which the simulator has instead.
+val tsAntlrSuperTailTemplate = replaceAll(tsLexerTailTemplate,
+    "  // _galopCodePoint is the stream's code point i.\n" +
+        "  private _galopCodePoint(input: _Input, i: number): number {\n" +
+        "    const data = this._galopData;\n" +
+        "    if (data !== null) {\n" +
+        "      return data[i];\n" +
+        "    }\n" +
+        "    const at = input.index;\n" +
+        "    input.seek(i);\n" +
+        "    const c = input.LA(1);\n" +
+        "    input.seek(at);\n" +
+        "    return c;\n" +
+        "  }\n",
+    "",
+)
+
+// tsAntlrCodeNextTokenTemplate is the token loop of a lexer that runs
+// grammar code, and the methods the scan and the loop call.
+val tsAntlrCodeNextTokenTemplate = `  /**
+   * nextToken is the next token: the longest match, the earliest rule on a
+   * tie, with the token's commands and embedded actions run, as ANTLR's
+   * Lexer.nextToken. At the end of the input it returns EOF tokens. As in
+   * ANTLR's lexer, each token starts on the default channel with no text set,
+   * and _tokenStartCharIndex, _tokenStartLine and _tokenStartColumn hold its
+   * start while its predicates and actions run.
+   */
+  nextToken(): Token {
+    // The runtime's fields this method reads and writes, which its
+    // declarations leave out.
+    const self = this as unknown as {
+      _input: _Input | null;
+      _hitEOF: boolean;
+      _token: Token | null;
+      notifyListeners(e: RecognitionException): void;
+      recover(e: RecognitionException): void;
+    };
+    const input = self._input;
+    if (input === null) {
+      throw "nextToken requires a non-null input stream.";
+    }
+    // The runtime's own streams are read through their code points; any
+    // other stream through LA (see _laClasses). The stream's kind is looked
+    // at only when the stream changes.
+    if (input !== this._galopInput || (this._galopData !== null && input.data !== this._galopData)) {
+      this._galopInput = input;
+      const direct = Array.isArray(input.data) && input.LA === CharStream.prototype.LA;
+      this._galopData = direct ? input.data! : null;
+      this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
+    }
+    const classes = this._galopClasses;
+    const n = input.size;
+    const interp = this._interp as unknown as _Sim;
+    // The position is kept in locals and written to the input stream and the
+    // simulator before anything else can read it: before a token is emitted,
+    // an error reported, or the grammar's code run.
+    let at = input.index;
+    let line = interp.line;
+    let column = interp.column;
+    for (;;) {
+      if (self._hitEOF) {
+        input.seek(at);
+        interp.line = line;
+        interp.column = column;
+        this.emitEOF();
+        return self._token!;
+      }
+      self._token = null;
+      this._channel = Token.DEFAULT_CHANNEL;
+      this._tokenStartCharIndex = at;
+      this._tokenStartLine = line;
+      this._tokenStartColumn = column;
+      this._text = null;
+      let ttype = _MORE;
+      while (ttype === _MORE) {
+        // The match starts here, where a predicate's text starts; it sees no
+        // type yet, as in ANTLR's nextToken.
+        const from = at;
+        interp.startIndex = from;
+        this._galopFrom = from;
+        this._galopFromLine = line;
+        this._galopFromColumn = column;
+        this._type = Token.INVALID_TYPE;
+        _match(classes, at, n, this._mode, this);
+        let end = _mEnd;
+        ttype = _mType;
+        const stop = _mStop;
+        let failed = false;
+        if (end < 0) {
+          if (stop >= n && stop === at) {
+            // A "more" token ran into the end of the input: ANTLR emits EOF
+            // from where that token started.
+            ttype = Token.EOF;
+            end = at;
+          } else {
+            end = stop;
+            failed = true;
+          }
+        }
+        // Count lines as ANTLR's lexer does: one after each "\n".
+        for (let i = at; i < end; i++) {
+          if (this._galopCodePoint(input, i) === 10) {
+            line++;
+            column = 0;
+          } else {
+            column++;
+          }
+        }
+        if (failed) {
+          // ANTLR's lexer reports the error with the input at the code point
+          // the scan stopped at, then skips that one.
+          input.seek(stop);
+          interp.line = line;
+          interp.column = column;
+          const e = new _LexerNoViableAlt(this, input as unknown as CharStream, at, null);
+          self.notifyListeners(e);
+          self.recover(e);
+          at = input.index;
+          line = interp.line;
+          column = interp.column;
+          ttype = _SKIP;
+        } else if (_mActs.length > 0) {
+          interp.line = line;
+          interp.column = column;
+          ttype = this._galopRun(_mActs, from, end, ttype);
+          // An action at the end of the rule may have moved the input, as in
+          // ANTLR; the line and column are where the actions left them.
+          at = input.index;
+          line = interp.line;
+          column = interp.column;
+        } else {
+          at = end;
+          if (_mChannel >= 0) {
+            this._channel = _mChannel;
+          }
+          // The token's mode commands, in order.
+          const ops = _mOps;
+          for (let k = 0; k < ops.length; k += 2) {
+            const kind = ops[k];
+            if (kind === 1) {
+              this.setMode(ops[k + 1]);
+            } else if (kind === 2) {
+              this.pushMode(ops[k + 1]);
+            } else {
+              this.popMode();
+            }
+          }
+        }
+        if (at >= n) {
+          self._hitEOF = true;
+        }
+      }
+      if (ttype !== _SKIP) {
+        input.seek(at);
+        interp.line = line;
+        interp.column = column;
+        this._type = ttype;
+        if (self._token === null) {
+          this.emit();
+        }
+        return self._token!;
+      }
+    }
+  }
+
+  // Where the current match started: its index, line and column.
+  private _galopFrom = 0;
+  private _galopFromLine = 1;
+  private _galopFromColumn = 0;
+
+  /**
+   * _galopRun runs the actions of the token matched from start to end, acts
+   * as id, offset pairs, as ANTLR's LexerActionExecutor runs them: in order,
+   * with the line and column at the token's end and the input there, or, for
+   * an embedded action met before the end, offset code points past start. It
+   * returns the token's type: what the actions set, or ttype.
+   */
+  private _galopRun(acts: readonly number[], start: number, end: number, ttype: number): number {
+    const input = this._galopInput!;
+    input.seek(end);
+    this._type = Token.INVALID_TYPE;
+    // As in ANTLR, the input goes back to the end only when the last
+    // embedded action was met before it: an action at the end of the rule
+    // may move the input.
+    let reseek = false;
+    for (let k = 0; k < acts.length; k += 2) {
+      const a = acts[k];
+      const offset = acts[k + 1];
+      if (offset >= 0) {
+        input.seek(start + offset);
+        reseek = start + offset !== end;
+      } else if (_ACT_CUSTOM[a] !== 0) {
+        input.seek(end);
+        reseek = false;
+      }
+      this._galopAct(a);
+    }
+    if (reseek) {
+      input.seek(end);
+    }
+    return this._type === Token.INVALID_TYPE ? ttype : this._type;
+  }
+
+  /**
+   * _galopPred evaluates predicate p with the input, line and column at index
+   * at, for the match that started at _galopFrom, as ANTLR's simulator
+   * evaluates it.
+   */
+  _galopPred(p: number, at: number): boolean {
+    const input = this._galopInput!;
+    const interp = this._interp as unknown as _Sim;
+    let line = this._galopFromLine;
+    let column = this._galopFromColumn;
+    for (let i = this._galopFrom; i < at; i++) {
+      if (this._galopCodePoint(input, i) === 10) {
+        line++;
+        column = 0;
+      } else {
+        column++;
+      }
+    }
+    interp.line = line;
+    interp.column = column;
+    input.seek(at);
+    return this.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
+  }
+`
+
+// tsAntlrSimulatorTemplate is the simulator of a lexer with a superclass.
+// @CLASS@ is the lexer class.
+val tsAntlrSimulatorTemplate = `
+/**
+ * _GalopSimulator is the lexer's _interp. It is a LexerATNSimulator with no
+ * ATN, for the line and column, which live in its line and column, and for
+ * consume, which Lexer calls to skip a code point after an error; match is
+ * its own.
+ *
+ * It reads the runtime's character streams (CharStreams.fromString,
+ * InputStream, FileStream) through their code points, and any other stream,
+ * such as one that overrides LA to match case insensitively, through LA, as
+ * ANTLR's lexer does; token texts come from the stream's getText either way.
+ */
+class _GalopSimulator extends LexerATNSimulator {
+  // The runtime's fields, which its declarations leave out.
+  declare line: number;
+  declare column: number;
+  declare startIndex: number;
+  private readonly _galopLexer: @CLASS@;
+  // The input classes of the stream's code points, the stream they were read
+  // from, and the code points they were read from (null when read through LA).
+  private _galopClasses: Int32Array = new Int32Array(0);
+  private _galopInput: _Input | null = null;
+  private _galopData: number[] | null = null;
+  // Where the current match started: its index, line and column.
+  private _galopFrom = 0;
+  private _galopFromLine = 1;
+  private _galopFromColumn = 0;
+
+  constructor(lexer: @CLASS@) {
+    super(lexer, null!, [], null!);
+    this._galopLexer = lexer;
+  }
+
+  /**
+   * match matches a token from the input's position in lexer mode mode, as
+   * LexerATNSimulator.match: the longest match, the earliest rule on a tie.
+   * It leaves the input, line and column at the token's end, runs its
+   * commands and embedded actions on the lexer, and returns its rule's type.
+   * When no token matches, it throws LexerNoViableAltException, the input,
+   * line and column where the match stopped; at the end of the input, it
+   * returns EOF.
+   */
+  match(stream: CharStream, mode: number): number {
+    const input = stream as unknown as _Input;
+    if (input !== this._galopInput || (this._galopData !== null && input.data !== this._galopData)) {
+      this._galopInput = input;
+      const direct = Array.isArray(input.data) && input.LA === CharStream.prototype.LA;
+      this._galopData = direct ? input.data! : null;
+      this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
+    }
+    const n = input.size;
+    const at = input.index;
+    let line = this.line;
+    let column = this.column;
+    this.startIndex = at;
+    this._galopFrom = at;
+    this._galopFromLine = line;
+    this._galopFromColumn = column;
+    _match(this._galopClasses, at, n, mode, this);
+    let end = _mEnd;
+    const ttype = _mType;
+    const stop = _mStop;
+    const failed = end < 0;
+    if (failed) {
+      if (stop >= n && stop === at) {
+        input.seek(at);
+        this.line = line;
+        this.column = column;
+        return Token.EOF;
+      }
+      end = stop;
+    }
+    // Count lines as ANTLR's lexer does: one after each "\n".
+    for (let i = at; i < end; i++) {
+      if (this._galopCodePoint(input, i) === 10) {
+        line++;
+        column = 0;
+      } else {
+        column++;
+      }
+    }
+    this.line = line;
+    this.column = column;
+    input.seek(end);
+    const lexer = this._galopLexer;
+    if (failed) {
+      throw new _LexerNoViableAlt(lexer, stream, at, null);
+    }
+    const acts = _mActs;
+    if (acts.length > 0) {
+      // As in ANTLR's LexerActionExecutor, the input goes back to the end
+      // only when the last embedded action was met before it: an action at
+      // the end of the rule may move the input.
+      let reseek = false;
+      for (let k = 0; k < acts.length; k += 2) {
+        const a = acts[k];
+        const offset = acts[k + 1];
+        if (offset >= 0) {
+          input.seek(at + offset);
+          reseek = at + offset !== end;
+        } else if (_ACT_CUSTOM[a] !== 0) {
+          input.seek(end);
+          reseek = false;
+        }
+        lexer._galopAct(a);
+      }
+      if (reseek) {
+        input.seek(end);
+      }
+      return ttype;
+    }
+    // The token's commands, as the lexer's methods. A type command's type is
+    // the one returned (see _ACC_TYPE).
+    if (ttype === _SKIP) {
+      lexer.skip();
+    } else if (ttype === _MORE) {
+      lexer.more();
+    }
+    if (_mChannel >= 0) {
+      lexer._channel = _mChannel;
+    }
+    // The token's mode commands, in order.
+    const ops = _mOps;
+    for (let k = 0; k < ops.length; k += 2) {
+      const kind = ops[k];
+      if (kind === 1) {
+        lexer.setMode(ops[k + 1]);
+      } else if (kind === 2) {
+        lexer.pushMode(ops[k + 1]);
+      } else {
+        lexer.popMode();
+      }
+    }
+    return ttype;
+  }
+
+  /**
+   * _galopPred evaluates predicate p with the input, line and column at index
+   * at, for the match that started at _galopFrom, as ANTLR's simulator
+   * evaluates it.
+   */
+  _galopPred(p: number, at: number): boolean {
+    const input = this._galopInput!;
+    let line = this._galopFromLine;
+    let column = this._galopFromColumn;
+    for (let i = this._galopFrom; i < at; i++) {
+      if (this._galopCodePoint(input, i) === 10) {
+        line++;
+        column = 0;
+      } else {
+        column++;
+      }
+    }
+    this.line = line;
+    this.column = column;
+    input.seek(at);
+    return this._galopLexer.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
+  }
+
+  // _galopCodePoint is the stream's code point i.
+  private _galopCodePoint(input: _Input, i: number): number {
+    const data = this._galopData;
+    if (data !== null) {
+      return data[i];
+    }
+    const at = input.index;
+    input.seek(i);
+    const c = input.LA(1);
+    input.seek(at);
+    return c;
+  }
+}
+`
+
+// tsAntlrCodeLexer renders the antlr flavor's lexer class for a grammar with
+// code or a superclass, up to the scanner's tables: the class, then, as the
+// grammar's code names ANTLR's lexer class, antlrName for the class, and
+// the simulator of a lexer with a superclass.
+func tsAntlrCodeLexer(d DFA, named HashMap[string, string], superClass Option[string], antlrName string) string {
+    val methods = tsCodeMethods(d)
+    // ANTLR's lexer imports its superclass as the default export of the
+    // module of its name, next to the lexer's; with the .js extension, as
+    // galop's modules import each other, so that Node.js runs them.
+    val header = namedAction(named, "header", "") + superClass.Map((base) => s"import $base from \"./$base.js\";\n").GetOrElse("")
+    val members = namedAction(named, "members", "  ") + (if (named.Contains("members")) "\n" else "")
+    val alias = s"\n// $antlrName is the class's name in ANTLR's lexer, which the grammar's code\n// may use.\n" +
+        s"const $antlrName = @CLASS@;\ntype $antlrName = @CLASS@;\n"
+    val body = superClass match {
+        case Some(_) => tsAntlrSuperHeadTemplate + methods + tsAntlrSuperTailTemplate + alias + tsAntlrSimulatorTemplate
+        case None() => tsAntlrCodeHeadTemplate + tsAntlrCodeNextTokenTemplate + methods + "\n" + tsLexerTailTemplate + alias
+    }
+    fill(body, "@HEADER@", header, "@DECLARES@", tsAntlrDeclares, "@MEMBERS@", members, "@BASE@", superClass.GetOrElse("Lexer"))
+}

@@ -386,32 +386,46 @@ func TestAntlrParserNotSupported(t T) T = RunCases(t, (sub, src, want) => {
     Case[string, string](Name = "argument", Input = "grammar E;\ns : e[1] ;\ne[n: number] : ID ;\nID : [a-z]+ ;\n", Expected = "// code in parser rules, which ANTLR's parser runs: s, e\n"),
 )
 
-// TestAntlrLexerCode checks that the antlr flavor rejects a lexer with code,
-// or a superclass, in Check and in Generate, naming the rules with code,
-// the named actions and the superclass.
+// TestAntlrLexerCode checks that the antlr flavor generates a lexer with
+// code, as ANTLR's TypeScript target does: Check accepts it, the class runs
+// the rules' actions and predicates in action and sempred methods with the
+// grammar's members, imports and extends a lexer grammar's superclass, and
+// names itself as ANTLR's class is named, for the code.
 func TestAntlrLexerCode(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
         val (g, c) = grammartest.Compile(src)
         // The grammar's options are defines, as the command line passes them.
         val opts = codegen.Options(Defines = g.Options.AppendAll(antlrOptions.Defines))
-        val generated = Target().Generate(codegen.Input(g, c, c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))), opts)
-        Eq(Eq(sub, Target().Check(g, c, opts), want), generated.Fold((msgs) => msgs, (_) => EmptyArray[string]()), want)
+        val code = Target().Generate(codegen.Input(g, c, c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))), opts)
+            .Fold((msgs) => msgs.MkString("\n"), (files) => files.Find(_.Name == "LGalopLexer.ts").Map(_.Content).GetOrElse(""))
+        val t1 = Eq(sub, Target().Check(g, c, opts), EmptyArray[string]())
+        want.FoldLeft(t1, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
     },
-    Case[string, Array[string]](Name = "no code", Input = "lexer grammar L;\nA : 'a' -> skip ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](
         Name = "action and predicate",
         Input = "lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\nC : 'c' ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates and named actions in lexers in the TypeScript target's antlr flavor (rules A, B) yet"),
+        Expected = ArrayOf(
+            "export default class LGalopLexer extends Lexer {\n",
+            "    case 0:\n      n++;\n      break;\n",
+            "      return p;\n",
+            "const L = LGalopLexer;\ntype L = LGalopLexer;\n",
+            "  nextToken(): Token {\n",
+        ),
     ),
     Case[string, Array[string]](
         Name = "named actions",
-        Input = "grammar G;\n@lexer::members { n = 0; }\ns : A EOF ;\nA : 'a' ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates and named actions in lexers in the TypeScript target's antlr flavor (@lexer::members) yet"),
+        Input = "grammar L;\n@lexer::header { /* HEADER */ }\n@lexer::members { n = 0; }\ns : A EOF ;\nA : 'a' ;\n",
+        Expected = ArrayOf(" /* HEADER */ \n", "  n = 0; \n", "const LLexer = LGalopLexer;\n"),
     ),
     Case[string, Array[string]](
         Name = "superclass",
         Input = "lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n",
-        Expected = ArrayOf("galop does not support a lexer's superClass option (Base) in the TypeScript target's antlr flavor yet"),
+        Expected = ArrayOf(
+            "import Base from \"./Base.js\";\n",
+            "export default class LGalopLexer extends Base {\n",
+            "    this._interp = new _GalopSimulator(this);\n",
+            "class _GalopSimulator extends LexerATNSimulator {\n",
+        ),
     ),
 )
 

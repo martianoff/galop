@@ -503,6 +503,137 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
             deps = ["@rules_python//python/runfiles"],
         )
 
+def ts_flavor_lexer_test(name, grammar, grammar_name, script, args = [], defines = [], base = None):
+    """Checks galop's antlr flavor TypeScript lexer of a lexer grammar against ANTLR's.
+
+    It generates and compiles ANTLR 4.13.1's TypeScript lexer and galop's
+    antlr flavor lexer of grammar and runs script with the antlr4 runtime as
+    `<name>_test`, with the arguments <ANTLR lexer dir> <galop lexer dir>
+    <ANTLR lexer module> <galop lexer module> and args.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the lexer grammar's label.
+      grammar_name: the name the grammar declares.
+      script: the test script.
+      args: more arguments for the script ("rloc:" + an rlocationpath, for
+        a file).
+      defines: -D options for galop (`lexerDepth=2`).
+      base: a TypeScript file `<Base>.ts`, both lexers' superclass: the
+        grammar is generated with `options { superClass = <Base>; }`, and
+        <Base> is compiled with each lexer. ANTLR's lexer imports it as
+        './<Base>', which Node.js does not resolve: the test gives it the
+        extension, as galop's lexer has it.
+    """
+    module = base.rsplit("/", 1)[-1].rsplit(":", 1)[-1][:-len(".ts")] if base else None
+    if base:
+        native.genrule(
+            name = name + "_grammar",
+            srcs = [grammar],
+            outs = [name + "/grammar/" + grammar_name + ".g4"],
+            cmd = "sed 's/^lexer grammar {g};/lexer grammar {g};\\noptions {{ superClass = {m}; }}/' $< > $@".format(g = grammar_name, m = module),
+        )
+        grammar = ":" + name + "_grammar"
+    native.genrule(
+        name = name + "_antlr_ts",
+        srcs = [grammar],
+        outs = [name + "/antlr_ts/" + grammar_name + ".ts"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -no-listener \
+                -Xexact-output-dir -o "$$out" $(location {grammar})
+            sed "s|from './{base}';|from './{base}.js';|" "$$out"/{g}.ts > $@
+            rm -rf "$$out"
+        """.format(name = name, grammar = grammar, g = grammar_name, base = module or "-"),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    extra = [module] if base else []
+
+    # The lexer and its superclass, compiled from one directory.
+    native.genrule(
+        name = name + "_antlr_js",
+        srcs = [":" + name + "_antlr_ts"] + ([base] if base else []),
+        outs = [name + "/antlr/" + m + ".js" for m in [grammar_name] + extra],
+        cmd = """
+            set -e
+            src=$(RULEDIR)/{name}_antlr_src
+            rm -rf "$$src"
+            mkdir -p "$$src"
+            cp $(SRCS) "$$src"/
+            $(execpath {node}) $(execpath {tsc}) {flags} --outDir $(RULEDIR)/{name}/antlr {files}
+            rm -rf "$$src"
+        """.format(
+            name = name,
+            node = _NODE,
+            tsc = _TSC,
+            flags = _ANTLR_TSC,
+            files = " ".join(['"$$src"/' + m + ".ts" for m in [grammar_name] + extra]),
+        ),
+        tools = [_NODE, _TSC, "@npm_typescript//:files"],
+    )
+    base_name = grammar_name[:-len("Lexer")] if grammar_name.endswith("Lexer") and grammar_name != "Lexer" else grammar_name
+    flavor = base_name + "GalopLexer"
+    native.genrule(
+        name = name + "_galop_ts",
+        srcs = ["//cmd/galop", grammar],
+        outs = [name + "/galop_ts/" + flavor + ".ts"],
+        cmd = "$(location //cmd/galop) -Dlanguage=TypeScript -Dflavor=antlr {defines} -Xexact-output-dir -o $(RULEDIR)/{name}/galop_ts $(location {grammar})".format(
+            defines = " ".join(["-D" + d for d in defines]),
+            name = name,
+            grammar = grammar,
+        ),
+    )
+
+    # galop's lexer imports the antlr4 package's declarations.
+    compiled = [flavor] + extra
+    native.genrule(
+        name = name + "_galop_js",
+        srcs = [":" + name + "_galop_ts"] + ([base] if base else []),
+        outs = [name + "/galop/" + m + ".js" for m in compiled],
+        cmd = """
+            set -e
+            src=$(RULEDIR)/{name}_galop_src
+            rm -rf "$$src"
+            {types}
+            cp $(SRCS) "$$src"/
+            $(execpath {node}) $(execpath {tsc}) {flags} --outDir $(RULEDIR)/{name}/galop {files}
+            rm -rf "$$src"
+        """.format(
+            name = name,
+            types = _ANTLR4_TYPES,
+            node = _NODE,
+            tsc = _TSC,
+            flags = _GALOP_TSC,
+            files = " ".join(['"$$src"/' + m + ".ts" for m in compiled]),
+        ),
+        tools = [_NODE, _TSC, "@npm_typescript//:files", "@npm_antlr4//:files", "@npm_antlr4//:package.json"],
+    )
+    antlr_modules = [":" + name + "/antlr/" + m + ".js" for m in [grammar_name] + extra]
+    galop_modules = [":" + name + "/galop/" + m + ".js" for m in compiled]
+    data_files = [a[len("rloc:"):] for a in args if a.startswith("rloc:")]
+    py_test(
+        name = name + "_test",
+        size = "medium",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] +
+               [arg for m in [grammar_name] + extra for arg in ["--file", "antlr/" + m + ".js=$(rlocationpath :" + name + "/antlr/" + m + ".js)"]] +
+               [arg for m in compiled for arg in ["--file", "galop/" + m + ".js=$(rlocationpath :" + name + "/galop/" + m + ".js)"]] +
+               _package("antlr4", "@npm_antlr4") +
+               ["--file", script + "=$(rlocationpath :" + script + ")", "--",
+                script, "dir:antlr", "dir:galop", grammar_name, flavor] +
+               ["rloc:$(rlocationpath " + a[len("rloc:"):] + ")" if a.startswith("rloc:") else a for a in args],
+        data = antlr_modules + galop_modules + data_files + [
+            _NODE,
+            ":" + script,
+            "@npm_antlr4//:files",
+            "@npm_antlr4//:package.json",
+        ],
+        deps = ["@rules_python//python/runfiles"],
+    )
+
 def ts_bench(name, workloads):
     """`bazel run :<name>` times galop's TypeScript parsers (bench.mjs).
 
