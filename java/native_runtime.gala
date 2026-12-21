@@ -25,8 +25,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * a string, which it lexes first) as that rule, from the first token, and
  * returns the rule's Node: the tree ANTLR 4.13's Java parser builds for the
  * same input. On a syntax error it throws ParseError with the first error
- * ANTLR reports. It needs no runtime, and any number of threads may parse at
- * once.
+ * ANTLR reports. {@code parse<Rule>WithRecovery} recovers from syntax errors
+ * as ANTLR's default error strategy does. It needs no runtime, and any number
+ * of threads may parse at once.
  */
 public final class @CLASS@ {
   private @CLASS@() {}
@@ -50,8 +51,13 @@ val treeTemplate = `
    * first one ANTLR's parser reports for the same tokens. token is the index
    * of the offending token (-1 for none), and start, for "no viable
    * alternative", the first token of the prediction that failed (-1
-   * otherwise). kind is the RecognitionException ANTLR reports with the
-   * error: NO_VIABLE_ALT, INPUT_MISMATCH, FAILED_PREDICATE, or 0 for none.
+   * otherwise). An error of parse&lt;Rule&gt;WithRecovery also has read, the
+   * furthest token ANTLR's parse had read when it reported it: ANTLR reports
+   * the lexer's errors up to there first (see mergeErrors). kind is the
+   * RecognitionException ANTLR reports with the error: NO_VIABLE_ALT,
+   * INPUT_MISMATCH, FAILED_PREDICATE, or 0 for none (extraneous and missing
+   * tokens). The errors parse&lt;Rule&gt;WithRecovery returns are not
+   * thrown, and carry no stack trace.
    */
   public static final class ParseError extends RuntimeException {
     private static final long serialVersionUID = 1L;
@@ -61,14 +67,18 @@ val treeTemplate = `
     public final String msg;
     public final int token;
     public final int start;
+    public final int read;
 
-    ParseError(int line, int column, String msg, int token, int start) {
-      super("line " + line + ":" + column + " " + msg);
+    // trace is false for the errors parse<Rule>WithRecovery returns: a
+    // stack trace would show only the parser, and cost more than the rest.
+    ParseError(int line, int column, String msg, int token, int start, int read, boolean trace) {
+      super("line " + line + ":" + column + " " + msg, null, true, trace);
       this.line = line;
       this.column = column;
       this.msg = msg;
       this.token = token;
       this.start = start;
+      this.read = read;
     }
 
     /** kind is the RecognitionException ANTLR reports the error with. */
@@ -93,6 +103,11 @@ val treeTemplate = `
    * 1]]; nodeLabel is the number of the label a node is stored under in its
    * parent's rule (0 for none), and tokenLabels lists the labeled tokens,
    * three numbers each: node, token index, label number.
+   *
+   * <p>A tree a recovering parse built also has error tokens (ANTLR's
+   * ErrorNodes): errorKids holds their positions in kidList. A token index
+   * past the tokens is a token ANTLR's recovery made up ("&lt;missing
+   * ID&gt;"), which only the tree has.
    */
   public static final class Tree {
     public final @LEXER@.Tokens tokens;
@@ -104,10 +119,18 @@ val treeTemplate = `
     public final int[] kidList;
     public final int[] nodeLabel;
     public final int[] tokenLabels;
+    public final BitSet errorKids;
+    // conjured are the made-up tokens, three numbers each (type, line,
+    // column), and conjuredText their text.
+    private final int[] conjured;
+    private final String[] conjuredText;
+    // read is how far ANTLR's parse read (see ParseError), -1 when no lexer
+    // error needs it.
+    int read = -1;
     private int[] parents;
 
     Tree(@LEXER@.Tokens tokens, int[] rule, int[] alt, int[] start, int[] stop, int[] kidStart, int[] kidList,
-        int[] nodeLabel, int[] tokenLabels) {
+        int[] nodeLabel, int[] tokenLabels, BitSet errorKids, int[] conjured, String[] conjuredText) {
       this.tokens = tokens;
       this.rule = rule;
       this.alt = alt;
@@ -117,6 +140,36 @@ val treeTemplate = `
       this.kidList = kidList;
       this.nodeLabel = nodeLabel;
       this.tokenLabels = tokenLabels;
+      this.errorKids = errorKids;
+      this.conjured = conjured;
+      this.conjuredText = conjuredText;
+    }
+
+    // _type, _text, _line and _column are token i's, a made-up one past the
+    // tokens.
+    int _type(int i) {
+      int n = tokens.types.length;
+      return i < n ? tokens.types[i] : conjured[3 * (i - n)];
+    }
+
+    String _text(int i) {
+      int n = tokens.types.length;
+      return i < n ? tokens.text(i) : conjuredText[i - n];
+    }
+
+    int _line(int i) {
+      int n = tokens.types.length;
+      return i < n ? tokens.lines[i] : conjured[3 * (i - n) + 1];
+    }
+
+    int _column(int i) {
+      int n = tokens.types.length;
+      return i < n ? tokens.columns[i] : conjured[3 * (i - n) + 2];
+    }
+
+    // _terminal is the token child at kidList[j].
+    Terminal _terminal(int j) {
+      return new Terminal(this, -1 - kidList[j], errorKids.get(j));
     }
 
     /** node is node i, as the class of its rule or labeled alternative. */
@@ -151,36 +204,39 @@ val treeTemplate = `
   }
 
   /**
-   * Terminal is a token in the tree: its index in the tokens. Like ANTLR's
-   * Token, it has a type, text, line and column.
+   * Terminal is a token in the tree: its index in the tokens (past them, one
+   * ANTLR's recovery made up), and whether it is an error token (ANTLR's
+   * ErrorNode). Like ANTLR's Token, it has a type, text, line and column.
    */
   public static final class Terminal {
     public final Tree tree;
     public final int index;
+    public final boolean isError;
 
-    Terminal(Tree tree, int index) {
+    Terminal(Tree tree, int index, boolean isError) {
       this.tree = tree;
       this.index = index;
+      this.isError = isError;
     }
 
     /** type is the token's type. */
     public int type() {
-      return tree.tokens.types[index];
+      return tree._type(index);
     }
 
     /** getText is the token's text; "&lt;EOF&gt;" for EOF, as ANTLR gives it. */
     public String getText() {
-      return tree.tokens.text(index);
+      return tree._text(index);
     }
 
     /** line is the token's line, from 1. */
     public int line() {
-      return tree.tokens.lines[index];
+      return tree._line(index);
     }
 
     /** column is the token's column, in code points from 0. */
     public int column() {
-      return tree.tokens.columns[index];
+      return tree._column(index);
     }
 
     /** toStringTree is the token as ANTLR's toStringTree writes it. */
@@ -244,7 +300,7 @@ val treeTemplate = `
       List<Object> out = new ArrayList<>(end - first);
       for (int j = first; j < end; j++) {
         int k = tree.kidList[j];
-        out.add(k >= 0 ? _node(tree, k) : new Terminal(tree, -1 - k));
+        out.add(k >= 0 ? _node(tree, k) : tree._terminal(j));
       }
       return out;
     }
@@ -261,7 +317,7 @@ val treeTemplate = `
         return null;
       }
       int k = tree.kidList[first + i];
-      return k >= 0 ? _node(tree, k) : new Terminal(tree, -1 - k);
+      return k >= 0 ? _node(tree, k) : tree._terminal(first + i);
     }
 
     /** parent is the node's parent, or null for the root. */
@@ -299,8 +355,8 @@ val treeTemplate = `
       List<Terminal> out = new ArrayList<>();
       for (int j = tree.kidStart[index]; j < tree.kidStart[index + 1]; j++) {
         int k = tree.kidList[j];
-        if (k < 0 && tree.tokens.types[-1 - k] == ttype) {
-          out.add(new Terminal(tree, -1 - k));
+        if (k < 0 && tree._type(-1 - k) == ttype) {
+          out.add(tree._terminal(j));
         }
       }
       return out;
@@ -309,8 +365,8 @@ val treeTemplate = `
     final Terminal __tok(int ttype, int i) {
       for (int j = tree.kidStart[index]; j < tree.kidStart[index + 1]; j++) {
         int k = tree.kidList[j];
-        if (k < 0 && tree.tokens.types[-1 - k] == ttype && i-- == 0) {
-          return new Terminal(tree, -1 - k);
+        if (k < 0 && tree._type(-1 - k) == ttype && i-- == 0) {
+          return tree._terminal(j);
         }
       }
       return null;
@@ -344,7 +400,7 @@ val treeTemplate = `
       List<Terminal> out = new ArrayList<>();
       for (int j = _firstLabel(labels, index); j < labels.length && labels[j] == index; j += 3) {
         if (labels[j + 2] == label) {
-          out.add(new Terminal(tree, labels[j + 1]));
+          out.add(new Terminal(tree, labels[j + 1], false));
         }
       }
       return out;
@@ -358,7 +414,7 @@ val treeTemplate = `
           last = labels[j + 1];
         }
       }
-      return last < 0 ? null : new Terminal(tree, last);
+      return last < 0 ? null : new Terminal(tree, last, false);
     }
 
     /** getText is the text of the node's tokens, as ANTLR's getText gives it. */
@@ -399,7 +455,7 @@ val treeTemplate = `
       if (k >= 0) {
         _stringTree(_node(tree, k), b);
       } else {
-        b.append(_escapeWhitespace(tree.tokens.text(-1 - k)));
+        b.append(_escapeWhitespace(tree._text(-1 - k)));
       }
     }
     b.append(')');
@@ -619,7 +675,7 @@ val parserTemplate = `
 
     Tree _tree() {
       return new Tree(ts, rule.toArray(), alt.toArray(), start.toArray(), stop.toArray(), kidStart.toArray(),
-          kidList.toArray(), nodeLabel.toArray(), tokenLabels.toArray());
+          kidList.toArray(), nodeLabel.toArray(), tokenLabels.toArray(), new BitSet(), new int[0], new String[0]);
     }
 `
 
@@ -637,13 +693,31 @@ val entryTemplate = `
   public static @NODE@ @ENTRY@(String src) {
     return @ENTRY@(@LEXER@.lex(src));
   }
+
+  /**
+   * @ENTRY@WithRecovery parses tokens as @RULE@ and recovers from syntax
+   * errors as ANTLR's default error strategy does. Its root is the rule's
+   * node, a @NODE@, of the tree ANTLR's parser builds while it recovers (its
+   * error tokens' isError is set), and its errors every syntax error ANTLR
+   * reports, in order; with no syntax error, no errors and the tree of
+   * @ENTRY@. ANTLR reports the lexer's errors (tokens.errors) among them:
+   * see mergeErrors.
+   */
+  public static Recovered<@NODE@> @ENTRY@WithRecovery(@LEXER@.Tokens tokens) {
+    return _parseWithRecovery(tokens, @INDEX@, @NODE@.class);
+  }
+
+  /** @ENTRY@WithRecovery lexes src and parses it as @RULE@ (see the other @ENTRY@WithRecovery). */
+  public static Recovered<@NODE@> @ENTRY@WithRecovery(String src) {
+    return @ENTRY@WithRecovery(@LEXER@.lex(src));
+  }
 `
 
 // parseTemplate is the methods every entry calls.
 val parseTemplate = `
   private static void _checkTokens(@LEXER@.Tokens ts) {
     if (ts.types.length == 0 || ts.types[ts.types.length - 1] != EOF) {
-      throw new ParseError(1, 0, "the tokens do not end with EOF", -1, -1);
+      throw new ParseError(1, 0, "the tokens do not end with EOF", -1, -1, -1, true);
     }
   }
 
@@ -656,6 +730,76 @@ val parseTemplate = `
       throw _syntaxError(ts, rule);
     }
     return _node(p._tree(), p.root);
+  }
+
+  /**
+   * Recovered is what parse&lt;Rule&gt;WithRecovery returns: the root of the
+   * tree ANTLR's recovery builds, and the syntax errors ANTLR reports, in
+   * order.
+   */
+  public static final class Recovered<T extends Node> {
+    public final T root;
+    public final List<ParseError> errors;
+
+    Recovered(T root, List<ParseError> errors) {
+      this.root = root;
+      this.errors = errors;
+    }
+  }
+
+  /**
+   * mergeErrors lists the lexer's errors (tokens.errors) and the syntax
+   * errors of a recovering parse in the order ANTLR reports them, the
+   * lexer's as ParseErrors of kind 0 and token -1: ANTLR's token stream lexes
+   * as its parser reads, so a lexer error comes before the first syntax error
+   * whose read reaches its errorAt, and one past what the parse read is not
+   * reported.
+   */
+  public static List<ParseError> mergeErrors(Recovered<?> recovered) {
+    Tree tree = recovered.root.tree;
+    @LEXER@.Tokens tokens = tree.tokens;
+    List<ParseError> out = new ArrayList<>();
+    int i = 0;
+    for (ParseError e : recovered.errors) {
+      for (; i < tokens.errors.size() && tokens.errorAt[i] <= e.read; i++) {
+        out.add(_lexError(tokens.errors.get(i)));
+      }
+      out.add(e);
+    }
+    for (; i < tokens.errors.size() && tokens.errorAt[i] <= tree.read; i++) {
+      out.add(_lexError(tokens.errors.get(i)));
+    }
+    return out;
+  }
+
+  private static ParseError _lexError(@LEXER@.LexError e) {
+    return new ParseError(e.line, e.column, e.msg, -1, -1, -1, false);
+  }
+
+  private static <T extends Node> Recovered<T> _parseWithRecovery(@LEXER@.Tokens ts, int rule, Class<T> c) {
+    _checkTokens(ts);
+    _Parser p;
+    try {
+      p = _firstPass(ts, rule);
+    } catch (_Stop e) {
+      _Recovery r = new _Recovery(ts);
+      int root = r.recover(rule);
+      return new Recovered<>(c.cast(_node(r.tree(), root)), r.errors());
+    }
+    Tree tree = p._tree();
+    int[] at = ts.errorAt;
+    if (at.length > 0) {
+      if (at[at.length - 1] <= p.pos) {
+        // ANTLR reads at least the token after the parse.
+        tree.read = p.pos;
+      } else {
+        // How far ANTLR's parse reads decides which lexer errors it reports.
+        _Recovery r = new _Recovery(ts);
+        r.recover(rule);
+        tree.read = r.read();
+      }
+    }
+    return new Recovered<>(c.cast(_node(tree, p.root)), new ArrayList<>());
   }
 
   // _firstPass parses tokens as rule: an SLL first pass where _SLL_FIRST

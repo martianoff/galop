@@ -154,7 +154,7 @@ def java_perfgate(name, baseline, parsers, workloads):
         class, or for a parsing workload prefix#rule (see PerfGate.java);
         inputs as PerfGate.java reads them with a label in place of the
         file: "json:<label>", "join:<bytes>:<n>:<label>" or
-        "nth:<n>:<corpus_manifest label>".
+        "nth:<n>:<corpus_manifest label>", any of them after "mutants:<n>:".
     """
     args = [
         "--judge=$(rlocationpath //differential/cmd/perfjudge)",
@@ -162,6 +162,10 @@ def java_perfgate(name, baseline, parsers, workloads):
     ]
     data = ["//differential/cmd/perfjudge", baseline]
     for wname, antlr_class, galop_class, inputs in workloads:
+        mutants = ""
+        if inputs.startswith("mutants:"):
+            _, count, inputs = inputs.split(":", 2)
+            mutants = "mutants:" + count + ":"
         kind, rest = inputs.split(":", 1)
         prefix = ""
         if kind == "join":
@@ -175,7 +179,7 @@ def java_perfgate(name, baseline, parsers, workloads):
             prefix = kind + ":"
         if target not in data:
             data.append(target)
-        args += [wname, antlr_class, galop_class, prefix + "$(rlocationpath " + target + ")"]
+        args += [wname, antlr_class, galop_class, mutants + prefix + "$(rlocationpath " + target + ")"]
     java_binary(
         name = name,
         main_class = "galopdiff.PerfGate",

@@ -624,16 +624,24 @@ parser at its fastest, in two stages (SLL prediction with `BailErrorStrategy`,
 then LL where that fails), its DFAs shared across parses, with no error
 listener, against galop's `parse<Rule>`; ANTLR's parser as it runs by default
 (LL) is timed warm too and reported (`antlr-ll-ms`), not judged. It keeps the
-inputs both parse without an error. The JDK is rules_java's (see `.bazelrc`). The inputs, lexed
-(`signoz`, `signoz-1k`, `gala`) and parsed (`parse-signoz`, `parse-signoz-1k`,
-`parse-gala`):
+inputs both parse without an error. A recovering workload parses inputs with
+syntax errors: ANTLR's parser at its fastest there, SLL prediction with its
+default error strategy, which recovers and reports every error, against
+galop's `parse<Rule>WithRecovery` with the lexer's errors merged in; it
+keeps the inputs both find a syntax error in. The JDK is rules_java's (see
+`.bazelrc`). The inputs, lexed (`signoz`, `signoz-1k`, `gala`), parsed
+(`parse-signoz`, `parse-signoz-1k`, `parse-gala`) and parsed recovering
+(`parse-signoz-errors`):
 
 - **signoz:** SigNoz's filter expressions
   ([`differential/signoz/exprs.json`](../differential/signoz/exprs.json)), with
   SigNoz's `FilterQuery.g4`;
 - **signoz-1k:** the same expressions joined with `OR` into 100 queries of
   about 1 KB;
-- **gala:** every third file of the GALA corpus.
+- **gala:** every third file of the GALA corpus;
+- **signoz-errors:** 300 mutants of SigNoz's expressions (one to three
+  characters inserted, removed or swapped; the TypeScript gate's), those
+  with a syntax error.
 
 It writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against

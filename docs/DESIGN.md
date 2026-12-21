@@ -2381,11 +2381,10 @@ from ANTLR's contexts (`calc_port.ts`, compiled with `tsc --strict`, and
 writes the native flavor: `<Grammar>Lexer.java` and, for a combined grammar
 or a parser grammar with `tokenVocab`, `<Grammar>Parser.java`, classes with
 no dependency, in the package `-package` names. It comes in stages, each
-checked against ANTLR's Java runtime before the next: the lexer and the
-native parser (done), error recovery, the `antlr` flavor (a drop-in for the
+checked against ANTLR's Java runtime before the next: the lexer, the native
+parser and its error recovery (done), the `antlr` flavor (a drop-in for the
 parsers ANTLR generates for Java, building its `ParserRuleContext`s), and
-the prediction speedups of the Go target where they pay on the JVM. Until
-the recovery stage, the parser has no `parse<Rule>WithRecovery`.
+the prediction speedups of the Go target where they pay on the JVM.
 
 ```mermaid
 flowchart LR
@@ -2461,6 +2460,14 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   fields, set before the state is published, and an edge, once set, never
   changes, so a warm parse takes no lock. Any number of threads may parse
   at once.
+- `parse<Rule>WithRecovery(tokens)` recovers as ANTLR's default error
+  strategy does, as the TypeScript parser's does, and returns a
+  `Recovered<XNode>`: `root`, the tree ANTLR's recovery builds, and
+  `errors`, every syntax error ANTLR reports, in order, as `ParseError`s
+  without a stack trace. Its error tokens (ANTLR's `ErrorNode`s, a made-up
+  `<missing ID>` among them) have `isError` set, and reach a listener's and
+  a visitor's `visitErrorNode`. `mergeErrors(recovered)` puts the lexer's
+  errors among them, where ANTLR reports them.
 - Exceptions that stop a parse (`_Stop`, and the replay's) carry no stack
   trace, so a failed SLL first pass costs no more than in TypeScript.
 - The tables are strings decoded when the class loads, as the lexer's are;
@@ -2470,10 +2477,38 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   newline in the string), as the Java compiler reads them in ANTLR's
   generated class.
 
-ANTLR's Java runtime reports errors as its JavaScript one does (a loop's
-sync copies the expected set, so the Python runtime's leak is not there).
-A failed precedence predicate reads `rule e failed predicate:
-{precpred(_ctx, 2)}?`.
+ANTLR's Java runtime reports errors and recovers as its JavaScript one does
+(a loop's sync copies the expected set, so the Python runtime's leak is not
+there), but for four things, which galop's Java parser follows:
+
+- The expected tokens of a "mismatched input" error can differ. The Java
+  runtime's `DefaultErrorStrategy` has two fields the JavaScript and Python
+  ones do not, `nextTokensState` and `nextTokensContext`. A sync that passes
+  only because the rule can end there (the state's next tokens hold
+  EPSILON, not the current token) notes its state and context, unless one
+  is noted already; a sync whose state's rule can match the current token
+  next forgets them; in error recovery mode, sync does neither. When
+  `recoverInline` can neither delete nor insert a token, the
+  `InputMismatchException` it throws expects what can follow the noted
+  state in the noted context, rather than what can follow the current
+  state. So for one input the Java runtime's message can name a larger set
+  than the JavaScript one's: with `s : e ';' ; e : ID ('+' ID)* ;`, the
+  input `a b` is `mismatched input 'b' expecting {';', '+'}` in Java, as
+  the loop's sync in `e` noted its state, and `expecting ';'` in
+  JavaScript. galop's replay and recovery note
+  and forget as the Java runtime does, and keep the call stack the context
+  stands for.
+- The token single-token insertion makes up is named by the vocabulary's
+  display name, as error messages name tokens (`<missing ID>`); the
+  JavaScript runtime reads its literal names alone (`<missing null>` for a
+  token without one).
+- Writing a "no viable alternative" message reads the tokens up to the
+  offending one (`BufferedTokenStream.getText(start, stop)` syncs to
+  `stop`), where the JavaScript runtime's lexes the whole input first, so
+  the Java runtime reports a lexer error past that token after the syntax
+  error, not before it.
+- A failed precedence predicate reads `rule e failed predicate:
+  {precpred(_ctx, 2)}?`.
 
 ANTLR's Java runtime lexes as its Python one does, and so does galop's Java
 lexer: it reads code points (`CharStreams.fromString`, a lone surrogate a
@@ -2487,8 +2522,10 @@ galop-sample's sentences and mutants of them, the lexer grammars on their
 inputs, and `gala.g4` on the GALA corpus; the parsers on the grammars the
 TypeScript parsers are checked on, the split grammars and the GALA corpus
 included: the tree, the first error (against a parse with fresh DFAs, as in
-a fresh process), and every getter, label, walk event and visit of the
-typed API (see the [differential README](../differential/README.md)).
+a fresh process), the tree and every error of `parse<Rule>WithRecovery`
+where ANTLR reports any error, and every getter, label, walk event and visit
+of the typed API, on the recovered trees too (see the
+[differential README](../differential/README.md)).
 `differential/java/Globals.g4` names its tokens like the types the classes
 use and its rules like `Node`'s methods.
 

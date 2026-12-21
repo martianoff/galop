@@ -152,6 +152,20 @@ warm. Inputs every engine parses without an error. From
 | SigNoz, 1 KB queries (100 inputs, 103 KB) | 58.1 ms | 3.87 ms | 2.49 ms (1.6×) | 149 ms | 69 ms (2.2×) |
 | GALA compiler corpus, every third file (239 inputs) | 1.79 s | 85.2 ms | 23.4 ms (3.6×) | 1.31 s | 881 ms (1.5×) |
 
+With syntax errors, recovering: 300 mutants of SigNoz's expressions (one to
+three characters inserted, removed or swapped), the 131 with a syntax error.
+ANTLR runs at its fastest there, SLL prediction with its default error
+strategy; galop's `parseQueryWithRecovery` replays ANTLR's prediction as a
+fresh process makes it, so that it reports the errors ANTLR reports there.
+Warm, it takes 1.4 times ANTLR's time for now; making it faster is the Java
+target's last stage. These are the medians of the performance gate's CI run
+(ubuntu-latest), the measures its baseline holds; the cell in parentheses is
+galop's time over ANTLR's:
+
+| Lex and parse, recovering | ANTLR, SLL, warm | galop, warm | ANTLR, SLL, fresh JVM | galop, fresh JVM |
+|---|---:|---:|---:|---:|
+| SigNoz filter expressions with errors (131 inputs) | 1.42 ms | 1.95 ms (1.4× ANTLR's time) | 97 ms | 93 ms (0.95× ANTLR's time) |
+
 The lexers alone:
 
 | Lex | ANTLR 4.13, warm | galop, warm | ANTLR, fresh JVM | galop, fresh JVM |
@@ -352,12 +366,15 @@ galop options:
   gives as arrays, its token recognition errors included, and for a combined
   grammar or a parser grammar with `tokenVocab`, `<Grammar>Parser.java`,
   whose `parse<Rule>(tokens)` builds the tree ANTLR's Java parser builds and
-  throws `ParseError` with ANTLR's first syntax error. The tree has a class
-  per rule and labeled alternative with ANTLR's getters, a listener and,
-  with `-visitor`, a visitor. Any number of threads may lex and parse at
-  once. Both compile with `javac -Xlint:all -Werror` for Java 11 and later.
-  Error recovery and the `antlr` flavor come next; a grammar with actions or
-  predicates is an error (see [design](docs/DESIGN.md#the-java-target)).
+  throws `ParseError` with ANTLR's first syntax error, and whose
+  `parse<Rule>WithRecovery(tokens)` recovers as ANTLR's default error
+  strategy does: the tree ANTLR builds while it recovers and every error it
+  reports. The tree has a class per rule and labeled alternative with
+  ANTLR's getters, a listener and, with `-visitor`, a visitor. Any number of
+  threads may lex and parse at once. Both compile with
+  `javac -Xlint:all -Werror` for Java 11 and later. The `antlr` flavor comes
+  next; a grammar with actions or predicates is an error (see
+  [design](docs/DESIGN.md#the-java-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
