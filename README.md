@@ -156,13 +156,15 @@ With syntax errors, recovering: 300 mutants of SigNoz's expressions (one to
 three characters inserted, removed or swapped), the 131 with a syntax error.
 ANTLR runs at its fastest there, SLL prediction with its default error
 strategy; galop's `parseQueryWithRecovery` replays ANTLR's prediction as a
-fresh process makes it, so that it reports the errors ANTLR reports there,
-and is slower warm for now (making it faster is the Java target's last
-stage):
+fresh process makes it, so that it reports the errors ANTLR reports there.
+Warm, it takes 1.4 times ANTLR's time for now; making it faster is the Java
+target's last stage. These are the medians of the performance gate's CI run
+(ubuntu-latest), the measures its baseline holds; the cell in parentheses is
+galop's time over ANTLR's:
 
 | Lex and parse, recovering | ANTLR, SLL, warm | galop, warm | ANTLR, SLL, fresh JVM | galop, fresh JVM |
 |---|---:|---:|---:|---:|
-| SigNoz filter expressions with errors (131 inputs) | 1.30 ms | 2.66 ms (0.49×) | 113 ms | 94 ms (1.2×) |
+| SigNoz filter expressions with errors (131 inputs) | 1.42 ms | 1.95 ms (1.4× ANTLR's time) | 97 ms | 93 ms (0.95× ANTLR's time) |
 
 The lexers alone:
 
