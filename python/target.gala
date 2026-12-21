@@ -96,11 +96,14 @@ func (t pythonTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) 
 }
 
 // Shortfalls is, in the native flavor, why the parser module of a grammar
-// with code only raises NotImplementedError (see nativeParserFile). The
-// antlr flavor's parser of such a grammar is ANTLR's own, which runs the
-// code: nothing is left out there.
-func (t pythonTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    if (native(opts) && c.Parser.IsDefined()) stubbed(unsupported(g, c.Rules)) else EmptyArray[string]()
+// with code the native parser cannot run (codeProblems) only raises
+// NotImplementedError (see nativeParserFile). The antlr flavor's parser of a
+// grammar with code is ANTLR's own, which runs the code: nothing is left out
+// there.
+func (t pythonTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = c.Parser match {
+    case Some(parser) if native(opts) => stubbed(unsupported(g, parser, c.Rules))
+    case _ => EmptyArray[string]()
+}
 
 // stubbed is Shortfalls' message for a native parser module that raises
 // with problems, if any.
@@ -155,7 +158,7 @@ func generateFiles(in codegen.Input, opts codegen.Options) Either[Array[string],
 func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
     (in.Compiled.Parser, in.Analysis) match {
         case (Some(_), Some(an)) if native(opts) => {
-            val code = unsupported(in.Grammar, in.Compiled.Rules) match {
+            val code = unsupported(in.Grammar, in.Compiled.Parser.Get(), in.Compiled.Rules) match {
                 case Array() => nativeParser(penv(
                     grammar = in.Grammar.Name,
                     lexerModule = lexerModule,
@@ -166,6 +169,7 @@ func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string
                     analysis = an,
                     listener = opts.Listener,
                     visitor = opts.Visitor,
+                    code = When(HasCode(in.Grammar, in.Compiled.Parser.Get()), in.Grammar),
                 ))
                 case problems => unsupportedModule(in.Grammar.Name, problems)
             }

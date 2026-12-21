@@ -1,0 +1,609 @@
+package python
+
+import (
+    "strconv"
+    "strings"
+    galastrings "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// Code grammars. A grammar with code in its parser rules (actions,
+// predicates, rule arguments, return values, locals, @init and @after) is
+// parsed by the native Python parser's recovering walk alone, which goes
+// through the grammar as ANTLR's generated code does and runs each piece of
+// code where that code runs it: once, in ANTLR's order, on valid input and on
+// input with syntax errors (see docs/DESIGN.md, "Code in parser rules"). The
+// code is ANTLR's Python translation of it (its Python3.stg templates), in a
+// parser class named as ANTLR names it (`ExprParser`), which holds the
+// grammar's @members and, nested as in ANTLR, the context classes
+// (`ExprParser.ExprContext`); the walk builds ANTLR's contexts as ANTLR's
+// runtime builds them, and the module has the parts of that runtime the code
+// reads (codeRuntimeTemplate).
+//
+// ANTLR's generated code runs the code of one rule invocation in one Python
+// function, the rule's method, whose local variables the code shares (an
+// action may set a variable a later one reads). The parser class has a
+// generator method for each rule with code (ruleGenerator), whose body holds
+// all of the rule's code, and the walk runs one generator per invocation of
+// the rule, sending it the key of the code to run next (codeKeys).
+
+// HasCode says whether g, whose parser network is a, has code in its parser
+// rules.
+func HasCode(g g4.Grammar, a atn.ATN) bool = a.Codes.NonEmpty() || g.Rules.Exists((r) => !r.IsLexer() && r.HasCode())
+
+// hasCode says whether e's grammar is a code grammar.
+func (e penv) hasCode() bool = e.code.IsDefined()
+
+// grammarRule is the grammar's parser rule of rule index i.
+func (e penv) grammarRule(i int) g4.Rule = e.code.Get().Rules.Filter((r) => !r.IsLexer()).Get(i)
+
+// ParserClass is the name of a code grammar's parser class, ANTLR's: the
+// grammar's name, with `Parser` added to a combined grammar's.
+func ParserClass(g g4.Grammar) string = g.Kind match {
+    case g4.ParserOnly() => g.Name
+    case _ => g.Name + "Parser"
+}
+
+// ContextClass is the context class of rule or alternative label name, as
+// ANTLR's Python3 target names it: `ExprContext`.
+func ContextClass(name string) string = galastrings.S(name).Capitalize().ToString() + "Context"
+
+// runtimeContexts are the context classes of the code runtime, which no
+// rule's or alternative's context class may be named like: the class body
+// that declares the contexts would make later ones extend it.
+val runtimeContexts = ArrayOf("ParserRuleContext", "RuleContext")
+
+// pyAttr is an attribute, label or argument name as ANTLR's Python3 target
+// declares it (escapedName): a reserved word gets a trailing underscore.
+func pyAttr(name string) string = lexgen.PyName(name)
+
+// codeProblems lists what a code grammar has that the native Python parser
+// cannot run as ANTLR's Python3 target does: the superClass,
+// contextSuperClass and TokenLabelType options, whose classes extend or
+// replace ANTLR runtime classes, arguments of a left-recursive rule, for
+// which ANTLR's generated method does not compile, and context classes named
+// like a class of the runtime.
+func codeProblems(g g4.Grammar, rules Array[atn.RuleIR]) Array[string] {
+    val options = ArrayOf("superClass", "contextSuperClass", "TokenLabelType").Filter((o) => g.Options.Exists(_.Name == o))
+    val parserRules = g.Rules.Filter((r) => !r.IsLexer())
+    val recursiveArgs = rules.Collect({ case r if r.Rewrite.IsDefined() && parserRules.Get(r.Index).Args().IsDefined() => r.Name })
+    val clashes = rules.FlatMap((r) => ArrayOf(r.Name).AppendAll(codegen.AltLabels(r)))
+        .Filter((n) => runtimeContexts.Contains(ContextClass(n)))
+    ArrayOf(
+        When(options.NonEmpty(), s"the ${options.MkString(", ")} option${if (options.Size() > 1) "s are" else " is"} not supported: the classes it names extend ANTLR's runtime"),
+        When(recursiveArgs.NonEmpty(), s"arguments of left-recursive rules are not supported: ${recursiveArgs.MkString(", ")}"),
+        When(clashes.NonEmpty(), s"context classes named like a class of the runtime: ${clashes.Map(ContextClass).MkString(", ")}"),
+    ).Collect((o) => o)
+}
+
+// codeScope is the scope code at a site of rule index rule, in outer
+// alternative alt, resolves against: a left-recursive rule's whole rewrite,
+// or the alternative's.
+func (e penv) codeScope(rule int, alt int) g4.AltScope {
+    val r = e.grammarRule(rule)
+    if (e.recursive(rule)) g4.ScopeOfRecursive(r) else g4.ScopeOfAlt(r.Alts.Get(if (alt < 0) 0 else alt))
+}
+
+// pyCode is code of rule index rule, in scope, with its attribute references
+// translated as ANTLR's Python3 target translates them.
+func (e penv) pyCode(rule int, scope g4.AltScope, text string) string =
+    g4.ResolveCode(e.code.Get(), e.grammarRule(rule), scope, text).Map(pyChunk).MkString("")
+
+// pyChunk is c as ANTLR's Python3.stg writes it: a label, argument, return
+// value or local is a field of localctx (an implicit label `_ID`), named as
+// it is declared; a token's and a rule invocation's properties read the
+// label they are stored in, unescaped, as the templates write it.
+func pyChunk(c g4.CodeChunk) string = c match {
+    case g4.CodeText(t) => t
+    case g4.ArgRef(n) => "localctx." + pyAttr(n)
+    case g4.LocalRef(n) => "localctx." + pyAttr(n)
+    case g4.RetRef(n) => "localctx." + pyAttr(n)
+    case g4.ThisRuleProp(prop) => prop match {
+        case "start" => "localctx.start"
+        case "stop" => "localctx.stop"
+        case "text" => "self._input.getText(localctx.start, self._input.LT(-1))"
+        case "ctx" => "localctx"
+        case _ => "self"
+    }
+    case g4.TokenRefChunk(l) => "localctx." + pyAttr(l)
+    case g4.LabelRefChunk(l) => "localctx." + pyAttr(l)
+    case g4.ListLabelRefChunk(l) => "localctx." + pyAttr(l)
+    case g4.QRetRef(l, n) => s"localctx.$l.${pyAttr(n)}"
+    case g4.RuleProp(l, prop) => {
+        val r = "localctx." + l
+        prop match {
+            case "start" => s"(None if $r is None else $r.start)"
+            case "stop" => s"(None if $r is None else $r.stop)"
+            case "text" => s"(None if $r is None else self._input.getText($r.start,$r.stop))"
+            case "ctx" => r
+            case _ => "self"
+        }
+    }
+    case g4.TokenProp(l, prop) => {
+        val t = "localctx." + l
+        prop match {
+            case "text" => s"(None if $t is None else $t.text)"
+            case "type" => s"(0 if $t is None else $t.type)"
+            case "line" => s"(0 if $t is None else $t.line)"
+            case "pos" => s"(0 if $t is None else $t.column)"
+            case "channel" => s"(0 if $t is None else $t.channel)"
+            case "index" => s"(0 if $t is None else $t.tokenIndex)"
+            case _ => s"(0 if $t is None else int($t.text))"
+        }
+    }
+    // ANTLR's SET_ATTR takes the code up to a semicolon, which the template
+    // drops.
+    case g4.SetAttrChunk(n, rhs) => s"localctx.${pyAttr(n)} = ${rhs.Map(pyChunk).MkString("")}"
+    case g4.NonLocalRef(_, idx, n) => s"self.getInvokingContext($idx).${pyAttr(n)}"
+    case g4.SetNonLocalChunk(_, idx, n, rhs) => s"self.getInvokingContext($idx).${pyAttr(n)} = ${rhs.Map(pyChunk).MkString("")}"
+}
+
+// siteCode is code at site c, translated in its alternative's scope.
+func (e penv) siteCode(c atn.CodeSite, text string) string = e.pyCode(c.Rule, e.codeScope(c.Rule, c.Alt), text)
+
+// pyBlock is code as statements at indentation ind: ANTLR writes an action
+// where its code goes, its later lines indented as that line is; its first
+// line starts at ind (ANTLR would keep spaces before it, which Python
+// rejects there), and pass ends it, so that code of comments alone is a
+// block too.
+func pyBlock(code string, ind string) string {
+    val lines = ArrayFromSlice(strings.Split(code, "\n"))
+    val first = strings.TrimLeft(lines.Head(), " \t")
+    ind + ArrayOf(first).AppendAll(lines.Drop(1)).MkString("\n" + ind) + "\n" + ind + "pass"
+}
+
+// pyExpr is code as an expression: its lines after the first indented as
+// ANTLR's template indents them.
+func pyExpr(code string, ind string) string = strings.TrimLeft(strings.ReplaceAll(code, "\n", "\n" + ind), " \t")
+
+// predInfo is a semantic predicate and its fail option's value, if any.
+struct predInfo(Site atn.CodeSite, Fail Option[string])
+
+// predicateInfo pairs each semantic predicate with its fail option: the
+// predicates of an outer alternative, in source order, are its predicate
+// sites in the order the network was built (as in the Go target).
+func predicateInfo(g g4.Grammar, a atn.ATN) Array[predInfo] {
+    val rules = g.Rules.Filter((r) => !r.IsLexer())
+    val sites = a.Codes.Filter(_.Predicate)
+    sites.ZipWithIndex().Map((ci) => {
+        val c = ci.V1
+        val j = sites.Take(ci.V2).Filter((o) => o.Rule == c.Rule && o.Alt == c.Alt).Size()
+        val r = rules.Get(c.Rule)
+        val starts = g4.AltStarts(r.Alts, 0).Append(r.Nodes().Size())
+        val located = r.Located()
+        val nodes = ArrayTabulate(starts.Get(c.Alt + 1) - starts.Get(c.Alt), (k) => starts.Get(c.Alt) + k).Filter((n) => located.Get(n).Element match {
+            case g4.Predicate(_) => true
+            case _ => false
+        })
+        val fail = nodes.GetOption(j).FlatMap((n) => r.OptionsOf(n)).FlatMap((o) => o.Options.Find(_.Name == "fail")).Map(_.Value)
+        predInfo(c, fail)
+    })
+}
+
+// pyString is s as a Python string literal, as ANTLR's Python3 target
+// writes the text of a predicate (getTargetStringLiteralFromString).
+func pyString(s string) string = "\"" + ArrayFromSlice(ToRunes(s)).Map(pyRune).MkString("") + "\""
+
+func pyRune(r rune) string = r match {
+    case '"' => "\\\""
+    case '\\' => "\\\\"
+    case '\n' => "\\n"
+    case '\r' => "\\r"
+    case '\t' => "\\t"
+    case _ if r < 0x20 => {
+        val hex = strconv.FormatInt(int64(r), 16)
+        "\\x" + strings.Repeat("0", 2 - hex.Size()) + hex
+    }
+    case _ => string(r)
+}
+
+// failMessage is the Python expression of a fail option's message: a string
+// literal as ANTLR's Python3 target writes it (codegen.FailLiteral), or the code's
+// value, translated by code.
+func failMessage(fail Option[string], code func(string) string) string = fail match {
+    case Some(v) if strings.HasPrefix(v, "'") => codegen.FailLiteral(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"))
+    case Some(v) => code(strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
+    case None() => "None"
+}
+
+// actionIndex maps the state each action leaves to its number, in the order
+// of the code sites.
+func actionIndex(a atn.ATN) HashMap[int, int] =
+    a.Codes.Filter((c) => !c.Predicate).ZipWithIndex().FoldLeft(EmptyHashMap[int, int](), (m, ci) => m.Put(ci.V1.State, ci.V2))
+
+// labelSetter is what ANTLR's generated code stores at a state's token match
+// or rule call: the labels (fields) it assigns, and the list label it then
+// appends the match or call to, if any.
+struct labelSetter(State int, Fields Array[string], List Option[string])
+
+// labelSetters lists the states whose token match or rule call ANTLR's code
+// stores, as its ParserFactory and InvokeRule do: in its label (`x=ID`,
+// `e=expr`); in an implicit label (`_ID`, `_expr`) for a list label, which it
+// then appends (`ids+=ID`), for an unlabeled token code of the alternative
+// refers to by name, and for any call of a rule code of the alternative
+// refers to by name (needsImplicitLabel), the arguments of its rule calls
+// included. A set or wildcard with a list label is appended directly:
+// ANTLR's implicit label for it (`_tset<n>`, numbered by the grammar's token
+// index) is not declared.
+func labelSetters(e penv) Array[labelSetter] {
+    val a = e.parser
+    val args = callSites(e)
+    a.States.FlatMap((st) => {
+        val rule = st.Rule
+        val alt = a.OuterAlts.Get(st.Id)
+        val scope = e.codeScope(rule, alt)
+        val texts = a.Codes.Filter((c) => c.Rule == rule && (e.recursive(rule) || c.Alt == alt)).Map(_.Body)
+            .AppendAll(args.Filter((c) => c.Rule == rule && (e.recursive(rule) || c.Alt == alt)).Map(_.Args.Text))
+        val refs = (name string) => !(alt < 0 && !e.recursive(rule)) && g4.ImplicitLabels(scope, texts).Contains(name)
+        val label = a.Labels.Get(st.Id)
+        val own = label.Filter((l) => !l.Append).Map((l) => pyAttr(l.Name))
+        val list = label.Filter(_.Append).Map((l) => pyAttr(l.Name))
+        st.Out.Collect({
+            case atn.RuleCall(_, callee, _) => {
+                val name = e.rules.Get(callee).Name
+                val implicit = When(list.IsDefined() || refs(name), "_" + name)
+                labelSetter(st.Id, ArrayOf(own, implicit).Collect((o) => o).Distinct(), list)
+            }
+            case atn.Atom(_, t) => {
+                val name = e.vocab.Name(t)
+                val implicit = When(list.IsDefined() || (label.IsEmpty() && refs(name)), "_" + name)
+                labelSetter(st.Id, ArrayOf(own, implicit).Collect((o) => o), list)
+            }
+            case atn.SetMatch(_, set) => {
+                val single = set.Values().Size() == 1 && !a.Wildcards.Get(st.Id)
+                val implicit = When(single && label.IsEmpty() && refs(e.vocab.Name(set.Values().Head())), "_" + e.vocab.Name(set.Values().Head()))
+                labelSetter(st.Id, ArrayOf(own, implicit).Collect((o) => o), list)
+            }
+        }).Filter((s) => s.Fields.NonEmpty() || s.List.IsDefined())
+    })
+}
+
+// classFields are the label fields of each context class, as ANTLR declares
+// them (TokenDecl, RuleContextDecl and their lists): those the label setters
+// store into, and a left-recursive rule's left operand labels.
+func classFields(e penv) HashMap[string, Array[Tuple[string, string]]] {
+    val a = e.parser
+    val classOf = (st int) => e.stateClass(st)
+    val fromSetters = labelSetters(e).FlatMap((s) => {
+        val call = a.State(s.State).Out.Exists((t) => t match {
+            case atn.RuleCall(_, _, _) => true
+            case _ => false
+        })
+        val kind = if (call) "None # context" else "None # Token"
+        s.Fields.Map((f) => (f, s"self.$f = $kind"))
+            .AppendAll(ArrayOf(s.List).Collect((o) => o).Map((l) => (l, s"self.$l = list()")))
+            .Map((f) => (classOf(s.State), f))
+    })
+    val left = a.ContextSteps.ZipWithIndex().Collect({
+        case (Some(atn.RecursionStart(label, Some(l))), s) => {
+            val rule = e.rules.Get(a.State(s).Rule).Name
+            val cls = label.Map(ContextClass).GetOrElse(ContextClass(rule))
+            val f = pyAttr(l.Name)
+            (cls, (f, if (l.Append) s"self.$f = list()" else s"self.$f = None # context"))
+        }
+    })
+    fromSetters.AppendAll(left).FoldLeft(EmptyHashMap[string, Array[Tuple[string, string]]](), (m, cf) => {
+        val have = m.GetOrElse(cf.V1, EmptyArray[Tuple[string, string]]())
+        if (have.Exists(_.V1 == cf.V2.V1)) m else m.Put(cf.V1, have.Append(cf.V2))
+    })
+}
+
+// stateClass is the context class whose labels code at state st stores: its
+// outer alternative's, or its rule's.
+func (e penv) stateClass(st int) string {
+    val rule = e.parser.State(st).Rule
+    val alt = e.parser.OuterAlts.Get(st)
+    val r = e.grammarRule(rule)
+    r.Alts.GetOption(if (alt < 0) 0 else alt).FlatMap(_.Label).Filter((_) => alt >= 0 || e.recursive(rule)).Map(ContextClass).GetOrElse(ContextClass(r.Name))
+}
+
+// ruleArgs are the arguments rule (its index) declares.
+func (e penv) ruleArgs(rule int) Array[g4.AttrDecl] =
+    e.grammarRule(rule).Args().Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]())
+
+// contextClasses are the context classes, nested in the parser class, as
+// ANTLR's StructDecl and AltLabelStructDecl declare them: a rule's, with its
+// arguments, return values, locals and (without labeled alternatives)
+// labels, and copyFrom when it has labeled alternatives; each labeled
+// alternative's, which extends it with the alternative's labels.
+func contextClasses(e penv) string {
+    val fields = classFields(e)
+    val parser = ParserClass(e.code.Get())
+    e.rules.Map((ir) => {
+        val r = e.grammarRule(ir.Index)
+        val cls = ContextClass(r.Name)
+        val attrs = g4.RuleAttrs(r).Map(_.V2)
+        val args = e.ruleArgs(ir.Index)
+        val labels = codegen.AltLabels(ir)
+        val decls = attrs.Map((d) => s"            self.${pyAttr(d.Name)} = ${d.Init.Map(strings.TrimSpace).GetOrElse("None")}")
+            .AppendAll(fields.GetOrElse(cls, EmptyArray[Tuple[string, string]]()).Map("            " + _.V2))
+            .AppendAll(args.Map((d) => s"            self.${pyAttr(d.Name)} = ${pyAttr(d.Name)}"))
+        val copy = if (labels.IsEmpty()) EmptyArray[string]() else ArrayOf("", "        def copyFrom(self, ctx):", "            super().copyFrom(ctx)")
+            .AppendAll(attrs.Map((d) => s"            self.${pyAttr(d.Name)} = ctx.${pyAttr(d.Name)}"))
+        val main = ArrayOf(
+            s"    class $cls(ParserRuleContext):",
+            s"        \"\"\"The context of rule ${r.Name}, as ANTLR's Python3 target declares it.\"\"\"",
+            "",
+            "        __slots__ = 'parser'",
+            "",
+            s"        def __init__(self, parser, parent=None, invokingState=-1${args.Map((d) => s", ${pyAttr(d.Name)}=None").MkString("")}):",
+            "            super().__init__(parent, invokingState)",
+            "            self.parser = parser",
+        ).AppendAll(decls).AppendAll(ArrayOf("", "        def getRuleIndex(self):", s"            return $parser.RULE_${r.Name}"))
+            .AppendAll(copy).MkString("\n")
+        val alts = labels.Map((l) => {
+            val altCls = ContextClass(l)
+            ArrayOf(
+                s"    class $altCls($cls):",
+                s"        \"\"\"The context of alternative $l of rule ${r.Name}.\"\"\"",
+                "",
+                "        def __init__(self, parser, ctx):",
+                "            super().__init__(parser)",
+            ).AppendAll(fields.GetOrElse(altCls, EmptyArray[Tuple[string, string]]()).Map("            " + _.V2))
+                .Append("            self.copyFrom(ctx)").MkString("\n")
+        })
+        ArrayOf(main).AppendAll(alts).MkString("\n\n")
+    }).MkString("\n\n") + "\n"
+}
+
+// headerCode is the grammar's @header and @parser::header actions, which
+// ANTLR puts at the top of the parser's module.
+func headerCode(g g4.Grammar) string = g.Actions.Filter((a) => a.Name == "header" && a.Scope.GetOrElse("parser") == "parser")
+    .Map((a) => strings.TrimLeft(a.Body, " \t") + "\n").MkString("")
+
+// membersCode is the grammar's @members and @parser::members actions, which
+// ANTLR puts in the parser class.
+func membersCode(g g4.Grammar) string = g.Actions.Filter((a) => a.Name == "members" && a.Scope.GetOrElse("parser") == "parser")
+    .Map((a) => pyBlock(a.Body, "    ") + "\n").MkString("")
+
+// nameList is ANTLR's literal or symbolic names, by type, "<INVALID>" for a
+// type without one.
+func nameList(names Array[Option[string]]) string =
+    "[ " + names.Map((n) => n.GetOrElse("\"<INVALID>\"")).MkString(", ") + " ]"
+
+// failKey is the key the walk sends a rule's generator for the fail option's
+// message of the predicate at state s. An action, a predicate (whose value
+// says it fails) and a call's arguments are keyed by their state, the rule's
+// @after by -2; @init runs first.
+func failKey(s int) int = -3 - s
+
+// codeCase is a case of a rule generator's dispatch: the key and its body.
+struct codeCase(Key int, Body string)
+
+// ruleGenerator is the generator method of rule (its index) that runs its
+// code, or None for a rule without code: its body is ANTLR's rule method's
+// code, @init first, then each piece of code the walk asks for by key,
+// until the invocation ends. Its parameters are those of ANTLR's rule method.
+func ruleGenerator(e penv, rule int, preds Array[predInfo], calls Array[callSite]) Option[string] {
+    val ind = "                "
+    val r = e.grammarRule(rule)
+    val actions = e.parser.Codes.Filter((c) => c.Rule == rule && !c.Predicate).Map((c) => codeCase(c.State, pyBlock(e.siteCode(c, c.Body), ind)))
+    val tests = preds.Filter(_.Site.Rule == rule).FlatMap((pi) => ArrayOf(
+        Some(codeCase(pi.Site.State, s"${ind}_galop_r = not ${pyExpr(e.siteCode(pi.Site, pi.Site.Body), ind)}")),
+        pi.Fail.Map((f) => codeCase(failKey(pi.Site.State), s"${ind}_galop_r = ${pyExpr(failMessage(Some(f), (c) => e.siteCode(pi.Site, c)), ind)}")),
+    ).Collect((o) => o))
+    val args = calls.Filter(_.Rule == rule).Map((c) => codeCase(c.State,
+        s"${ind}_galop_r = _galop_args(${pyExpr(e.pyCode(c.Rule, e.codeScope(c.Rule, c.Alt), c.Args.Text), ind)})"))
+    val after = ArrayOf(r.Actions().Find(_.Name == "after").Map((act) => codeCase(-2, pyBlock(e.pyCode(rule, g4.RuleScope(r), act.Body), ind)))).Collect((o) => o)
+    val cases = actions.AppendAll(tests).AppendAll(args).AppendAll(after)
+    val init = r.Actions().Find(_.Name == "init")
+    if (cases.IsEmpty() && init.IsEmpty()) {
+        return None[string]()
+    }
+    val params = if (e.recursive(rule)) ", _p=0" else e.ruleArgs(rule).Map((d) => s", ${pyAttr(d.Name)}=None").MkString("")
+    val initCode = init.Map((act) => pyBlock(e.pyCode(rule, g4.RuleScope(r), act.Body), "        ") + "\n").GetOrElse("")
+    val dispatch = cases.ZipWithIndex().Map((ci) =>
+        s"            ${if (ci.V2 == 0) "if" else "elif"} _galop_n == ${ci.V1.Key}:\n${ci.V1.Body}").MkString("\n")
+    Some(ArrayOf(
+        s"    def _galop_r$rule(self, localctx$params):",
+        s"        # The code of rule ${r.Name} (see ruleGenerator in galop's python/code_emit.gala).",
+    ).MkString("\n") + "\n" + initCode +
+        "        _galop_n, localctx = yield\n        while True:\n            _galop_r = None\n" +
+        (if (dispatch == "") "" else dispatch + "\n") +
+        "            _galop_n, localctx = yield _galop_r\n")
+}
+
+// parserClass is the code grammar's parser class: ANTLR's constants and
+// names, the @members, the context classes, the entry methods, the rules'
+// generators and the predicates prediction evaluates.
+func parserClass(e penv) string {
+    val g = e.code.Get()
+    val p = ParserClass(g)
+    val a = e.parser
+    val vocab = e.vocab
+    val tokens = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => s"    ${pyAttr(vocab.Name(t))} = $t")
+    val literal = ArrayTabulate(vocab.MaxType() + 1, (t) => if (t == 0) None[string]() else vocab.LiteralName(t).Map(pyLiteral))
+    val symbolic = ArrayTabulate(vocab.MaxType() + 1, (t) => if (t == 0 || vocab.Implicit.Get(t)) None[string]() else Some(strconv.Quote(vocab.Name(t))))
+    val preds = predicateInfo(g, a)
+    val calls = callSites(e)
+    val sempred = preds.ZipWithIndex().Map((pi) =>
+        s"        ${if (pi.V2 == 0) "if" else "elif"} k == ${pi.V2}:\n            return ${pyExpr(e.siteCode(pi.V1.Site, pi.V1.Site.Body), "            ")}").MkString("\n")
+    val generators = e.rules.Map((r) => ruleGenerator(e, r.Index, preds, calls)).Collect((o) => o).MkString("\n")
+    val entries = e.rules.Map((r) => fill(codeEntryMethods, "@RULE@", r.Name, "@CLASS@", codegen.NodeClass(r.Name), "@INDEX@", s"${r.Index}")).MkString("\n")
+    ArrayOf(
+        s"class $p(_CodeParser):",
+        s"    \"\"\"The parser of the ${e.grammar} grammar with its code, as ANTLR's Python3 target",
+        "    generates it: its constants and names, the grammar's @members, its context",
+        "    classes, and parse_<rule> methods, which run the code as ANTLR's generated",
+        "    parser runs it.\"\"\"",
+        "",
+        s"    grammarFileName = ${pyString(e.grammar + ".g4")}",
+        "",
+        s"    literalNames = ${nameList(literal)}",
+        "",
+        s"    symbolicNames = ${nameList(symbolic)}",
+        "",
+        e.rules.Map((r) => s"    RULE_${r.Name} = ${r.Index}").MkString("\n"),
+        "",
+        s"    ruleNames = [ ${e.rules.Map((r) => pyString(r.Name)).MkString(", ")} ]",
+        "",
+        "    EOF = Token.EOF",
+        tokens.MkString("\n"),
+        "",
+        "    def __init__(self, input, output=None):",
+        "        super().__init__(input, output)",
+        "",
+        membersCode(g),
+        contextClasses(e),
+        entries,
+        generators,
+        "    def _galop_sempred(self, localctx, k):",
+        "        # The predicates, as prediction evaluates them (ANTLR's sempred).",
+        (if (sempred == "") "" else sempred + "\n") + "        return True",
+        "",
+    ).MkString("\n") + "\n"
+}
+
+// codeTables are the tables the walk reads to run a code grammar's code:
+// ANTLR's number of each state; which rules are left-recursive and which
+// have an @after action; by rule its context class, its labeled
+// alternatives' classes (by alternative number, from 1) and its generator;
+// the states of rule calls with arguments and of predicates with a fail
+// option; the label setters; the left-recursive rules' new contexts, by
+// state; and each predicate's text and whether it reads attributes (ANTLR's
+// isCtxDependent: prediction evaluates it only in the decision's own rule
+// invocation).
+func codeTables(e penv) string {
+    val p = ParserClass(e.code.Get())
+    val a = e.parser
+    val preds = predicateInfo(e.code.Get(), a)
+    val calls = callSites(e)
+    val withCode = e.rules.Map((r) => ruleGenerator(e, r.Index, preds, calls).IsDefined())
+    val argStates = HashSetFromSlice(calls.Map(_.State).ToGoSlice())
+    val failStates = HashSetFromSlice(preds.Filter(_.Fail.IsDefined()).Map(_.Site.State).ToGoSlice())
+    val quoted = (n string) => strconv.Quote(n)
+    val setters = labelSetters(e).Map((s) =>
+        s"    ${s.State}: ((${s.Fields.Map(quoted).Map(_ + ", ").MkString("")}), ${s.List.Map(quoted).GetOrElse("None")}),")
+    val recursions = a.ContextSteps.ZipWithIndex().Collect({
+        case (Some(atn.RecursionStart(label, left)), s) => {
+            val rule = ContextClass(e.rules.Get(a.State(s).Rule).Name)
+            val alt = label.Map((l) => s"$p.${ContextClass(l)}").GetOrElse("None")
+            val l = left.Map((x) => s"${quoted(pyAttr(x.Name))}, ${pyBool(x.Append)}").GetOrElse("None, False")
+            s"    $s: ($p.$rule, $alt, $l),"
+        }
+    })
+    ArrayOf(
+        "",
+        "# What the walk reads to run the grammar's code (see codeTables in galop's",
+        "# python/code_emit.gala).",
+        pyInts("_ANTLR_STATE", a.ANTLRStates),
+        pyInts("_RULE_REC", e.rules.Map((r) => if (e.recursive(r.Index)) 1 else 0)),
+        pyInts("_RULE_AFTER", e.rules.Map((r) => if (e.grammarRule(r.Index).Actions().Exists(_.Name == "after")) 1 else 0)),
+        "_CTX_CLASS = (\n" + e.rules.Map((r) => s"    $p.${ContextClass(r.Name)},").MkString("\n") + "\n)\n",
+        "_ALT_CLASS = (\n" + e.rules.Map((r) => "    (None, " + codegen.AltLabels(r).Map((l) => s"$p.${ContextClass(l)}, ").MkString("") + "),").MkString("\n") + "\n)\n",
+        "_GEN = (\n" + e.rules.Map((r) => if (withCode.Get(r.Index)) s"    $p._galop_r${r.Index}," else "    None,").MkString("\n") + "\n)\n",
+        pyInts("_S_ARGS", a.States.Map((s) => if (argStates.Contains(s.Id)) 1 else 0)),
+        pyInts("_S_FAIL", a.States.Map((s) => if (failStates.Contains(s.Id)) 1 else 0)),
+        "_S_SET = {\n" + setters.MkString("\n") + "\n}\n",
+        "_S_RECURSION = {\n" + recursions.MkString("\n") + "\n}\n",
+        pyInts("_PRED_CTXDEP", preds.Map((pi) => if (g4.UsesAttributes(pi.Site.Body)) 1 else 0)),
+        "_PRED_TEXT = (\n" + preds.Map((pi) => "    " + pyString(pi.Site.Body) + ",").MkString("\n") + "\n)\n",
+    ).MkString("\n")
+}
+
+// codeEntryMethods are a code grammar's parser's methods for one rule.
+val codeEntryMethods = `
+    def parse_@RULE@(self, *args, **kw):
+        """Parses the tokens as @RULE@ with ANTLR's rule method's arguments,
+        running the grammar's code as ANTLR's parser runs it, and returns its
+        node, a @CLASS@ (result is its context). On a syntax error it raises a
+        ParseError, the first error ANTLR reports, once the code ANTLR's parser
+        runs before reporting it has run."""
+        return self._run(@INDEX@, True, args, kw)[0]
+
+    def parse_@RULE@_with_recovery(self, *args, **kw):
+        """Parses the tokens as @RULE@ with ANTLR's rule method's arguments,
+        running the grammar's code as ANTLR's parser runs it, and recovers from
+        syntax errors as ANTLR's default error strategy does: it returns the
+        rule's node and every syntax error ANTLR reports (see the module's
+        parse_@RULE@_with_recovery)."""
+        return self._run(@INDEX@, False, args, kw)
+`
+
+// codeEntryTemplate is a code grammar's module functions for one rule, which
+// parse with a new parser.
+val codeEntryTemplate = `
+def parse_@RULE@(tokens, *args, **kw):
+    """Parses tokens (a Tokens, or a string to lex first) as @RULE@ with a new
+    @PARSER@, running the grammar's code, and returns its node, a @CLASS@;
+    raises ParseError on a syntax error (see @PARSER@.parse_@RULE@)."""
+    return @PARSER@(tokens).parse_@RULE@(*args, **kw)
+
+
+def parse_@RULE@_with_recovery(tokens, *args, **kw):
+    """Parses tokens (a Tokens, or a string to lex first) as @RULE@ with a new
+    @PARSER@, running the grammar's code, and recovers from syntax errors as
+    ANTLR's default error strategy does. It returns the rule's node, a
+    @CLASS@, of the tree ANTLR's parser builds while it recovers (its error
+    tokens' is_error is set), and every syntax error ANTLR reports, in order,
+    as ParseErrors, those the code reports included. ANTLR reports the
+    lexer's errors (tokens.errors) among them: see merge_errors."""
+    return @PARSER@(tokens).parse_@RULE@_with_recovery(*args, **kw)
+`
+
+// codeEntries are the module functions of every rule.
+func codeEntries(e penv) string = e.rules.Map((r) => fill(codeEntryTemplate, "@RULE@", r.Name,
+    "@CLASS@", codegen.NodeClass(r.Name), "@PARSER@", ParserClass(e.code.Get()))).MkString("\n")
+
+// callSite is a rule call written with arguments: the state its transition
+// leaves, the calling rule and outer alternative, and the arguments.
+struct callSite(State int, Rule int, Alt int, Args g4.ArgAction)
+
+// callSites pairs each call written with arguments with its state, as the Go
+// target's callSites does: the calls of each outer alternative, in source
+// order, are its rule call states in the order they were built (a binary or
+// suffix alternative of a left-recursive rule drops its leading call).
+func callSites(e penv) Array[callSite] = e.rules.FlatMap((ir) => {
+    val r = e.grammarRule(ir.Index)
+    val calls = e.parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
+        case atn.RuleCall(_, _, _) => true
+        case _ => false
+    }))
+    val located = r.Located()
+    val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
+    val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
+    r.Alts.ZipWithIndex().FlatMap((ai) => {
+        val nodes = ArrayTabulate(sizes.Get(ai.V2), (k) => starts.Get(ai.V2) + k)
+        val dropped = e.recursive(ir.Index) && ai.V1.Elements.HeadOption().Exists((h) => g4.ElementNodes(h).Exists((n) => n match {
+            case g4.RuleRef(name) => name == r.Name
+            case _ => false
+        }))
+        val refs = nodes.Filter((n) => located.Get(n).Element match {
+            case g4.RuleRef(_) => true
+            case _ => false
+        }).Drop(if (dropped) 1 else 0)
+        val states = calls.Filter((st) => e.parser.OuterAlts.Get(st.Id) == ai.V2)
+        refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => callSite(st.Id, ir.Index, ai.V2, r.ArgsOf(n).Get()) })
+    })
+})
+
+// variant keeps the lines of template for a code grammar's parser (code) or
+// another's: a line marked /*P*/ is only in the first, one marked /*p*/ only
+// in the second, without the mark.
+func variant(template string, code bool) string {
+    val keep = if (code) "/*P*/" else "/*p*/"
+    val drop = if (code) "/*p*/" else "/*P*/"
+    ArrayFromSlice(strings.Split(template, "\n")).Collect({
+        case l if strings.HasPrefix(l, keep) => strings.TrimPrefix(l, keep)
+        case l if !strings.HasPrefix(l, drop) => l
+    }).MkString("\n")
+}
+
+// codeParserBody is a code grammar's parser module after its header: the
+// code runtime, the grammar's @header, the tables, prediction, the walk and
+// the parser class (see parserBody).
+func codeParserBody(e penv) string {
+    val ruleConsts = e.rules.Map((r) => s"RULE_${r.Name} = ${r.Index}").MkString("\n")
+    val ruleNames = "RULE_NAMES = [\n" + e.rules.Grouped(8).Map((row) => "    " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n]\n"
+    codeRuntimeTemplate + "\n\n" + headerCode(e.code.Get()) + "\n" + ruleConsts + "\n\n" + ruleNames + "\n" +
+        variant(treeTemplate, true) + "\n" + typedAPI(e) + "\n" +
+        atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + variant(predictTemplate, true) + errorsCode(e) +
+        variant(recoveryTemplate, true) + "\n\n" + parserClass(e) + codeTables(e) + mergeErrorsTemplate + codeEntries(e)
+}

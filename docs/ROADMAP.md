@@ -189,7 +189,7 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 | Target | Why | Checked against |
 |---|---|---|
 | Go | done | ANTLR's Go runtime |
-| Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
+| Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them, and the native flavor runs code in parser rules as ANTLR's Python3 target runs it. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
 | Java | ANTLR's reference target, the most used. In stages, each checked against ANTLR's Java runtime: the native lexer and parser (done: ANTLR's tokens, trees and first error, and the typed API; see the README for their speed), error recovery (done: ANTLR's recovered trees and every error it reports), the `antlr` flavor (ANTLR's `ParserRuleContext`s, for code that walks them), then the Go target's prediction speedups where they pay on the JVM | ANTLR's Java runtime |
 | TypeScript / JavaScript | both flavors done: ANTLR's tokens, trees, first error and error recovery, the native flavor 1.8× to 6.9× ANTLR at its fastest (see the README); the `antlr` flavor builds ANTLR's contexts for code that walks them, 0.6× to 2.8× ANTLR at its fastest, slower only on short expressions. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
 | C++ | native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
@@ -236,6 +236,10 @@ flowchart LR
 6. **The antlr flavor** (done): a subclass of ANTLR's generated parser that
    parses with the native parser and builds ANTLR's contexts, for projects whose
    code walks ANTLR's trees (omegaconf, Hydra).
+7. **Code in parser rules** (done in the native flavor): actions, predicates,
+   rule arguments, return values, locals, `@init`, `@after`, `@header` and
+   `@members`, run as ANTLR's Python3 target runs them, on ANTLR's context
+   classes. The antlr flavor still falls back to ANTLR's parser for them.
 
 Grammar features ANTLR users rely on and galop does not read yet matter as much as the
 languages: a project needs all of its grammar supported too. Lexer modes,
@@ -244,12 +248,13 @@ languages: a project needs all of its grammar supported too. Lexer modes,
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
 `@init`, `@after` and attribute references) and semantic predicates run in the Go
-target's antlr flavor as ANTLR runs them; the Go native flavor runs predicates in
-grammars without actions. A parse of a grammar whose only code is predicates
-starts with an exact SLL pass, as one without does, so galop is faster than
-ANTLR's SLL-then-LL route on such grammars too. What blocks the most now: embedded actions and predicates
-in lexer rules, and parser code in the Go native flavor and in the Python and
-TypeScript modules.
+target's antlr flavor and the native Python parser as ANTLR runs them; the Go native
+flavor runs predicates in grammars without actions. A parse of a grammar whose only
+code is predicates starts with an exact SLL pass, as one without does, so galop is
+faster than ANTLR's SLL-then-LL route on such grammars too. What blocks the most now:
+embedded actions and predicates in lexer rules, parser code in the Go native flavor
+and in the TypeScript modules, and the superClass option (a parser class extending
+ANTLR's runtime).
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with

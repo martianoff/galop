@@ -5,6 +5,21 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** code in parser rules in the native Python parser: embedded
+  actions, semantic predicates (with `<fail=...>`), rule arguments, return
+  values and locals, `@init` and `@after`, every `$` reference, `@header`
+  and `@members`, run as ANTLR 4.13's Python3 target runs them. The code is
+  ANTLR's Python translation of it, in a `<Grammar>Parser` class with
+  ANTLR's constants, the members code calls (`self._input`, `self._ctx`,
+  `self.state`, `getCurrentToken`, `notifyErrorListeners`, `precpred`,
+  `getInvokingContext`, ...) and ANTLR's context classes; the actions of a
+  rule invocation share local variables, as in ANTLR's rule method, and
+  predicates are evaluated where ANTLR's Python runtime evaluates them.
+  `differential/python/Code.g4` checks it against ANTLR's Python3 target:
+  what the actions see, the contexts, and every error, on valid programs
+  and 3,000 mutants. The superClass, contextSuperClass and TokenLabelType
+  options and arguments of left-recursive rules are rejected (see
+  [design](docs/DESIGN.md#code-in-parser-rules)).
 - **Fixed:** `-check` printed "ok" for grammars whose generation then
   failed or came out incomplete. It now reports, for every target and
   flavor, everything generation rejects, with generation's message and
@@ -12,9 +27,9 @@ lists every merged pull request.
   than `lexerDepth` was the case it missed. Each target's generation now
   starts with the check `-check` runs, so the two cannot drift apart. What
   generation writes but leaves incomplete is a new warning, 509, both after
-  generating and under `-check`: the native Python or TypeScript parser
-  module of a grammar with actions or predicates, which only raises an error
-  when loaded. Under `-Werror` it stops the grammar, as other
+  generating and under `-check`: the native TypeScript parser module of a
+  grammar with actions or predicates, or the native Python one of a grammar
+  with code it rejects, which only raises an error when loaded. Under `-Werror` it stops the grammar, as other
   warnings do. A new test runs `-check` and generation over the corpus and
   the differential grammars for every target and flavor and compares what
   they report.

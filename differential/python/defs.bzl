@@ -208,6 +208,72 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
 
     _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib)
 
+def py_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000):
+    """Checks galop's native Python parser of a grammar with code against ANTLR's.
+
+    It generates ANTLR 4.13.1's Python lexer and parser and galop's native
+    lexer and parser, and runs code_test.py over the programs and mutants of
+    them on antlr4-python3-runtime 4.13.1 as `<name>_test`: the code's trace,
+    the contexts and the errors must be ANTLR's.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the combined grammar's label.
+      grammar_name: the name the grammar declares.
+      start: the entry rule.
+      args: the entry rule's arguments, a JSON array.
+      programs: a file of programs, one a line.
+      mutants: how many mutants of the programs to parse too.
+    """
+    tool, runtime_lib, _ = _RUNTIMES["4.13.1"]
+    base = grammar_name.lower()
+
+    native.genrule(
+        name = name + "_antlr_py",
+        srcs = [grammar],
+        outs = [name + "/" + grammar_name + f + ".py" for f in ["Lexer", "Parser"]],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -no-listener \
+                -Xexact-output-dir -o "$$out" $(location {grammar})
+            cp "$$out"/{g}Lexer.py "$$out"/{g}Parser.py $(RULEDIR)/{name}/
+            rm -rf "$$out"
+        """.format(name = name, grammar = grammar, g = grammar_name, tool = tool),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = [tool],
+    )
+
+    native.genrule(
+        name = name + "_native_py",
+        srcs = ["//cmd/galop", grammar],
+        outs = [name + "/" + base + f + ".py" for f in ["_lexer", "_parser"]],
+        cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -Xexact-output-dir -o $(RULEDIR)/{name} $(location {grammar})".format(
+            name = name,
+            grammar = grammar,
+        ),
+    )
+
+    py_library(
+        name = name + "_parsers",
+        srcs = [":" + name + "_antlr_py", ":" + name + "_native_py"],
+        imports = [name],
+    )
+
+    py_test(
+        name = name + "_test",
+        size = "medium",
+        srcs = ["code_test.py"],
+        main = "code_test.py",
+        args = [grammar_name, base, start, "'" + args + "'", "$(rlocationpath " + programs + ")", str(mutants)],
+        data = [programs],
+        deps = [
+            ":" + name + "_parsers",
+            runtime_lib,
+            "@rules_python//python/runfiles",
+        ],
+    )
+
 def _sample(name, grammar, imports, start, sample_flags):
     """Samples grammar's sentences into <name>_samples.txt with galop-sample."""
     native.genrule(
