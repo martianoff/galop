@@ -59,6 +59,7 @@ AI-assisted contributions are welcome; the disclosure rules are in
 | `g4/` | The `.g4` reader: lexer, parser, grammar model with positions, formatter, semantic checks |
 | `diag/` | Diagnostics with ANTLR's error numbers and message formats |
 | `tool/` | The command line: options, output layout, the per-file pipeline |
+| `targets/` | The code generators galop ships; tests that `-check` and generation agree |
 | `cmd/galop/` | The `galop` CLI |
 | `testdata/grammars/` | Corpus grammars, copied verbatim from upstream |
 | `differential/` | Go harness (Bazel only): ANTLR's reference parser for `gala.g4`, tree diffing and benchmarks over the GALA corpus; see its README |

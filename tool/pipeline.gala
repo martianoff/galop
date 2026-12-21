@@ -291,15 +291,19 @@ func roundTripProblem(root g4.Grammar, roundTrip bool) Option[diag.Diagnostic] =
     (if (roundTrip) g4.RoundTrip(root) else None()).Map((msg) => diag.RoundTripFailed.New(msg).At(root.Pos.Line, root.Pos.Col))
 
 // checkedFor is -check once the front end passed: what target t would reject
-// in the grammar, before analyzing it, as generation reports it (error 505
-// at the grammar's name), or "ok" with the counts of g, the grammar with its
-// imports merged.
-func checkedFor(t codegen.Target, opts codegen.Options, path string, a Analyzed) FileResult {
+// in the grammar, as generation reports it (error 505 at the grammar's name),
+// or else what generation would leave out (warning 509, see incomplete) and
+// "ok" with the counts of g, the grammar with its imports merged. As in the
+// front end, under -Werror a warning stops the grammar, with no "ok".
+func checkedFor(cfg Config, t codegen.Target, opts codegen.Options, path string, a Analyzed) FileResult {
     val g = a.Grammar
     t.Check(g, a.Compiled, opts) match {
         case Array() => {
+            val warnings = incomplete(t, opts, path, a)
             val lexer = g.Rules.Count(_.IsLexer())
-            printed(s"$path: ok (grammar ${g.Name}: ${g.Rules.Size() - lexer} parser rules, $lexer lexer rules)\n")
+            val ok = if (cfg.Werror && warnings.NonEmpty()) ""
+                else s"$path: ok (grammar ${g.Name}: ${g.Rules.Size() - lexer} parser rules, $lexer lexer rules)\n"
+            FileResult(warnings, ok)
         }
         case msgs => problemsOnly(rejected(t, g, path, msgs))
     }
@@ -308,6 +312,11 @@ func checkedFor(t codegen.Target, opts codegen.Options, path string, a Analyzed)
 // rejected are the target's messages as error 505, at the grammar's name.
 func rejected(t codegen.Target, g g4.Grammar, path string, msgs Array[string]) Array[diag.Diagnostic] =
     msgs.Map((m) => diag.CodeGenerationFailed.New(t.Language(), m).At(g.Pos.Line, g.Pos.Col).In(path))
+
+// incomplete is what target t leaves out of its output for the grammar
+// (codegen.Target's Shortfalls), as warning 509 at the grammar's name.
+func incomplete(t codegen.Target, opts codegen.Options, path string, a Analyzed) Array[diag.Diagnostic] =
+    t.Shortfalls(a.Grammar, a.Compiled, opts).Map((m) => diag.IncompleteOutput.New(t.Language(), m).At(a.Grammar.Pos.Line, a.Grammar.Pos.Col).In(path))
 
 // report is -report: the decision report of the parser network, if any.
 func report(path string, c atn.Compiled, plan repair.Plan, noBrackets bool) FileResult = c.Parser match {
@@ -330,7 +339,8 @@ func unquote(value string) string =
 
 // backEnd generates code for an analyzed grammar and writes it (with the
 // -atn diagrams), lists the files for -depend, or for -check reports what
-// the target would reject (see checkedFor).
+// the target would reject or leave out (see checkedFor). Generation reports
+// the same: the target's Generate rejects what its Check lists.
 func backEnd(cfg Config, kit Toolkit, path string, a Analyzed) FileResult {
     val g = a.Grammar
     val opts = codegen.Options(
@@ -350,13 +360,18 @@ func backEnd(cfg Config, kit Toolkit, path string, a Analyzed) FileResult {
                     val names = t.FileNames(g, a.Compiled, opts).AppendAll(diagrams.Map(_.Name))
                     printed(names.Map((name) => s"${OutputPath(cfg, path, name)} : $path\n").MkString(""))
                 }
-                case Validate(_) => checkedFor(t, opts, path, a)
+                case Validate(_) => checkedFor(cfg, t, opts, path, a)
                 case _ => t.Generate(codegen.Input(g, a.Compiled, a.Analysis), opts) match {
                     case Left(msgs) => problemsOnly(rejected(t, g, path, msgs))
-                    case Right(files) => problemsOnly(writeAll(
-                        kit.Files,
-                        files.AppendAll(diagrams).Map((f) => (OutputPath(cfg, path, f.Name), f.Content)),
-                    ))
+                    // What -check says: the output's shortfalls are warnings,
+                    // which under -Werror stop the grammar unwritten.
+                    case Right(files) => incomplete(t, opts, path, a) match {
+                        case warnings if cfg.Werror && warnings.NonEmpty() => problemsOnly(warnings)
+                        case warnings => problemsOnly(warnings.AppendAll(writeAll(
+                            kit.Files,
+                            files.AppendAll(diagrams).Map((f) => (OutputPath(cfg, path, f.Name), f.Content)),
+                        )))
+                    }
                 }
             }
         }

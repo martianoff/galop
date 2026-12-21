@@ -380,14 +380,20 @@ galop options:
   undefined or redefined rules, lexer rules that reference parser rules,
   parser rules that reference fragments, undecodable literals and sets, and
   (a warning, as in ANTLR) tokens used but never defined. It also reports
-  what code generation for the chosen target (`-Dlanguage`, Go by default)
-  and flavor would reject before analyzing the grammar, as error 505 with
-  generation's message: lexer actions and predicates, code in parser rules
-  (predicates included) a target or flavor does not run
-  (see [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
-  without the `tokenVocab` option its native parser needs. A grammar
-  `-check` accepts can still fail to generate only where generating itself
-  shows the problem (a lexer DFA past its bounds).
+  everything code generation for the chosen target (`-Dlanguage`, Go by
+  default) and flavor would reject, as error 505 with generation's message
+  and position: lexer actions and predicates, code in parser rules
+  (predicates included) a target or flavor does not run (see
+  [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
+  without the `tokenVocab` option its native parser needs, a bad
+  `lexerDepth` or `nativePackage` option, a lexer whose start state needs
+  rule calls deeper than `lexerDepth`. What generation would write but
+  leave incomplete is warning 509, as generation reports it: a native
+  Python or TypeScript parser module of a grammar with code, which only
+  raises an error when loaded. Generation rejects exactly what `-check`
+  lists, as both come from the target's one check, so a grammar `-check`
+  accepts generates; a test runs both over the corpus and the differential
+  grammars, for every target and flavor.
 - **`-format`** prints a canonical form. Comments are not part of the grammar
   model, so they are not printed.
 
@@ -760,7 +766,9 @@ Elsewhere galop rejects the grammar, with a message naming the rules:
 | Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
 | Python and TypeScript, native | not yet | not yet | not yet |
 
-Each module galop generates names which of these it lacks. ANTLR's errors
+Each module galop generates names which of these it lacks; a native Python
+or TypeScript parser module that lacks one only raises an error when
+loaded, and generation and `-check` say so (warning 509). ANTLR's errors
 for conflicting names (69-76, 136-143) are not reported yet.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a

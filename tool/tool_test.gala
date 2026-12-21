@@ -187,6 +187,7 @@ val fakeGo = codegen.Target(
     },
     FileNames = (g, c, opts) => ArrayOf(strings.ToLower(g.Name) + "_galop_lexer.go"),
     Check = (g, c, opts) => EmptyArray[string](),
+    Shortfalls = (g, c, opts) => EmptyArray[string](),
     Flavors = () => EmptyArray[string](),
 )
 
@@ -197,6 +198,7 @@ val failing = codegen.Target(
     Generate = (in, opts) => Left[Array[string], Array[codegen.OutputFile]](ArrayOf(s"cannot handle ${in.Grammar.Name}")),
     FileNames = (g, c, opts) => ArrayOf(strings.ToLower(g.Name) + "_galop_lexer.go"),
     Check = (g, c, opts) => ArrayOf(s"cannot handle ${g.Name}"),
+    Shortfalls = (g, c, opts) => ArrayOf(s"leaves out ${g.Name}"),
     Flavors = () => EmptyArray[string](),
 )
 
@@ -284,6 +286,7 @@ val flavored = codegen.Target(
     Generate = fakeGo.Generate,
     FileNames = fakeGo.FileNames,
     Check = fakeGo.Check,
+    Shortfalls = fakeGo.Shortfalls,
     Flavors = () => ArrayOf("native", "antlr"),
 )
 
@@ -327,6 +330,34 @@ func TestCheckReportsTargetErrors(t T) T {
     Eq(t2, m.writes, EmptyArray[string]())
 }
 
+// partial is fakeGo leaving part of its output out, which it says to
+// -check too.
+val partial = codegen.Target(
+    Language = () => "Go",
+    Generate = fakeGo.Generate,
+    FileNames = fakeGo.FileNames,
+    Check = fakeGo.Check,
+    Shortfalls = (g, c, opts) => ArrayOf(s"no parser for ${g.Name}"),
+    Flavors = () => EmptyArray[string](),
+)
+
+// TestShortfallsAreWarnings checks that what a target leaves out of its
+// output is warning 509, at the grammar's name, after generating and under
+// -check alike, and that under -Werror it stops the grammar there: nothing
+// written, no "ok". A target that rejects the grammar reports no shortfall.
+func TestShortfallsAreWarnings(t T) T {
+    val m = newMemory(("g/Lex.g4", lexerGrammar))
+    val warning = "warning(509): Lex.g4:1:14: Go code generation is incomplete: no parser for Lex\n"
+    val t1 = Eq(t, run(m, ArrayOf(partial), "-check g/Lex.g4"), Outcome("g/Lex.g4: ok (grammar Lex: 0 parser rules, 2 lexer rules)\n", warning, 0))
+    val t2 = Eq(t1, run(m, ArrayOf(partial), "-o out g/Lex.g4"), Outcome("", warning, 0))
+    val t3 = Eq(t2, m.writes, ArrayOf("out/g/lex_galop_lexer.go"))
+    val werror = Outcome("", warning + "error(10):  warning treated as error\n", 1)
+    val t4 = Eq(t3, run(m, ArrayOf(partial), "-check -Werror g/Lex.g4"), werror)
+    val t5 = Eq(t4, run(m, ArrayOf(partial), "-o werror -Werror g/Lex.g4"), werror)
+    val t6 = Eq(t5, m.writes, ArrayOf("out/g/lex_galop_lexer.go"))
+    Eq(t6, run(m, ArrayOf(failing), "-check g/Lex.g4").Stderr, "error(505): Lex.g4:1:14: Go code generation failed: cannot handle Lex\n")
+}
+
 // TestCheckUsesTheChosenTarget checks that -check asks the target the
 // `language` option names, as generation does, and reports an unknown one
 // or an unknown flavor as generation does.
@@ -337,6 +368,7 @@ func TestCheckUsesTheChosenTarget(t T) T {
         Generate = fakeGo.Generate,
         FileNames = fakeGo.FileNames,
         Check = fakeGo.Check,
+        Shortfalls = fakeGo.Shortfalls,
         Flavors = () => EmptyArray[string](),
     )
     val ok = Outcome("Lex.g4: ok (grammar Lex: 0 parser rules, 1 lexer rules)\n", "", 0)

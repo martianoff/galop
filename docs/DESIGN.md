@@ -25,9 +25,10 @@ flowchart LR
 | `brackets` | Bracket pairs runtime prediction may read as one symbol (see [Bracket abstraction](#bracket-abstraction)) |
 | `repair` | Where a failed SLL parse may be repaired, and so where groups may be read |
 | `lexgen` | Lexer ATN → DFA with ANTLR's lexer semantics |
-| `codegen` | The `Target` interface; `cmd/galop` lists the targets a binary ships |
+| `codegen` | The `Target` interface |
 | `golang` | The Go target |
 | `python`, `typescript`, `java` | The Python, TypeScript and Java targets |
+| `targets` | The targets galop ships, and the test that `-check` and generation agree on them |
 | `diag` | Diagnostics: ANTLR's error numbers and message formats, galop's own codes |
 | `tool` | The command line: argument parsing, output layout, the per-file pipeline |
 | `memlimit` | The soft memory limit `main` sets under a detected memory cap |
@@ -1831,7 +1832,8 @@ For a combined grammar the native flavor also writes `<base>_parser.py`
 [roadmap](ROADMAP.md#the-python-parser); it reports ANTLR's first syntax
 error, and recovers from errors as ANTLR does. A grammar with an action or a predicate (code in another language) gets a
 module that raises `NotImplementedError`, with the reasons, when imported, so
-that its lexer module is still written.
+that its lexer module is still written; generation and `-check` say so
+(warning 509).
 
 - `parse_<rule>(tokens)` takes the lexer's `Tokens` (or a string, which it
   lexes) and returns the rule's `Node`. The tree keeps its nodes in parallel
@@ -2166,7 +2168,8 @@ flowchart LR
   `parse<Rule>WithRecovery` returns carry no stack trace: together they made
   recovering from an error several times slower than ANTLR's SLL parse.
 - A grammar with an action or a predicate gets a parser module that throws
-  an `Error`, with the reasons, when imported.
+  an `Error`, with the reasons, when imported; generation and `-check` say
+  so (warning 509).
 
 It is checked against ANTLR 4.13.1's TypeScript target on the `antlr4` npm
 package (4.13.2) by `//differential/typescript`, with a hermetic Node.js
@@ -2792,6 +2795,35 @@ galop-only:
 
 The README lists the options exactly as `galop -help` prints them.
 
+**`-check` and generation agree.** A target's `Check` lists what its
+`Generate` would reject, without analyzing the grammar, and `Generate` starts
+with `Check`, so the two report the same errors (505, at the grammar's name)
+by construction. What a target accepts but leaves out of its output (a
+parser module that raises when loaded) comes
+from its `Shortfalls`, which the tool reports as warning 509 under `-check`
+and after generating alike; the target decides what to leave out with the
+same function. Nothing a rejection needs comes from the analysis: the lexer
+problems are found on the lexer ATN and the start states of its DFA, which
+`lexgen.Problems` computes without building the DFA, and the parser problems
+on the grammar and its networks. So `-check` stays as fast as the front end
+(well under a second on the whole corpus). What can still stop generation
+after `Check` is a galop bug, not a property of the grammar: Go output that
+`gofmt` cannot read. `//targets:targets_test` runs `-check` and generation
+over the corpus and the differential grammars for every target and flavor
+and compares what they report.
+
+```mermaid
+flowchart LR
+    G[grammar] --> FE[front end]
+    FE --> C["target.Check"]
+    C -->|errors| E["error 505"]
+    C -->|none| S["target.Shortfalls"]
+    S -->|any| W["warning 509"]
+    S --> K{-check?}
+    K -->|yes| OK["ok"]
+    K -->|no| GEN["target.Generate<br/>(starts with Check)"]
+```
+
 One deliberate difference: like ANTLR, galop drops a trailing `/` or `\` from
 `-o` and `-lib`, but not from a lone separator. ANTLR turns `-o /` into the
 empty path, the current directory; galop keeps it as the root directory.
@@ -2812,10 +2844,11 @@ problems only galop has use codes from 500 up:
 | 502 | `-check -roundtrip`: the formatter does not preserve the grammar |
 | 503 | an element that cannot appear in this kind of rule (a `[set]` in a parser rule) |
 | 504 | a set that matches nothing |
-| 505 | the target rejected the grammar (`-check` asks the target too, so it reports what generation would reject before analysis) |
+| 505 | the target rejected the grammar (`-check` asks the target too, so it reports everything generation would reject) |
 | 506 | a command line galop cannot act on (missing value, conflicting actions, no files) |
 | 507 | a reversed range in a lexer set (`[z-a]`) |
 | 508 | a `flavor` option the target does not have |
+| 509 | a warning: the target generated the grammar but left part of the output out (a parser module that raises an error when loaded); `-check` reports it too |
 
 Two places follow ANTLR where galop used to be stricter: a token a parser rule
 uses but nothing defines is warning 125 (ANTLR then defines it, and so does

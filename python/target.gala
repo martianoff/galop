@@ -75,17 +75,17 @@ func (t pythonTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Optio
 // Generate writes the lexer of a lexer or combined grammar and the parser of
 // a combined or parser grammar: the native parser reads the native lexer's
 // tokens (a parser grammar's, those of the lexer grammar its tokenVocab
-// option names); the antlr flavor's reads ANTLR's token stream.
+// option names); the antlr flavor's reads ANTLR's token stream. It rejects
+// what Check lists.
 func (t pythonTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
-    entryClashes(in.Compiled, opts) match {
+    t.Check(in.Grammar, in.Compiled, opts) match {
         case Array() => generateFiles(in, opts)
-        case clashes => Left(clashes)
+        case problems => Left(problems)
     }
 
-// Check lists what Generate rejects before analyzing g: names that clash
-// (entryClashes), what the lexer uses that galop's lexers do not support
-// (lexgen.Problems), and a native parser grammar without the tokenVocab
-// option.
+// Check lists what Generate rejects: names that clash (entryClashes), what
+// the lexer uses that galop's lexers do not support (lexgen.Problems), and a
+// native parser grammar without the tokenVocab option.
 func (t pythonTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = entryClashes(c, opts) match {
     case Array() => c.Lexer match {
         case Some(_) => lexgen.Problems(c, g.Channels, opts)
@@ -93,6 +93,20 @@ func (t pythonTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) 
         case None() => EmptyArray[string]()
     }
     case clashes => clashes
+}
+
+// Shortfalls is, in the native flavor, why the parser module of a grammar
+// with code only raises NotImplementedError (see nativeParserFile). The
+// antlr flavor's parser of such a grammar is ANTLR's own, which runs the
+// code: nothing is left out there.
+func (t pythonTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
+    if (native(opts) && c.Parser.IsDefined()) stubbed(unsupported(g, c.Rules)) else EmptyArray[string]()
+
+// stubbed is Shortfalls' message for a native parser module that raises
+// with problems, if any.
+func stubbed(problems Array[string]) Array[string] = problems match {
+    case Array() => EmptyArray[string]()
+    case _ => ArrayOf(s"Python3 target: the native parser module raises NotImplementedError when imported: ${problems.MkString("; ")}")
 }
 
 // noVocab is Generate's error for a native parser grammar without the
@@ -141,7 +155,7 @@ func generateFiles(in codegen.Input, opts codegen.Options) Either[Array[string],
 func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string) Either[Array[string], Array[codegen.OutputFile]] =
     (in.Compiled.Parser, in.Analysis) match {
         case (Some(_), Some(an)) if native(opts) => {
-            val code = unsupported(in.Grammar, in.Compiled.Rules, an.Plans) match {
+            val code = unsupported(in.Grammar, in.Compiled.Rules) match {
                 case Array() => nativeParser(penv(
                     grammar = in.Grammar.Name,
                     lexerModule = lexerModule,

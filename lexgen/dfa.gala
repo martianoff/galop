@@ -254,10 +254,10 @@ func (s Sim) row(configs Array[Config]) stateRow {
 // either way.
 func Build(m Model, opts Options) Either[Array[string], DFA] {
     val sim = Sim(m, opts.MaxDepth)
-    // One start state per mode, in mode order; modes that start alike share one.
-    val starts = ArrayTabulate(m.ModeTargets.Size(), (mode) => sim.Start(mode))
-    if starts.Exists(_.overflow) {
-        return Left(ArrayOf(s"the lexer's start state needs rule calls deeper than ${opts.MaxDepth}"))
+    val starts = sim.starts()
+    val tooDeep = startProblem(starts, opts.MaxDepth)
+    if tooDeep.NonEmpty() {
+        return Left(tooDeep)
     }
     val empty = growth(EmptyArray[DFAState](), EmptyHashMap[string, int](), EmptyArray[Array[int]](), starts.FoldLeft(0, (d, st) => deeper(d, st.deepest)))
     val (first, ids) = starts.FoldLeft((empty, EmptyArray[int]()), (acc, st) => {
@@ -277,6 +277,17 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
     }
     Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids))
 }
+
+// starts are the start states, one per mode, in mode order; modes that
+// start alike share one.
+func (s Sim) starts() Array[Ptr[configSet]] = ArrayTabulate(s.M.ModeTargets.Size(), (mode) => s.Start(mode))
+
+// startProblem is Build's error, if any, when a start state needs rule calls
+// deeper than depth, the depth it was built to. Problems reports it before
+// building.
+func startProblem(starts Array[Ptr[configSet]], depth int) Array[string] =
+    if (starts.Exists(_.overflow)) ArrayOf(s"the lexer's start state needs rule calls deeper than $depth")
+    else EmptyArray[string]()
 
 // capped grows the DFA of done, which is over budget, to its cap at depth,
 // which holds every rule call done made: the DFA a build at depth with no

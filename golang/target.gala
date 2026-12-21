@@ -47,19 +47,17 @@ func flavorOf(opts codegen.Options, g g4.Grammar) Option[Flavor] = opts.Define("
 // nativeExported is the native flavor's exported prefix for grammar g: `Expr`.
 func nativeExported(g g4.Grammar) string = capitalize(baseName(g))
 
-// Generate returns the Go files for in in the chosen flavor.
+// Generate returns the Go files for in in the chosen flavor, or what Check
+// lists.
 func (t goTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
-    flavorOf(opts, in.Grammar) match {
-        case Some(f) => nativePackageProblem(opts, f) match {
-            case Some(problem) => Left(ArrayOf(problem))
-            case None() => generateFlavor(in, opts, t.Version, f).FlatMap(gofmt)
-        }
-        case None() => Left(ArrayOf(unknownFlavor(opts)))
+    (t.Check(in.Grammar, in.Compiled, opts), flavorOf(opts, in.Grammar)) match {
+        case (Array(), Some(f)) => generateFlavor(in, opts, t.Version, f).FlatMap(gofmt)
+        case (problems, _) => Left(problems)
     }
 
-// Check lists what Generate rejects before analyzing g: an unknown flavor,
-// a misused nativePackage option, the flavor's parser problems
-// (parserProblems) and the lexer's (lexgen.Problems), in Generate's order.
+// Check lists what Generate rejects: an unknown flavor, a misused
+// nativePackage option, the flavor's parser problems (parserProblems) and
+// the lexer's (lexgen.Problems), in that order.
 func (t goTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = flavorOf(opts, g) match {
     case Some(f) => nativePackageProblem(opts, f) match {
         case Some(problem) => ArrayOf(problem)
@@ -67,6 +65,9 @@ func (t goTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Arra
     }
     case None() => ArrayOf(unknownFlavor(opts))
 }
+
+// Shortfalls is empty: the Go target writes all of a grammar it accepts.
+func (t goTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = EmptyArray[string]()
 
 // unknownFlavor is Generate's error for a `flavor` option that is not one of
 // GoFlavors.
@@ -187,7 +188,7 @@ func converterImport(opts codegen.Options, f Flavor) Option[string] = f match {
 }
 
 // generateFlavor generates a flavor's parser, for a grammar with parser rules,
-// and lexer, for one with lexer rules.
+// and lexer, for one with lexer rules, for a grammar Check accepts.
 func generateFlavor(in codegen.Input, opts codegen.Options, version string, f Flavor) Either[Array[string], Array[codegen.OutputFile]] {
     val parser = flavorParserFile(in, opts, version, f)
     val name = lexerFileName(in.Grammar, f)
@@ -204,13 +205,10 @@ func generateFlavor(in codegen.Input, opts codegen.Options, version string, f Fl
     }
 }
 
-// flavorParserFile generates a flavor's parser, if the grammar has parser rules.
+// flavorParserFile generates a flavor's parser, if the grammar has parser
+// rules, for a grammar Check accepts.
 func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f Flavor) Either[Array[string], Array[codegen.OutputFile]] {
     val compiled = in.Compiled
-    val problems = parserProblems(in.Grammar, compiled, f, converterImport(opts, f).IsDefined())
-    if problems.NonEmpty() {
-        return Left(problems)
-    }
     (compiled.Parser, in.Analysis) match {
         case (Some(parser), Some(an)) => {
             // Directly left-recursive rules arrive rewritten into precedence
