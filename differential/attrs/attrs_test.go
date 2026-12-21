@@ -22,12 +22,14 @@ var programs = []string{
 	`x = 1 + 2 * 3; print a, b, c; { y = (4 + 5) / 3; 7; { call a.b.c; } } call z; 12;`,
 	`q = (1 + 2) * (3 + 4) / 2; print zz; { } call k.l;`,
 	`a = b; { { { 1; } } } print x, y; z = ((7)) + q * 0;`,
+	`pass 3 a.b; twice a, b, c q.r; pass 0 z; twice x y;`,
 	``,
 }
 
 // insertions are text the test puts between tokens.
 var insertions = []string{
 	"=", ";", "print", ",", "{", "}", "call", ".", "(", ")", "+", "*", "/", "x", "1",
+	"pass", "twice",
 }
 
 // errors records the syntax errors a parser reports, and how long Trace was

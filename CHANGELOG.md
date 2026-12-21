@@ -5,6 +5,14 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** in the Go target, a `<fail='...'>` message keeps its escapes as
+  text, as ANTLR's Go target writes it (`too\tsmall`, not a tab); a rule
+  that only a call's arguments name (`n[$l.text]`) gets its implicit label,
+  where the antlr flavor's walk left it nil; and an action or predicate at
+  the end of a binary alternative of a left-recursive rule keeps the loop
+  entry edge that ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` keeps.
+  `differential/preds` and `differential/attrs` cover them, with
+  full-context predicates that read the next token.
 - **Added:** semantic predicates in parser rules (`{...}?`, with
   `<fail='msg'>` or `<fail={code}>`) in the Go target. Prediction evaluates
   them where ANTLR 4.13's does: at the decision, at the position where it

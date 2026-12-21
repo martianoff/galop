@@ -44,7 +44,11 @@ stmt[int d] returns [int n]
         tr("int %d type=%d idx=%d", $INT.int, $INT.type, $INT.index) } # Num
     | 'call' name[$d] ';' { $n = $name.size;
         tr("call %s %d %s", $name.text, $name.size, $name.stop.GetText()) } # Call
+    | 'pass' INT name[$INT.int] ';' { $n = $name.size; } # Pass
+    | 'twice' list name[$list.ctx.GetChildCount() + $d] ';' { $n = $name.size; } # Twice
     ;
+
+list : ID (',' ID)* ;
 
 name[int d] returns [int size]
 @init { tr("name init d=%d", $d) }
