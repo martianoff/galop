@@ -76,6 +76,8 @@ export class ParseError extends Error {
   readonly expected: readonly number[];
   readonly start: number;
   readonly lexed: number;
+/*P*/  /** notified says the grammar's code reported the error (notifyErrorListeners). */
+/*P*/  notified = false;
 
   constructor(line: number, column: number, msg: string, token: number = -1, node: number = -1, kids: number = 0,
     read: number = -1, expected: readonly number[] = [], start: number = -1, lexed: number = 0) {
@@ -94,7 +96,8 @@ export class ParseError extends Error {
   }
 
   get kind(): number {
-    return _exceptionKind(this.msg);
+/*p*/    return _exceptionKind(this.msg);
+/*P*/    return this.notified ? 0 : _exceptionKind(this.msg);
   }
 }
 
@@ -644,8 +647,12 @@ export function @ENTRY@WithRecovery(tokens: Tokens | string): [@CLASS@, ParseErr
 }
 `
 
-// parseTemplate is the functions every entry calls, with firstPassTemplate.
-val parseTemplate = `
+// parseTemplate is the functions every entry calls, with firstPassTemplate:
+// _tokens, _parse, mergeErrors and _parseWithRecovery. A code grammar's
+// module has _tokens and mergeErrors (see codeParserBody).
+val parseTemplate = parseTokensTemplate + parseFirstTemplate + mergeErrorsTemplate + parseRecoveryTemplate
+
+val parseTokensTemplate = `
 function _tokens(tokens: Tokens | string): Tokens {
   const ts = typeof tokens === "string" ? lex(tokens) : tokens;
   if (ts.types.length === 0 || ts.types[ts.types.length - 1] !== EOF) {
@@ -653,7 +660,9 @@ function _tokens(tokens: Tokens | string): Tokens {
   }
   return ts;
 }
+`
 
+val parseFirstTemplate = `
 function _parse(tokens: Tokens | string, rule: number): Node {
   const ts = _tokens(tokens);
   let p: _Parser;
@@ -667,7 +676,9 @@ function _parse(tokens: Tokens | string, rule: number): Node {
   }
   return _node(p._tree(), p.root);
 }
+`
 
+val mergeErrorsTemplate = `
 /**
  * mergeErrors lists the lexer's errors (tokens.errors) and the syntax errors
  * of a recovering parse, which returned root and errors, in the order ANTLR
@@ -694,7 +705,9 @@ export function mergeErrors(tokens: Tokens, root: Node, errors: readonly ParseEr
   }
   return out;
 }
+`
 
+val parseRecoveryTemplate = `
 function _parseWithRecovery(tokens: Tokens | string, rule: number): [Node, ParseError[]] {
   const ts = _tokens(tokens);
   let p: _Parser;

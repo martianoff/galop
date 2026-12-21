@@ -13,6 +13,14 @@ package typescript
 // state is computed, in the decision's own rule invocation, as the Go target
 // does: a path whose predicate fails stops there, and the start states of
 // that rule's decisions are cached per precedence.
+//
+// Semantic predicates are collected and evaluated where ANTLR's JavaScript
+// runtime does (see docs/DESIGN.md, "Semantic predicates"); an action is
+// a transition of its own (kind 6), past which a closure collects none, and
+// a predicate kind 5, whose arg is its number. Lines marked /*P*/ are only in
+// the parser of a grammar with code (see variant), and lines marked /*p*/
+// only in the others, which get the predictor they got before code was
+// supported.
 val predictTemplate = `
 const _EMPTY_RET = 0x7fffffff;
 
@@ -53,6 +61,44 @@ function _hasEmptyPath(ctx: number): boolean {
   const rets = _CTX_RET[ctx];
   return rets[rets.length - 1] === _EMPTY_RET;
 }
+/*P*/
+/*P*/// Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
+/*P*/// which keeps each operand once), interned so that equal contexts have
+/*P*/// equal ids: _SEM_AND[id] holds a context's predicate numbers, ascending.
+/*P*/// Context 0 is ANTLR's NONE. Prediction only conjoins them; where it decides,
+/*P*/// it disjoins an alternative's contexts as a list (see _predAlts).
+/*P*/const _SEM_AND: number[][] = [[]];
+/*P*/const _SEM_ID = new Map<string, number>([["", 0]]);
+/*P*/
+/*P*/// _and is ANTLR's SemanticContext.andContext of contexts a and b.
+/*P*/function _and(a: number, b: number): number {
+/*P*/  if (a === 0 || a === b) {
+/*P*/    return b;
+/*P*/  }
+/*P*/  if (b === 0) {
+/*P*/    return a;
+/*P*/  }
+/*P*/  const and = Array.from(new Set(_SEM_AND[a].concat(_SEM_AND[b]))).sort((x, y) => x - y);
+/*P*/  const key = and.join(",");
+/*P*/  let id = _SEM_ID.get(key);
+/*P*/  if (id === undefined) {
+/*P*/    id = _SEM_AND.length;
+/*P*/    _SEM_AND.push(and);
+/*P*/    _SEM_ID.set(key, id);
+/*P*/  }
+/*P*/  return id;
+/*P*/}
+/*P*/
+/*P*/// _semOf is the context of predicate k alone.
+/*P*/function _semOf(k: number): number {
+/*P*/  let id = _SEM_ID.get("" + k);
+/*P*/  if (id === undefined) {
+/*P*/    id = _SEM_AND.length;
+/*P*/    _SEM_AND.push([k]);
+/*P*/    _SEM_ID.set("" + k, id);
+/*P*/  }
+/*P*/  return id;
+/*P*/}
 
 // _merge is ANTLR's PredictionContext.merge; wildcard is rootIsWildcard (SLL).
 function _merge(a: number, b: number, wildcard: boolean): number {
@@ -166,40 +212,49 @@ function _mergeArrays(a: number, b: number, wildcard: boolean): number {
 }
 
 // _Config is an ATN configuration: state, alternative, context,
-// reachesIntoOuterContext and precedenceFilterSuppressed.
+// reachesIntoOuterContext and precedenceFilterSuppressed (and with semantic
+// predicates, its semantic context).
 class _Config {
   state: number;
   alt: number;
   ctx: number;
   outer: number;
   sup: boolean;
+/*P*/  sem: number;
 
-  constructor(state: number, alt: number, ctx: number, outer: number, sup: boolean) {
+/*p*/  constructor(state: number, alt: number, ctx: number, outer: number, sup: boolean) {
+/*P*/  constructor(state: number, alt: number, ctx: number, outer: number, sup: boolean, sem: number) {
     this.state = state;
     this.alt = alt;
     this.ctx = ctx;
     this.outer = outer;
     this.sup = sup;
+/*P*/    this.sem = sem;
   }
 }
 
 // _Configs is an ATN configuration set (ANTLR's ATNConfigSet): one
-// configuration per (state, alt), their contexts merged.
+// configuration per (state, alt) (and semantic context), their contexts
+// merged.
 class _Configs {
   readonly items: _Config[] = [];
-  readonly index = new Map<number, number>();
+/*p*/  readonly index = new Map<number, number>();
+/*P*/  readonly index = new Map<string, number>();
   readonly full: boolean;
 
   constructor(full: boolean) {
     this.full = full;
   }
 
-  add(state: number, alt: number, ctx: number, outer: number, sup: boolean): void {
-    const key = state * 65536 + alt;
+/*p*/  add(state: number, alt: number, ctx: number, outer: number, sup: boolean): void {
+/*p*/    const key = state * 65536 + alt;
+/*P*/  add(state: number, alt: number, ctx: number, outer: number, sup: boolean, sem: number): void {
+/*P*/    const key = state + "," + alt + "," + sem;
     const i = this.index.get(key);
     if (i === undefined) {
       this.index.set(key, this.items.length);
-      this.items.push(new _Config(state, alt, ctx, outer, sup));
+/*p*/      this.items.push(new _Config(state, alt, ctx, outer, sup));
+/*P*/      this.items.push(new _Config(state, alt, ctx, outer, sup, sem));
       return;
     }
     const c = this.items[i];
@@ -213,7 +268,8 @@ class _Configs {
   }
 
   addConfig(c: _Config): void {
-    this.add(c.state, c.alt, c.ctx, c.outer, c.sup);
+/*p*/    this.add(c.state, c.alt, c.ctx, c.outer, c.sup);
+/*P*/    this.add(c.state, c.alt, c.ctx, c.outer, c.sup, c.sem);
   }
 }
 
@@ -225,6 +281,13 @@ class _Prediction {
   readonly prec: number;
   readonly loopEntry: boolean;
   readonly rule: number;
+/*P*/  // ev evaluates the semantic predicates full-context prediction collects,
+/*P*/  // with the input at token at (the decision's start, where ANTLR's closure
+/*P*/  // seeks the input back to); without it, met notes that one was collected
+/*P*/  // (see _predictFull).
+/*P*/  ev: _Predictor | null = null;
+/*P*/  at = 0;
+/*P*/  met = false;
 
   constructor(decision: number, prec: number) {
     this.decision = decision;
@@ -235,7 +298,8 @@ class _Prediction {
 }
 
 // _closure is ANTLR's closureCheckingStopState.
-function _closure(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+/*p*/function _closure(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+/*P*/function _closure(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, sem: number, out: _Configs,
   busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
   if (_S_STOP[st] !== 0) {
     if (ctx !== 0) {
@@ -244,35 +308,43 @@ function _closure(pr: _Prediction, st: number, alt: number, ctx: number, outer: 
       for (let i = 0; i < rets.length; i++) {
         if (rets[i] === _EMPTY_RET) {
           if (full) {
-            out.add(st, alt, 0, outer, sup);
+/*p*/            out.add(st, alt, 0, outer, sup);
+/*P*/            out.add(st, alt, 0, outer, sup, sem);
           } else {
-            _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/            _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/            _closureWork(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
           }
           continue;
         }
-        _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
+/*p*/        _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
+/*P*/        _closure(pr, rets[i], alt, pars[i], outer, sup, sem, out, busy, collect, full, depth - 1, eof);
       }
       return;
     }
     if (full) {
-      out.add(st, alt, ctx, outer, sup);
+/*p*/      out.add(st, alt, ctx, outer, sup);
+/*P*/      out.add(st, alt, ctx, outer, sup, sem);
       return;
     }
   }
-  _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/  _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/  _closureWork(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
 }
 
 // _closureWork is ANTLR's closure_. Within a rule, what a state reaches
 // without consuming a token is the same in every context, so it comes from
 // the state's static closure (_CLOS), as in the Go target, in the order
 // ANTLR's closure meets it: only rule calls, rule ends, precedence predicates
-// and a left-recursive rule's loop entry are followed here. A rule's end,
-// and a closure after EOF, where transitions that match EOF count as
+// and a left-recursive rule's loop entry are followed here (and semantic
+// predicates and actions, in a grammar with semantic predicates). A rule's
+// end, and a closure after EOF, where transitions that match EOF count as
 // epsilon, walk the ATN instead (_closureWalk).
-function _closureWork(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+/*p*/function _closureWork(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+/*P*/function _closureWork(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, sem: number, out: _Configs,
   busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
   if (eof || _S_STOP[st] !== 0) {
-    _closureWalk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/    _closureWalk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/    _closureWalk(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
     return;
   }
   const end = _CLOS_START[st + 1];
@@ -281,30 +353,42 @@ function _closureWork(pr: _Prediction, st: number, alt: number, ctx: number, out
     const target = _CLOS[3 * i + 1];
     const arg = _CLOS[3 * i + 2];
     if (kind === 0) {
-      out.add(target, alt, ctx, outer, sup);
+/*p*/      out.add(target, alt, ctx, outer, sup);
+/*P*/      out.add(target, alt, ctx, outer, sup, sem);
     } else if (kind === 1) {
-      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*p*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
         depth >= 0 ? depth + 1 : depth, false);
     } else if (kind === 2) {
-      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false);
     } else if (kind === 3) {
       // A precedence predicate, precpred(_p, arg): see _closureWalk.
       if (collect && depth === 0 && arg < pr.prec) {
         continue;
       }
-      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false);
+/*P*/    } else if (kind === 5) {
+/*P*/      _pred(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false, arg);
+/*P*/    } else if (kind === 6) {
+/*P*/      // Past an action, ANTLR's closure collects no predicate.
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, false, full, depth, false);
     } else {
       // A loop entry, whose first transition _canDrop may skip.
-      _closureWalk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*p*/      _closureWalk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*P*/      _closureWalk(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false);
     }
   }
 }
 
 // _closureWalk is ANTLR's closure_ over the state's transitions themselves.
-function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+/*p*/function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, out: _Configs,
+/*P*/function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, sem: number, out: _Configs,
   busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
   if (_S_EPS[st] === 0) {
-    out.add(st, alt, ctx, outer, sup);
+/*p*/    out.add(st, alt, ctx, outer, sup);
+/*P*/    out.add(st, alt, ctx, outer, sup, sem);
   }
   if (_S_STOP[st] !== 0) {
     // A rule's end goes on after every call of the rule (ANTLR's rule stop
@@ -314,12 +398,14 @@ function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, out
     for (let i = _FOLLOW_START[rule]; i < end; i++) {
       const follow = _FOLLOW[2 * i];
       const s = sup || (_FOLLOW[2 * i + 1] !== 0 && pr.loopEntry && rule === pr.rule);
-      const key = follow + "," + alt + "," + ctx + "," + (s ? 1 : 0);
+/*p*/      const key = follow + "," + alt + "," + ctx + "," + (s ? 1 : 0);
+/*P*/      const key = follow + "," + alt + "," + ctx + "," + (s ? 1 : 0) + "," + sem;
       if (busy.has(key)) {
         continue;
       }
       busy.add(key);
-      _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof);
+/*p*/      _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof);
+/*P*/      _closure(pr, follow, alt, ctx, outer + 1, s, sem, out, busy, collect, full, depth - 1, eof);
     }
     return;
   }
@@ -332,9 +418,11 @@ function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, out
     const target = _TRANS[3 * i + 1];
     const arg = _TRANS[3 * i + 2];
     if (kind === 0) {
-      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
     } else if (kind === 1) {
-      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*p*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
         depth >= 0 ? depth + 1 : depth, eof);
     } else if (kind === 4) {
       // A precedence predicate, precpred(_p, arg): evaluated while a start
@@ -342,17 +430,45 @@ function _closureWalk(pr: _Prediction, st: number, alt: number, ctx: number, out
       if (collect && depth === 0 && arg < pr.prec) {
         continue;
       }
-      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
+/*P*/    } else if (kind === 5) {
+/*P*/      _pred(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof, arg);
+/*P*/    } else if (kind === 6) {
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, false, full, depth, eof);
     } else if (eof && (kind === 2 ? arg === -1 : _TSETS[arg].has(-1))) {
-      const key = target + "," + alt + "," + ctx + "," + (sup ? 1 : 0);
+/*p*/      const key = target + "," + alt + "," + ctx + "," + (sup ? 1 : 0);
+/*P*/      const key = target + "," + alt + "," + ctx + "," + (sup ? 1 : 0) + "," + sem;
       if (busy.has(key)) {
         continue;
       }
       busy.add(key);
-      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
     }
   }
 }
+/*P*/
+/*P*/// _pred goes on with the closure past semantic predicate k, ANTLR's
+/*P*/// predTransition. While a start state is computed (collect), a predicate
+/*P*/// that refers to no attribute, or one met in the decision's own rule
+/*P*/// invocation (depth 0), whose context it would read, is collected:
+/*P*/// full-context prediction evaluates it at once and stops the path where it
+/*P*/// fails; SLL prediction conjoins it to the configuration's semantic context,
+/*P*/// which is evaluated where the prediction ends. Elsewhere it is epsilon.
+/*P*/function _pred(pr: _Prediction, st: number, alt: number, ctx: number, outer: number, sup: boolean, sem: number, out: _Configs,
+/*P*/  busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean, k: number): void {
+/*P*/  if (collect && (_PRED_CTXDEP[k] === 0 || depth === 0)) {
+/*P*/    if (!full) {
+/*P*/      sem = _and(sem, _semOf(k));
+/*P*/    } else if (pr.ev === null) {
+/*P*/      pr.met = true;
+/*P*/    } else if (!pr.ev._evalPred(k, pr.at)) {
+/*P*/      return;
+/*P*/    }
+/*P*/  }
+/*P*/  _closure(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
+/*P*/}
 
 // _canDrop is ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule: every return
 // state of ctx leads straight back to the loop entry st.
@@ -375,7 +491,8 @@ function _start(pr: _Prediction, ctx: number, full: boolean): _Configs {
   const st = _DEC_STATE[pr.decision];
   const first = _TRANS_START[st];
   for (let i = first; i < _TRANS_START[st + 1]; i++) {
-    _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new Set<string>(), true, full, 0, false);
+/*p*/    _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new Set<string>(), true, full, 0, false);
+/*P*/    _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, 0, out, new Set<string>(), true, full, 0, false);
   }
   if (full || !pr.loopEntry) {
     return out;
@@ -416,7 +533,8 @@ function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _
     for (let i = _TRANS_START[st]; i < end; i++) {
       const kind = _TRANS[3 * i];
       if ((kind === 2 && _TRANS[3 * i + 2] === t) || (kind === 3 && _TSETS[_TRANS[3 * i + 2]].has(t))) {
-        intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
+/*p*/        intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
+/*P*/        intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup, c.sem);
       }
     }
   }
@@ -430,7 +548,8 @@ function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _
     reach = new _Configs(full);
     const busy = new Set<string>();
     for (const c of intermediate.items) {
-      _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t === EOF);
+/*p*/      _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t === EOF);
+/*P*/      _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, c.sem, reach, busy, false, full, 0, t === EOF);
     }
   }
   if (t === EOF) {
@@ -539,17 +658,55 @@ function _finishedEntryRule(items: readonly _Config[]): number {
   }
   return alt;
 }
+/*P*/
+/*P*/// _predAlts is ANTLR's predicateDFAState for a DFA state with configurations
+/*P*/// items that ends a prediction, all of whose alternatives are in play: by
+/*P*/// alternative, ascending, the disjunction of its configurations' semantic
+/*P*/// contexts (getPredsForAmbigAlts, getPredicatePredictions), each a list of
+/*P*/// conjunctions of predicate numbers, or null where one needs none. It is
+/*P*/// null where no alternative needs one: the state then predicts as it would
+/*P*/// without predicates.
+/*P*/function _predAlts(items: readonly _Config[]): [number, number[][] | null][] | null {
+/*P*/  if (!items.some((c) => c.sem !== 0)) {
+/*P*/    return null;
+/*P*/  }
+/*P*/  const alts = Array.from(new Set(items.map((c) => c.alt))).sort((a, b) => a - b);
+/*P*/  const out: [number, number[][] | null][] = [];
+/*P*/  let needs = false;
+/*P*/  for (const a of alts) {
+/*P*/    let sems: number[] | null = [];
+/*P*/    for (const c of items) {
+/*P*/      if (c.alt !== a) {
+/*P*/        continue;
+/*P*/      }
+/*P*/      if (c.sem === 0) {
+/*P*/        sems = null;
+/*P*/        break;
+/*P*/      }
+/*P*/      if (!sems.includes(c.sem)) {
+/*P*/        sems.push(c.sem);
+/*P*/      }
+/*P*/    }
+/*P*/    if (sems !== null) {
+/*P*/      needs = true;
+/*P*/    }
+/*P*/    out.push([a, sems === null ? null : sems.map((x) => _SEM_AND[x])]);
+/*P*/  }
+/*P*/  return needs ? out : null;
+/*P*/}
 
 // _DFAState is a state of a decision's SLL DFA: its configurations, its
 // edges by token type + 1, and its answer: alt when one alternative is left,
 // or full on an SLL conflict, where minAlt is the smallest alternative left
-// (what an SLL first pass takes, see _Predictor).
+// (what an SLL first pass takes, see _Predictor). With semantic predicates,
+// preds are the predicates that decide such a state (see _predAlts).
 class _DFAState {
   readonly configs: _Configs;
   readonly edges: (_DFAState | undefined)[] = [];
   alt = 0;
   full = false;
   minAlt = 0;
+/*P*/  preds: [number, number[][] | null][] | null = null;
 
   constructor(configs: _Configs) {
     this.configs = configs;
@@ -566,7 +723,8 @@ class _DFA {
   readonly states = new Map<string, _DFAState>();
 
   state(configs: _Configs): _DFAState {
-    const keys = configs.items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0));
+/*p*/    const keys = configs.items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0));
+/*P*/    const keys = configs.items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem);
     keys.sort();
     const key = keys.join(";");
     let st = this.states.get(key);
@@ -580,6 +738,9 @@ class _DFA {
         st.full = true;
         st.minAlt = _minOf(items.map((c) => c.alt));
       }
+/*P*/      if (st.alt !== 0 || st.full) {
+/*P*/        st.preds = _predAlts(items);
+/*P*/      }
       this.states.set(key, st);
     }
     return st;
@@ -611,6 +772,10 @@ class _FullState {
 const _FULL = new Map<string, _FullState>();
 const _FULL_SEEN = new Set<string>();
 const _FULL_MAX = 4096;
+/*P*/// _FULL_PRED holds the keys whose start state collects a semantic predicate:
+/*P*/// what it holds depends on what the predicate evaluates to, so their
+/*P*/// prediction is never cached.
+/*P*/const _FULL_PRED = new Set<string>();
 
 // _Predictor is runtime prediction for a parser: what _Parser, _Replay and
 // _Recovery share. It predicts over _DFAS, the decisions' SLL DFAs every
@@ -649,6 +814,46 @@ abstract class _Predictor {
   }
 
   abstract _deadEnd(decision: number, at: number): number;
+/*P*/
+/*P*/  // _evalPred evaluates semantic predicate k for prediction, with the input
+/*P*/  // at token at; see _Recovery.
+/*P*/  _evalPred(_k: number, _at: number): boolean {
+/*P*/    return true;
+/*P*/  }
+/*P*/
+/*P*/  // _evalPreds is ANTLR's evalSemanticContext over every alternative of preds
+/*P*/  // (see _predAlts), with the input at the decision's first token: how many
+/*P*/  // alternatives the predicates let through, and the lowest.
+/*P*/  _evalPreds(preds: readonly [number, number[][] | null][]): [number, number] {
+/*P*/    let n = 0;
+/*P*/    let low = 0;
+/*P*/    for (const [alt, ors] of preds) {
+/*P*/      if (ors === null || ors.some((and) => and.every((k) => this._evalPred(k, this.pos)))) {
+/*P*/        n++;
+/*P*/        if (low === 0) {
+/*P*/          low = alt;
+/*P*/        }
+/*P*/      }
+/*P*/    }
+/*P*/    return [n, low];
+/*P*/  }
+/*P*/
+/*P*/  // _finished is getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule:
+/*P*/  // _finishedEntryRule over the configurations whose semantic context holds
+/*P*/  // (with the input at the decision's first token), then over the others.
+/*P*/  _finished(items: readonly _Config[]): number {
+/*P*/    const valid: _Config[] = [];
+/*P*/    const invalid: _Config[] = [];
+/*P*/    for (const c of items) {
+/*P*/      if (c.sem === 0 || _SEM_AND[c.sem].every((k) => this._evalPred(k, this.pos))) {
+/*P*/        valid.push(c);
+/*P*/      } else {
+/*P*/        invalid.push(c);
+/*P*/      }
+/*P*/    }
+/*P*/    const alt = _finishedEntryRule(valid);
+/*P*/    return alt !== 0 || invalid.length === 0 ? alt : _finishedEntryRule(invalid);
+/*P*/  }
 
   _outerCtx(): number {
     let ctx = 0;
@@ -689,16 +894,32 @@ abstract class _Predictor {
       }
       if (nxt === _ERROR) {
         const configs = this.fresh === null ? s.configs : this._freshConfigs(d, s);
-        const alt = _finishedEntryRule(configs.items);
+/*p*/        const alt = _finishedEntryRule(configs.items);
+/*P*/        const alt = this._finished(configs.items);
         return alt !== 0 ? alt : this._deadEnd(d, i);
       }
       if (this.fresh !== null && !this.fresh.has(nxt)) {
         this.fresh.set(nxt, [s, t, prec]);
       }
       if (nxt.full) {
-        return this.sll ? nxt.minAlt : this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
+/*p*/        return this.sll ? nxt.minAlt : this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
+/*P*/        // Predicates that let one alternative through settle the conflict.
+/*P*/        if (nxt.preds !== null) {
+/*P*/          const [n, low] = this._evalPreds(nxt.preds);
+/*P*/          if (n === 1) {
+/*P*/            return low;
+/*P*/          }
+/*P*/        }
+/*P*/        const fp = pr === null ? new _Prediction(d, prec) : pr;
+/*P*/        fp.at = this.pos;
+/*P*/        return this._predictFull(fp);
       }
       if (nxt.alt !== 0) {
+/*P*/        // An alternative needs one of its predicates to hold.
+/*P*/        if (nxt.preds !== null) {
+/*P*/          const [n, low] = this._evalPreds(nxt.preds);
+/*P*/          return n !== 0 ? low : this._deadEnd(d, this.pos);
+/*P*/        }
         return nxt.alt;
       }
       s = nxt;
@@ -728,6 +949,9 @@ abstract class _Predictor {
   // stack, through the automaton _FULL caches.
   _predictFull(pr: _Prediction): number {
     const key = pr.decision + "," + pr.prec + ":" + this.stack.join(",");
+/*P*/    if (_FULL_PRED.has(key)) {
+/*P*/      return this._predictFullStack(pr);
+/*P*/    }
     let cached = _FULL.get(key);
     if (cached === undefined) {
       if (!_FULL_SEEN.has(key)) {
@@ -741,7 +965,14 @@ abstract class _Predictor {
         _FULL.clear();
         _FULL_SEEN.clear();
       }
-      cached = new _FullState(_start(pr, this._outerCtx(), true));
+/*p*/      cached = new _FullState(_start(pr, this._outerCtx(), true));
+/*P*/      // With no evaluator, the start state notes the predicates it collects.
+/*P*/      const start = _start(pr, this._outerCtx(), true);
+/*P*/      if (pr.met) {
+/*P*/        _FULL_PRED.add(key);
+/*P*/        return this._predictFullStack(pr);
+/*P*/      }
+/*P*/      cached = new _FullState(start);
       _FULL.set(key, cached);
     }
     let st: _FullState = cached;
@@ -776,6 +1007,7 @@ abstract class _Predictor {
   // _predictFullStack is execATNWithFullContext from the call stack,
   // uncached.
   _predictFullStack(pr: _Prediction): number {
+/*P*/    pr.ev = this;
     let prev = _start(pr, this._outerCtx(), true);
     const types = this.types;
     let i = this.pos;

@@ -1,0 +1,622 @@
+package typescript
+
+// codeRuntimeTemplate is what the grammar's code (actions, predicates, rule
+// arguments, return values, locals, @init and @after, and the @members) is
+// given in the parser module of a code grammar: the parts of ANTLR 4.13's
+// JavaScript runtime that the code ANTLR's TypeScript target generates
+// reads, with the runtime's behaviour. Token, ParserRuleContext,
+// TerminalNode and ErrorNode are the runtime's classes, built by the
+// recovering walk (_Recovery) as ANTLR's parser builds them; TokenStream is
+// the parser's _input over the module's Tokens; _CodeParser is the base of
+// the generated parser class, with the members of ANTLR's Parser that
+// grammar code calls. A token is made when code first asks for it.
+val codeRuntimeTemplate = `
+// for code written for ANTLR's TypeScript target, which declares it too
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+type int = number;
+
+/**
+ * Token is a token as ANTLR's runtime has it for the grammar's code: its
+ * type, channel, start and stop (code point offsets, stop inclusive), index
+ * in the token stream (hidden tokens included; -1 for one error recovery
+ * made up), line, column and text. charPositionInLine, which ANTLR's
+ * TypeScript target reads for $x.pos, is no field of the JavaScript
+ * runtime's tokens: it is undefined there and here.
+ */
+export class Token {
+  static readonly INVALID_TYPE = 0;
+  static readonly EPSILON = -2;
+  static readonly MIN_USER_TOKEN_TYPE = 1;
+  static readonly EOF = -1;
+  static readonly DEFAULT_CHANNEL = 0;
+  static readonly HIDDEN_CHANNEL = 1;
+  type: number;
+  channel: number;
+  start: number;
+  stop: number;
+  tokenIndex: number;
+  line: number;
+  column: number;
+  text: string;
+  declare charPositionInLine?: number;
+
+  constructor(type: number, channel: number, start: number, stop: number, tokenIndex: number, line: number, column: number,
+    text: string) {
+    this.type = type;
+    this.channel = channel;
+    this.start = start;
+    this.stop = stop;
+    this.tokenIndex = tokenIndex;
+    this.line = line;
+    this.column = column;
+    this.text = text;
+  }
+
+  toString(): string {
+    const txt = this.text.replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
+    return "[@" + this.tokenIndex + "," + this.start + ":" + this.stop + "='" + txt + "',<" + this.type + ">" +
+      (this.channel > 0 ? ",channel=" + this.channel : "") + "," + this.line + ":" + this.column + "]";
+  }
+}
+
+/** Interval is a range of token indexes, or of tokens, as ANTLR's. */
+export class Interval {
+  start: number | Token | null | undefined;
+  stop: number | Token | null | undefined;
+
+  constructor(start: number | Token | null | undefined, stop: number | Token | null | undefined) {
+    this.start = start;
+    this.stop = stop;
+  }
+}
+
+/** ParseTree is a node of ANTLR's parse tree: a context or a terminal. */
+export type ParseTree = ParserRuleContext | TerminalNode;
+
+/** TerminalNode is a token in ANTLR's parse tree. */
+export class TerminalNode {
+  symbol: Token;
+  parentCtx: ParserRuleContext | null = null;
+
+  constructor(symbol: Token) {
+    this.symbol = symbol;
+  }
+
+  getText(): string {
+    return this.symbol.text;
+  }
+
+  getChildCount(): number {
+    return 0;
+  }
+
+  isErrorNode(): boolean {
+    return false;
+  }
+
+  toString(): string {
+    return this.symbol.type === Token.EOF ? "<EOF>" : this.symbol.text;
+  }
+}
+
+/** ErrorNode is a token error recovery consumed or made up. */
+export class ErrorNode extends TerminalNode {
+  isErrorNode(): boolean {
+    return true;
+  }
+}
+
+/**
+ * RecognitionException is the error that ended a rule, as its context's
+ * exception has it: NoViableAltException, InputMismatchException or
+ * FailedPredicateException.
+ */
+export class RecognitionException extends Error {
+  ctx: ParserRuleContext | null;
+  offendingToken: Token | null;
+
+  constructor(message: string, ctx: ParserRuleContext | null, offendingToken: Token | null) {
+    super(message);
+    this.ctx = ctx;
+    this.offendingToken = offendingToken;
+  }
+}
+
+export class NoViableAltException extends RecognitionException {}
+
+export class InputMismatchException extends RecognitionException {}
+
+export class FailedPredicateException extends RecognitionException {}
+
+/**
+ * ParserRuleContext is a rule's context, as ANTLR's runtime builds it: the
+ * generated <Rule>Context classes extend it with the rule's arguments,
+ * return values, locals and labels.
+ */
+export class ParserRuleContext {
+  parentCtx: ParserRuleContext | null;
+  invokingState: number;
+  children: ParseTree[] | null = null;
+  // null until the parse sets them, as in ANTLR's runtime.
+  start: Token = null as unknown as Token;
+  stop: Token | undefined = null as unknown as undefined;
+  exception?: RecognitionException = null as unknown as undefined;
+
+  constructor(parent?: ParserRuleContext | null, invokingState?: number) {
+    this.parentCtx = parent || null;
+    this.invokingState = invokingState || -1;
+  }
+
+  get ruleIndex(): number {
+    return -1;
+  }
+
+  getRuleIndex(): number {
+    return this.ruleIndex;
+  }
+
+  isEmpty(): boolean {
+    return this.invokingState === -1;
+  }
+
+  /** depth is how many contexts there are from this one to the root's. */
+  depth(): number {
+    let n = 0;
+    for (let p: ParserRuleContext | null = this; p !== null; p = p.parentCtx) {
+      n++;
+    }
+    return n;
+  }
+
+  /** getSourceInterval is the context's tokens' indexes, start and stop. */
+  getSourceInterval(): Interval {
+    if (this.start === null || this.stop === null || this.stop === undefined) {
+      return new Interval(-1, -2);
+    }
+    return new Interval(this.start.tokenIndex, this.stop.tokenIndex);
+  }
+
+  copyFrom(ctx: ParserRuleContext): void {
+    this.parentCtx = ctx.parentCtx;
+    this.invokingState = ctx.invokingState;
+    this.children = null;
+    this.start = ctx.start;
+    this.stop = ctx.stop;
+    if (ctx.children) {
+      this.children = [];
+      for (const child of ctx.children) {
+        if (child instanceof ErrorNode) {
+          this.children.push(child);
+          child.parentCtx = this;
+        }
+      }
+    }
+  }
+
+  addChild<T extends ParseTree>(child: T): T {
+    if (this.children === null) {
+      this.children = [];
+    }
+    this.children.push(child);
+    return child;
+  }
+
+  removeLastChild(): void {
+    if (this.children !== null) {
+      this.children.pop();
+    }
+  }
+
+  addTokenNode(token: Token): TerminalNode {
+    const node = new TerminalNode(token);
+    this.addChild(node);
+    node.parentCtx = this;
+    return node;
+  }
+
+  addErrorNode(token: Token): ErrorNode {
+    const node = new ErrorNode(token);
+    this.addChild(node);
+    node.parentCtx = this;
+    return node;
+  }
+
+  getChildCount(): number {
+    return this.children === null ? 0 : this.children.length;
+  }
+
+  getChild(i: number): ParseTree | null {
+    return this.children === null || i < 0 || i >= this.children.length ? null : this.children[i];
+  }
+
+  getToken(ttype: number, i: number): TerminalNode | null {
+    if (this.children === null || i < 0 || i >= this.children.length) {
+      return null;
+    }
+    for (const child of this.children) {
+      if (child instanceof TerminalNode && child.symbol.type === ttype) {
+        if (i === 0) {
+          return child;
+        }
+        i--;
+      }
+    }
+    return null;
+  }
+
+  getTokens(ttype: number): TerminalNode[] {
+    const out: TerminalNode[] = [];
+    for (const child of this.children || []) {
+      if (child instanceof TerminalNode && child.symbol.type === ttype) {
+        out.push(child);
+      }
+    }
+    return out;
+  }
+
+  getTypedRuleContext<C extends ParserRuleContext>(ctxType: abstract new (...args: never[]) => C, i: number): C | null {
+    for (const child of this.children || []) {
+      if (child instanceof ctxType) {
+        if (i === 0) {
+          return child;
+        }
+        i--;
+      }
+    }
+    return null;
+  }
+
+  getTypedRuleContexts<C extends ParserRuleContext>(ctxType: abstract new (...args: never[]) => C): C[] {
+    const out: C[] = [];
+    for (const child of this.children || []) {
+      if (child instanceof ctxType) {
+        out.push(child);
+      }
+    }
+    return out;
+  }
+
+  getText(): string {
+    return this.children === null ? "" : this.children.map((c) => c.getText()).join("");
+  }
+}
+
+/** RuleContext is ParserRuleContext, as the grammar's code may name it. */
+export const RuleContext = ParserRuleContext;
+export type RuleContext = ParserRuleContext;
+
+/**
+ * TokenStream is the parser's token stream (ANTLR's CommonTokenStream) for
+ * the grammar's code: the parser's _input. Its index is the current token's,
+ * among all the lexer's tokens, hidden ones included.
+ */
+export class TokenStream {
+  readonly _p: _CodeParser;
+
+  constructor(p: _CodeParser) {
+    this._p = p;
+  }
+
+  get index(): number {
+    return this._p._lt(1)!.tokenIndex;
+  }
+
+  get size(): number {
+    this._p._fill();
+    return this._p._raw().length;
+  }
+
+  LT(k: number): Token | null {
+    return this._p._lt(k);
+  }
+
+  LA(i: number): number {
+    return this._p._lt(i)!.type;
+  }
+
+  get(i: number): Token {
+    return this._p._rawToken(i);
+  }
+
+  getText(interval?: Interval): string {
+    const p = this._p;
+    p._fill();
+    const raw = p._raw();
+    let start = interval ? interval.start : 0;
+    let stop = interval ? interval.stop : raw.length - 1;
+    if (start instanceof Token) {
+      start = start.tokenIndex;
+    }
+    if (stop instanceof Token) {
+      stop = stop.tokenIndex;
+    }
+    if (start === null || stop === null || start === undefined || stop === undefined || start < 0 || stop < 0) {
+      return "";
+    }
+    if (stop >= raw.length) {
+      stop = raw.length - 1;
+    }
+    let s = "";
+    for (let i = start; i < stop + 1; i++) {
+      const t = p._rawToken(i);
+      if (t.type === Token.EOF) {
+        break;
+      }
+      s = s + t.text;
+    }
+    return s;
+  }
+
+  getHiddenTokensToLeft(tokenIndex: number, channel: number = -1): Token[] | null {
+    const p = this._p;
+    let i = tokenIndex - 1;
+    const out: Token[] = [];
+    while (i >= 0 && p._rawToken(i).channel !== 0) {
+      const t = p._rawToken(i);
+      if (channel === -1 || t.channel === channel) {
+        out.unshift(t);
+      }
+      i--;
+    }
+    return out.length === 0 ? null : out;
+  }
+
+  getHiddenTokensToRight(tokenIndex: number, channel: number = -1): Token[] | null {
+    const p = this._p;
+    const raw = p._raw();
+    let i = tokenIndex + 1;
+    const out: Token[] = [];
+    while (i < raw.length && raw[i] < 0) {
+      const t = p._rawToken(i);
+      if (channel === -1 || t.channel === channel) {
+        out.push(t);
+      }
+      i++;
+    }
+    return out.length === 0 ? null : out;
+  }
+}
+
+/**
+ * _CodeParser is the base of the generated parser class: the parse of one
+ * Tokens, and the members of ANTLR's Parser the grammar's code calls, with
+ * the runtime's behaviour. The generated class runs the code by number
+ * (_galopAction and the others), for the recovering walk (_Recovery), which
+ * parses as ANTLR's generated parser does.
+ */
+abstract class _CodeParser {
+  readonly _tokens: Tokens;
+  readonly _input: TokenStream;
+  // buildParseTrees is always true: the walk builds the contexts.
+  readonly buildParseTrees = true;
+  _walk: _Recovery | null = null;
+  _args: readonly unknown[] = [];
+  _syntaxErrors = 0;
+  // _toks are the tokens made so far, by index; _rawOf maps a token stream
+  // index to a token's index (>= 0) or a hidden token's (-1 - its index).
+  _toks: Token[] = [];
+  _rawOf: Int32Array | null = null;
+  _rawIndex: Int32Array | null = null;
+  _cps: Int32Array | null = null;
+  _hiddenToks: Token[] = [];
+
+  constructor(tokens: Tokens | string) {
+    this._tokens = _tokens(tokens);
+    this._input = new TokenStream(this);
+  }
+
+  /** result is the context of the entry rule of the last parse, or null. */
+  result: ParserRuleContext | null = null;
+
+  abstract get ruleNames(): string[];
+
+  abstract get literalNames(): (string | null)[];
+
+  abstract get symbolicNames(): (string | null)[];
+
+  // The generated code of the grammar, by number (see _Recovery).
+  abstract _galopAction(n: number, ctx: ParserRuleContext): void;
+  abstract _galopSempred(k: number, ctx: ParserRuleContext | null): boolean;
+  abstract _galopFail(k: number, ctx: ParserRuleContext): string | null;
+  abstract _galopInit(rule: number, ctx: ParserRuleContext): void;
+  abstract _galopAfter(rule: number, ctx: ParserRuleContext): void;
+  abstract _galopContext(rule: number, parent: ParserRuleContext | null, invoking: number, call: number): ParserRuleContext;
+  abstract _galopAlt(rule: number, alt: number, ctx: ParserRuleContext): ParserRuleContext;
+  abstract _galopRecursion(s: number, parent: ParserRuleContext | null, invoking: number, prev: ParserRuleContext): ParserRuleContext;
+  abstract _galopSet(s: number, ctx: ParserRuleContext, tok: Token | null, child: ParserRuleContext | null): void;
+
+  /** _ctx is the context of the rule being parsed, as ANTLR's parser's. */
+  get _ctx(): ParserRuleContext {
+    const w = this._walk;
+    return (w === null || w.ctxs.length === 0 ? null : w.ctxs[w.ctxs.length - 1]) as ParserRuleContext;
+  }
+
+  /** state is ANTLR's ATN state the parser last set, in ANTLR's numbering. */
+  get state(): number {
+    const w = this._walk;
+    return w === null || w.state < 0 ? -1 : _ANTLR_STATE[w.state];
+  }
+
+  get tokenStream(): TokenStream {
+    return this._input;
+  }
+
+  getTokenStream(): TokenStream {
+    return this._input;
+  }
+
+  getInputStream(): TokenStream {
+    return this._input;
+  }
+
+  getCurrentToken(): Token {
+    return this._lt(1)!;
+  }
+
+  get syntaxErrorsCount(): number {
+    return this._syntaxErrors;
+  }
+
+  getNumberOfSyntaxErrors(): number {
+    return this._syntaxErrors;
+  }
+
+  /**
+   * notifyErrorListeners reports a syntax error with message msg at
+   * offendingToken (the current token by default), as ANTLR's does: it is
+   * among the errors parse<Rule>WithRecovery returns (with kind 0), and the
+   * error parse<Rule> throws if it is the first.
+   */
+  notifyErrorListeners(msg: string, offendingToken?: Token | null, _err?: RecognitionException | null): void {
+    const tok = offendingToken || this.getCurrentToken();
+    this._syntaxErrors++;
+    this._walk!._notify(msg, tok);
+  }
+
+  /** precpred is ANTLR's: whether precedence is at least the current one. */
+  precpred(_localctx: ParserRuleContext | null, precedence: number): boolean {
+    return precedence >= this.getPrecedence();
+  }
+
+  /** getPrecedence is the precedence of the left-recursive rule being parsed. */
+  getPrecedence(): number {
+    return this._walk!._codePrec();
+  }
+
+  getInvokingContext(ruleIndex: number): ParserRuleContext | null {
+    let ctx: ParserRuleContext | null = this._ctx;
+    while (ctx !== null) {
+      if (ctx.ruleIndex === ruleIndex) {
+        return ctx;
+      }
+      ctx = ctx.parentCtx;
+    }
+    return null;
+  }
+
+  getRuleInvocationStack(): string[] {
+    const out: string[] = [];
+    for (let ctx: ParserRuleContext | null = this._ctx; ctx !== null; ctx = ctx.parentCtx) {
+      out.push(ctx.ruleIndex < 0 ? "n/a" : this.ruleNames[ctx.ruleIndex]);
+    }
+    return out;
+  }
+
+  // _run parses the tokens as rule with args, stopping at the first syntax
+  // error when stop is set (it throws it), and returns the tree's root and
+  // the errors.
+  _run(rule: number, stop: boolean, args: readonly unknown[]): [Node, ParseError[]] {
+    const r = new _Recovery(this._tokens);
+    r.p = this;
+    r.stopFirst = stop;
+    this._walk = r;
+    this._args = args;
+    this._syntaxErrors = 0;
+    this.result = null;
+    const root = r.recover(rule);
+    this.result = r.rootCtx;
+    return [_node(r.tree(), root), stop ? [] : r.errors()];
+  }
+
+  // _cp is the code point offset of UTF-16 offset off in the source.
+  _cp(off: number): number {
+    if (this._cps === null) {
+      const src = this._tokens.src;
+      const cps = new Int32Array(src.length + 1);
+      let n = 0;
+      for (let i = 0; i < src.length; i++) {
+        cps[i] = n;
+        const c = src.charCodeAt(i);
+        if (!(c >= 0xd800 && c <= 0xdbff && i + 1 < src.length)) {
+          n++;
+        }
+      }
+      cps[src.length] = n;
+      this._cps = cps;
+    }
+    return this._cps[off];
+  }
+
+  // _raw is, by token stream index, the token there: its index (>= 0) or a
+  // hidden token's (-1 - its index in Tokens.hidden).
+  _raw(): Int32Array {
+    if (this._rawOf === null) {
+      const ts = this._tokens;
+      const hidden = ts.hidden;
+      const raw = new Int32Array(ts.types.length + hidden.length);
+      const index = new Int32Array(ts.types.length);
+      let h = 0;
+      let k = 0;
+      for (let i = 0; i < ts.types.length; i++) {
+        while (h < hidden.length && hidden[h].next <= i) {
+          raw[k++] = -1 - h;
+          h++;
+        }
+        index[i] = k;
+        raw[k++] = i;
+      }
+      this._rawOf = raw;
+      this._rawIndex = index;
+    }
+    return this._rawOf;
+  }
+
+  // _token is token i: one of the Tokens, or past them one error recovery
+  // made up.
+  _token(i: number): Token {
+    let t = this._toks[i];
+    if (t === undefined) {
+      const ts = this._tokens;
+      if (i >= ts.types.length) {
+        const [typ, text, line, column] = this._walk!.conjured[i - ts.types.length];
+        t = new Token(typ, 0, -1, -1, -1, line, column, text);
+      } else {
+        this._raw();
+        const start = this._cp(ts.starts[i]);
+        t = new Token(ts.types[i], 0, start, this._cp(ts.ends[i]) - 1, this._rawIndex![i], ts.lines[i], ts.columns[i], ts.text(i));
+      }
+      this._toks[i] = t;
+    }
+    return t;
+  }
+
+  // _rawToken is the token at token stream index i.
+  _rawToken(i: number): Token {
+    const k = this._raw()[i];
+    if (k >= 0) {
+      return this._token(k);
+    }
+    const h = -1 - k;
+    let t = this._hiddenToks[h];
+    if (t === undefined) {
+      const ht = this._tokens.hidden[h];
+      t = new Token(ht.type, ht.channel, this._cp(ht.start), this._cp(ht.end) - 1, i, ht.line, ht.column,
+        this._tokens.src.slice(ht.start, ht.end));
+      this._hiddenToks[h] = t;
+    }
+    return t;
+  }
+
+  // _lt is the token stream's LT(k) where the parse is (or where prediction
+  // evaluates a predicate), reading ahead as ANTLR's stream does.
+  _lt(k: number): Token | null {
+    const w = this._walk!;
+    const pos = w.at >= 0 ? w.at : w.pos;
+    if (k === 0) {
+      return null;
+    }
+    if (k < 0) {
+      return pos + k < 0 ? null : this._token(pos + k);
+    }
+    const n = this._tokens.types.length;
+    const j = Math.min(pos + k - 1, n - 1);
+    w._read(j);
+    return this._token(j);
+  }
+
+  // _fill reads the whole stream, as the runtime's getText does.
+  _fill(): void {
+    this._walk!._read(this._tokens.types.length - 1);
+  }
+}
+`

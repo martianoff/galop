@@ -5,6 +5,22 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** code in parser rules in the native TypeScript parser: embedded
+  actions, semantic predicates (with `<fail=...>`), rule arguments, return
+  values and locals, `@init` and `@after`, every `$` reference, `@header`
+  and `@members`, run as ANTLR 4.13's TypeScript target runs them on its
+  `antlr4` runtime. The code is ANTLR's TypeScript translation of it, in a
+  `<Grammar>Parser` class with ANTLR's constants and the members code calls
+  (`this._input`, `this._ctx`, `this.state`, `getCurrentToken`,
+  `notifyErrorListeners`, `precpred`, `getInvokingContext`, ...), on ANTLR's
+  context classes; predicates are evaluated where ANTLR's JavaScript runtime
+  evaluates them. `differential/typescript/Code.g4` checks it against
+  ANTLR's TypeScript target: what the actions see, the contexts, and every
+  error, on valid programs and 3,000 mutants. The superClass,
+  contextSuperClass and TokenLabelType options, arguments of left-recursive
+  rules and attributes named like a context member (`depth`) are rejected
+  (see [design](docs/DESIGN.md#code-in-parser-rules)). The `antlr` flavor
+  leaves a grammar with code to ANTLR's own parser, which runs it.
 - **New:** a lexer grammar's `superClass` option (or `-DsuperClass=`), in
   the Go and Python lexers of every flavor and the TypeScript target's
   native lexer, where lexer code runs (as in ANTLR, a combined grammar's
@@ -70,9 +86,9 @@ lists every merged pull request.
   than `lexerDepth` was the case it missed. Each target's generation now
   starts with the check `-check` runs, so the two cannot drift apart. What
   generation writes but leaves incomplete is a new warning, 509, both after
-  generating and under `-check`: the native TypeScript parser module of a
-  grammar with actions or predicates, or the native Python one of a grammar
-  with code it rejects, which only raises an error when loaded. Under `-Werror` it stops the grammar, as other
+  generating and under `-check`: the native Python or TypeScript parser
+  module of a grammar with code it rejects, which only raises an error when
+  loaded. Under `-Werror` it stops the grammar, as other
   warnings do. A new test runs `-check` and generation over the corpus and
   the differential grammars for every target and flavor and compares what
   they report.
