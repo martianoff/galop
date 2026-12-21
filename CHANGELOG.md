@@ -98,8 +98,9 @@ lists every merged pull request.
   actions of the failed passes too. Every release from 0.1.0 to 0.16.0 did:
   with `gala.g4` and one action per top-level declaration, 16 of the GALA
   corpus's 723 files ran it 87 times too often. Now a grammar whose actions
-  cannot see the parser (no predicates, attributes, `@init` or `@after`, and
-  no `p`, `localctx` or `return` in its actions) keeps the rule functions'
+  cannot see the parser (no predicates, attributes, `@init` or `@after`, no
+  `p`, `localctx` or `return` in its actions, and no parser type named in
+  them or in the `@members`) keeps the rule functions'
   speed in the native flavor: each pass logs the actions it passes, and the
   successful pass's actions run after the parse, once each, in ANTLR's order
   (see [design](docs/DESIGN.md#code-in-parser-rules), "Deferred actions").

@@ -817,8 +817,9 @@ The actions format strings on every statement, which is most of the time on
 both sides.
 
 A grammar whose only code is embedded actions that cannot see the parser
-(no predicates, attributes, `@init` or `@after`, and no `p`, `localctx` or
-`return` in them: they only touch package state, such as the `@members`)
+(no predicates, attributes, `@init` or `@after`, no `p`, `localctx` or
+`return` in them, and no parser type named in them or in the `@members`:
+they only touch package state, such as the `@members`)
 keeps the native parser's speed in `ParseProg(ts)` and
 `ParseProgWithRecovery(ts)`: the parse logs the actions it passes, and once
 it has succeeded runs them, each once, in ANTLR's order (see
