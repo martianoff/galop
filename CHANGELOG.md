@@ -5,6 +5,18 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** lexer code and a lexer's superclass in the Java target's
+  `antlr` flavor: embedded actions, semantic predicates, `@lexer::header`,
+  `@lexer::members` and a lexer grammar's `superClass` option, which it
+  rejected with error 505, are generated as ANTLR 4.13.1's Java target
+  generates them, with ANTLR's `action` and `sempred` methods and imports.
+  The token loop is the runtime's `Lexer.nextToken`, so a superclass that
+  overrides `nextToken`, `emit` or `skip` works as with ANTLR's lexer; each
+  match runs on galop's DFA in the lexer's interpreter. Code that names
+  ANTLR's lexer class (`MyLexer.MODE`) compiles through a nested class of
+  that name. `//differential/java`'s `ActionsTest.java` checks the tokens,
+  errors and what the actions and an overriding superclass see against
+  ANTLR's Java runtime. The native flavor still rejects lexer code.
 - **Added:** the Java target's `antlr` flavor lexer: `-Dlanguage=Java
   -Dflavor=antlr` writes `<base>GalopLexer.java`, a subclass of ANTLR's Java
   runtime's `Lexer` that runs the native Java lexer's DFA and stands in for
@@ -37,9 +49,10 @@ lists every merged pull request.
   leaves a grammar with code to ANTLR's own parser, which runs it.
 - **New:** a lexer grammar's `superClass` option (or `-DsuperClass=`), in
   the Go, Python and TypeScript lexers of every flavor, where lexer code
-  runs (as in ANTLR, a combined grammar's `superClass` is its parser's). The
-  lexer extends the class as ANTLR 4.13.1's does: in Go it embeds it, in
-  Python and TypeScript it extends it, imported from the module of its name.
+  runs (as in ANTLR, a combined grammar's `superClass` is its parser's; see
+  above for the Java target). The lexer extends the class as ANTLR
+  4.13.1's does: in Go it embeds it, in Python and TypeScript it extends
+  it, imported from the module of its name.
   In the `antlr` flavors the token loop is the runtime's, so a superclass
   that overrides `NextToken`/`nextToken` or `Emit`/`emit` works as with
   ANTLR's lexer: the lexer only replaces the simulator, which matches on
@@ -54,7 +67,7 @@ lists every merged pull request.
   lexer rules, and the lexer's named actions (`@lexer::header`,
   `@lexer::members`, `@members` in a lexer grammar, Go's
   `@lexer::structmembers`), in the Go, Python and TypeScript lexers of every
-  flavor (the Java target rejects them for now). They are generated as ANTLR
+  flavor (see above for the Java target). They are generated as ANTLR
   4.13.1 generates them, with ANTLR's `action` and `sempred` methods and
   numbering: predicates are evaluated where ANTLR's lexer evaluates them,
   with the input, line and column there, and actions run on the accepted

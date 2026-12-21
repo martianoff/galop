@@ -27,8 +27,9 @@ func (t javaTarget) Language() string = "Java"
 //   - `native`: `<Grammar>Lexer.java` and `<Grammar>Parser.java`, classes
 //     with galop's own token arrays and tree and no dependency.
 //   - `antlr`: `<base>GalopLexer.java`, a subclass of ANTLR's Java runtime's
-//     Lexer that stands in for the lexer ANTLR generates, in front of
-//     ANTLR's parser. Its parser, which builds ANTLR's contexts, is not
+//     Lexer (or of the lexer grammar's superclass) that stands in for the
+//     lexer ANTLR generates, in front of ANTLR's parser, and runs the
+//     grammar's lexer code as ANTLR's does. Its parser, which builds ANTLR's contexts, is not
 //     written yet: a program keeps ANTLR's.
 val JavaFlavors = ArrayOf("native", "antlr")
 
@@ -128,14 +129,12 @@ func parserFile(in codegen.Input, opts codegen.Options, lexerClass string) Array
 // that galop's lexers do not support (lexgen.Problems); a lexer grammar's
 // superClass option, which the native lexer does not extend; a parser grammar
 // without the tokenVocab option; and names the parser class would declare
-// twice (apiClashes). The antlr flavor checks only the lexer: its code,
-// what galop's lexers do not support and the superClass option.
+// twice (apiClashes). The antlr flavor checks only the lexer, whose code it
+// runs and whose superclass it extends: what galop's lexers do not support.
 func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    if (antlrFlavor(opts)) lexerCodeRules(c) match {
-        case Array() => if (c.Lexer.IsDefined()) lexgen.Problems(c, g.Channels, opts).AppendAll(superClassUnsupported(g, opts)) else EmptyArray[string]()
-        case code => ArrayOf(actionsUnsupported(code))
-    }
-    else nativeCheck(g, c, opts)
+    if (!antlrFlavor(opts)) nativeCheck(g, c, opts)
+    else if (c.Lexer.IsDefined()) lexgen.Problems(c, g.Channels, opts)
+    else EmptyArray[string]()
 
 // nativeCheck is Check for the native flavor.
 func nativeCheck(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
@@ -156,11 +155,12 @@ func (t javaTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Option
     if (antlrFlavor(opts) && c.Parser.IsDefined()) ArrayOf("Java target: the antlr flavor writes no parser yet; use the parser ANTLR generates")
     else EmptyArray[string]()
 
-// superClassUnsupported is Check's error for a lexer grammar's superClass
-// option (diag.Unsupported's message, error 500): the Java target runs no
-// lexer code, which a superclass is for.
+// superClassUnsupported is the native flavor's error for a lexer grammar's
+// superClass option (diag.Unsupported's message, error 500): the native
+// lexer runs no lexer code, which a superclass is for; the antlr flavor's
+// extends it.
 func superClassUnsupported(g g4.Grammar, opts codegen.Options) Array[string] = lexgen.LexerSuperClass(g, opts) match {
-    case Some(base) => ArrayOf(diag.Unsupported.New(s"a lexer's superClass option ($base) in the Java target").Message)
+    case Some(base) => ArrayOf(diag.Unsupported.New(s"a lexer's superClass option ($base) in the Java target's native flavor").Message)
     case None() => EmptyArray[string]()
 }
 

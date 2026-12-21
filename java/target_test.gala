@@ -262,7 +262,7 @@ func TestSuperClassUnsupported(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "lexer grammar",
         Input = "lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n",
-        Expected = ArrayOf("galop does not support a lexer's superClass option (Base) in the Java target yet"),
+        Expected = ArrayOf("galop does not support a lexer's superClass option (Base) in the Java target's native flavor yet"),
     ),
     Case[string, Array[string]](
         Name = "combined grammar",
@@ -301,8 +301,8 @@ func TestAntlrLexer(t T) T {
     IsTrue(t5, !strings.Contains(code, "DEFAULT_MODE = "))
 }
 
-// TestAntlrCheck checks what the antlr flavor rejects: code in lexer rules,
-// not in parser rules, whose parser is ANTLR's.
+// TestAntlrCheck checks that the antlr flavor rejects no code: it runs the
+// lexer's, and the parser's is ANTLR's.
 func TestAntlrCheck(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
         val (g, c) = grammartest.Compile(src)
@@ -311,7 +311,7 @@ func TestAntlrCheck(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "lexer action",
         Input = "lexer grammar L;\nA : 'a' {n++;} ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules A) yet"),
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](Name = "parser action", Input = "grammar P;\ns : ID {n++;} EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](Name = "parser grammar without tokenVocab", Input = "parser grammar P;\ns : A EOF ;\n", Expected = EmptyArray[string]()),
@@ -333,10 +333,41 @@ func TestShortfalls(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](Name = "antlr flavor, lexer", Input = "antlr:lexer grammar L;\nA : 'a' ;\n", Expected = EmptyArray[string]()),
 )
 
-// TestAntlrSuperClass checks that the antlr flavor rejects a lexer
-// grammar's superClass option too.
-func TestAntlrSuperClass(t T) T {
-    val (g, c) = grammartest.Compile("lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n")
-    Eq(t, Target().Check(g, c, codegen.Options(Defines = antlrOptions.Defines.AppendAll(g.Options))),
-        ArrayOf("galop does not support a lexer's superClass option (Base) in the Java target yet"))
-}
+// TestAntlrLexerCode checks the antlr flavor's lexer of a grammar with
+// code or a superclass: Check accepts it, and the class runs the code in
+// ANTLR's action and sempred methods, with the lexer's header and members,
+// extends the superclass, and matches in a _GalopSimulator.
+func TestAntlrLexerCode(t T) T = RunCases[string, Array[string]](t,
+    (sub, src, want) => {
+        val (g, c) = grammartest.Compile(src)
+        val opts = codegen.Options(Defines = antlrOptions.Defines.AppendAll(g.Options), Package = "p")
+        val code = generateWith(src, opts).V2.Fold((_) => "", (files) => files.Head().Content)
+        want.FoldLeft(Eq(sub, Target().Check(g, c, opts), EmptyArray[string]()), (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+    },
+    Case[string, Array[string]](
+        Name = "action and predicate",
+        Input = "lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\n",
+        Expected = ArrayOf(
+            "public class LGalopLexer extends Lexer {\n",
+            "    _interp = new _GalopSimulator(this);\n",
+            "  @Override\n  public void action(RuleContext _localctx, int ruleIndex, int actionIndex) {\n",
+            "  private void A_action(RuleContext _localctx, int actionIndex) {\n    switch (actionIndex) {\n    case 0:\n      n++;\n      break;\n",
+            "    case 0:\n      return p;\n",
+            "  private abstract static class L extends LGalopLexer {\n",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "named actions",
+        Input = "grammar C;\n@lexer::header { import x.Y; }\n@lexer::members { int n = 0; }\ns : A EOF ;\nA : 'a' ;\n",
+        Expected = ArrayOf(
+            "package p;\n\n import x.Y; \nimport java.util.ArrayList;\n",
+            "  int n = 0; \n",
+            "  private abstract static class CLexer extends CGalopLexer {\n",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "superclass",
+        Input = "lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n",
+        Expected = ArrayOf("public class LGalopLexer extends Base {\n", "    _interp = new _GalopSimulator(this);\n"),
+    ),
+)

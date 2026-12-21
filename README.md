@@ -384,8 +384,10 @@ galop options:
   or predicates is an error (see [design](docs/DESIGN.md#the-java-target)).
   `-Dflavor=antlr` writes `<base>GalopLexer.java` (`CalcGalopLexer`), a subclass of ANTLR's
   Java runtime's `Lexer` that stands in for ANTLR's generated lexer in front
-  of ANTLR's parser; the flavor's parser, which builds ANTLR's contexts,
-  comes next (see [design](docs/DESIGN.md#the-java-antlr-flavor)).
+  of ANTLR's parser, and runs the grammar's lexer actions and predicates and
+  extends its `superClass`, as ANTLR's does; the flavor's parser, which
+  builds ANTLR's contexts, comes next (see
+  [design](docs/DESIGN.md#the-java-antlr-flavor)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
@@ -410,8 +412,8 @@ galop options:
   (a warning, as in ANTLR) tokens used but never defined. It also reports
   everything code generation for the chosen target (`-Dlanguage`, Go by
   default) and flavor would reject, as error 505 with generation's message
-  and position: lexer code in the Java target, code in parser rules
-  (predicates included) a target or flavor does not run (see
+  and position: lexer code in the Java target's native flavor, code in
+  parser rules (predicates included) a target or flavor does not run (see
   [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
   without the `tokenVocab` option its native parser needs, a bad
   `lexerDepth` or `nativePackage` option, a lexer whose start state needs
@@ -704,7 +706,7 @@ sources for a `go_library`.
   commands, in the Go and Python lexers of both flavors
 - embedded actions and predicates in lexer rules, and the lexer's named actions
   (`@lexer::header`, `@lexer::members`), in the Go, Python and TypeScript
-  targets, every flavor: the code is
+  targets, every flavor, and the Java target's `antlr` flavor: the code is
   the target language's, run as ANTLR runs it, and the native lexers give it the
   members of ANTLR's lexer (`text`, `type`, `line`, `column`, `pushMode`, the
   input's `LA`, ...; see
