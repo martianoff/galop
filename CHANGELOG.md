@@ -36,27 +36,25 @@ lists every merged pull request.
   (see [design](docs/DESIGN.md#code-in-parser-rules)). The `antlr` flavor
   leaves a grammar with code to ANTLR's own parser, which runs it.
 - **New:** a lexer grammar's `superClass` option (or `-DsuperClass=`), in
-  the Go and Python lexers of every flavor and the TypeScript target's
-  native lexer, where lexer code runs (as in ANTLR, a combined grammar's
-  `superClass` is its parser's; the TypeScript `antlr` flavor rejects it
-  for now, with error 505). The lexer extends the
-  class as ANTLR 4.13.1's does: in Go it embeds it, in Python and TypeScript
-  it extends it, imported from the module of its name. In the `antlr`
-  flavors the token loop is the runtime's, so a superclass that overrides
-  `NextToken`/`nextToken` or `Emit`/`emit` works as with ANTLR's lexer: the
-  lexer only replaces the simulator, which matches on galop's DFA. In the
-  native flavors the superclass adds members for the grammar's code.
-  Differential tests check the tokens, errors and what the actions and an
-  overriding superclass see against ANTLR's Go and Python runtimes. What
-  differs (a `type(T)` command is not a `SetType` call; Go errors are not held
-  back for galop's parser; the TypeScript import has the `.js` extension) is
-  listed in the [design](docs/DESIGN.md#a-lexers-superclass).
+  the Go, Python and TypeScript lexers of every flavor, where lexer code
+  runs (as in ANTLR, a combined grammar's `superClass` is its parser's). The
+  lexer extends the class as ANTLR 4.13.1's does: in Go it embeds it, in
+  Python and TypeScript it extends it, imported from the module of its name.
+  In the `antlr` flavors the token loop is the runtime's, so a superclass
+  that overrides `NextToken`/`nextToken` or `Emit`/`emit` works as with
+  ANTLR's lexer: the lexer only replaces the simulator, which matches on
+  galop's DFA. In the native flavors the superclass adds members for the
+  grammar's code. Differential tests check the tokens, errors and what the
+  actions and an overriding superclass see against ANTLR's Go, Python and
+  JavaScript runtimes. What differs (a `type(T)` command is not a `SetType`
+  call; Go errors are not held back for galop's parser; the TypeScript
+  import has the `.js` extension) is listed in the
+  [design](docs/DESIGN.md#a-lexers-superclass).
 - **New:** embedded actions `{...}` and semantic predicates `{...}?` in
   lexer rules, and the lexer's named actions (`@lexer::header`,
   `@lexer::members`, `@members` in a lexer grammar, Go's
-  `@lexer::structmembers`), in the Go and Python lexers of every flavor and
-  the TypeScript target's native lexer (the Java target and the TypeScript
-  `antlr` flavor reject them for now). They are generated as ANTLR
+  `@lexer::structmembers`), in the Go, Python and TypeScript lexers of every
+  flavor (the Java target rejects them for now). They are generated as ANTLR
   4.13.1 generates them, with ANTLR's `action` and `sempred` methods and
   numbering: predicates are evaluated where ANTLR's lexer evaluates them,
   with the input, line and column there, and actions run on the accepted
@@ -67,11 +65,11 @@ lists every merged pull request.
   ...), and their token arrays carry the texts actions set. The static DFA
   holds the predicates' decisions, so a lexer with predicates still matches
   without a runtime simulator, and a lexer without code is generated exactly
-  as before. Differential tests check the tokens, errors and what the actions
-  see against ANTLR's Go, Python and JavaScript runtimes. What differs from
-  ANTLR (where an action met before the end runs on a token ANTLR's cached
-  DFA serves, predicates at the end of the input, error 128 and warning 158)
-  is listed in the
+  as before. Differential tests check the tokens, errors and what the
+  actions see against ANTLR's Go, Python and JavaScript runtimes. What
+  differs from ANTLR (where an action met before the end runs on a token
+  ANTLR's cached DFA serves, predicates at the end of the input, error 128
+  and warning 158) is listed in the
   [design](docs/DESIGN.md#actions-and-predicates-in-lexer-rules).
 - **Added:** code in parser rules in the native Python parser: embedded
   actions, semantic predicates (with `<fail=...>`), rule arguments, return

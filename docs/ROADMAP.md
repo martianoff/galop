@@ -245,8 +245,8 @@ Grammar features ANTLR users rely on and galop does not read yet matter as much 
 languages: a project needs all of its grammar supported too. Lexer modes,
 `tokenVocab` (split lexer and parser grammars), the `caseInsensitive` option
 (grammar-wide or on a rule), Unicode property escapes (`\p{...}`) and embedded
-actions, predicates, named actions and the `superClass` option in lexers (in the Go
-and Python targets and the TypeScript native flavor, see [design](DESIGN.md#actions-and-predicates-in-lexer-rules)
+actions, predicates, named actions and the `superClass` option in lexers (in the Go,
+Python and TypeScript targets, see [design](DESIGN.md#actions-and-predicates-in-lexer-rules)
 and [superclass](DESIGN.md#a-lexers-superclass)) are done; the
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,

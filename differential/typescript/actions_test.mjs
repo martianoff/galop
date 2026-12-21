@@ -1,9 +1,10 @@
-// actions_test.mjs checks galop's native TypeScript lexer for TsActions.g4, a
+// actions_test.mjs checks galop's TypeScript lexers for TsActions.g4, a
 // lexer grammar with embedded actions and predicates, against ANTLR's.
 //
 // Usage: node actions_test.mjs <ANTLR lexer dir> <galop lexer dir> <ANTLR
-// lexer module> <galop lexer module> <inputs>, as lexer_test.mjs; the ANTLR
-// module is TsActions, which is also the native lexer class's name.
+// lexer module> <galop lexer module> <inputs> [<galop antlr-flavor module>],
+// as lexer_test.mjs; the ANTLR module is TsActions, which is also the native
+// lexer class's name.
 //
 // The inputs are a file of inputs, one a line, with backslash escapes (\n,
 // \t, \\, \xHH, \uHHHH), and mutants of each: code points inserted, removed
@@ -11,7 +12,9 @@
 // channel, text, line, column, through EOF), with the texts the actions set,
 // and token recognition errors, and its actions must log what ANTLR's log;
 // where ANTLR's lexer throws (popMode with no saved mode), galop's must throw
-// a LexerModeError after the same log.
+// a LexerModeError after the same log. With an antlr-flavor module, its
+// lexer must give ANTLR's tokens, errors and log too, and throw where ANTLR's
+// throws.
 //
 // It exits 1 on any mismatch.
 
@@ -20,16 +23,18 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CharStreams, ErrorListener } from "antlr4";
 
-const [antlrDir, galopDir, antlrModule, galopModule, inputsPath] = process.argv.slice(2);
+const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, flavorModule] = process.argv.slice(2);
 
 const Lexer = (await import(pathToFileURL(join(antlrDir, antlrModule + ".js")).href)).default;
 const native = await import(pathToFileURL(join(galopDir, galopModule + ".js")).href);
+const FlavorLexer = flavorModule === undefined ? null :
+  (await import(pathToFileURL(join(galopDir, flavorModule + ".js")).href)).default;
 
-// antlrTokens are ANTLR's lexer's tokens of text, through EOF, as [type,
-// channel, text, line, column], its errors and its actions' log; thrown is
-// set when it throws.
-function antlrTokens(text) {
-  const lexer = new Lexer(CharStreams.fromString(text));
+// antlrTokens are the tokens of text of ANTLR's lexer, or another class like
+// it, through EOF, as [type, channel, text, line, column], its errors and its
+// actions' log; thrown is set when it throws.
+function antlrTokens(text, cls = Lexer) {
+  const lexer = new cls(CharStreams.fromString(text));
   lexer.removeErrorListeners();
   const tokens = [];
   const errors = [];
@@ -145,6 +150,13 @@ for (const text of inputs) {
   if (show(got) !== show(want)) {
     failures++;
     console.log("%s:\n galop %s\n ANTLR %s", show(text), show(got), show(want));
+  }
+  if (FlavorLexer !== null) {
+    const flavor = antlrTokens(text, FlavorLexer);
+    if (show(flavor) !== show(want)) {
+      failures++;
+      console.log("%s, antlr flavor:\n galop %s\n ANTLR %s", show(text), show(flavor), show(want));
+    }
   }
   if (want.errors && want.errors.length > 0) {
     withErrors++;
