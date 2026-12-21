@@ -17,7 +17,7 @@ import (
 // file name.
 func NativePythonLexerFile(in codegen.Input, opts codegen.Options, name string) Either[Array[string], codegen.OutputFile] =
     buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativePython(d, in.Grammar.Name, in.Grammar.Channels,
-        LexerNamedActions(in.Grammar), isCombined(in.Grammar))))
+        LexerNamedActions(in.Grammar), isCombined(in.Grammar), LexerSuperClass(in.Grammar, opts))))
 
 // pyNativeNames are the module-level names the native lexer declares itself.
 // A token named like one of them (`Tokens`) gets a trailing underscore.
@@ -39,9 +39,10 @@ func NativePyName(name string) string = if (pyNativeNames.Contains(name)) name +
 //
 // A grammar with code (embedded actions, predicates or the named actions
 // named) gets a lexer class, named as ANTLR's (combined says the grammar is
-// a combined one), for its code to run in, and lex runs a new one.
+// a combined one), for its code to run in, and lex runs a new one. So does a
+// grammar with a superclass (superClass), which the class then extends.
 func EmitNativePython(d DFA, grammar string, channels Array[string],
-    named HashMap[string, string] = EmptyHashMap[string, string](), combined bool = false) string {
+    named HashMap[string, string] = EmptyHashMap[string, string](), combined bool = false, superClass Option[string] = None[string]()) string {
     val vocab = d.Model.ATN.Vocab
     val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
         val lit = vocab.LiteralName(t).Map((l) => "  # " + l).GetOrElse("")
@@ -55,14 +56,17 @@ func EmitNativePython(d DFA, grammar string, channels Array[string],
         pyModuleList("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         pyModuleList("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
-    val code = d.Model.HasCode() || named.NonEmpty()
+    val code = d.Model.HasCode() || named.NonEmpty() || superClass.IsDefined()
     val body = if (code) {
         val className = NativePyName(if (combined) grammar + "Lexer" else grammar)
         val (consts, classNames) = pyClassNames(d, grammar, channels, combined)
         val members = namedAction(named, "members", "    ")
-        pyNativeLexerTemplate + namedAction(named, "header", "") + (if (named.Contains("header")) "\n\n" else "") +
+        val imports = namedAction(named, "header", "") + superClass.Map(pySuperImport).GetOrElse("")
+        pyNativeLexerTemplate + imports + (if (imports != "") "\n\n" else "") +
             pyNativeCodeTokensTemplate + fill(pyNativeCodeClassTemplate, "@CLASS@", className, "@CONSTS@", consts, "@NAMES@", classNames,
-                "@MEMBERS@", if (members == "") "" else members + "\n") +
+                "@MEMBERS@", if (members == "") "" else members + "\n",
+                "@BASE@", superClass.Map((base) => s"($base)").GetOrElse(""),
+                "@SUPERINIT@", superClass.Map((_) => "        super().__init__()\n").GetOrElse("")) +
             pyCodeMethods(d) + "\n\n" + fill(pyNativeCodeLexTemplate, "@CLASS@", className)
     } else pyNativeLexerTemplate + pyNativeTokensTemplate + pyNativeLexTemplate
     val tables = if (code) pyTables(d, true) else pyTables(d)

@@ -19,7 +19,7 @@ import (
 // grammar as file name.
 func NativeTypeScriptLexerFile(in codegen.Input, opts codegen.Options, name string) Either[Array[string], codegen.OutputFile] =
     buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeTypeScript(d, in.Grammar.Name, in.Grammar.Channels,
-        LexerNamedActions(in.Grammar), isCombined(in.Grammar))))
+        LexerNamedActions(in.Grammar), isCombined(in.Grammar), LexerSuperClass(in.Grammar, opts))))
 
 // tsNativeNames are the names the native lexer module exports itself, and
 // those of the parser module, which re-exports the lexer's: a declaration
@@ -66,9 +66,10 @@ func NativeTsName(name string) string =
 //
 // A grammar with code (embedded actions, predicates or the named actions
 // named) gets a lexer class, named as ANTLR's (combined says the grammar is
-// a combined one), for its code to run in, and lex runs a new one.
+// a combined one), for its code to run in, and lex runs a new one. So does a
+// grammar with a superclass (superClass), which the class then extends.
 func EmitNativeTypeScript(d DFA, grammar string, channels Array[string],
-    named HashMap[string, string] = EmptyHashMap[string, string](), combined bool = false) string {
+    named HashMap[string, string] = EmptyHashMap[string, string](), combined bool = false, superClass Option[string] = None[string]()) string {
     val vocab = d.Model.ATN.Vocab
     val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
         val lit = vocab.LiteralName(t).Map((l) => " // " + l).GetOrElse("")
@@ -82,10 +83,15 @@ func EmitNativeTypeScript(d DFA, grammar string, channels Array[string],
         tsStringList("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         tsStringList("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
-    val code = d.Model.HasCode() || named.NonEmpty()
+    val code = d.Model.HasCode() || named.NonEmpty() || superClass.IsDefined()
     val className = NativeTsName(if (combined) grammar + "Lexer" else grammar)
-    val body = if (code) fill(tsNativeCodeLexerTemplate, "@HEADER@", namedAction(named, "header", "")) +
-        fill(tsNativeCodeClassTemplate, "@CLASS@", className, "@STATICS@", tsStatics(d.Model),
+    // ANTLR's lexer imports its superclass as the default export of the
+    // module of its name, next to the lexer's; with the .js extension, as
+    // galop's modules import each other, so that Node.js runs them.
+    val imports = namedAction(named, "header", "") + superClass.Map((base) => s"import $base from \"./$base.js\";\n").GetOrElse("")
+    val body = if (code) fill(tsNativeCodeLexerTemplate, "@HEADER@", imports) +
+        fill(tsNativeCodeClassTemplate, "@CLASS@", className, "@EXTENDS@", superClass.Map((base) => s" extends $base").GetOrElse(""),
+            "@STATICS@", tsStatics(d.Model),
             "@MEMBERS@", namedAction(named, "members", "  "), "@METHODS@", tsCodeMethods(d))
         else tsNativeLexerTemplate + tsNativeLexTemplate
     val tables = if (code) tsTables(d, className) else tsTables(d)

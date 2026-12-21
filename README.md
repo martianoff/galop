@@ -703,6 +703,11 @@ sources for a `go_library`.
   members of ANTLR's lexer (`text`, `type`, `line`, `column`, `pushMode`, the
   input's `LA`, ...; see
   [design](docs/DESIGN.md#actions-and-predicates-in-lexer-rules))
+- a lexer grammar's `superClass` option, in the same targets: the lexer extends
+  the class, as ANTLR's does; in the `antlr` flavors the superclass may override
+  `NextToken`/`nextToken` and the other lexer methods, and in the native flavors
+  it adds members for the grammar's code (see
+  [design](docs/DESIGN.md#a-lexers-superclass))
 - the `caseInsensitive` option (ANTLR 4.10+), on a lexer or combined grammar
   (`options { caseInsensitive = true; }`) and on a lexer rule, overriding the
   grammar's (`ID options { caseInsensitive = false; } : [a-z]+ ;`), with ANTLR's

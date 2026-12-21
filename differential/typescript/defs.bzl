@@ -352,7 +352,7 @@ def ts_port_test(name, parsers, grammar_name, port, samples):
         deps = ["@rules_python//python/runfiles"],
     )
 
-def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = ["lexer_test.mjs"], antlr_flavor = True):
+def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = ["lexer_test.mjs"], antlr_flavor = True, galop_grammar = None, galop_srcs = []):
     """Checks galop's TypeScript lexers of a lexer grammar against ANTLR's.
 
     It generates and compiles ANTLR 4.13.1's TypeScript lexer and galop's,
@@ -370,7 +370,12 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
         actions_test.mjs, as `<name>_<script>_test` (`<name>_actions_test`).
       antlr_flavor: whether the antlr flavor's lexer is generated and
         checked too; False for a grammar it rejects (lexer code).
+      galop_grammar: the grammar galop's lexers are generated from, when not
+        grammar: one that must lex as grammar does.
+      galop_srcs: TypeScript files galop's lexers import, compiled with them,
+        such as their superclass.
     """
+    galop_grammar = galop_grammar or grammar
     base = grammar_name[:-len("Lexer")] if grammar_name.endswith("Lexer") and grammar_name != "Lexer" else grammar_name
     galop_module = base.lower() + "_lexer"
     flavor_module = base + "GalopLexer"
@@ -395,7 +400,7 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
             $(location //cmd/galop) -Dlanguage=TypeScript -Dflavor=antlr {defines} -Xexact-output-dir -o $(RULEDIR)/{name}/galop_ts $(location {grammar})"""
     native.genrule(
         name = name + "_galop_ts",
-        srcs = ["//cmd/galop", grammar],
+        srcs = ["//cmd/galop", galop_grammar],
         outs = [name + "/galop_ts/" + m + ".ts" for m in galop_modules],
         cmd = ("""
             set -e
@@ -403,14 +408,19 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
                (flavor_cmd if antlr_flavor else "") + "\n        ").format(
             defines = " ".join(["-D" + d for d in defines]),
             name = name,
-            grammar = grammar,
+            grammar = galop_grammar,
         ),
     )
+
+    # The sources galop's lexers import, compiled next to them.
+    extra = [src.rsplit("/", 1)[-1].rsplit(":", 1)[-1][:-len(".ts")] for src in galop_srcs]
+    compiled = galop_modules + extra
+
     # The antlr flavor's lexer imports the antlr4 package's declarations.
     native.genrule(
         name = name + "_galop_js",
-        srcs = [":" + name + "_galop_ts"],
-        outs = [name + "/galop/" + m + ".js" for m in galop_modules],
+        srcs = [":" + name + "_galop_ts"] + galop_srcs,
+        outs = [name + "/galop/" + m + ".js" for m in compiled],
         cmd = """
             set -e
             src=$(RULEDIR)/{name}_galop_src
@@ -425,12 +435,12 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
             node = _NODE,
             tsc = _TSC,
             flags = _GALOP_TSC,
-            files = " ".join(['"$$src"/' + m + ".ts" for m in galop_modules]),
+            files = " ".join(['"$$src"/' + m + ".ts" for m in compiled]),
         ),
         tools = [_NODE, _TSC, "@npm_typescript//:files", "@npm_antlr4//:files", "@npm_antlr4//:package.json"],
     )
 
-    modules = [":" + name + "/antlr/" + grammar_name + ".js"] + [":" + name + "/galop/" + m + ".js" for m in galop_modules]
+    modules = [":" + name + "/antlr/" + grammar_name + ".js"] + [":" + name + "/galop/" + m + ".js" for m in compiled]
     for script in scripts:
         py_test(
             name = name + ("" if script == "lexer_test.mjs" else "_" + script[:-len("_test.mjs")]) + "_test",
@@ -439,7 +449,7 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
             main = "node_run.py",
             args = ["$(rlocationpath " + _NODE + ")"] +
                    ["--file", "antlr/" + grammar_name + ".js=$(rlocationpath " + modules[0] + ")"] +
-                   [arg for m in galop_modules for arg in ["--file", "galop/" + m + ".js=$(rlocationpath :" + name + "/galop/" + m + ".js)"]] +
+                   [arg for m in compiled for arg in ["--file", "galop/" + m + ".js=$(rlocationpath :" + name + "/galop/" + m + ".js)"]] +
                    _package("antlr4", "@npm_antlr4") +
                    ["--file", script + "=$(rlocationpath :" + script + ")", "--",
                     script, "dir:antlr", "dir:galop", grammar_name, galop_module,
