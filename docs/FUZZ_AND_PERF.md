@@ -585,7 +585,10 @@ Both kinds of number are set from CI runs (ubuntu-latest), as the baseline's not
 says: allocation depends on the V8 version, so a local Node.js measures its own.
 The baseline is the median of three CI runs. On those runs galop took 0.15 to
 0.16 of the faster ANTLR runtime's time on the GALA corpus, and 0.31 to 0.36 on
-SigNoz's expressions.
+SigNoz's expressions. The antlr flavor took 0.30 to 0.33 of `antlr4`'s
+time on the GALA corpus, 0.80 to 0.85 on SigNoz's 1 KB queries, and 1.02 to
+1.10 on SigNoz's single expressions, where building ANTLR's contexts costs
+about what ANTLR's whole SLL parse does.
 
 ## The Java gate
 
