@@ -54,23 +54,37 @@ val parserNames = ArrayOf("p", "localctx", "_la", "_alt", "_x", "_p", "_parentct
 // identifier matches a Go identifier or keyword.
 val identifier = regexp.MustCompile(`[\p{L}\p{N}_]+`)
 
+// parserTypeWords are parts of a word that names a parser, its contexts or
+// its tokens (`ExprParser`, `*antlr.Parser`, `ExprParserRuleContext`,
+// `ExprTokenStream`), or one of the generated parser's own package-level
+// names (the internal prefix `<Base>Galop`, as in the pool of parsers).
+val parserTypeWords = ArrayOf("Parser", "Context", "TokenStream", "Galop")
+
 // readsParser says whether Go code text may read the parser or leave the
-// code around it: it has one of parserNames as a whole word, in a string or
-// a comment too.
+// code around it: it has one of parserNames as a whole word, or a word with
+// one of parserTypeWords in it, in a string or a comment too.
 func readsParser(text string) bool =
-    ArrayFromSlice(identifier.FindAllString(text, -1)).Exists((w) => parserNames.Contains(w))
+    ArrayFromSlice(identifier.FindAllString(text, -1)).Exists((w) => parserNames.Contains(w) || mentionsParserType(w))
+
+// mentionsParserType says whether Go code text has one of parserTypeWords in
+// it: code that may keep or reach a parser.
+func mentionsParserType(text string) bool = parserTypeWords.Exists((p) => strings.Contains(text, p))
 
 // defers says e is a native code grammar whose actions are deferred: its
-// code is embedded actions alone, none with an attribute reference or with
-// one of parserNames, and no rule has arguments, return values, locals,
-// @init or @after. Its first pass then runs over the input once: a grammar
-// with actions is never repaired, so it has no items to retry, and every
-// pass starts from the first token.
+// code is embedded actions alone, none with an attribute reference or one
+// that readsParser, no rule has arguments, return values, locals, @init or
+// @after, and its @members and @header (the parser's and the lexer's, all
+// top-level code of the package) mention no parser type
+// (mentionsParserType), so neither keeps a parser an action could reach
+// through a function they declare. Its first pass then runs over the input
+// once: a grammar with actions is never repaired, so it has no items to
+// retry, and every pass starts from the first token.
 func (e env) defers() bool = e.flavor match {
     case NativeFlavor(_) => e.code match {
         case Some(c) => deferredActions(e).NonEmpty() &&
             e.parser.Codes.ForAll((s) => !s.Predicate && !strings.Contains(s.Body, "$") && !readsParser(s.Body)) &&
-            c.Grammar.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()) && !retriesItems(e)
+            c.Grammar.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()) && !retriesItems(e) &&
+            !c.Grammar.Actions.Exists((a) => (a.Name == "members" || a.Name == "header") && mentionsParserType(a.Body))
         case None() => false
     }
     case _ => false

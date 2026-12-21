@@ -1327,8 +1327,19 @@ reference, and no name the action could reach the parser through in ANTLR's
 rule method (`p`, `localctx`, `_la`, `_alt`, the left-recursion locals, the
 `errorExit` label) or a statement that leaves the action (`return`,
 `break`, `continue`, `goto`, `fallthrough`, `defer`), read as whole words,
-in strings and comments too. Such an action reads and writes only package
-state: the `@members`, its own variables, the lexer's state. The grammar
+and no word with `Parser`, `Context`, `TokenStream` or `Galop` in it (a
+parser type, `*antlr.Parser`, a context or token stream type, or the
+generated parser's own package-level names, such as its pool of parsers),
+in strings and comments too; nor may the `@members` or `@header`, the
+parser's or the lexer's, mention one, as they would to keep a parser in a
+package variable. The test is lexical, so it is a rule for the grammar's
+author too: an action must not reach the parser indirectly, through a
+function or variable of user code outside the grammar that holds one,
+since galop cannot see it. Within that rule an action reads and writes only
+package state: the `@members`, its own variables, the lexer's state. No
+generated code makes a parser reachable from package scope other than
+through those names: the parsers live in the pool and in the values the
+caller holds. The grammar
 keeps its rule functions, and `ParseX` and `ParseXWithRecovery` parse with
 them as a grammar without code is parsed, SLL first, with the search and the
 LL pass after a failure. Each action logs its number rather than running
@@ -1338,9 +1349,11 @@ has no items, and every pass runs over the input once from its first token.
 When the parse succeeds, its last pass built ANTLR's tree (see [Why the
 first pass is exact](#why-the-first-pass-is-exact)): it went through the
 same alternatives as ANTLR's parse, so it passed the same actions in the
-same order, and `PFXRunAction` runs them in the log's order, each once. The
-actions run after the parse rather than during it, which they cannot see,
-since nothing they read changes in between. A parse that fails, or tokens
+same order, and `PFXRunAction` runs them in the log's order, each once. So
+every action runs after the parse has ended, rather than at its place in
+the parse: one that reached the parser after all would see it at its end.
+Within the rule they cannot tell, since nothing they read changes in
+between. A parse that fails, or tokens
 with a lexer error, go to the walk with no action run, and the walk runs
 them as ANTLR does. The `X(args)` and `ParseX` methods, which return ANTLR's
 contexts, always use the walk. `differential/deferred` holds the actions
