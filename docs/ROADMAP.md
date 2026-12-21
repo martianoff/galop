@@ -215,7 +215,7 @@ flowchart LR
     L["1. native lexer:<br/>token arrays, no runtime"] --> P["2. parser: tree, static<br/>decisions, SLL then LL"]
     P --> E["3. ANTLR's first<br/>syntax error"]
     E --> R["4. error recovery"]
-    R --> O["5. guessing, brackets,<br/>repair, as in Go"]
+    R --> O["5. Go's prediction<br/>speedups, where they pay"]
 ```
 
 1. **Native lexer** (`-Dflavor=native`, done): the token list as parallel arrays, the
@@ -229,7 +229,10 @@ flowchart LR
 5. **The Go target's prediction speedups** (guessing first pass, bracket
    abstraction, repair, the full-context cache), each where it pays in Python.
    Done: an SLL first pass, exact by the Go first pass's argument, and the
-   full-context cache. Bracket abstraction and guessing are not ported yet.
+   full-context cache. Bracket abstraction and guessing don't pay in Python:
+   runtime prediction is 6.4% of a warm parse of GALA sources, the one
+   workload they cover, so they could save at most about 5%
+   (see [DESIGN.md](DESIGN.md#the-native-python-parser)).
 6. **The antlr flavor** (done): a subclass of ANTLR's generated parser that
    parses with the native parser and builds ANTLR's contexts, for projects whose
    code walks ANTLR's trees (omegaconf, Hydra).

@@ -1760,6 +1760,30 @@ that its lexer module is still written.
   its automaton the second time it is predicted: building states for
   predictions that never repeat costs memory and collector time. The cache
   holds at most 4,096 start states and is emptied when full.
+- **Not ported: guessing and bracket abstraction.** In the Go target they
+  make the first pass predict less: a decision the guess plan lets guess
+  takes its smallest alternative, and a wrong guess is searched for; a
+  scanned or bounded decision reads a small automaton that skips a bracketed
+  group as one symbol. In Python they could save at most the time runtime
+  prediction takes, and that is small. Measured on the Python perf gate's
+  workloads on CPython 3.12, with every prediction (`_adaptive`) of a warm
+  pass recorded with its inputs and replayed alone:
+
+  | Workload | Predictions per pass | Share of a warm pass | Decisions the Go guess plan covers |
+  |---|---|---|---|
+  | gala (241 files) | 32,793 | 6.4% | all of them |
+  | plan (300 expressions) | 1,529 | 9.6% | none: precedence decisions |
+  | grule (200 rule sets) | 4,331 | 27.7% | none: precedence decisions, nearly all predicted with full context |
+  | cel (300 expressions) | 0 | 0% | none |
+
+  Only gala.g4 has decisions the plan covers. Over the same lookahead, a scan
+  that steps an automaton per symbol and skips groups (57% fewer steps than
+  tokens) took 11 ms, against prediction's 52 ms, in an 882 ms pass. That
+  saves at most 5% of the parse, before the search's replays and the
+  per-decision dispatch, which is not worth the plan, the automata and the
+  search in every generated module. Grule's and Plan's prediction time is in
+  precedence decisions predicted with full context, which neither speedup
+  changes.
 - **Threads.** Parses may run on several threads at once, into one module.
   The caches they share (the interned prediction contexts, their merges, the
   SLL DFAs and the full-context cache) are filled as parses run. Interning
