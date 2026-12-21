@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Java target's native parser: for a combined grammar, or a
+  parser grammar with `tokenVocab`, `-Dlanguage=Java` also writes
+  `<Grammar>Parser.java`, a class with no dependency whose
+  `parse<Rule>(tokens)` builds the tree ANTLR 4.13's Java parser builds and
+  throws `ParseError` with ANTLR's first syntax error. The tree has ANTLR's
+  getters, a class per rule and labeled alternative, a listener and, with
+  `-visitor`, a visitor. Any number of threads may parse at once. It is
+  checked against ANTLR's Java runtime on the test grammars and the GALA
+  corpus, and the Java performance gate measures it. Error recovery and the
+  `antlr` flavor follow (see [design](docs/DESIGN.md#the-java-target)).
 - **Added:** a Java target, first stage: `-Dlanguage=Java` writes
   `<Grammar>Lexer.java`, a native lexer class with no dependency whose
   `lex(src)` gives the tokens and token recognition errors ANTLR 4.13's Java
@@ -30,6 +40,9 @@ lists every merged pull request.
   performance gate now times and counts the antlr flavor's recovering
   method on its `recovery` input, against ANTLR's generated method.
 
+  (`//differential/java:perfgate`). A grammar with embedded actions or
+  semantic predicates is an error for the Java target (see
+  [design](docs/DESIGN.md#the-java-target)).
 - **Added:** Unicode property escapes in lexer sets, `\p{...}` and
   `\P{...}`, for every target and flavor: general categories (`\p{Lu}`,
   `\p{Letter}`), scripts and blocks (`\p{Greek}`, `\p{Script=Latin}`,

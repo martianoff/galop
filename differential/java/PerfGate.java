@@ -5,6 +5,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,14 +15,26 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.antlr.v4.runtime.BailErrorStrategy;
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.DefaultErrorStrategy;
 import org.antlr.v4.runtime.Lexer;
+import org.antlr.v4.runtime.Parser;
+import org.antlr.v4.runtime.ParserRuleContext;
+import org.antlr.v4.runtime.RecognitionException;
+import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.TokenStream;
+import org.antlr.v4.runtime.atn.PredictionMode;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 
 /**
  * PerfGate is the Java performance gate: it measures galop's native Java
- * lexers against ANTLR's Java lexers and has perfjudge judge the numbers
+ * lexers and parsers against ANTLR's Java lexers and parsers and has
+ * perfjudge judge the numbers
  * against differential/perf/java_baseline.json, with the rules of the other
  * gates (see docs/FUZZ_AND_PERF.md).
  *
@@ -29,13 +42,20 @@ import org.antlr.v4.runtime.Token;
  * [--json=&lt;file&gt;] [--update=&lt;path&gt;] [--enforce=true]
  * [--rounds=N] &lt;workload&gt;..., each workload four arguments: &lt;name&gt;
  * &lt;ANTLR lexer class&gt; &lt;galop lexer class&gt; &lt;inputs&gt;, the
+ * classes of a parsing workload a prefix and a rule instead
+ * (antlrgen.FilterQuery#query: its Lexer and Parser classes), the
  * inputs "json:&lt;rloc&gt;" (a JSON array of strings), "join:&lt;bytes&gt;:&lt;n&gt;:&lt;rloc&gt;"
  * (n inputs of about that many bytes joined from them; see Inputs.join) or
  * "nth:&lt;n&gt;:&lt;rloc&gt;" (every nth file of a corpus manifest).
  *
  * <p>ANTLR's lexer runs at its fastest: its nextToken loop with no error
  * listener, its DFA cache shared by every lexer of the process as ANTLR
- * shares it. galop's runs lex.
+ * shares it. galop's runs lex. A parsing workload lexes and parses: ANTLR's
+ * parser at its fastest (SLL prediction with BailErrorStrategy, then LL
+ * where that fails), with no error listener and its DFAs shared as ANTLR
+ * shares them, against galop's parse&lt;Rule&gt; over lex's tokens; ANTLR's
+ * parser in its default LL mode is timed warm too, reported, not judged
+ * ("antlr-ll-ms"). It keeps the inputs both parse without an error.
  *
  * <ul>
  *   <li>Ratio "&lt;name&gt;/w1/warm/native-vs-antlr": galop's warm time over
@@ -48,7 +68,7 @@ import org.antlr.v4.runtime.Token;
  *       decoding, the interpreter and the JIT's first tiers included), galop
  *       over ANTLR, the medians of seven JVMs each.
  *   <li>Counter "native/&lt;name&gt;/bytes-per-pass": the bytes galop's lexer
- *       allocates in one warm pass, the median of seven (the JVM's
+ *       (or lexer and parser) allocates in one warm pass, the median of seven (the JVM's
  *       per-thread allocation counter). It does not depend on the machine's
  *       speed or load.
  * </ul>
@@ -78,6 +98,115 @@ public final class PerfGate {
       }
       return n;
     };
+  }
+
+  /**
+   * antlrParse lexes and parses with ANTLR's classes prefix + Lexer and
+   * Parser; it returns the tree's last token. With sll it parses as ANTLR
+   * parses at its fastest, in two stages: SLL prediction with
+   * BailErrorStrategy, and LL with the default error strategy where that
+   * fails; without, in its default LL mode.
+   */
+  static Engine antlrParse(String prefix, String rule, boolean sll) throws ReflectiveOperationException {
+    MethodHandle lexer = MethodHandles.publicLookup()
+        .findConstructor(Class.forName(prefix + "Lexer"), MethodType.methodType(void.class, CharStream.class))
+        .asType(MethodType.methodType(Lexer.class, CharStream.class));
+    Class<?> pc = Class.forName(prefix + "Parser");
+    MethodHandle parser = MethodHandles.publicLookup()
+        .findConstructor(pc, MethodType.methodType(void.class, TokenStream.class))
+        .asType(MethodType.methodType(Parser.class, TokenStream.class));
+    MethodHandle parse = MethodHandles.publicLookup().unreflect(pc.getMethod(rule))
+        .asType(MethodType.methodType(ParserRuleContext.class, Parser.class));
+    return (text) -> {
+      Lexer l = (Lexer) lexer.invokeExact((CharStream) CharStreams.fromString(text));
+      l.removeErrorListeners();
+      CommonTokenStream tokens = new CommonTokenStream(l);
+      Parser p = (Parser) parser.invokeExact((TokenStream) tokens);
+      p.removeErrorListeners();
+      ParserRuleContext tree;
+      if (sll) {
+        p.getInterpreter().setPredictionMode(PredictionMode.SLL);
+        p.setErrorHandler(new BailErrorStrategy());
+        try {
+          tree = (ParserRuleContext) parse.invokeExact(p);
+        } catch (ParseCancellationException e) {
+          tokens.seek(0);
+          p.reset();
+          p.getInterpreter().setPredictionMode(PredictionMode.LL);
+          p.setErrorHandler(new DefaultErrorStrategy());
+          tree = (ParserRuleContext) parse.invokeExact(p);
+        }
+      } else {
+        tree = (ParserRuleContext) parse.invokeExact(p);
+      }
+      return tree.getStop() == null ? 0 : tree.getStop().getTokenIndex();
+    };
+  }
+
+  /** galopParse lexes and parses with galop's classes prefix + Lexer and Parser; it returns the tree's last token. */
+  static Engine galopParse(String prefix, String rule) throws ReflectiveOperationException {
+    Class<?> lc = Class.forName(prefix + "Lexer");
+    Class<?> tokens = Class.forName(prefix + "Lexer$Tokens");
+    Class<?> pc = Class.forName(prefix + "Parser");
+    MethodHandle lex = MethodHandles.publicLookup()
+        .findStatic(lc, "lex", MethodType.methodType(tokens, String.class));
+    Method entry = pc.getMethod("parse" + Character.toUpperCase(rule.charAt(0)) + rule.substring(1), tokens);
+    MethodHandle parse = MethodHandles.publicLookup().unreflect(entry)
+        .asType(MethodType.methodType(Object.class, tokens));
+    MethodHandle stop = MethodHandles.publicLookup()
+        .findVirtual(Class.forName(prefix + "Parser$Node"), "stop", MethodType.methodType(int.class))
+        .asType(MethodType.methodType(int.class, Object.class));
+    MethodHandle run = MethodHandles.filterReturnValue(MethodHandles.filterReturnValue(lex, parse), stop);
+    return (text) -> (int) run.invokeExact(text);
+  }
+
+  /**
+   * parsesCleanly says whether ANTLR's parser prefix + Parser parses text as
+   * rule without a syntax error, its lexer without a token recognition
+   * error, and galop's parser galopPrefix + Parser too.
+   */
+  static boolean parsesCleanly(String prefix, String galopPrefix, String rule, String text) throws Throwable {
+    int[] errors = {0};
+    BaseErrorListener count = new BaseErrorListener() {
+      @Override
+      public void syntaxError(Recognizer<?, ?> r, Object symbol, int line, int column, String msg, RecognitionException e) {
+        errors[0]++;
+      }
+    };
+    Lexer l = (Lexer) Class.forName(prefix + "Lexer").getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
+    l.removeErrorListeners();
+    l.addErrorListener(count);
+    Parser p = (Parser) Class.forName(prefix + "Parser").getConstructor(TokenStream.class).newInstance(new CommonTokenStream(l));
+    p.removeErrorListeners();
+    p.addErrorListener(count);
+    p.getClass().getMethod(rule).invoke(p);
+    if (errors[0] > 0) {
+      return false;
+    }
+    try {
+      galopParse(galopPrefix, rule).run(text);
+      return true;
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** engine is the engine of class spec: a lexer class, or prefix#rule for a parser. */
+  static Engine engine(String kind, String spec) throws ReflectiveOperationException {
+    int hash = spec.indexOf('#');
+    if (hash < 0) {
+      return kind.equals("antlr") ? antlr(spec) : galop(spec);
+    }
+    String prefix = spec.substring(0, hash);
+    String rule = spec.substring(hash + 1);
+    switch (kind) {
+      case "antlr":
+        return antlrParse(prefix, rule, true);
+      case "antlr-ll":
+        return antlrParse(prefix, rule, false);
+      default:
+        return galopParse(prefix, rule);
+    }
   }
 
   static Engine galop(String className) throws ReflectiveOperationException {
@@ -194,7 +323,7 @@ public final class PerfGate {
       i = j + 1 + n + 1;
     }
     long t0 = System.nanoTime();
-    Engine e = engine.equals("antlr") ? antlr(className) : galop(className);
+    Engine e = engine(engine, className);
     sink += pass(e, texts);
     System.out.println((System.nanoTime() - t0) / 1e6);
   }
@@ -271,9 +400,25 @@ public final class PerfGate {
       String antlrClass = workloads.get(i + 1);
       String galopClass = workloads.get(i + 2);
       List<String> texts = inputsOf(workloads.get(i + 3));
+      // A parsing workload keeps the inputs both parse without an error.
+      if (antlrClass.contains("#")) {
+        String rule = antlrClass.substring(antlrClass.indexOf('#') + 1);
+        String galopPrefix = galopClass.substring(0, galopClass.indexOf('#'));
+        List<String> kept = new ArrayList<>();
+        for (String t : texts) {
+          if (parsesCleanly(antlrClass.substring(0, antlrClass.indexOf('#')), galopPrefix, rule, t)) {
+            kept.add(t);
+          }
+        }
+        texts = kept;
+      }
       Map<String, Engine> engines = new LinkedHashMap<>();
-      engines.put("antlr", antlr(antlrClass));
-      engines.put("native", galop(galopClass));
+      engines.put("antlr", engine("antlr", antlrClass));
+      engines.put("native", engine("native", galopClass));
+      if (antlrClass.contains("#")) {
+        // ANTLR's parser as it runs by default, for the record.
+        engines.put("antlr-ll", engine("antlr-ll", antlrClass));
+      }
       counters.put("native/" + name + "/files", (long) texts.size());
 
       // The cold runs first, while this JVM is idle.

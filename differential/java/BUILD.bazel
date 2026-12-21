@@ -1,5 +1,5 @@
 load("@rules_java//java:java_library.bzl", "java_library")
-load(":defs.bzl", "java_lexer_test", "java_lexers", "java_perfgate")
+load(":defs.bzl", "java_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
 
 # The harness's shared code: inputs, reports and ANTLR's runtime.
 java_library(
@@ -7,6 +7,7 @@ java_library(
     srcs = [
         "Debug.java",
         "Inputs.java",
+        "ParserTest.java",
         "PerfGate.java",
         "TokensTest.java",
     ],
@@ -97,8 +98,77 @@ java_lexer_test(
     ("voc", "//differential/vocab:VocLexer.g4", "VocLexer", "//differential/vocab:voc_inputs.txt"),
 ]]
 
-# The performance gate's lexers.
-[java_lexers(
+# galop's native Java parsers against ANTLR's Java parsers (see
+# ParserTest.java), on the grammars the TypeScript target's parsers are
+# checked on, with their entry rules: trees, the first syntax error and the
+# typed API.
+[java_parser_test(
+    name = name + "_parser",
+    grammar = grammar,
+    grammar_name = grammar_name,
+    sample_flags = flags,
+    start = start,
+) for name, grammar, grammar_name, start, flags in [
+    ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery", "query", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("having", "//testdata/grammars:HavingExpression.g4", "HavingExpression", "query", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("plan", "//testdata/grammars:Plan.g4", "Plan", "expr", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("cel", "//testdata/grammars:CEL.g4", "CEL", "start", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("grule", "//testdata/grammars:grulev3.g4", "grulev3", "grl", "-n 200 -seed 1 -nesting 3 -tokens 300"),
+    ("fileseq", "//testdata/grammars:fileseq.g4", "fileseq", "input", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("lolcode", "//testdata/grammars:lolcode.g4", "lolcode", "program", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("expr", "//differential/convert:grammars/Expr.g4", "Expr", "prog", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("calc", "//differential/convert:grammars/Calc.g4", "Calc", "prog", "-n 300 -seed 1 -nesting 4 -tokens 300"),
+    ("labels", "//differential/convert:grammars/Labels.g4", "Labels", "prog", "-n 300 -seed 1 -nesting 3 -tokens 200"),
+    ("lines", "//differential/convert:grammars/Lines.g4", "Lines", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("recovery", "//differential/convert:grammars/Recovery.g4", "Recovery", "prog", "-n 300 -seed 1 -nesting 3 -tokens 200"),
+    ("shapes", "//differential/convert:grammars/Shapes.g4", "Shapes", "prog", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("text", "//differential/convert:grammars/Text.g4", "Text", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("stops", "//differential/convert:grammars/Stops.g4", "Stops", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("errors", "//differential/errors:Errors.g4", "Errors", "prog", "-n 300 -seed 1 -nesting 3 -tokens 300"),
+    ("repair", "//differential/repair:Repair.g4", "Repair", "s3", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("globals", "Globals.g4", "Globals", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("neg", "//differential/typescript:Neg.g4", "Neg", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+]]
+
+java_parser_test(
+    name = "jsonquery_parser",
+    grammar = "//testdata/grammars:JsonQuery.g4",
+    grammar_name = "JsonQuery",
+    imports = ["//testdata/grammars:SemverGrammar.g4"],
+    sample_flags = "-n 300 -seed 1 -nesting 4 -tokens 200 -separator ''",
+    start = "query",
+)
+
+# Split grammars: a parser grammar and the lexer grammar its tokenVocab
+# option names (omegaconf's, whose interpolation lexer has modes; More,
+# whose lexer can end the input inside a more command); and Voc.g4, a
+# combined grammar without lexer rules whose tokenVocab option names
+# VocLexer.g4.
+[java_parser_test(
+    name = name + "_parser",
+    grammar = grammar,
+    grammar_name = grammar_name,
+    lexer = lexer,
+    samples = samples,
+    start = start,
+) for name, grammar, grammar_name, lexer, samples, start in [
+    ("omegaconf", "//testdata/grammars:OmegaConfGrammarParser.g4", "OmegaConfGrammar", "//testdata/grammars:OmegaConfGrammarLexer.g4", "//differential/omegaconf:omegaconf_inputs.txt", "configValue"),
+    ("voc", "//differential/vocab:Voc.g4", "Voc", "//differential/vocab:VocLexer.g4", "//differential/vocab:voc_inputs.txt", "prog"),
+    ("more", "//differential/more:MoreParser.g4", "More", "//differential/more:MoreLexer.g4", "//differential/more:more_inputs.txt", "prog"),
+]]
+
+# gala.g4 on the GALA corpus too: 723 files, 1.8 MB.
+java_parser_test(
+    name = "gala_parser",
+    corpus = "//differential:corpus",
+    grammar = "//testdata/grammars:gala.g4",
+    grammar_name = "gala",
+    sample_flags = "-n 200 -seed 1 -nesting 3 -tokens 200",
+    start = "sourceFile",
+)
+
+# The performance gate's lexers and parsers.
+[java_parsers(
     name = name + "_bench",
     grammar = grammar,
     grammar_name = grammar_name,
@@ -111,13 +181,14 @@ java_lexer_test(
 #   bazel run //differential/java:perfgate                 # report against the baseline
 #   bazel run //differential/java:perfgate -- --enforce=true
 #   bazel run //differential/java:perfgate -- --update=differential/perf/java_baseline.json
-# galop's native Java lexers against ANTLR's Java lexers, warm and in fresh
-# JVMs: SigNoz's filter expressions, alone and joined into 1 KB queries, and
-# every third file of the GALA corpus.
+# galop's native Java lexers and parsers against ANTLR's Java lexers and
+# parsers, warm and in fresh JVMs: SigNoz's filter expressions, alone and
+# joined into 1 KB queries, and every third file of the GALA corpus, lexed
+# (signoz, signoz-1k, gala) and parsed (parse-...).
 java_perfgate(
     name = "perfgate",
     baseline = "//differential/perf:java_baseline.json",
-    lexers = [
+    parsers = [
         "filterquery_bench",
         "gala_bench",
     ],
@@ -125,5 +196,8 @@ java_perfgate(
         ("signoz", "antlrgen.FilterQueryLexer", "galopgen.FilterQueryLexer", "json://differential/signoz:exprs.json"),
         ("signoz-1k", "antlrgen.FilterQueryLexer", "galopgen.FilterQueryLexer", "join:1000:100://differential/signoz:exprs.json"),
         ("gala", "antlrgen.galaLexer", "galopgen.galaLexer", "nth:3://differential:corpus"),
+        ("parse-signoz", "antlrgen.FilterQuery#query", "galopgen.FilterQuery#query", "json://differential/signoz:exprs.json"),
+        ("parse-signoz-1k", "antlrgen.FilterQuery#query", "galopgen.FilterQuery#query", "join:1000:100://differential/signoz:exprs.json"),
+        ("parse-gala", "antlrgen.gala#sourceFile", "galopgen.gala#sourceFile", "nth:3://differential:corpus"),
     ],
 )

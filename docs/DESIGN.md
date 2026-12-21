@@ -2161,19 +2161,22 @@ from ANTLR's contexts (`calc_port.ts`, compiled with `tsc --strict`, and
 ### The Java target
 
 `-Dlanguage=Java` (`java/`, and `lexgen/native_java.gala` for the lexer)
-writes the native flavor's lexer so far: `<Grammar>Lexer.java`, a class with
+writes the native flavor: `<Grammar>Lexer.java` and, for a combined grammar
+or a parser grammar with `tokenVocab`, `<Grammar>Parser.java`, classes with
 no dependency, in the package `-package` names. It comes in stages, each
-checked against ANTLR's Java runtime before the next: the lexer (done), the
-native parser, error recovery, the `antlr` flavor (a drop-in for the parsers
-ANTLR generates for Java, building its `ParserRuleContext`s), and the
-prediction speedups of the Go target where they pay on the JVM. Until the
-parser stage, a grammar without lexer rules is an error for the Java target,
-and a combined grammar gets its lexer alone.
+checked against ANTLR's Java runtime before the next: the lexer and the
+native parser (done), error recovery, the `antlr` flavor (a drop-in for the
+parsers ANTLR generates for Java, building its `ParserRuleContext`s), and
+the prediction speedups of the Go target where they pay on the JVM. Until
+the recovery stage, the parser has no `parse<Rule>WithRecovery`.
 
 ```mermaid
 flowchart LR
     G[grammar .g4] --> L[lexgen: DFA and lexer ATN]
+    G --> A[analysis: decisions, repair plan]
     L --> LX["&lt;Grammar&gt;Lexer.java: lex(src) → Tokens"]
+    A --> PX["&lt;Grammar&gt;Parser.java: parse&lt;Rule&gt;(tokens) → Node"]
+    LX --> PX
 ```
 
 - The class is named as ANTLR names a combined grammar's lexer: the
@@ -2203,22 +2206,74 @@ flowchart LR
   the oldest Java ANTLR 4.13's runtime runs on.
 - A token, channel or mode named like a name the class declares, a type it
   names (`String`, `Math`, `List`; `lexgen.JavaGlobals`), a Java keyword, or
-  a name starting with an underscore gets a trailing underscore (`String_`).
-- Embedded actions and semantic predicates, in lexer or parser rules, are
-  galop's error 500 for the Java target ("galop does not support ... yet"),
-  reported as the target's error 505.
+  a name starting with an underscore gets a trailing underscore (`String_`),
+  in the lexer and the parser class.
+- Embedded actions and semantic predicates, in lexer or parser rules, and
+  rule arguments, return values, locals, `@init` and `@after`, are galop's
+  error 500 for the Java target ("galop does not support ... yet"), reported
+  as the target's error 505.
+
+The parser class is a port of the TypeScript target's parser module, and
+its tables and runtime follow the TypeScript ones; what differs is below.
+
+- The class is named as the lexer class is: the grammar's name and
+  `Parser`, without a parser grammar's own trailing `Parser` (`CalcParser`
+  for `grammar Calc;` and for `parser grammar CalcParser;`). A parser
+  grammar reads the tokens of the lexer class its `tokenVocab` option names
+  (`ExprLexer`, or `VocLexer` for `tokenVocab = Voc`); without the option it
+  is an error for the Java target.
+- `parse<Rule>(tokens)` (or `parse<Rule>(src)`, which lexes first) returns
+  the rule's node, and throws `ParseError` with ANTLR's first syntax error:
+  its `line`, `column` and `msg`, and `kind()`, the `RecognitionException`
+  ANTLR reports it with. The tree keeps its nodes in parallel `int[]`s, as
+  the TypeScript tree does, and has the typed API of the TypeScript tree
+  (see [below](#the-typed-api-of-the-typescript-and-native-python-trees)):
+  a class per rule and labeled alternative, `XNode`, with ANTLR's Java
+  getters (`expr()` for one child, or the list, and `expr(i)`), a getter per
+  label (`op()`, ANTLR's field), the `ALT_`, `ALT_NAMES` and `LABEL_`
+  constants, a listener (`CalcListener`, and `walk`) and with `-visitor` a
+  visitor (`CalcVisitor<R>`, whose `defaultResult` gives `null` as
+  `AbstractParseTreeVisitor`'s does). A getter named like a Java keyword or
+  a method of `Node` or `Object` gets a trailing underscore (`start_()`).
+- Runtime prediction, the SLL first pass with its retry of one item, and the
+  replay that reports ANTLR's first error are the TypeScript parser's. Their
+  caches (prediction contexts and their merges, the decisions' SLL DFAs, the
+  full-context automata) are shared by every parse of the process, on any
+  thread: what builds or reads their insides holds one lock, and a parse
+  reads a DFA state's answer and edges without it. The answer is in final
+  fields, set before the state is published, and an edge, once set, never
+  changes, so a warm parse takes no lock. Any number of threads may parse
+  at once.
+- Exceptions that stop a parse (`_Stop`, and the replay's) carry no stack
+  trace, so a failed SLL first pass costs no more than in TypeScript.
+- The tables are strings decoded when the class loads, as the lexer's are;
+  the token sets are tables by token type.
+- `LITERAL_NAMES` and the token names in error messages hold literal names
+  as ANTLR's Java code holds them: the grammar's escapes read (`'\n'` is a
+  newline in the string), as the Java compiler reads them in ANTLR's
+  generated class.
+
+ANTLR's Java runtime reports errors as its JavaScript one does (a loop's
+sync copies the expected set, so the Python runtime's leak is not there).
+A failed precedence predicate reads `rule e failed predicate:
+{precpred(_ctx, 2)}?`.
 
 ANTLR's Java runtime lexes as its Python one does, and so does galop's Java
 lexer: it reads code points (`CharStreams.fromString`, a lone surrogate a
 code point of its own), and a token recognition error escapes newlines,
 carriage returns and tabs in the text it shows (`Lexer.getErrorDisplay`).
 
-It is checked against ANTLR 4.13.1's Java lexers on ANTLR's Java runtime
-(4.13.2, from Maven) by `//differential/java`, with rules_java's JDK: the
-lexers of the corpus grammars and the test grammars on galop-sample's
-sentences and mutants of them, the lexer grammars on their inputs, and
-`gala.g4` on the GALA corpus (see the [differential
-README](../differential/README.md)).
+It is checked against ANTLR 4.13.1's Java lexers and parsers on ANTLR's
+Java runtime (4.13.2, from Maven) by `//differential/java`, with
+rules_java's JDK: the lexers of the corpus grammars and the test grammars on
+galop-sample's sentences and mutants of them, the lexer grammars on their
+inputs, and `gala.g4` on the GALA corpus; the parsers on the grammars the
+TypeScript parsers are checked on, the split grammars and the GALA corpus
+included: the tree, the first error (against a parse with fresh DFAs, as in
+a fresh process), and every getter, label, walk event and visit of the
+typed API (see the [differential README](../differential/README.md)).
+`differential/java/Globals.g4` names its tokens like the types the classes
+use and its rules like `Node`'s methods.
 
 ## Code generation (`codegen`, `golang`)
 

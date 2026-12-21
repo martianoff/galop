@@ -33,13 +33,15 @@ func fileOf(src string, name string) string = generate(src).V2.Fold(
 )
 
 // TestFileNames checks the classes each kind of grammar gets: a lexer class
-// named as ANTLR names a combined grammar's, and nothing yet for a parser
-// grammar.
+// named as ANTLR names a combined grammar's, and a parser class, named the
+// same way, for a grammar with parser rules.
 func TestFileNames(t T) T = RunCases(t, (sub, src, want) => Eq(sub, generate(src).V1, want),
-    Case[string, Array[string]](Name = "combined", Input = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = ArrayOf("ExprLexer.java")),
+    Case[string, Array[string]](Name = "combined", Input = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = ArrayOf("ExprLexer.java", "ExprParser.java")),
     Case[string, Array[string]](Name = "lexer named Lexer", Input = "lexer grammar CalcLexer;\nINT : [0-9]+ ;\n", Expected = ArrayOf("CalcLexer.java")),
     Case[string, Array[string]](Name = "lexer", Input = "lexer grammar Modes;\nINT : [0-9]+ ;\n", Expected = ArrayOf("ModesLexer.java")),
-    Case[string, Array[string]](Name = "parser", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = EmptyArray[string]()),
+    Case[string, Array[string]](Name = "parser", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = ArrayOf("ExprParser.java")),
+    Case[string, Array[string]](Name = "parser named Parser", Input = "parser grammar Expr;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = ArrayOf("ExprParser.java")),
+    Case[string, Array[string]](Name = "parser without tokenVocab", Input = "parser grammar ExprParser;\ns : A EOF ;\n", Expected = EmptyArray[string]()),
 )
 
 // TestFlavors checks that the target writes only the native flavor, which is
@@ -91,7 +93,8 @@ func TestNativeJavaName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, lexgen
     Case[string, string](Name = "record", Input = "record", Expected = "record_"),
     Case[string, string](Name = "Integer", Input = "Integer", Expected = "Integer_"),
     Case[string, string](Name = "_EDGES", Input = "_EDGES", Expected = "_EDGES_"),
-    Case[string, string](Name = "Class", Input = "Class", Expected = "Class"),
+    Case[string, string](Name = "Class", Input = "Class", Expected = "Class_"),
+    Case[string, string](Name = "Map", Input = "Map", Expected = "Map"),
 )
 
 // TestJavaQuote checks Java string literals: quotes, backslashes and control
@@ -127,20 +130,23 @@ func TestLongTables(t T) T {
 // below looks for.
 val javaTypes = ArrayOf(
     "ArrayList", "Arrays", "BitSet", "Boolean", "Byte", "Character", "CharSequence", "Class", "Collections",
-    "Double", "Error", "Exception", "Float", "HashMap", "HashSet", "IllegalArgumentException",
-    "IllegalStateException", "Integer", "Iterator", "LinkedList", "List", "Long", "Map", "Math", "Object",
+    "ConcurrentHashMap", "Double", "Error", "Exception", "Float", "HashMap", "HashSet", "IllegalArgumentException",
+    "IllegalStateException", "Integer", "Iterable", "Iterator", "LinkedList", "List", "Long", "Map", "Math", "Object",
     "Objects", "Override", "RuntimeException", "Set", "Short", "String", "StringBuilder", "System",
-    "Thread", "TreeMap", "java",
+    "Thread", "TreeMap", "TreeSet", "java",
 )
 
 // TestClassesNameOnlyTheirTypes checks that the generated classes name no
 // type besides lexgen.JavaGlobals, the names a token may not take: a lexer
-// with modes, more and a recursive rule matched on the ATN. Comments and
-// strings are left out.
+// with modes, more and a recursive rule matched on the ATN, and a parser
+// with every kind of decision, labels, and the listener and visitor.
+// Comments and strings are left out.
 func TestClassesNameOnlyTheirTypes(t T) T {
     val depth = codegen.Options(Defines = ArrayOf(g4.OptionEntry("lexerDepth", "1")))
     val lexer = "lexer grammar M;\nNEST : '(' (NEST | ~[()])* ')' ;\nOPEN : '\"' -> more, pushMode(S) ;\nWS : ' '+ -> skip ;\nmode S;\nCLOSE : '\"' -> popMode ;\nCH : . -> more ;\n"
-    val code = generateWith(lexer, depth).V2.Fold((_) => "", (files) => files.Map(_.Content).MkString("\n"))
+    val parser = "grammar P;\ns : (e ';')* EOF ;\ne : e op=('*'|'/') e # Mul | e '+' e # Add | ID '(' as+=e* ')' # Call | ID # Id | e '?' e? # Opt ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n"
+    val code = generateWith(lexer, depth).V2.Fold((_) => "", (files) => files.Map(_.Content).MkString("\n")) +
+        generateWith(parser, codegen.Options(Visitor = true)).V2.Fold((_) => "", (files) => files.Map(_.Content).MkString("\n"))
     val t1 = IsTrue(t, strings.Contains(code, "_DYNAMIC"))
     val bare = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`).ReplaceAllString(
         regexp.MustCompile(`//[^\n]*`).ReplaceAllString(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(code, ""), ""), "")
@@ -161,16 +167,78 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "lexer action and predicate",
         Input = "lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\n",
-        Expected = ArrayOf("galop does not support embedded actions and semantic predicates in the Java target (rules A, B) yet"),
+        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules A, B) yet"),
     ),
     Case[string, Array[string]](
         Name = "parser action",
         Input = "grammar P;\ns : ID {n++;} EOF ;\ne : {p}? ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support embedded actions and semantic predicates in the Java target (rules s, e) yet"),
+        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules s, e) yet"),
+    ),
+    Case[string, Array[string]](
+        Name = "rule arguments and @init",
+        Input = "grammar P;\ns : e[1] EOF ;\ne[int n] : ID ;\nf @init {x();} : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules s, e, f) yet"),
     ),
     Case[string, Array[string]](
         Name = "parser grammar",
         Input = "parser grammar P;\noptions { tokenVocab = L; }\ns : A EOF ;\n",
-        Expected = ArrayOf("Java target: the grammar has no lexer rules, and the Java target writes only lexers so far"),
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "parser grammar without tokenVocab",
+        Input = "parser grammar P;\ns : A EOF ;\n",
+        Expected = ArrayOf(noVocab),
     ),
 )
+
+// TestParserClass checks the parser class: its package and name, the token
+// and rule constants, the entry methods, and the typed API's classes,
+// getters and constants.
+func TestParserClass(t T) T {
+    val src = "grammar Expr;\ns : e EOF ;\ne : e op='*' e # Mul | ID # Id | 'class' # Kw ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n"
+    val code = generateWith(src, codegen.Options(Package = "com.example.expr", Visitor = true)).V2.Fold((_) => "", (files) => files.Find(_.Name == "ExprParser.java").Map(_.Content).GetOrElse(""))
+    RunCases(t, (sub, want, _) => IsTrue(sub, strings.Contains(code, want)),
+        Case[string, bool](Name = "package", Input = "// Generated by galop from Expr.g4. DO NOT EDIT.\npackage com.example.expr;\n", Expected = true),
+        Case[string, bool](Name = "class", Input = "public final class ExprParser {\n", Expected = true),
+        Case[string, bool](Name = "tokens", Input = "  public static final int T__0 = 1;\n  public static final int T__1 = 2;\n  public static final int ID = 3;\n", Expected = true),
+        Case[string, bool](Name = "rules", Input = "  public static final int RULE_s = 0;\n  public static final int RULE_e = 1;\n", Expected = true),
+        Case[string, bool](Name = "entry", Input = "  public static SNode parseS(ExprLexer.Tokens tokens) {\n", Expected = true),
+        Case[string, bool](Name = "entry from text", Input = "  public static ENode parseE(String src) {\n", Expected = true),
+        Case[string, bool](Name = "alternative class", Input = "  public static final class MulNode extends ENode {\n", Expected = true),
+        Case[string, bool](Name = "rule class", Input = "  public static class ENode extends Node {\n", Expected = true),
+        Case[string, bool](Name = "getters", Input = "    public List<ENode> e() {\n", Expected = true),
+        Case[string, bool](Name = "label", Input = "    public Terminal op() {\n", Expected = true),
+        Case[string, bool](Name = "alternative constants", Input = "  public static final int ALT_Mul = 1;\n", Expected = true),
+        Case[string, bool](Name = "visitor", Input = "  public static class ExprVisitor<R> {\n", Expected = true),
+        Case[string, bool](Name = "listener", Input = "  public static class ExprListener {\n", Expected = true),
+        Case[string, bool](Name = "walk", Input = "  public static void walk(ExprListener listener, Node tree) {\n", Expected = true),
+    )
+}
+
+// TestGetterName checks the getters escaped: Java's keywords and the members
+// of Node and Object.
+func TestGetterName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, GetterName(name), want),
+    Case[string, string](Name = "expr", Input = "expr", Expected = "expr"),
+    Case[string, string](Name = "class", Input = "class", Expected = "class_"),
+    Case[string, string](Name = "parent", Input = "parent", Expected = "parent_"),
+    Case[string, string](Name = "start", Input = "start", Expected = "start_"),
+    Case[string, string](Name = "toString", Input = "toString", Expected = "toString_"),
+    Case[string, string](Name = "ID", Input = "ID", Expected = "ID"),
+)
+
+// TestJavaLiteralValue checks literal names read as ANTLR's generated Java
+// code holds them: Java's escapes and `\u{...}` read, other text kept.
+func TestJavaLiteralValue(t T) T = RunCases(t, (sub, l, want) => Eq(sub, lexgen.JavaLiteralValue(l), want),
+    Case[string, string](Name = "plain", Input = "'abc'", Expected = "'abc'"),
+    Case[string, string](Name = "newline", Input = "'\\n'", Expected = "'\n'"),
+    Case[string, string](Name = "backslash", Input = "'\\\\'", Expected = "'\\'"),
+    Case[string, string](Name = "backslash then u", Input = "'\\\\u{41}'", Expected = "'\\u{41}'"),
+    Case[string, string](Name = "quote", Input = "'\"'", Expected = "'\"'"),
+    Case[string, string](Name = "unicode", Input = "'\\u00e9'", Expected = "'é'"),
+    Case[string, string](Name = "code point", Input = "'\\u{1F600}'", Expected = "'😀'"),
+)
+
+// TestParserGrammarReadsVocabLexer checks that a parser grammar's class
+// reads the tokens of the lexer its tokenVocab option names.
+func TestParserGrammarReadsVocabLexer(t T) T =
+    IsTrue(t, strings.Contains(fileOf("parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", "ExprParser.java"), "public static SNode parseS(ExprLexer.Tokens tokens) {\n"))

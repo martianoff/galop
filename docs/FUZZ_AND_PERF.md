@@ -10,7 +10,7 @@ Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
 whose expression rule is left-recursive). The [Python gate](#the-python-gate), the
 [TypeScript gate](#the-typescript-gate) and the [Java gate](#the-java-gate) hold
-galop's Python and TypeScript parsers and its Java lexers to the same rules. The input generator works for any grammar
+galop's Python, TypeScript and Java parsers to the same rules. The input generator works for any grammar
 galop accepts.
 
 ```mermaid
@@ -585,11 +585,17 @@ SigNoz's expressions.
 ## The Java gate
 
 `bazel run //differential/java:perfgate` measures galop's native Java lexers
-against ANTLR's Java lexers (ANTLR 4.13.1's generated code on its Java runtime,
-4.13.2) at their fastest: ANTLR's `nextToken` loop with no error listener, its
-DFA cache shared by every lexer of the process as ANTLR shares it. The JDK is
-rules_java's (see `.bazelrc`). The parser stages of the Java target add their
-workloads as they land. The inputs:
+and parsers against ANTLR's Java lexers and parsers (ANTLR 4.13.1's generated
+code on its Java runtime, 4.13.2). ANTLR's lexer runs at its fastest: its
+`nextToken` loop with no error listener, its DFA cache shared by every lexer of
+the process as ANTLR shares it. A parsing workload lexes and parses: ANTLR's
+parser at its fastest, in two stages (SLL prediction with `BailErrorStrategy`,
+then LL where that fails), its DFAs shared across parses, with no error
+listener, against galop's `parse<Rule>`; ANTLR's parser as it runs by default
+(LL) is timed warm too and reported (`antlr-ll-ms`), not judged. It keeps the
+inputs both parse without an error. The JDK is rules_java's (see `.bazelrc`). The inputs, lexed
+(`signoz`, `signoz-1k`, `gala`) and parsed (`parse-signoz`, `parse-signoz-1k`,
+`parse-gala`):
 
 - **signoz:** SigNoz's filter expressions
   ([`differential/signoz/exprs.json`](../differential/signoz/exprs.json)), with
@@ -612,7 +618,7 @@ with the [rules](#the-baselines-rules) the other gates use.
   galop's table decoding included, galop's median over ANTLR's, of seven JVMs
   each.
 - **Counters, within 20%:** `native/<input>/bytes-per-pass`, the bytes galop's
-  lexer allocates in one warm pass, the median of seven, from the JVM's
+  lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's
   per-thread allocation counter. It does not depend on the machine's speed.
 
 CI runs it in the `performance gate` job after the TypeScript gate, enforcing,

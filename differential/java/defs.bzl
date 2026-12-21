@@ -143,16 +143,17 @@ def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
         ],
     )
 
-def java_perfgate(name, baseline, lexers, workloads):
+def java_perfgate(name, baseline, parsers, workloads):
     """`bazel run :<name>` is the Java performance gate (PerfGate.java).
 
     Args:
       name: the binary's name.
       baseline: the baseline file perfjudge judges the numbers against.
-      lexers: the java_lexers names the workloads use.
-      workloads: (name, ANTLR lexer class, galop lexer class, inputs)
-        tuples, inputs as PerfGate.java reads them with a label in place of
-        the file: "json:<label>", "join:<bytes>:<n>:<label>" or
+      parsers: the java_parsers names the workloads use.
+      workloads: (name, ANTLR class, galop class, inputs) tuples: a lexer
+        class, or for a parsing workload prefix#rule (see PerfGate.java);
+        inputs as PerfGate.java reads them with a label in place of the
+        file: "json:<label>", "join:<bytes>:<n>:<label>" or
         "nth:<n>:<corpus_manifest label>".
     """
     args = [
@@ -184,5 +185,120 @@ def java_perfgate(name, baseline, lexers, workloads):
         # enough that collections do not dominate, and starts fresh JVMs of
         # its own for the cold numbers.
         jvm_flags = ["-Xms1g", "-Xmx1g"],
-        runtime_deps = [":harness"] + [":" + l + "_antlr_lib" for l in lexers] + [":" + l + "_galop_lib" for l in lexers],
+        runtime_deps = [":harness"] + [":" + p + "_antlr_lib" for p in parsers] + [":" + p + "_galop_lib" for p in parsers],
+    )
+
+def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
+    """Generates and compiles ANTLR's Java lexer and parser and galop's.
+
+    <name>_antlr_lib: ANTLR 4.13.1's, in package antlrgen, on ANTLR's Java
+    runtime; <name>_galop_lib: galop's native classes, with the typed API's
+    listener and visitor (-visitor), in package galopgen, compiled with every
+    javac lint warning an error.
+
+    Args:
+      name: the prefix of the targets and of the output directory.
+      grammar: the combined grammar's label, or with lexer, the parser
+        grammar's.
+      grammar_name: the name the grammar declares, or with lexer, the name
+        both grammars' names start with (`Expr` for `ExprLexer` and
+        `ExprParser`): the classes are <grammar_name>Lexer and
+        <grammar_name>Parser.
+      lexer: the lexer grammar a parser grammar's tokenVocab option names.
+      imports: the grammars the grammar imports, next to it.
+    """
+    grammars = [grammar] + ([lexer] if lexer else [])
+    locations = " ".join(["$(location " + g + ")" for g in grammars])
+    classes = [grammar_name + "Lexer.java", grammar_name + "Parser.java"]
+    native.genrule(
+        name = name + "_antlr_java",
+        srcs = grammars + imports,
+        outs = [name + "/antlr/" + c for c in classes],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java -package {pkg} -no-listener \
+                -Xexact-output-dir -o "$$out" {grammars}
+            cp {files} $(RULEDIR)/{name}/antlr/
+            rm -rf "$$out"
+        """.format(
+            name = name,
+            pkg = ANTLR_PACKAGE,
+            grammars = locations,
+            files = " ".join(['"$$out"/' + c for c in classes]),
+        ),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    native.genrule(
+        name = name + "_galop_java",
+        srcs = ["//cmd/galop"] + grammars + imports,
+        outs = [name + "/galop/" + c for c in classes],
+        cmd = "$(location //cmd/galop) -Dlanguage=Java -package {pkg} -visitor -Xexact-output-dir -o $(RULEDIR)/{name}/galop {grammars}".format(
+            pkg = GALOP_PACKAGE,
+            name = name,
+            grammars = locations,
+        ),
+    )
+    java_library(
+        name = name + "_antlr_lib",
+        srcs = [":" + name + "_antlr_java"],
+        deps = [_RUNTIME],
+    )
+    java_library(
+        name = name + "_galop_lib",
+        srcs = [":" + name + "_galop_java"],
+        javacopts = _GALOP_JAVACOPTS,
+    )
+
+def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None):
+    """Checks galop's native Java parser against ANTLR's Java parser.
+
+    It generates both (java_parsers), sentences from galop-sample (or
+    samples), and runs ParserTest.java over them as `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: see java_parsers.
+      grammar_name: see java_parsers.
+      start: the entry rule the sentences start from.
+      sample_flags: galop-sample's flags (count, seed, nesting, length).
+      imports: see java_parsers.
+      corpus: a corpus_manifest target whose files are parsed too.
+      lexer: see java_parsers.
+      samples: a file of sentences in galop-sample's format, used instead of
+        sampling.
+    """
+    java_parsers(name, grammar, grammar_name, lexer, imports)
+    if not samples:
+        native.genrule(
+            name = name + "_samples",
+            srcs = ["//cmd/galop-sample", grammar] + imports,
+            outs = [name + "_samples.txt"],
+            cmd = "$(location //cmd/galop-sample) {flags} -start {start} -o $@ $(location {grammar})".format(
+                flags = sample_flags,
+                start = start,
+                grammar = grammar,
+            ),
+        )
+        samples = ":" + name + "_samples"
+    data = [samples] + ([corpus] if corpus else [])
+    args = [
+        ANTLR_PACKAGE + "." + grammar_name,
+        GALOP_PACKAGE + "." + grammar_name,
+        start,
+        "samples:$(rlocationpath " + samples + ")",
+    ] + (["manifest:$(rlocationpath " + corpus + ")"] if corpus else [])
+    java_test(
+        name = name + "_test",
+        size = "large" if corpus else "medium",
+        main_class = "galopdiff.ParserTest",
+        use_testrunner = False,
+        args = args,
+        data = data,
+        runtime_deps = [
+            ":harness",
+            ":" + name + "_antlr_lib",
+            ":" + name + "_galop_lib",
+        ],
     )
