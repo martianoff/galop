@@ -634,6 +634,86 @@ def ts_flavor_lexer_test(name, grammar, grammar_name, script, args = [], defines
         deps = ["@rules_python//python/runfiles"],
     )
 
+def ts_lexers(name, grammar, grammar_name, base, native_base):
+    """Generates and compiles a lexer grammar's three TypeScript lexers, for
+    a lexer workload of ts_perfgate.
+
+    <name>/antlr/: ANTLR 4.13.1's, for the antlr4 runtime; <name>/aflavor/:
+    galop's antlr flavor; <name>/galop/: galop's native flavor; each with the
+    grammar's superclass, <Base>.js, beside it. The grammar names its
+    superclass in its options.
+
+    Args:
+      name: the prefix of the generated targets and their directory.
+      grammar: the lexer grammar's label.
+      grammar_name: the name the grammar declares.
+      base: `<Base>.ts`, the superclass of ANTLR's lexer and the antlr
+        flavor's, which extends the runtime's Lexer.
+      native_base: the native flavor's superclass, which is compiled as
+        `<Base>.ts`, the module the native lexer imports.
+    """
+    module = base[:-len(".ts")]
+    native.genrule(
+        name = name + "_antlr_ts",
+        srcs = [grammar],
+        outs = [name + "/antlr_ts/" + grammar_name + ".ts"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -no-listener \
+                -Xexact-output-dir -o "$$out" $(location {grammar})
+            sed "s|from './{base}';|from './{base}.js';|" "$$out"/{g}.ts > $@
+            rm -rf "$$out"
+        """.format(name = name, grammar = grammar, g = grammar_name, base = module),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    native.genrule(
+        name = name + "_native_base",
+        srcs = [native_base],
+        outs = [name + "/native_base/" + base],
+        cmd = "cp $< $@",
+    )
+    flavor = grammar_name[:-len("Lexer")] + "GalopLexer"
+    native_module = grammar_name[:-len("Lexer")].lower() + "_lexer"
+    for kind, lexer, flag in [("aflavor", flavor, "antlr"), ("galop", native_module, "native")]:
+        native.genrule(
+            name = name + "_" + kind + "_ts",
+            srcs = ["//cmd/galop", grammar],
+            outs = [name + "/" + kind + "_ts/" + lexer + ".ts"],
+            cmd = "$(location //cmd/galop) -Dlanguage=TypeScript -Dflavor={flag} -Xexact-output-dir -o $(RULEDIR)/{name}/{kind}_ts $(location {grammar})".format(
+                flag = flag,
+                name = name,
+                kind = kind,
+                grammar = grammar,
+            ),
+        )
+
+    # Each lexer and its superclass, compiled from one directory; galop's,
+    # which must pass TypeScript's strict checks, with the antlr4 package's
+    # declarations.
+    for kind, lexer, superclass, flags, types in [
+        ("antlr", grammar_name, base, _ANTLR_TSC, ""),
+        ("aflavor", flavor, base, _GALOP_TSC, _ANTLR4_TYPES),
+        ("galop", native_module, ":" + name + "_native_base", _GALOP_TSC, ""),
+    ]:
+        native.genrule(
+            name = name + "_" + kind + "_js",
+            srcs = [":" + name + "_" + kind + "_ts", superclass],
+            outs = [name + "/" + kind + "/" + m + ".js" for m in [lexer, module]],
+            cmd = """
+                set -e
+                src=$(RULEDIR)/{name}_{kind}_src
+                rm -rf "$$src"
+                mkdir -p "$$src"
+                {types}
+                cp $(SRCS) "$$src"/
+                $(execpath {node}) $(execpath {tsc}) {flags} --outDir $(RULEDIR)/{name}/{kind} "$$src"/{lexer}.ts "$$src"/{module}.ts
+                rm -rf "$$src"
+            """.format(name = name, kind = kind, types = types, node = _NODE, tsc = _TSC, flags = flags, lexer = lexer, module = module),
+            tools = [_NODE, _TSC, "@npm_typescript//:files", "@npm_antlr4//:files", "@npm_antlr4//:package.json"],
+        )
+
 def ts_bench(name, workloads):
     """`bazel run :<name>` times galop's TypeScript parsers (bench.mjs).
 
@@ -651,7 +731,9 @@ def ts_perfgate(name, baseline, workloads):
       name: the binary's name.
       baseline: the baseline file perfjudge judges the numbers against.
       workloads: (name, ts_parsers name, grammar name, start rule, inputs)
-        tuples; see _workloads.
+        tuples; see _workloads. A lexer workload's start rule is "-": its
+        second element is a ts_lexers name, its grammar name the lexer
+        grammar's, and it is lexed only.
     """
     _node_binary(
         name,
@@ -712,6 +794,17 @@ def _workloads(workloads):
     seen = {}
     run = []
     for label, parsers, grammar_name, start, inputs in workloads:
+        if start == "-":
+            # ts_lexers' three lexers and their superclass, whose module is
+            # the name the grammar's lexers import.
+            files, more = _lexer_files(parsers, grammar_name)
+            args += files
+            data += more
+            spec, target = _inputs(inputs)
+            if target not in data:
+                data.append(target)
+            run += ["'" + label + "'", grammar_name, "-", start, "dir:" + parsers + "/antlr", "-", "dir:" + parsers + "/galop", "dir:" + parsers + "/aflavor", spec + "$(rlocationpath " + target + ")"]
+            continue
         if parsers not in seen:
             seen[parsers] = True
             files, more = _files(parsers, grammar_name, True, parsers + "/")
@@ -725,6 +818,19 @@ def _workloads(workloads):
             data.append(target)
         run += ["'" + label + "'", grammar_name, grammar_name.lower(), start, "dir:" + parsers + "/antlr", "dir:" + parsers + "/antlr4ng", "dir:" + parsers + "/galop", "dir:" + parsers + "/aflavor", spec + "$(rlocationpath " + target + ")"]
     return run, args, data
+
+def _lexer_files(name, grammar_name):
+    """node_run.py's --file arguments and data for ts_lexers(name)'s modules,
+    which go to <name>/<kind>/ in node_run.py's directory."""
+    base = grammar_name[:-len("Lexer")]
+    args = []
+    data = []
+    for kind, lexer in [("antlr", grammar_name), ("aflavor", base + "GalopLexer"), ("galop", base.lower() + "_lexer")]:
+        for m in [lexer, grammar_name + "Base"]:
+            label = ":" + name + "/" + kind + "/" + m + ".js"
+            args += ["--file", name + "/" + kind + "/" + m + ".js=$(rlocationpath " + label + ")"]
+            data.append(label)
+    return args, data
 
 def _inputs(inputs):
     """The inputs spec for workload inputs, up to the target's path, and the target."""

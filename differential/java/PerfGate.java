@@ -52,7 +52,9 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  *
  * <p>ANTLR's lexer runs at its fastest: its nextToken loop with no error
  * listener, its DFA cache shared by every lexer of the process as ANTLR
- * shares it. galop's runs lex. A parsing workload lexes and parses: ANTLR's
+ * shares it. galop's runs lex; galop's antlr-flavor lexer, a subclass of
+ * ANTLR's Lexer, runs as ANTLR's does, and must give ANTLR's lexer's tokens
+ * on every input before it is timed. A parsing workload lexes and parses: ANTLR's
  * parser at its fastest (SLL prediction with BailErrorStrategy, then LL
  * where that fails), with no error listener and its DFAs shared as ANTLR
  * shares them, against galop's parse&lt;Rule&gt; over lex's tokens; ANTLR's
@@ -79,6 +81,10 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  *       (class loading, ANTLR's ATN deserialization and galop's table
  *       decoding, the interpreter and the JIT's first tiers included), galop
  *       over ANTLR, the medians of seven JVMs each.
+ *   <li>An antlr-flavor lexer's warm ratio is the median of the warm ratios of five fresh JVMs, each timing ANTLR's lexer and
+ *       galop's in alternating rounds as above: how fast its scan runs
+ *       depends on how the JIT compiles it, which differs from one JVM to
+ *       the next.
  *   <li>Counter "native/&lt;name&gt;/bytes-per-pass": the bytes galop's lexer
  *       (or lexer and parser) allocates in one warm pass, the median of seven (the JVM's
  *       per-thread allocation counter). It does not depend on the machine's
@@ -91,6 +97,7 @@ public final class PerfGate {
   private static final double SAMPLE_MS = 50;
   private static final int ALLOC_SAMPLES = 7;
   private static final int COLD_RUNS = 7;
+  private static final int WARM_JVMS = 5;
 
   /** Engine lexes one input; it returns the number of tokens, to keep the work live. */
   interface Engine {
@@ -279,11 +286,15 @@ public final class PerfGate {
     }
   }
 
-  /** engine is the engine of class spec: a lexer class, or prefix#rule for a parser. */
+  /**
+   * engine is the engine of class spec: a lexer class, or prefix#rule for a
+   * parser. A galop lexer class that extends ANTLR's Lexer, the antlr
+   * flavor's, runs as ANTLR's.
+   */
   static Engine engine(String kind, String spec) throws ReflectiveOperationException {
     int hash = spec.indexOf('#');
     if (hash < 0) {
-      return kind.equals("antlr") ? antlr(spec) : galop(spec);
+      return kind.equals("antlr") || isLexer(spec) ? antlr(spec) : galop(spec);
     }
     String prefix = spec.substring(0, hash);
     String rule = spec.substring(hash + 1);
@@ -304,6 +315,24 @@ public final class PerfGate {
         return antlrRecover(prefix, rule);
       default:
         return galopParse(prefix, rule);
+    }
+  }
+
+  /** isLexer says whether spec names a subclass of ANTLR's Lexer. */
+  static boolean isLexer(String spec) throws ReflectiveOperationException {
+    return spec.indexOf('#') < 0 && Lexer.class.isAssignableFrom(Class.forName(spec));
+  }
+
+  /** tokens is the tokens ANTLR's Lexer subclass className makes of text: type, channel, start, stop. */
+  static List<String> tokens(String className, String text) throws ReflectiveOperationException {
+    Lexer lexer = (Lexer) Class.forName(className).getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    List<String> out = new ArrayList<>();
+    for (Token t = lexer.nextToken(); ; t = lexer.nextToken()) {
+      out.add(t.getType() + "/" + t.getChannel() + "/" + t.getStartIndex() + "/" + t.getStopIndex());
+      if (t.getType() == Token.EOF) {
+        return out;
+      }
     }
   }
 
@@ -367,6 +396,7 @@ public final class PerfGate {
     return out;
   }
 
+  /** measureWarm adds galop's warm ratio, named for its flavor (native or antlrflavor), and the times. */
   static void measureWarm(String name, String label, Map<String, Engine> engines, List<String> texts, int rounds,
       Map<String, Double> ratios, Map<String, Double> info) throws Throwable {
     Map<String, List<Double>> t = warm(engines, texts, rounds);
@@ -380,6 +410,45 @@ public final class PerfGate {
     }
   }
 
+  /**
+   * measureWarmJvms is measureWarm in WARM_JVMS fresh JVMs (see warmMain): the
+   * ratio is the median of theirs, and the times are the medians of theirs.
+   */
+  static void measureWarmJvms(String name, String label, String antlrKind, String antlrClass, String galopKind,
+      String galopClass, Path samples, int rounds, Map<String, Double> ratios, Map<String, Double> info)
+      throws IOException, InterruptedException {
+    List<Double> rs = new ArrayList<>();
+    List<Double> antlrMs = new ArrayList<>();
+    List<Double> galopMs = new ArrayList<>();
+    for (int k = 0; k < WARM_JVMS; k++) {
+      String[] out = child("--warm", antlrKind, antlrClass, galopKind, galopClass, Integer.toString(rounds),
+          samples.toString()).split(" ");
+      rs.add(Double.parseDouble(out[0]));
+      antlrMs.add(Double.parseDouble(out[1]));
+      galopMs.add(Double.parseDouble(out[2]));
+    }
+    ratios.put(name + "/w1/warm/" + label + "-vs-antlr", median(rs));
+    info.put(name + "/w1/warm/antlr-ms", median(antlrMs));
+    info.put(name + "/w1/warm/" + label + "-ms", median(galopMs));
+  }
+
+  /**
+   * warmMain runs in a fresh JVM: it times ANTLR's engine and galop's warm on
+   * the inputs (galop-sample's format), as measureWarm does, and prints the
+   * ratio and the two times.
+   */
+  static void warmMain(String antlrKind, String antlrClass, String galopKind, String galopClass, int rounds,
+      String inputs) throws Throwable {
+    Map<String, Engine> engines = new LinkedHashMap<>();
+    engines.put("antlr", engine(antlrKind, antlrClass));
+    engines.put("galop", engine(galopKind, galopClass));
+    Map<String, Double> ratios = new LinkedHashMap<>();
+    Map<String, Double> info = new LinkedHashMap<>();
+    measureWarm("w", "galop", engines, readSamples(Path.of(inputs)), rounds, ratios, info);
+    System.out.println(ratios.get("w/w1/warm/galop-vs-antlr") + " " + info.get("w/w1/warm/antlr-ms") + " "
+        + info.get("w/w1/warm/galop-ms"));
+  }
+
   static long allocated(Engine e, List<String> texts) throws Throwable {
     com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
     long id = Thread.currentThread().getId();
@@ -390,16 +459,21 @@ public final class PerfGate {
 
   /** cold is the milliseconds one pass takes in a fresh JVM: see coldMain. */
   static double cold(String engine, String className, Path inputs) throws IOException, InterruptedException {
+    return Double.parseDouble(child("--cold", engine, className, inputs.toString()));
+  }
+
+  /** child runs PerfGate's main with args in a fresh JVM and returns what it prints. */
+  static String child(String... args) throws IOException, InterruptedException {
     String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-    Process p = new ProcessBuilder(java, "-Xms1g", "-Xmx1g", "-cp", System.getProperty("java.class.path"),
-        PerfGate.class.getName(), "--cold", engine, className, inputs.toString())
-        .redirectError(ProcessBuilder.Redirect.INHERIT)
-        .start();
+    List<String> cmd = new ArrayList<>(Arrays.asList(java, "-Xms1g", "-Xmx1g", "-cp",
+        System.getProperty("java.class.path"), PerfGate.class.getName()));
+    cmd.addAll(Arrays.asList(args));
+    Process p = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.INHERIT).start();
     String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
     if (p.waitFor() != 0) {
-      throw new IllegalStateException("the cold run of " + className + " failed");
+      throw new IllegalStateException("the " + args[0] + " run of " + String.join(" ", args) + " failed");
     }
-    return Double.parseDouble(out);
+    return out;
   }
 
   /**
@@ -408,8 +482,17 @@ public final class PerfGate {
    * and prints the milliseconds.
    */
   static void coldMain(String engine, String className, String inputs) throws Throwable {
+    List<String> texts = readSamples(Path.of(inputs));
+    long t0 = System.nanoTime();
+    Engine e = engine(engine, className);
+    sink += pass(e, texts);
+    System.out.println((System.nanoTime() - t0) / 1e6);
+  }
+
+  /** readSamples reads the inputs writeSamples wrote. */
+  static List<String> readSamples(Path inputs) throws IOException {
     List<String> texts = new ArrayList<>();
-    byte[] data = Files.readAllBytes(Path.of(inputs));
+    byte[] data = Files.readAllBytes(inputs);
     int i = 0;
     while (i < data.length) {
       int j = i;
@@ -420,10 +503,7 @@ public final class PerfGate {
       texts.add(new String(data, j + 1, n, StandardCharsets.UTF_8));
       i = j + 1 + n + 1;
     }
-    long t0 = System.nanoTime();
-    Engine e = engine(engine, className);
-    sink += pass(e, texts);
-    System.out.println((System.nanoTime() - t0) / 1e6);
+    return texts;
   }
 
   static Path writeSamples(List<String> texts) throws IOException {
@@ -526,6 +606,10 @@ public final class PerfGate {
       coldMain(args[1], args[2], args[3]);
       return;
     }
+    if (args.length > 0 && args[0].equals("--warm")) {
+      warmMain(args[1], args[2], args[3], args[4], Integer.parseInt(args[5]), args[6]);
+      return;
+    }
     Map<String, String> flags = new LinkedHashMap<>();
     List<String> workloads = new ArrayList<>();
     for (String a : args) {
@@ -546,9 +630,12 @@ public final class PerfGate {
       String antlrClass = workloads.get(i + 1);
       String galopClass = workloads.get(i + 2);
       // A galop class "flavor:<prefix>#rule" is the antlr flavor's lexer and
-      // parser, prefix + Lexer and Parser.
-      String label = galopClass.startsWith("flavor:") ? "antlrflavor" : "native";
+      // parser, prefix + Lexer and Parser; a lexer class that extends ANTLR's
+      // Lexer is the antlr flavor's lexer.
+      boolean flavorParser = galopClass.startsWith("flavor:");
       galopClass = galopClass.substring(galopClass.indexOf(':') + 1);
+      boolean flavorLexer = isLexer(galopClass);
+      String label = flavorParser || flavorLexer ? "antlrflavor" : "native";
       List<String> texts = inputsOf(workloads.get(i + 3));
       boolean recovering = workloads.get(i + 3).startsWith("mutants:");
       // A parsing workload keeps the inputs both parse without an error, or,
@@ -564,6 +651,14 @@ public final class PerfGate {
           }
         }
         texts = kept;
+      }
+      // An antlr-flavor lexer must make ANTLR's lexer's tokens.
+      if (flavorLexer) {
+        for (String t : texts) {
+          if (!tokens(galopClass, t).equals(tokens(antlrClass, t))) {
+            throw new IllegalStateException(galopClass + " and " + antlrClass + " lex differently: " + t);
+          }
+        }
       }
       String antlrKind = recovering ? "antlr-recover" : "antlr";
       String galopKind = recovering ? label + "-recover" : label;
@@ -588,12 +683,21 @@ public final class PerfGate {
       info.put(name + "/w1/cold/antlr-ms", median(antlrCold));
       info.put(name + "/w1/cold/" + label + "-ms", median(galopCold));
 
-      measureWarm(name, label, engines, texts, rounds, ratios, info);
+      if (flavorLexer) {
+        measureWarmJvms(name, label, antlrKind, antlrClass, galopKind, galopClass, samples, rounds, ratios, info);
+      } else {
+        measureWarm(name, label, engines, texts, rounds, ratios, info);
+      }
       String key = name + "/w1/warm/" + label + "-vs-antlr";
       double base = baselineRatio(baseline, key);
       if (ratios.get(key) > base) {
         Map<String, Double> again = new LinkedHashMap<>();
-        measureWarm(name, label, engines, texts, rounds, again, new LinkedHashMap<>());
+        if (flavorLexer) {
+          measureWarmJvms(name, label, antlrKind, antlrClass, galopKind, galopClass, samples, rounds, again,
+              new LinkedHashMap<>());
+        } else {
+          measureWarm(name, label, engines, texts, rounds, again, new LinkedHashMap<>());
+        }
         ratios.put(key, Math.min(ratios.get(key), again.get(key)));
         info.put(name + "/timed-again", 1.0);
       }

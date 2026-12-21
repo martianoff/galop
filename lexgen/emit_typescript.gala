@@ -158,9 +158,9 @@ export default class @CLASS@ extends Lexer {
 @CONSTS@
 
 @NAMES@
-  // The input classes of the stream's code points, the stream they were read
-  // from, and the code points they were read from (null when read through LA).
-  private _galopClasses: Int32Array = new Int32Array(0);
+  // What was read from the stream (see _Read), the stream it was read from,
+  // and the code points it was read from (null when read through LA).
+  private _galopRead: _Read = _NO_READ;
   private _galopInput: _Input | null = null;
   private _galopData: number[] | null = null;
 
@@ -223,15 +223,16 @@ val tsNextTokenTemplate = `  /**
       throw "nextToken requires a non-null input stream.";
     }
     // The runtime's own streams are read through their code points; any
-    // other stream through LA (see _laClasses). The stream's kind is looked
+    // other stream through LA (see _laRead). The stream's kind is looked
     // at only when the stream changes.
     if (input !== this._galopInput || (this._galopData !== null && input.data !== this._galopData)) {
       this._galopInput = input;
       const direct = Array.isArray(input.data) && input.LA === CharStream.prototype.LA;
       this._galopData = direct ? input.data! : null;
-      this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
+      this._galopRead = direct ? _cpRead(input.data!) : _laRead(input);
     }
-    const classes = this._galopClasses;
+    const read = this._galopRead;
+    const classes = read.classes;
     const n = input.size;
     const interp = this._interp as unknown as _Sim;
     // The position is kept in locals and written to the input stream and the
@@ -270,15 +271,9 @@ val tsNextTokenTemplate = `  /**
             end = stop;
           }
         }
-        // Count lines as ANTLR's lexer does: one after each "\n".
-        for (let i = at; i < end; i++) {
-          if (this._galopCodePoint(input, i) === 10) {
-            line++;
-            column = 0;
-          } else {
-            column++;
-          }
-        }
+        read.lineAt(at, line, column, end);
+        line = _rLine;
+        column = _rColumn;
         if (ttype === 0) {
           // ANTLR's lexer reports the error with the input at the code point
           // the scan stopped at, then skips that one.
@@ -336,39 +331,72 @@ val tsNextTokenTemplate = `  /**
 
 // tsLexerTailTemplate is the rest of the lexer class and what reads its
 // input.
-val tsLexerTailTemplate = `  // _galopCodePoint is the stream's code point i.
-  private _galopCodePoint(input: _Input, i: number): number {
-    const data = this._galopData;
-    if (data !== null) {
-      return data[i];
+val tsLexerTailTemplate = `}
+
+// _Read is what the lexer reads from a stream: the input class of each of its
+// code points, by index, and where its lines are: for each index i of it,
+// through its size, how many "\n" come before i (nls) and the index of the
+// last one (lastNl, -1 for none).
+class _Read {
+  readonly classes: Int32Array;
+  readonly nls: Int32Array;
+  readonly lastNl: Int32Array;
+
+  constructor(size: number) {
+    this.classes = new Int32Array(size);
+    this.nls = new Int32Array(size + 1);
+    this.lastNl = new Int32Array(size + 1);
+    this.lastNl[0] = -1;
+  }
+
+  // set records the stream's code point i, c; the code points are set in
+  // order.
+  set(i: number, c: number): void {
+    this.classes[i] = c < 0 ? 0 : _classOf(c);
+    const nl = c === 10;
+    this.nls[i + 1] = nl ? this.nls[i] + 1 : this.nls[i];
+    this.lastNl[i + 1] = nl ? i : this.lastNl[i];
+  }
+
+  // lineAt sets _rLine and _rColumn to the line and column at index to, from
+  // index at on the given line and column, counting lines as ANTLR's lexer
+  // does: one after each "\n".
+  lineAt(at: number, line: number, column: number, to: number): void {
+    const ln = this.lastNl[to];
+    if (ln >= at) {
+      _rLine = line + this.nls[to] - this.nls[at];
+      _rColumn = to - ln - 1;
+    } else {
+      _rLine = line;
+      _rColumn = column + to - at;
     }
-    const at = input.index;
-    input.seek(i);
-    const c = input.LA(1);
-    input.seek(at);
-    return c;
   }
 }
 
-// _cpClasses is the input class of each code point of data, by index.
-function _cpClasses(data: readonly number[]): Int32Array {
-  const out = new Int32Array(data.length);
+// _NO_READ is what is read before the first stream.
+const _NO_READ = new _Read(0);
+
+// The line and column _Read.lineAt computes.
+let _rLine = 1;
+let _rColumn = 0;
+
+// _cpRead reads data, a stream's code points.
+function _cpRead(data: readonly number[]): _Read {
+  const out = new _Read(data.length);
   for (let i = 0; i < data.length; i++) {
-    out[i] = _classOf(data[i]);
+    out.set(i, data[i]);
   }
   return out;
 }
 
-// _laClasses is the input class of each code point of input as its LA gives
-// it, which is what ANTLR's lexer matches; the input's position is left
-// where it was.
-function _laClasses(input: _Input): Int32Array {
+// _laRead reads input's code points as its LA gives them, which is what
+// ANTLR's lexer matches; the input's position is left where it was.
+function _laRead(input: _Input): _Read {
   const at = input.index;
-  const out = new Int32Array(input.size);
+  const out = new _Read(input.size);
   for (let i = 0; i < input.size; i++) {
     input.seek(i);
-    const c = input.LA(1);
-    out[i] = c < 0 ? 0 : _classOf(c);
+    out.set(i, input.LA(1));
   }
   input.seek(at);
   return out;

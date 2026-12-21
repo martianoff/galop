@@ -62,32 +62,14 @@ val tsAntlrSuperHeadTemplate = replaceAll(tsAntlrCodeHeadTemplate,
         " * _GalopSimulator, where ANTLR's runs in a LexerATNSimulator: it matches,\n" +
         " * runs the token's commands, actions and predicates on the lexer, and\n" +
         " * keeps the current line and column.\n",
-    "  // The input classes of the stream's code points, the stream they were read\n" +
-        "  // from, and the code points they were read from (null when read through LA).\n" +
-        "  private _galopClasses: Int32Array = new Int32Array(0);\n" +
+    "  // What was read from the stream (see _Read), the stream it was read from,\n" +
+        "  // and the code points it was read from (null when read through LA).\n" +
+        "  private _galopRead: _Read = _NO_READ;\n" +
         "  private _galopInput: _Input | null = null;\n" +
         "  private _galopData: number[] | null = null;\n\n",
     "",
     "    this._interp = new LexerATNSimulator(this, null!, [], null!);\n",
     "    this._interp = new _GalopSimulator(this);\n",
-)
-
-// tsAntlrSuperTailTemplate is tsLexerTailTemplate without the lexer's
-// _galopCodePoint, which the simulator has instead.
-val tsAntlrSuperTailTemplate = replaceAll(tsLexerTailTemplate,
-    "  // _galopCodePoint is the stream's code point i.\n" +
-        "  private _galopCodePoint(input: _Input, i: number): number {\n" +
-        "    const data = this._galopData;\n" +
-        "    if (data !== null) {\n" +
-        "      return data[i];\n" +
-        "    }\n" +
-        "    const at = input.index;\n" +
-        "    input.seek(i);\n" +
-        "    const c = input.LA(1);\n" +
-        "    input.seek(at);\n" +
-        "    return c;\n" +
-        "  }\n",
-    "",
 )
 
 // tsAntlrCodeNextTokenTemplate is the token loop of a lexer that runs
@@ -115,15 +97,16 @@ val tsAntlrCodeNextTokenTemplate = `  /**
       throw "nextToken requires a non-null input stream.";
     }
     // The runtime's own streams are read through their code points; any
-    // other stream through LA (see _laClasses). The stream's kind is looked
+    // other stream through LA (see _laRead). The stream's kind is looked
     // at only when the stream changes.
     if (input !== this._galopInput || (this._galopData !== null && input.data !== this._galopData)) {
       this._galopInput = input;
       const direct = Array.isArray(input.data) && input.LA === CharStream.prototype.LA;
       this._galopData = direct ? input.data! : null;
-      this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
+      this._galopRead = direct ? _cpRead(input.data!) : _laRead(input);
     }
-    const classes = this._galopClasses;
+    const read = this._galopRead;
+    const classes = read.classes;
     const n = input.size;
     const interp = this._interp as unknown as _Sim;
     // The position is kept in locals and written to the input stream and the
@@ -172,15 +155,9 @@ val tsAntlrCodeNextTokenTemplate = `  /**
             failed = true;
           }
         }
-        // Count lines as ANTLR's lexer does: one after each "\n".
-        for (let i = at; i < end; i++) {
-          if (this._galopCodePoint(input, i) === 10) {
-            line++;
-            column = 0;
-          } else {
-            column++;
-          }
-        }
+        read.lineAt(at, line, column, end);
+        line = _rLine;
+        column = _rColumn;
         if (failed) {
           // ANTLR's lexer reports the error with the input at the code point
           // the scan stopped at, then skips that one.
@@ -284,18 +261,9 @@ val tsAntlrCodeNextTokenTemplate = `  /**
   _galopPred(p: number, at: number): boolean {
     const input = this._galopInput!;
     const interp = this._interp as unknown as _Sim;
-    let line = this._galopFromLine;
-    let column = this._galopFromColumn;
-    for (let i = this._galopFrom; i < at; i++) {
-      if (this._galopCodePoint(input, i) === 10) {
-        line++;
-        column = 0;
-      } else {
-        column++;
-      }
-    }
-    interp.line = line;
-    interp.column = column;
+    this._galopRead.lineAt(this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    interp.line = _rLine;
+    interp.column = _rColumn;
     input.seek(at);
     return this.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
   }
@@ -321,9 +289,9 @@ class _GalopSimulator extends LexerATNSimulator {
   declare column: number;
   declare startIndex: number;
   private readonly _galopLexer: @CLASS@;
-  // The input classes of the stream's code points, the stream they were read
-  // from, and the code points they were read from (null when read through LA).
-  private _galopClasses: Int32Array = new Int32Array(0);
+  // What was read from the stream (see _Read), the stream it was read from,
+  // and the code points it was read from (null when read through LA).
+  private _galopRead: _Read = _NO_READ;
   private _galopInput: _Input | null = null;
   private _galopData: number[] | null = null;
   // Where the current match started: its index, line and column.
@@ -351,7 +319,7 @@ class _GalopSimulator extends LexerATNSimulator {
       this._galopInput = input;
       const direct = Array.isArray(input.data) && input.LA === CharStream.prototype.LA;
       this._galopData = direct ? input.data! : null;
-      this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
+      this._galopRead = direct ? _cpRead(input.data!) : _laRead(input);
     }
     const n = input.size;
     const at = input.index;
@@ -361,7 +329,7 @@ class _GalopSimulator extends LexerATNSimulator {
     this._galopFrom = at;
     this._galopFromLine = line;
     this._galopFromColumn = column;
-    _match(this._galopClasses, at, n, mode, this);
+    _match(this._galopRead.classes, at, n, mode, this);
     let end = _mEnd;
     const ttype = _mType;
     const stop = _mStop;
@@ -375,17 +343,9 @@ class _GalopSimulator extends LexerATNSimulator {
       }
       end = stop;
     }
-    // Count lines as ANTLR's lexer does: one after each "\n".
-    for (let i = at; i < end; i++) {
-      if (this._galopCodePoint(input, i) === 10) {
-        line++;
-        column = 0;
-      } else {
-        column++;
-      }
-    }
-    this.line = line;
-    this.column = column;
+    this._galopRead.lineAt(at, line, column, end);
+    this.line = _rLine;
+    this.column = _rColumn;
     input.seek(end);
     const lexer = this._galopLexer;
     if (failed) {
@@ -446,33 +406,11 @@ class _GalopSimulator extends LexerATNSimulator {
    */
   _galopPred(p: number, at: number): boolean {
     const input = this._galopInput!;
-    let line = this._galopFromLine;
-    let column = this._galopFromColumn;
-    for (let i = this._galopFrom; i < at; i++) {
-      if (this._galopCodePoint(input, i) === 10) {
-        line++;
-        column = 0;
-      } else {
-        column++;
-      }
-    }
-    this.line = line;
-    this.column = column;
+    this._galopRead.lineAt(this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    this.line = _rLine;
+    this.column = _rColumn;
     input.seek(at);
     return this._galopLexer.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
-  }
-
-  // _galopCodePoint is the stream's code point i.
-  private _galopCodePoint(input: _Input, i: number): number {
-    const data = this._galopData;
-    if (data !== null) {
-      return data[i];
-    }
-    const at = input.index;
-    input.seek(i);
-    const c = input.LA(1);
-    input.seek(at);
-    return c;
   }
 }
 `
@@ -491,7 +429,7 @@ func tsAntlrCodeLexer(d DFA, named HashMap[string, string], superClass Option[st
     val alias = s"\n// $antlrName is the class's name in ANTLR's lexer, which the grammar's code\n// may use.\n" +
         s"const $antlrName = @CLASS@;\ntype $antlrName = @CLASS@;\n"
     val body = superClass match {
-        case Some(_) => tsAntlrSuperHeadTemplate + methods + tsAntlrSuperTailTemplate + alias + tsAntlrSimulatorTemplate
+        case Some(_) => tsAntlrSuperHeadTemplate + methods + tsLexerTailTemplate + alias + tsAntlrSimulatorTemplate
         case None() => tsAntlrCodeHeadTemplate + tsAntlrCodeNextTokenTemplate + methods + "\n" + tsLexerTailTemplate + alias
     }
     fill(body, "@HEADER@", header, "@DECLARES@", tsAntlrDeclares, "@MEMBERS@", members, "@BASE@", superClass.GetOrElse("Lexer"))

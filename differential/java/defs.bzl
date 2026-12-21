@@ -180,12 +180,9 @@ def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
 def java_flavor_lexer_test(name, grammar, grammar_name, inputs, alphabet, defines = [], base = None):
     """Checks galop's antlr-flavor Java lexer of a lexer grammar with code.
 
-    It generates ANTLR 4.13.1's lexer of the grammar (package antlrgen) and
-    galop's antlr-flavor lexer (package galopgen), both with base as the
-    superclass when it is given, and runs ActionsTest.java over the inputs as
-    `<name>_test`. galop's class is compiled with every javac lint warning an
-    error, without the annotation that turns them off for the grammar's code,
-    so that the grammar's code must compile cleanly too.
+    It generates both lexers of the grammar with java_flavor_lexers, both
+    with base as the superclass when it is given, and runs ActionsTest.java
+    over the inputs as `<name>_test`.
 
     Args:
       name: the test's name, also the prefix of the generated targets.
@@ -196,6 +193,45 @@ def java_flavor_lexer_test(name, grammar, grammar_name, inputs, alphabet, define
         ActionsTest.java).
       defines: -D options for galop (`lexerDepth=2`).
       base: the qualified name of the superclass, a class of :actions_base.
+    """
+    base_deps = [":actions_base"] if base else []
+    java_flavor_lexers(name, grammar, grammar_name, defines, base, base_deps)
+    java_test(
+        name = name + "_test",
+        size = "medium",
+        main_class = "galopdiff.ActionsTest",
+        use_testrunner = False,
+        args = [
+            ANTLR_PACKAGE + "." + grammar_name,
+            GALOP_PACKAGE + "." + galop_antlr_lexer_class(grammar_name, True),
+            "$(rlocationpath " + inputs + ")",
+            alphabet,
+        ],
+        data = [inputs],
+        runtime_deps = [
+            ":harness",
+            ":" + name + "_antlr_lib",
+            ":" + name + "_galop_antlr_lib",
+        ] + base_deps,
+    )
+
+def java_flavor_lexers(name, grammar, grammar_name, defines = [], base = None, base_deps = []):
+    """Generates and compiles ANTLR's Java lexer of a lexer grammar and galop's antlr flavor's.
+
+    <name>_antlr_lib: ANTLR 4.13.1's, in package antlrgen; <name>_galop_antlr_lib:
+    galop's antlr-flavor lexer, in package galopgen, compiled with every
+    javac lint warning an error, without the annotation that turns them off
+    for the grammar's code, so that the grammar's code must compile cleanly
+    too.
+
+    Args:
+      name: the prefix of the targets and of the output directory.
+      grammar: the label of a lexer grammar.
+      grammar_name: the name the grammar declares.
+      defines: -D options for galop (`lexerDepth=2`).
+      base: the qualified name of the superclass, given to both tools, or
+        None for the grammar's own.
+      base_deps: the libraries the superclass is in.
     """
     flavor_class = galop_antlr_lexer_class(grammar_name, True)
     super_define = ["superClass=" + base] if base else []
@@ -238,7 +274,6 @@ def java_flavor_lexer_test(name, grammar, grammar_name, inputs, alphabet, define
             defines = " ".join(["-D" + d for d in defines + super_define]),
         ),
     )
-    base_deps = [":actions_base"] if base else []
     java_library(
         name = name + "_antlr_lib",
         srcs = [":" + name + "_antlr_java"],
@@ -250,26 +285,8 @@ def java_flavor_lexer_test(name, grammar, grammar_name, inputs, alphabet, define
         javacopts = _GALOP_JAVACOPTS,
         deps = [_RUNTIME] + base_deps,
     )
-    java_test(
-        name = name + "_test",
-        size = "medium",
-        main_class = "galopdiff.ActionsTest",
-        use_testrunner = False,
-        args = [
-            ANTLR_PACKAGE + "." + grammar_name,
-            GALOP_PACKAGE + "." + flavor_class,
-            "$(rlocationpath " + inputs + ")",
-            alphabet,
-        ],
-        data = [inputs],
-        runtime_deps = [
-            ":harness",
-            ":" + name + "_antlr_lib",
-            ":" + name + "_galop_antlr_lib",
-        ] + base_deps,
-    )
 
-def java_perfgate(name, baseline, parsers, workloads, flavors = []):
+def java_perfgate(name, baseline, parsers, workloads, flavors = [], lexers = []):
     """`bazel run :<name>` is the Java performance gate (PerfGate.java).
 
     Args:
@@ -277,6 +294,8 @@ def java_perfgate(name, baseline, parsers, workloads, flavors = []):
       baseline: the baseline file perfjudge judges the numbers against.
       parsers: the java_parsers names the workloads use.
       flavors: the java_antlr_flavor names the workloads use.
+      lexers: the java_flavor_lexers names the workloads use, whose galop
+        class is an antlr-flavor lexer (see PerfGate.java).
       workloads: (name, ANTLR class, galop class, inputs) tuples: a lexer
         class, or for a parsing workload prefix#rule (see PerfGate.java);
         inputs as PerfGate.java reads them with a label in place of the
@@ -317,7 +336,8 @@ def java_perfgate(name, baseline, parsers, workloads, flavors = []):
         # its own for the cold numbers.
         jvm_flags = ["-Xms1g", "-Xmx1g"],
         runtime_deps = [":harness"] + [":" + p + "_antlr_lib" for p in parsers] + [":" + p + "_galop_lib" for p in parsers] +
-                       [":" + f + "_flavor_antlr_lib" for f in flavors] + [":" + f + "_flavor_galop_lib" for f in flavors],
+                       [":" + f + "_flavor_antlr_lib" for f in flavors] + [":" + f + "_flavor_galop_lib" for f in flavors] +
+                       [":" + p + suffix for p in lexers for suffix in ["_antlr_lib", "_galop_antlr_lib"]],
     )
 
 def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):

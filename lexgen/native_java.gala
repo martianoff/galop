@@ -796,21 +796,28 @@ val javaMatchTemplate = `    void match(int i, int mode) {
           }
           break;
         }
-        s = edges[s * _NUM_CLASSES + classes[i]];
-        if (s < 0) {
-          if (s == _DYNAMIC) {
-            matchATN(start, mode);
+        int t = edges[s * _NUM_CLASSES + classes[i]];
+        if (t < 0) {
+          if (t == _DYNAMIC) {
+            resume(start, mode, s, i, best, end);
             return;
           }
           break;
         }
+        s = t;
         i++;
         if (acc[s] != 0) {
           best = s;
           end = i;
         }
       }
-      mStop = i;
+      found(i, best, end);
+    }
+
+    // found leaves in mEnd, mType, mChannel, mStop and mOps the match of DFA
+    // state best, which ends at end, of a scan that stopped at index stop.
+    void found(int stop, int best, int end) {
+      mStop = stop;
       if (best < 0) {
         mEnd = -1;
         mType = 0;
@@ -819,7 +826,7 @@ val javaMatchTemplate = `    void match(int i, int mode) {
         return;
       }
       mEnd = end;
-      mType = acc[best];
+      mType = _ACC_TYPE[best];
       mChannel = _ACC_CHANNEL[best];
       mOps = _MODE_OPS[_ACC_MODES[best]];
     }
@@ -831,8 +838,12 @@ func javaMatch(d DFA) string = fill(javaMatchTemplate, "@SIM@", if (d.HasDynamic
 // javaNoSimTemplate stands in for the simulator when the DFA has no dynamic
 // edge.
 val javaNoSimTemplate = `
-    // matchATN is never called: this DFA has no dynamic edges.
+    // matchATN and resume are never called: this DFA has no dynamic edges.
     void matchATN(int i, int mode) {
+      throw new RuntimeException("galop: dynamic DFA edge without an ATN");
+    }
+
+    void resume(int start, int mode, int s, int i, int best, int end) {
       throw new RuntimeException("galop: dynamic DFA edge without an ATN");
     }
 `
@@ -842,69 +853,178 @@ val javaNoSimTemplate = `
 // stack is a linked list of return states, and an action list one of action
 // ids, latest first.
 val javaSimTemplate = `
+    // startState is lexer mode mode's start state in the DFA the simulator
+    // fills in.
+    _DState startState(int mode) {
+      _DState d = _DState.STARTS[mode];
+      if (d == null) {
+        List<_Config> configs = new ArrayList<>();
+        HashSet<_Config> seen = new HashSet<>();
+        int[] targets = _MODE_TARGETS[mode];
+        for (int k = 0; k < targets.length; k++) {
+          _closure(configs, seen, new _Config(targets[k], k + 1, false, null, null), false, false);
+        }
+        d = dstate(configs);
+        _DState.STARTS[mode] = d;
+      }
+      return d;
+    }
+
+    // resume goes on with a match that the static DFA took from start to
+    // index i, where it is in state s, at a dynamic edge, with best the
+    // static match so far (-1 for none) and end where it ends. It goes on in
+    // the state of the simulator's DFA with s's configurations (a static
+    // state is the configuration list it was built from, as a state of the
+    // simulator's DFA is), rather than matching again from start: the first
+    // match to leave s finds that state by matching start to i, and keeps it
+    // in FROM_STATIC. It leaves what match leaves.
+    void resume(int start, int mode, int s, int i, int best, int end) {
+      _DState d = _DState.FROM_STATIC[s];
+      if (d == null) {
+        d = startState(mode);
+        for (int j = start; j < i; j++) {
+          d = step(d, classes[j]);
+        }
+        _DState.FROM_STATIC[s] = d;
+      }
+      _DState last = null;
+      for (;;) {
+        if (i >= n) {
+          if (_EOF_CLASS >= 0) {
+            // The end-of-input steps, from the start.
+            matchATN(start, mode);
+            return;
+          }
+          break;
+        }
+        d = step(d, classes[i]);
+        if (d == _DState.STOP) {
+          break;
+        }
+        i++;
+        if (d.accepts) {
+          last = d;
+          end = i;
+        }
+      }
+      if (last == null) {
+        found(i, best, end);
+        return;
+      }
+      mStop = i;
+      mEnd = end;
+      mType = last.type;
+      mChannel = last.channel;
+      mOps = last.ops;
+    }
+
     // matchATN matches one token on the ATN in lexer mode mode, with no limit
-    // on rule-call depth: ANTLR's execATN without a DFA cache. It leaves what
-    // match leaves.
+    // on rule-call depth: ANTLR's execATN, on the DFA it fills in. It leaves
+    // what match leaves.
     void matchATN(int i, int mode) {
-      List<_Config> configs = new ArrayList<>();
-      HashSet<_Config> seen = new HashSet<>();
-      int[] targets = _MODE_TARGETS[mode];
-      for (int k = 0; k < targets.length; k++) {
-        _closure(configs, seen, new _Config(targets[k], k + 1, false, null, null), false, false);
-      }
-      mEnd = -1;
-      mType = 0;
-      mChannel = -1;
-      mOps = _MODE_OPS[0];
-      int type = 0;
-      int channel = -1;
-      int[] ops = _MODE_OPS[0];
-      if (accept(configs)) {
-        mEnd = i;
-        type = mType;
-        channel = mChannel;
-        ops = mOps;
-      }
-      int end = mEnd;
+      _DState d = startState(mode);
+      _DState best = d.accepts ? d : null;
+      int end = i;
       for (;;) {
         if (i >= n) {
           // The end-of-input step, as in match.
           if (_EOF_CLASS >= 0) {
             for (int k = 0; k <= _STATE_FLAGS.length; k++) {
-              List<_Config> reach = _reach(configs, _EOF_CLASS);
-              if (reach.isEmpty()) {
+              d = step(d, _EOF_CLASS);
+              if (d == _DState.STOP) {
                 break;
               }
-              configs = reach;
-              if (accept(configs)) {
+              if (d.accepts) {
+                best = d;
                 end = i;
-                type = mType;
-                channel = mChannel;
-                ops = mOps;
                 break;
               }
             }
           }
           break;
         }
-        List<_Config> reach = _reach(configs, classes[i]);
-        if (reach.isEmpty()) {
+        d = step(d, classes[i]);
+        if (d == _DState.STOP) {
           break;
         }
         i++;
-        configs = reach;
-        if (accept(configs)) {
+        if (d.accepts) {
+          best = d;
           end = i;
-          type = mType;
-          channel = mChannel;
-          ops = mOps;
         }
       }
-      mEnd = end;
-      mType = type;
-      mChannel = channel;
-      mOps = ops;
       mStop = i;
+      if (best == null) {
+        mEnd = -1;
+        mType = 0;
+        mChannel = -1;
+        mOps = _MODE_OPS[0];
+        return;
+      }
+      mEnd = end;
+      mType = best.type;
+      mChannel = best.channel;
+      mOps = best.ops;
+    }
+
+    // step is the state after a code point of class k.
+    _DState step(_DState d, int k) {
+      _DState t = d.next[k];
+      if (t == null) {
+        t = dstate(_reach(d.configs, k));
+        d.next[k] = t;
+      }
+      return t;
+    }
+
+    // _DState is a state of the DFA the simulator fills in as the input meets
+    // it, as ANTLR's LexerATNSimulator caches its DFA: a configuration list,
+    // what it accepts (see accept), and its edges by input class, each
+    // computed the first time a match takes it. The states are shared by
+    // every lexer, as ANTLR shares its DFA: a state is made under the lock of
+    // STATES, and a match reads and sets edges without one, as ANTLR's does
+    // (a state's fields are final).
+    static final class _DState {
+      // STOP is the state no configuration reaches: the match stops there.
+      static final _DState STOP = new _DState(new ArrayList<>(), false, 0, -1, _MODE_OPS[0]);
+      // STATES are the states made so far, by their configurations, STARTS
+      // each lexer mode's start state, once made, and FROM_STATIC, by static
+      // DFA state, the state of its configurations, once a match has needed
+      // it (see resume).
+      static final java.util.HashMap<List<_Config>, _DState> STATES = new java.util.HashMap<>();
+      static final _DState[] STARTS = new _DState[_MODE_TARGETS.length];
+      static final _DState[] FROM_STATIC = new _DState[_ACC_TYPE.length];
+
+      final List<_Config> configs;
+      final boolean accepts;
+      final int type;
+      final int channel;
+      final int[] ops;
+      final _DState[] next = new _DState[_NUM_CLASSES];
+
+      _DState(List<_Config> configs, boolean accepts, int type, int channel, int[] ops) {
+        this.configs = configs;
+        this.accepts = accepts;
+        this.type = type;
+        this.channel = channel;
+        this.ops = ops;
+      }
+    }
+
+    // dstate is the state of configs, made the first time.
+    _DState dstate(List<_Config> configs) {
+      if (configs.isEmpty()) {
+        return _DState.STOP;
+      }
+      synchronized (_DState.STATES) {
+        _DState d = _DState.STATES.get(configs);
+        if (d == null) {
+          boolean accepts = accept(configs);
+          d = new _DState(configs, accepts, mType, mChannel, mOps);
+          _DState.STATES.put(configs, d);
+        }
+        return d;
+      }
     }
 
     // accept sets mType, mChannel and mOps to what configs accept: the type,

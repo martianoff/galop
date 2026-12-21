@@ -1553,6 +1553,44 @@ ignored inside a called rule), and the longest accepted prefix wins.
   lazily at runtime, from the input it meets. The lexers are ANTLR's on every
   input either way: only the tokens that reach past the static DFA pay for the
   ATN (`differential/perf/grammars/Shell.g4` guards the generation time).
+- **The runtime DFA.** The ATN simulator that matches a dynamic edge's token
+  fills a DFA of its own as it goes, as ANTLR's lexer does: a state is the
+  set of ATN configurations the match has reached, with the token it would
+  accept, and each state keeps its edges by input class. A state is interned
+  by its configurations, so a token that reaches a set again steps through
+  the cached edges and computes no closure; a mode's start state is cached
+  too. Edges are filled once and never dropped. This matters for lexers whose
+  static DFA stops at the 4,000-state cap: grammars-v4's `PlSqlLexer.g4` has
+  2,000 keywords, breadth-first construction spends the cap on their first
+  three letters, and nearly every word went to the ATN. Without the cache
+  that cost each such token a closure per code point: 1,614 ms for the perf
+  gate's PL/SQL input in Go against ANTLR's 13.8 ms; with it, the default
+  settings beat ANTLR in every target (see
+  [FUZZ_AND_PERF.md](FUZZ_AND_PERF.md)). An edge whose closure evaluated a
+  predicate, or attached a custom action at a position past the token's
+  start, is not stored, as ANTLR suppresses such edges: its target state is,
+  and the next token that meets it computes it again. The Go cache is shared
+  by the lexers of a process: its edges are atomic pointers, and new states
+  are interned under a mutex; Java's interns under a lock, and its edges are
+  written as ANTLR's are; Python's and TypeScript's are plain maps, as their
+  lexers run on one thread.
+- **Resuming at a dynamic edge.** At a dynamic edge the match doesn't start
+  over on the ATN: it goes on from where the static DFA stopped, in the
+  runtime DFA's state with the same configurations, and keeps the static
+  scan's longest match unless the runtime DFA finds a longer one. A static
+  state is the configuration list it was built from, and a runtime state is
+  interned by its configuration list, so every match that reaches a static
+  state reaches the same runtime state there. Each static state's runtime
+  state is found once, by matching the token's text so far on the runtime
+  DFA, and then kept by static state (in Go, in atomic pointers). The
+  exception is a runtime state whose configurations hold a custom action: it
+  records the action's offset from the token's start, which can differ
+  between matches that reach the same static state, so it is never kept and
+  the text is matched again each time. At the end of the input, and for a
+  static match whose embedded actions run before its end, the token is
+  matched from its start as before. Starting over from the token's start
+  read every keyword of `PlSqlLexer.g4` twice, once on each DFA; in Java that
+  was a third of the lexer's time.
 - **Reference.** `DFA.Tokenize` runs the DFA the way `BaseLexer.NextToken` runs
   ANTLR's simulator (skip, more, type, channel, EOF, error recovery). The unit
   tests use it, and the generated Go lexer follows it.
@@ -2053,8 +2091,9 @@ what `SetText` set, or the input from the token's start to the input's
 position.
 
 The lexer scans the input's text directly with tables indexed by class (an ASCII
-table, binary search above it). All tables are immutable package-level data, so
-lexers on different goroutines share no state and need no cache isolation.
+table, binary search above it). All tables are immutable package-level data;
+the one shared mutable thing is the runtime DFA of the ATN simulator (see
+"The runtime DFA" above), which lexers on different goroutines fill safely.
 
 ### The Go lexer, `native` flavor
 

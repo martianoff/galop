@@ -1,5 +1,5 @@
 load("@rules_java//java:java_library.bzl", "java_library")
-load(":defs.bzl", "java_antlr_flavor", "java_flavor_lexer_test", "java_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
+load(":defs.bzl", "java_antlr_flavor", "java_flavor_lexer_test", "java_flavor_lexers", "java_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
 
 # Globals.g4 is also one of //targets:targets_test's grammars.
 exports_files(["Globals.g4"])
@@ -236,6 +236,25 @@ java_parser_test(
     ("gala", "//testdata/grammars:gala.g4", "gala"),
 ]]
 
+# grammars-v4's PlSqlLexer.g4 (testdata/grammars), a large lexer the gate
+# times, as is: its predicates' code is Java. Its superclass,
+# PlSqlLexerBase, is given to both tools by its package's name. galop's
+# native Java lexer does not take a grammar's code yet: the gate times the
+# antlr flavor.
+java_library(
+    name = "plsql_base",
+    srcs = ["PlSqlLexerBase.java"],
+    deps = ["@antlr4_runtime//jar"],
+)
+
+java_flavor_lexers(
+    name = "plsql",
+    base = "galopdiff.PlSqlLexerBase",
+    base_deps = [":plsql_base"],
+    grammar = "//testdata/grammars:PlSqlLexer.g4",
+    grammar_name = "PlSqlLexer",
+)
+
 # The Java performance gate (see PerfGate.java and docs/FUZZ_AND_PERF.md):
 #   bazel run //differential/java:perfgate                 # report against the baseline
 #   bazel run //differential/java:perfgate -- --enforce=true
@@ -246,7 +265,8 @@ java_parser_test(
 # (signoz, signoz-1k, gala) and parsed (parse-...); and mutants of SigNoz's
 # expressions with syntax errors, parsed recovering (parse-signoz-errors).
 # The antlr flavor's lexer and parser against ANTLR's, parsing the same
-# (antlrflavor-...).
+# (antlrflavor-...). And the Go gate's PL/SQL input (see //differential/plsql)
+# lexed with PlSqlLexer.g4's lexers, galop's the antlr flavor (plsql).
 java_perfgate(
     name = "perfgate",
     baseline = "//differential/perf:java_baseline.json",
@@ -254,6 +274,7 @@ java_perfgate(
         "filterquery_bench",
         "gala_bench",
     ],
+    lexers = ["plsql"],
     parsers = [
         "filterquery_bench",
         "gala_bench",
@@ -270,6 +291,7 @@ java_perfgate(
         ("antlrflavor-signoz-1k", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "join:1000:100://differential/signoz:exprs.json"),
         ("antlrflavor-gala", "antlrgen.gala#sourceFile", "flavor:antlrflavor.galaGalop#sourceFile", "nth:3://differential:corpus"),
         ("antlrflavor-signoz-errors", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "mutants:300:json://differential/signoz:exprs.json"),
+        ("plsql", "antlrgen.PlSqlLexer", "galopgen.PlSqlGalopLexer", "json://differential/plsql:inputs"),
     ],
 )
 

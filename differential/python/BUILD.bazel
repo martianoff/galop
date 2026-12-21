@@ -451,6 +451,77 @@ py_binary(
     ],
 )
 
+# grammars-v4's PlSqlLexer.g4 (testdata/grammars), a large lexer the gate
+# times, with its predicates' code in Python: grammars-v4's Python build turns
+# the grammar's `this.` into `self.`, and so does this rule. ANTLR's lexer and
+# galop's antlr flavor go in package plsql with the superclass both extend
+# (PlSqlLexerBase.py), galop's native flavor in plsql_native with the
+# superclass it extends (PlSqlLexerMembers.py), both with the default
+# settings.
+genrule(
+    name = "plsql_grammar",
+    srcs = ["//testdata/grammars:PlSqlLexer.g4"],
+    outs = ["plsql_grammar/PlSqlLexer.g4"],
+    cmd = "sed 's/this\\./self./g' $< > $@",
+)
+
+genrule(
+    name = "plsql_antlr_py",
+    srcs = [":plsql_grammar"],
+    outs = ["plsql/PlSqlLexer.py"],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/plsql_antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -no-listener \
+            -Xexact-output-dir -o "$$out" $(location :plsql_grammar)
+        cp "$$out"/PlSqlLexer.py $@
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "plsql_galop_py",
+    srcs = [
+        "//cmd/galop",
+        ":plsql_grammar",
+    ],
+    outs = ["plsql/PlSqlGalopLexer.py"],
+    cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Xexact-output-dir -o $(RULEDIR)/plsql $(location :plsql_grammar)",
+)
+
+genrule(
+    name = "plsql_native_py",
+    srcs = [
+        "//cmd/galop",
+        ":plsql_grammar",
+    ],
+    outs = ["plsql_native/plsql_lexer.py"],
+    cmd = "$(location //cmd/galop) -Dlanguage=Python3 -Dflavor=native -Xexact-output-dir -o $(RULEDIR)/plsql_native $(location :plsql_grammar)",
+)
+
+[genrule(
+    name = "plsql_" + module,
+    srcs = [module + ".py"],
+    outs = [out],
+    cmd = "cp $< $@",
+) for module, out in [
+    ("PlSqlLexerBase", "plsql/PlSqlLexerBase.py"),
+    ("PlSqlLexerMembers", "plsql_native/PlSqlLexerBase.py"),
+]]
+
+py_library(
+    name = "plsql_lexers",
+    srcs = [
+        ":plsql_PlSqlLexerBase",
+        ":plsql_PlSqlLexerMembers",
+        ":plsql_antlr_py",
+        ":plsql_galop_py",
+        ":plsql_native_py",
+    ],
+)
+
 # The Python performance gate (see perfgate.py and docs/FUZZ_AND_PERF.md):
 #   bazel run //differential/python:perfgate                 # report against the baseline
 #   bazel run //differential/python:perfgate -- --enforce=true
@@ -477,14 +548,23 @@ py_binary(
         "gala",
         "sourceFile",
         "large:$(rlocationpath //differential:corpus):3",
+        # PlSqlLexer.g4's lexers on the Go gate's PL/SQL input (see
+        # //differential/plsql), lexed only.
+        "plsql",
+        "differential.python.plsql.PlSql",
+        "differential.python.plsql_native.plsql",
+        "-",
+        "json:$(rlocationpath //differential/plsql:inputs)",
     ],
     data = [":%s_parser_samples" % name for _, name, _, _, _, _ in _BENCH] + [
         "//differential:corpus",
         "//differential/cmd/perfjudge",
         "//differential/perf:python_baseline.json",
+        "//differential/plsql:inputs",
     ],
     deps = [":%s_parser_parsers" % name for _, name, _, _, _, _ in _BENCH] +
            [":%s_lexers" % name for _, name, _, _, _, _ in _BENCH] + [
+        ":plsql_lexers",
         requirement("antlr4-python3-runtime"),
         "@rules_python//python/runfiles",
     ],

@@ -158,6 +158,38 @@ export async function recoveringEngines(grammar, base, start, antlrDir, ngDir, g
   ];
 }
 
+/**
+ * lexerEngines is a lexer grammar's engines, as an object: ANTLR's lexer on
+ * the antlr4 runtime (antlr4), galop's native lexer (native) and its antlr
+ * flavor (antlrflavor), each a function that lexes one input and returns
+ * its default channel's token types, EOF's last.
+ */
+export async function lexerEngines(grammar, antlrDir, galopDir, flavorDir) {
+  const base = grammar.slice(0, -"Lexer".length);
+  const Lexer4 = (await load(antlrDir, grammar)).default;
+  const native = await load(galopDir, base.toLowerCase() + "_lexer");
+  const FlavorLexer = (await load(flavorDir, base + "GalopLexer")).default;
+  const antlrTypes = (Lexer) => (text) => {
+    const lexer = new Lexer(antlr4.CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    const types = [];
+    for (;;) {
+      const t = lexer.nextToken();
+      if (t.channel === 0) {
+        types.push(t.type);
+      }
+      if (t.type === antlr4.Token.EOF) {
+        return types;
+      }
+    }
+  };
+  return {
+    antlr4: antlrTypes(Lexer4),
+    native: (text) => Array.from(native.lex(text).types),
+    antlrflavor: antlrTypes(FlavorLexer),
+  };
+}
+
 async function runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) {
   const Lexer4 = (await load(antlrDir, grammar + "Lexer")).default;
   const Parser4 = (await load(antlrDir, grammar + "Parser")).default;

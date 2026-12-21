@@ -74,9 +74,11 @@ val javaAntlrSimulatorTemplate = `  /**
    */
   private static final class _GalopSimulator extends LexerATNSimulator {
     private final @CLASS@ lexer;
-    // The code points of the stream, and the stream and size they were read
-    // from.
-    private int[] codePoints = new int[0];
+    // Where the stream's lines are: for each index i of it, through its
+    // size, how many "\n" come before i and the index of the last one (-1
+    // for none); and the stream and size they were read from.
+    private int[] nls = new int[1];
+    private int[] lastNl = {-1};
     private CharStream input;
     private int size = -1;
     // The scanner over the input classes of the stream's code points.
@@ -85,6 +87,9 @@ val javaAntlrSimulatorTemplate = `  /**
     private int from;
     private int fromLine = 1;
     private int fromColumn;
+    // uncached is set when a closure of the scanner's matchATN evaluated a
+    // predicate or noted an embedded action's offset (see _DState).
+    boolean uncached;
 
     _GalopSimulator(@CLASS@ lexer) {
       super(lexer, null, null, null);
@@ -107,7 +112,6 @@ val javaAntlrSimulatorTemplate = `  /**
         read(input);
       }
       _Scanner sc = scanner;
-      int[] cps = codePoints;
       int n = sc.n;
       int at = input.index();
       int line = this.line;
@@ -130,17 +134,7 @@ val javaAntlrSimulatorTemplate = `  /**
         }
         end = stop;
       }
-      // Count lines as ANTLR's lexer does: one after each "\n".
-      for (int i = at; i < end; i++) {
-        if (cps[i] == '\n') {
-          line++;
-          column = 0;
-        } else {
-          column++;
-        }
-      }
-      this.line = line;
-      charPositionInLine = column;
+      lineAt(at, line, column, end);
       input.seek(end);
       if (failed) {
         throw new LexerNoViableAltException(lexer, input, at, null);
@@ -201,41 +195,54 @@ val javaAntlrSimulatorTemplate = `  /**
      * for the match that started at from, as ANTLR's simulator evaluates it.
      */
     boolean pred(int p, int at) {
-      int[] cps = codePoints;
-      int line = fromLine;
-      int column = fromColumn;
-      for (int i = from; i < at; i++) {
-        if (cps[i] == '\n') {
-          line++;
-          column = 0;
-        } else {
-          column++;
-        }
-      }
-      this.line = line;
-      charPositionInLine = column;
+      lineAt(from, fromLine, fromColumn, at);
       input.seek(at);
       return lexer.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
     }
 
+    // lineAt sets the line and column to those at index to, from index at on
+    // the given line and column, counting lines as ANTLR's lexer does: one
+    // after each "\n".
+    private void lineAt(int at, int line, int column, int to) {
+      int ln = lastNl[to];
+      if (ln >= at) {
+        this.line = line + nls[to] - nls[at];
+        charPositionInLine = to - ln - 1;
+      } else {
+        this.line = line;
+        charPositionInLine = column + to - at;
+      }
+    }
+
     // read reads input's code points through LA, which is what ANTLR's lexer
-    // matches, and their input classes; the stream's position is left where
-    // it was.
+    // matches, into their input classes and where its lines are; the
+    // stream's position is left where it was.
     private void read(CharStream input) {
       int at = input.index();
       int size = input.size();
-      int[] cps = new int[size];
       int[] classes = new int[size];
+      int[] nls = new int[size + 1];
+      int[] lastNl = new int[size + 1];
+      int count = 0;
+      int last = -1;
       for (int i = 0; i < size; i++) {
         input.seek(i);
         int c = input.LA(1);
-        cps[i] = c;
         classes[i] = c < 0 ? 0 : _classOf(c);
+        nls[i] = count;
+        lastNl[i] = last;
+        if (c == '\n') {
+          count++;
+          last = i;
+        }
       }
+      nls[size] = count;
+      lastNl[size] = last;
       input.seek(at);
       this.input = input;
       this.size = size;
-      codePoints = cps;
+      this.nls = nls;
+      this.lastNl = lastNl;
       scanner = new _Scanner(classes, this);
     }
   }
@@ -309,30 +316,38 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
           }
           break;
         }
-        s = edges[s * _NUM_CLASSES + classes[i]];
-        if (s <= _NODE_EDGE) {
-          s = resolve(s, i + 1);
+        int t = edges[s * _NUM_CLASSES + classes[i]];
+        if (t <= _NODE_EDGE) {
+          t = resolve(t, i + 1);
         }
-        if (s < 0) {
-          if (s == _DYNAMIC) {
-            matchATN(start, mode);
+        if (t < 0) {
+          if (t == _DYNAMIC) {
+            resume(start, mode, s, i, best, end);
             return;
           }
           break;
         }
+        s = t;
         i++;
         if (acc[s] != 0) {
           best = s;
           end = i;
         }
       }
+      found(start, mode, i, best, end);
+    }
+
+    // found leaves in mEnd, mType, mChannel, mStop, mOps and mActs the match
+    // from start in lexer mode mode of DFA state best, which ends at end, of
+    // a scan that stopped at index stop.
+    void found(int start, int mode, int stop, int best, int end) {
       if (best >= 0 && _ACC_CODE[best] < 0) {
         // A token whose embedded actions run before its end is matched again
         // on the ATN, which notes where they were met.
         matchATN(start, mode);
         return;
       }
-      mStop = i;
+      mStop = stop;
       mActs = _NO_ACTS;
       if (best < 0) {
         mEnd = -1;
@@ -342,7 +357,7 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
         return;
       }
       mEnd = end;
-      mType = acc[best];
+      mType = _ACC_TYPE[best];
       mChannel = _ACC_CHANNEL[best];
       mOps = _MODE_OPS[_ACC_MODES[best]];
       if (_ACC_CODE[best] > 0) {
@@ -356,9 +371,13 @@ func javaCodeMatch(d DFA) string = fill(javaCodeMatchTemplate, "@SIM@", if (d.Ne
 
 // javaCodeNoSimTemplate stands in for the simulator when no token needs it.
 val javaCodeNoSimTemplate = `
-    // matchATN is never called: this DFA has no dynamic edges, and no
-    // embedded action runs before its token's end.
+    // matchATN and resume are never called: this DFA has no dynamic edges,
+    // and no embedded action runs before its token's end.
     void matchATN(int i, int mode) {
+      throw new RuntimeException("galop: dynamic DFA edge without an ATN");
+    }
+
+    void resume(int start, int mode, int s, int i, int best, int end) {
       throw new RuntimeException("galop: dynamic DFA edge without an ATN");
     }
 `
@@ -368,76 +387,206 @@ val javaCodeNoSimTemplate = `
 // input at pos, and notes where embedded actions were met, off code points
 // past the match's start, for LexerIndexedCustomAction.
 val javaCodeSimTemplate = `
+    // startState is lexer mode mode's start state in the DFA the simulator
+    // fills in, for a match from index i.
+    _DState startState(int mode, int i) {
+      _DState d = _DState.STARTS[mode];
+      if (d == null) {
+        List<_Config> configs = new ArrayList<>();
+        HashSet<_Config> seen = new HashSet<>();
+        int[] targets = _MODE_TARGETS[mode];
+        sim.uncached = false;
+        for (int k = 0; k < targets.length; k++) {
+          _closure(configs, seen, new _Config(targets[k], k + 1, false, null, null), false, false, sim, i, 0);
+        }
+        d = dstate(configs);
+        if (!sim.uncached) {
+          _DState.STARTS[mode] = d;
+        }
+      }
+      return d;
+    }
+
+    // resume goes on with a match that the static DFA took from start to
+    // index i, where it is in state s, at a dynamic edge, with best the
+    // static match so far (-1 for none) and end where it ends. It goes on in
+    // the state of the simulator's DFA with s's configurations (a static
+    // state is the configuration list it was built from, as a state of the
+    // simulator's DFA is), rather than matching again from start: the first
+    // match to leave s finds that state by matching start to i, and keeps it
+    // in FROM_STATIC, unless its configurations hold an embedded action,
+    // whose offset from the match's start is not s's. It leaves what match
+    // leaves.
+    void resume(int start, int mode, int s, int i, int best, int end) {
+      _DState d = _DState.FROM_STATIC[s];
+      if (d == null) {
+        d = startState(mode, start);
+        for (int j = start; j < i; j++) {
+          d = step(d, classes[j], j + 1, j + 1 - start);
+        }
+        if (!d.custom) {
+          _DState.FROM_STATIC[s] = d;
+        }
+      }
+      _DState last = null;
+      for (;;) {
+        if (i >= n) {
+          if (_EOF_CLASS >= 0) {
+            // The end-of-input steps, from the start.
+            matchATN(start, mode);
+            return;
+          }
+          break;
+        }
+        d = step(d, classes[i], i + 1, i + 1 - start);
+        if (d == _DState.STOP) {
+          break;
+        }
+        i++;
+        if (d.accepts) {
+          last = d;
+          end = i;
+        }
+      }
+      if (last == null) {
+        found(start, mode, i, best, end);
+        return;
+      }
+      mStop = i;
+      mEnd = end;
+      mType = last.type;
+      mChannel = last.channel;
+      mOps = last.ops;
+      mActs = last.acts;
+    }
+
     // matchATN matches one token on the ATN in lexer mode mode, with no limit
-    // on rule-call depth: ANTLR's execATN without a DFA cache, with the
+    // on rule-call depth: ANTLR's execATN, on the DFA it fills in, with the
     // simulator evaluating predicates. It leaves what match leaves.
     void matchATN(int i, int mode) {
       int start = i;
-      List<_Config> configs = new ArrayList<>();
-      HashSet<_Config> seen = new HashSet<>();
-      int[] targets = _MODE_TARGETS[mode];
-      for (int k = 0; k < targets.length; k++) {
-        _closure(configs, seen, new _Config(targets[k], k + 1, false, null, null), false, false, sim, i, 0);
-      }
-      mEnd = -1;
-      mType = 0;
-      mChannel = -1;
-      mOps = _MODE_OPS[0];
-      mActs = _NO_ACTS;
-      int type = 0;
-      int channel = -1;
-      int[] ops = _MODE_OPS[0];
-      int[] acts = _NO_ACTS;
-      if (accept(configs)) {
-        mEnd = i;
-        type = mType;
-        channel = mChannel;
-        ops = mOps;
-        acts = mActs;
-      }
-      int end = mEnd;
+      _DState d = startState(mode, i);
+      _DState best = d.accepts ? d : null;
+      int end = i;
       for (;;) {
         if (i >= n) {
           // The end-of-input step, as in match.
           if (_EOF_CLASS >= 0) {
             for (int k = 0; k <= _STATE_FLAGS.length; k++) {
-              List<_Config> reach = _reach(configs, _EOF_CLASS, sim, i, i - start);
-              if (reach.isEmpty()) {
+              d = step(d, _EOF_CLASS, i, i - start);
+              if (d == _DState.STOP) {
                 break;
               }
-              configs = reach;
-              if (accept(configs)) {
+              if (d.accepts) {
+                best = d;
                 end = i;
-                type = mType;
-                channel = mChannel;
-                ops = mOps;
-                acts = mActs;
                 break;
               }
             }
           }
           break;
         }
-        List<_Config> reach = _reach(configs, classes[i], sim, i + 1, i + 1 - start);
-        if (reach.isEmpty()) {
+        d = step(d, classes[i], i + 1, i + 1 - start);
+        if (d == _DState.STOP) {
           break;
         }
         i++;
-        configs = reach;
-        if (accept(configs)) {
+        if (d.accepts) {
+          best = d;
           end = i;
-          type = mType;
-          channel = mChannel;
-          ops = mOps;
-          acts = mActs;
         }
       }
-      mEnd = end;
-      mType = type;
-      mChannel = channel;
-      mOps = ops;
-      mActs = acts;
       mStop = i;
+      if (best == null) {
+        mEnd = -1;
+        mType = 0;
+        mChannel = -1;
+        mOps = _MODE_OPS[0];
+        mActs = _NO_ACTS;
+        return;
+      }
+      mEnd = end;
+      mType = best.type;
+      mChannel = best.channel;
+      mOps = best.ops;
+      mActs = best.acts;
+    }
+
+    // step is the state after a code point of class k, which leaves the input
+    // at pos, off code points past the match's start.
+    _DState step(_DState d, int k, int pos, int off) {
+      _DState t = d.next[k];
+      if (t == null) {
+        sim.uncached = false;
+        t = dstate(_reach(d.configs, k, sim, pos, off));
+        if (!sim.uncached) {
+          d.next[k] = t;
+        }
+      }
+      return t;
+    }
+
+    // _DState is a state of the DFA the simulator fills in as the input meets
+    // it, as ANTLR's LexerATNSimulator caches its DFA: a configuration list,
+    // what it accepts (see accept), and its edges by input class, each
+    // computed the first time a match takes it. A predicate's outcome or an
+    // embedded action's offset depends on the input, so an edge whose closure
+    // met one is not kept, as ANTLR keeps none; the state it leads to is. The
+    // states are shared by every lexer, as ANTLR shares its DFA: a state is
+    // made under the lock of STATES, and a match reads and sets edges without
+    // one, as ANTLR's does (a state's fields are final).
+    static final class _DState {
+      // STOP is the state no configuration reaches: the match stops there.
+      static final _DState STOP = new _DState(new ArrayList<>(), false, 0, -1, _MODE_OPS[0], _NO_ACTS);
+      // STATES are the states made so far, by their configurations, STARTS
+      // each lexer mode's start state, once made, and FROM_STATIC, by static
+      // DFA state, the state of its configurations, once a match has needed
+      // it (see resume).
+      static final java.util.HashMap<List<_Config>, _DState> STATES = new java.util.HashMap<>();
+      static final _DState[] STARTS = new _DState[_MODE_TARGETS.length];
+      static final _DState[] FROM_STATIC = new _DState[_ACC_TYPE.length];
+
+      final List<_Config> configs;
+      final boolean accepts;
+      final int type;
+      final int channel;
+      final int[] ops;
+      final int[] acts;
+      // custom is whether a configuration's actions include an embedded one.
+      final boolean custom;
+      final _DState[] next = new _DState[_NUM_CLASSES];
+
+      _DState(List<_Config> configs, boolean accepts, int type, int channel, int[] ops, int[] acts) {
+        this.configs = configs;
+        this.accepts = accepts;
+        this.type = type;
+        this.channel = channel;
+        this.ops = ops;
+        this.acts = acts;
+        boolean custom = false;
+        for (_Config c : configs) {
+          for (_Acts a = c.acts; a != null && !custom; a = a.next) {
+            custom = _ACT_CUSTOM[a.id] != 0;
+          }
+        }
+        this.custom = custom;
+      }
+    }
+
+    // dstate is the state of configs, made the first time.
+    _DState dstate(List<_Config> configs) {
+      if (configs.isEmpty()) {
+        return _DState.STOP;
+      }
+      synchronized (_DState.STATES) {
+        _DState d = _DState.STATES.get(configs);
+        if (d == null) {
+          boolean accepts = accept(configs);
+          d = new _DState(configs, accepts, mType, mChannel, mOps, mActs);
+          _DState.STATES.put(configs, d);
+        }
+        return d;
+      }
     }
 
     // accept sets mType, mChannel, mOps and mActs to what configs accept: the
@@ -513,9 +662,11 @@ val javaCodeSimHelpers = replaceAll(javaSimHelpers,
     "reached, eof);", "reached, eof, sim, pos, off);",
     "reached, eof)) {", "reached, eof, sim, pos, off)) {",
     "            acts = new _Acts(a, acts);\n",
-    "            acts = new _Acts(a, _ACT_CUSTOM[a] != 0 ? off : -1, acts);\n",
+    "            acts = new _Acts(a, _ACT_CUSTOM[a] != 0 ? off : -1, acts);\n" +
+        "            sim.uncached = sim.uncached || (_ACT_CUSTOM[a] != 0 && off > 0);\n",
     "      } else if (kind == 2 && eof && _SETS[arg].get(_EOF_CLASS)) {\n",
     "      } else if (kind == 4) {\n" +
+        "        sim.uncached = true;\n" +
         "        if (sim.pred(arg, pos)) {\n" +
         "          reached = _closure(configs, seen, c.moved(target, c.stack, c.acts), reached, eof, sim, pos, off);\n" +
         "        }\n" +
