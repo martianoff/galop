@@ -8,32 +8,35 @@ import (
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/guess"
     "github.com/martianoff/galop/repair"
 )
 
-// Transition kinds in the emitted tables. Actions and semantic predicates are
-// epsilon for prediction (the Go target rejects grammars with predicates); a
-// rewritten left-recursive rule's precedence predicate is kindPrec, whose Arg
-// is its level.
+// Transition kinds in the emitted tables. Actions are epsilon for
+// prediction; a rewritten left-recursive rule's precedence predicate is
+// kindPrec, whose Arg is its level; a semantic predicate is kindPred, whose
+// Arg is its number (codegen.PredicateNumbers).
 val kindEpsilon = 0
 val kindRule = 1
 val kindAtom = 2
 val kindSet = 3
 val kindPrec = 4
+val kindPred = 5
 
 // flatTransition is one transition in table form.
 struct flatTransition(Kind int, Target int, Arg int)
 
 // flatten turns a transition into table form; sets are numbered by the order
-// of first appearance in sets.
-func flatten(t atn.Transition, sets Array[atn.IntervalSet]) flatTransition = t match {
+// of first appearance in sets, and pred is the number of the predicate the
+// transition is, if it is one.
+func flatten(t atn.Transition, sets Array[atn.IntervalSet], pred Option[int]) flatTransition = t match {
     case atn.Epsilon(target) => flatTransition(kindEpsilon, target, 0)
     case atn.RuleCall(target, _, follow) => flatTransition(kindRule, target, follow)
     case atn.Atom(target, label) => flatTransition(kindAtom, target, label)
     case atn.SetMatch(target, set) => flatTransition(kindSet, target, sets.IndexOf(set))
     case atn.LexerActions(target, _) => flatTransition(kindEpsilon, target, 0)
-    case atn.Predicate(target, _, _) => flatTransition(kindEpsilon, target, 0)
+    case atn.Predicate(target, _, _) => flatTransition(kindPred, target, pred.GetOrElse(-1))
     case atn.Action(target, _, _) => flatTransition(kindEpsilon, target, 0)
     case atn.PrecedencePredicate(target, _, level) => flatTransition(kindPrec, target, level)
 }
@@ -42,7 +45,8 @@ func flatten(t atn.Transition, sets Array[atn.IntervalSet]) flatTransition = t m
 func tables(e env) string {
     val states = e.parser.States
     val sets = states.FlatMap((s) => s.Out.Collect({ case atn.SetMatch(_, set) => set })).Distinct()
-    val flat = states.Map((s) => s.Out.Map((t) => flatten(t, sets)))
+    val preds = codegen.PredicateNumbers(e.parser)
+    val flat = states.Map((s) => s.Out.Map((t) => flatten(t, sets, preds.Get(s.Id))))
     val starts = codegen.Offsets(flat.Map(_.Size()))
     val all = flat.FlatMap((out) => out)
     val isStop = states.Map(_.IsRuleStop())
@@ -56,7 +60,7 @@ func tables(e env) string {
     val outer = callers.ZipWithIndex().FlatMap((ci) => ci.V1.Map((c) => e.recursive(ci.V2) && e.parser.CallPrecedence.Get(c.From) == 0))
     val followStarts = codegen.Offsets(follows.Map(_.Size()))
     val loops = HashSetFromSlice(e.parser.Decisions.Filter(_.Precedence).Map(_.State).ToGoSlice())
-    val closures = states.Map((s) => codegen.StaticClosure(e.parser, loops, s.Id))
+    val closures = states.Map((s) => codegen.StaticClosure(e.parser, loops, s.Id, preds))
     val closStarts = codegen.Offsets(closures.Map(_.Size()))
     val closAll = closures.FlatMap((c) => c)
     val x = e.pfx
@@ -68,6 +72,7 @@ func tables(e env) string {
         s"\t${x}KindAtom    = $kindAtom",
         s"\t${x}KindSet     = $kindSet",
         s"\t${x}KindPrec    = $kindPrec",
+        s"\t${x}KindPred    = $kindPred",
         ")",
         "",
         s"// ${x}MaxPrec is the largest precedence a rule call passes.",
@@ -95,7 +100,26 @@ func tables(e env) string {
         goSlice(s"${x}ClosKind", "uint8", closAll.Map((c) => s"${c.Kind}")),
         goSlice(s"${x}ClosState", "int32", closAll.Map((c) => s"${c.State}")),
         goSlice(s"${x}ClosArg", "int32", closAll.Map((c) => s"${c.Arg}")),
+        predicateTables(e),
     ).AppendAll(bracketTables(e, all.Size(), starts)).Append(goSets(s"${x}Sets", sets)).MkString("\n") + "\n"
+}
+
+// predicateTables emits the parser's semantic predicates for prediction, by
+// number: whether the grammar has any, the state each leaves, whether each
+// refers to an attribute
+// (ANTLR's isCtxDependent: prediction evaluates it only in the decision's own
+// rule invocation), and its text, for ANTLR's failed-predicate message.
+func predicateTables(e env) string {
+    val x = e.pfx
+    val preds = e.parser.Codes.Filter(_.Predicate)
+    ArrayOf(
+        "// The semantic predicates, by number.",
+        s"const ${x}HasPreds = ${preds.NonEmpty()}",
+        "",
+        goSlice(s"${x}PredState", "int32", preds.Map((c) => s"${c.State}")),
+        goSlice(s"${x}PredCtxDep", "bool", preds.Map((c) => s"${g4.UsesAttributes(c.Body)}")),
+        goSlice(s"${x}PredText", "string", preds.Map((c) => strconv.Quote(c.Body))),
+    ).MkString("\n")
 }
 
 // goSlice renders `var name = []typ{...}` with a bounded number of values per line.

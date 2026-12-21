@@ -83,12 +83,17 @@ func (x *PFXExpected) String() string {
 
 // PFXEmuError is an error ANTLR reports: its message, at token at. A
 // prediction that found no viable alternative (noViable) started at token
-// start, which ANTLR's NoViableAltException records.
+// start, which ANTLR's NoViableAltException records. A predicate that
+// failed (failed) has the text pred and the message fail its fail option
+// gave, or "", as ANTLR's FailedPredicateException records them.
 type PFXEmuError struct {
 	at       int
 	msg      string
 	noViable bool
 	start    int
+	failed   bool
+	pred     string
+	fail     string
 }
 
 // PFXEmu replays ANTLR's parse of the parser's tokens; see errorsSource.
@@ -480,6 +485,11 @@ func (e *PFXEmu) run(s int32) *PFXEmuError {
 			if level := PFXTransArg[i]; level < e.prec() {
 				return e.failedPredicate(s, level)
 			}
+		case PFXKindPred:
+			// So does a semantic predicate.
+			if ok, fail := p.checkPredicate(PFXTransArg[i]); !ok {
+				return PFXFailedSemPred(p.pos, s, PFXTransArg[i], fail)
+			}
 		default:
 			if PFXMatches(i, p.la(1)) {
 				e.consume()
@@ -510,7 +520,20 @@ func (e *PFXEmu) failedPredicate(s int32, level int32) *PFXEmuError {
 	if e.pending != nil {
 		return e.pending
 	}
-	return &PFXEmuError{at: e.p.pos, msg: "rule " + PFXRuleName[PFXStateRule[s]] + " failed predicate: {p.Precpred(p.GetParserRuleContext(), " + PFXItoa(level) + ")}?"}
+	pred := "p.Precpred(p.GetParserRuleContext(), " + PFXItoa(level) + ")"
+	return &PFXEmuError{at: e.p.pos, msg: "rule " + PFXRuleName[PFXStateRule[s]] + " failed predicate: {" + pred + "}?", failed: true, pred: pred}
+}
+
+// PFXFailedSemPred is the error ANTLR reports at token at when semantic
+// predicate k, at state s, fails: its fail option's message fail, or else
+// its text, as the Go target's FailedPredicateException words it. The
+// error replaces one pending: ANTLR's generated code sets it over that one.
+func PFXFailedSemPred(at int, s int32, k int32, fail string) *PFXEmuError {
+	msg := fail
+	if msg == "" {
+		msg = "failed predicate: {" + PFXPredText[k] + "}?"
+	}
+	return &PFXEmuError{at: at, msg: "rule " + PFXRuleName[PFXStateRule[s]] + " " + msg, failed: true, pred: PFXPredText[k], fail: fail}
 }
 
 // PFXItoa formats n, which is not negative, in decimal; it saves both flavors
@@ -613,9 +636,12 @@ func (e *PFXEmu) predict(d int) (int, *PFXEmuError) {
 // to one path: configurations with the same state and alternative merge, and
 // so do their flags, and what a configuration reaches inherits its flag.
 type PFXFlagConfig struct {
-	state, alt, ctx int32
-	left            bool
+	state, alt, ctx, sem int32
+	left                 bool
 }
+
+// config is c without its flag.
+func (c PFXFlagConfig) config() PFXConfig { return PFXConfig{c.state, c.alt, c.ctx, c.sem} }
 
 // PFXFlagSet is a set of PFXFlagConfig, one per state and alternative. dips
 // is ANTLR's dipsIntoOuterContext: building the set followed a rule's end
@@ -635,8 +661,7 @@ func (s *PFXFlagSet) reset() {
 func (s *PFXFlagSet) add(c PFXFlagConfig, cp *PFXCtxPool) {
 	// ANTLR's Add sets dipsIntoOuterContext for any flagged configuration.
 	s.dips = s.dips || c.left
-	k := uint64(uint32(c.state))<<32 | uint64(uint32(c.alt))
-	if i, isNew := s.at.put(k, int32(len(s.list))); !isNew {
+	if i, isNew := s.at.put(c.config().setKey(), int32(len(s.list))); !isNew {
 		s.list[i].ctx = cp.merge(s.list[i].ctx, c.ctx)
 		s.list[i].left = s.list[i].left || c.left
 		return
@@ -651,13 +676,16 @@ func (c PFXFlagConfig) key() uint64 {
 	if c.left {
 		alt |= 1 << 11
 	}
-	return PFXConfig{c.state, alt, c.ctx}.key()
+	return PFXConfig{c.state, alt, c.ctx, c.sem}.key()
 }
 
 // PFXSLLFailure replays SLL prediction of a failed decision.
 type PFXSLLFailure struct {
 	pool PFXCtxPool
 	busy PFXMap
+	// busySem is busy in a grammar with semantic predicates (see
+	// PFXPredictor.visit).
+	busySem map[PFXBusySem]struct{}
 	set  PFXFlagSet // the set being built
 	mid  PFXFlagSet // the configurations a token reaches, before closure
 	// history lists, per decision, the tokens the replay predicted it at,
@@ -750,7 +778,7 @@ func (m *PFXSLLFailure) note(d, pos int, prec int32) {
 
 // closure is the predictor's closure with ANTLR's flags; depth is as there.
 func (m *PFXSLLFailure) closure(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
-	if _, isNew := m.busy.put(m.busyKey(c, depth), 0); !isNew {
+	if !m.visit(c, depth, false) {
 		return
 	}
 	cp := &m.pool
@@ -766,7 +794,7 @@ func (m *PFXSLLFailure) closure(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
 			n--
 		}
 		for i := n - 1; i >= 0; i-- {
-			m.closure(PFXFlagConfig{cp.rets[from+i], c.alt, cp.parents[from+i], c.left}, out, depth-1)
+			m.closure(PFXFlagConfig{cp.rets[from+i], c.alt, cp.parents[from+i], c.sem, c.left}, out, depth)
 		}
 		return
 	}
@@ -776,32 +804,83 @@ func (m *PFXSLLFailure) closure(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
 		t := PFXClosState[i]
 		switch PFXClosKind[i] {
 		case 0:
-			m.added(out, PFXFlagConfig{t, c.alt, c.ctx, c.left})
+			m.added(out, PFXFlagConfig{t, c.alt, c.ctx, c.sem, c.left})
 		case 1:
-			m.closure(PFXFlagConfig{t, c.alt, cp.singleton(c.ctx, PFXClosArg[i]), c.left}, out, PFXDeeper(depth))
+			m.closure(PFXFlagConfig{t, c.alt, cp.singleton(c.ctx, PFXClosArg[i]), c.sem, c.left}, out, PFXDeeper(depth))
 		case 3:
 			// A precedence predicate, as in the predictor's closure.
 			if !m.collect || depth != 0 || PFXClosArg[i] >= m.prec {
-				m.closure(PFXFlagConfig{t, c.alt, c.ctx, c.left}, out, depth)
+				m.closure(PFXFlagConfig{t, c.alt, c.ctx, c.sem, c.left}, out, depth)
 			}
 		case 4:
-			m.loopEntry(PFXFlagConfig{t, c.alt, c.ctx, c.left}, out, depth)
+			m.loopEntry(PFXFlagConfig{t, c.alt, c.ctx, c.sem, c.left}, out, depth)
+		case 5:
+			// A semantic predicate, as in the predictor's SLL closure.
+			f := PFXFlagConfig{t, c.alt, c.ctx, c.sem, c.left}
+			if k := PFXClosArg[i]; m.collect && (!PFXPredCtxDep[k] || depth == 0) {
+				f.sem = PFXAnd(f.sem, k+1)
+			}
+			m.closure(f, out, depth)
+		case 6:
+			collect := m.collect
+			m.collect = false
+			m.closure(PFXFlagConfig{t, c.alt, c.ctx, c.sem, c.left}, out, depth)
+			m.collect = collect
 		default:
-			m.closure(PFXFlagConfig{t, c.alt, c.ctx, c.left}, out, depth)
+			m.closure(PFXFlagConfig{t, c.alt, c.ctx, c.sem, c.left}, out, depth)
 		}
+	}
+}
+
+// visit and resetBusy are the predictor's, for flagged configurations.
+func (m *PFXSLLFailure) visit(c PFXFlagConfig, depth int32, loop bool) bool {
+	key := m.busyKey(c, depth)
+	if loop {
+		key |= 1 << 62
+	}
+	if PFXHasPreds {
+		k := PFXBusySem{key, c.sem, m.collect}
+		if _, seen := m.busySem[k]; seen {
+			return false
+		}
+		m.busySem[k] = struct{}{}
+		return true
+	}
+	_, isNew := m.busy.put(key, 0)
+	return isNew
+}
+
+// seen reports whether c, met at depth, is in the busy set.
+func (m *PFXSLLFailure) seen(c PFXFlagConfig, depth int32) bool {
+	key := m.busyKey(c, depth)
+	if PFXHasPreds {
+		_, seen := m.busySem[PFXBusySem{key, c.sem, m.collect}]
+		return seen
+	}
+	_, seen := m.busy.get(key)
+	return seen
+}
+
+func (m *PFXSLLFailure) resetBusy() {
+	m.busy.reset()
+	if PFXHasPreds {
+		if m.busySem == nil {
+			m.busySem = map[PFXBusySem]struct{}{}
+		}
+		clear(m.busySem)
 	}
 }
 
 // loopEntry is the predictor's loopEntry with ANTLR's flags.
 func (m *PFXSLLFailure) loopEntry(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
-	if _, isNew := m.busy.put(m.busyKey(c, depth)|1<<62, 0); !isNew {
+	if !m.visit(c, depth, true) {
 		return
 	}
 	for i := PFXTransStart[c.state]; i < PFXTransStart[c.state+1]; i++ {
 		if i == PFXTransStart[c.state] && m.pool.canDrop(c.state, c.ctx) {
 			continue
 		}
-		m.closure(PFXFlagConfig{PFXTransTarget[i], c.alt, c.ctx, c.left}, out, depth)
+		m.closure(PFXFlagConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem, c.left}, out, depth)
 	}
 }
 
@@ -820,7 +899,7 @@ func (m *PFXSLLFailure) busyKey(c PFXFlagConfig, depth int32) uint64 {
 func (m *PFXSLLFailure) added(out *PFXFlagSet, c PFXFlagConfig) {
 	out.add(c, &m.pool)
 	if m.suppress {
-		m.suppressed.put(uint64(uint32(c.state))<<32|uint64(uint32(c.alt)), 0)
+		m.suppressed.put(c.config().setKey(), 0)
 	}
 }
 
@@ -842,14 +921,14 @@ func (m *PFXSLLFailure) follow(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
 		return
 	}
 	for i := PFXFollowStart[rule]; i < PFXFollowStart[rule+1]; i++ {
-		f := PFXFlagConfig{PFXFollowState[i], c.alt, c.ctx, true}
+		f := PFXFlagConfig{PFXFollowState[i], c.alt, c.ctx, c.sem, true}
 		// ANTLR sets dipsIntoOuterContext here only for a configuration new
 		// to the closure.
 		suppress := m.filter && rule == m.rule && PFXFollowOuter[i] && !m.suppress
 		if suppress {
 			m.suppress = true
 		}
-		if _, seen := m.busy.get(m.busyKey(f, depth)); !seen {
+		if !m.seen(f, depth) {
 			out.dips = true
 		}
 		m.closure(f, out, depth)
@@ -864,6 +943,10 @@ func (m *PFXSLLFailure) follow(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
 // the lowest alternative of a configuration flagged as having left the
 // decision's rule by then, or one at a rule's end with nothing left on its
 // stack (0 for none): ANTLR predicts that alternative instead of failing.
+// Of those, ANTLR takes one whose semantic context holds, if any
+// (getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule): it evaluates
+// the context of every configuration that has one, in order, with the
+// input at the decision's first token.
 //
 // The flags depend on the DFA states ANTLR already holds (see share), so the
 // replay first builds the states of this parse's earlier predictions of d
@@ -876,18 +959,19 @@ func (e *PFXEmu) sllFailure(d int) (offending int, alt int) {
 		if PFXDecisionPrecedence[d] {
 			prec = m.precs[d][i]
 		}
-		m.walk(e.p.types, d, int(h[i]), prec)
+		m.walk(e.p.types, d, int(h[i]), prec, nil)
 	}
 	m.walked[d] = len(h)
-	offending, alt, _ = m.walk(e.p.types, d, e.p.pos, e.prec())
+	offending, alt, _ = m.walk(e.p.types, d, e.p.pos, e.prec(), e.p)
 	return offending, alt
 }
 
 // walk runs SLL prediction of decision d from token from over the DFA states
 // built so far, building the missing ones as ANTLR does. It reports whether
 // prediction failed, and if so the token where it failed and the alternative
-// ANTLR falls back on (see sllFailure).
-func (m *PFXSLLFailure) walk(types []int32, d int, from int, prec int32) (offending int, alt int, failed bool) {
+// ANTLR falls back on (see sllFailure), whose semantic contexts p evaluates
+// (nil for a prediction that did not fail).
+func (m *PFXSLLFailure) walk(types []int32, d int, from int, prec int32, p *PARSER) (offending int, alt int, failed bool) {
 	st := m.start(d, prec)
 	for pos := from; ; pos++ {
 		t := types[pos]
@@ -898,14 +982,23 @@ func (m *PFXSLLFailure) walk(types []int32, d int, from int, prec int32) (offend
 		}
 		// A prediction that reads EOF stops there.
 		if next == PFXFlagDead || t == @EOF@ {
-			best := int32(0)
+			// The best alternative among configurations whose semantic
+			// contexts hold, and among those whose do not.
+			var best [2]int32
 			for _, c := range m.states[st].list {
+				valid := 0
+				if PFXHasPreds && c.sem != 0 && p != nil && !p.allHold(PFXSemPreds(c.sem)) {
+					valid = 1
+				}
 				done := PFXStateIsStop[c.state] && m.hasEmptyPath(c.ctx)
-				if (c.left || done) && (best == 0 || c.alt < best) {
-					best = c.alt
+				if (c.left || done) && (best[valid] == 0 || c.alt < best[valid]) {
+					best[valid] = c.alt
 				}
 			}
-			return pos, int(best), true
+			if best[0] == 0 {
+				return pos, int(best[1]), true
+			}
+			return pos, int(best[0]), true
 		}
 		if next == PFXFlagStop {
 			return pos, 0, false
@@ -927,13 +1020,13 @@ func (m *PFXSLLFailure) start(d int, prec int32) int32 {
 		return st
 	}
 	m.set.reset()
-	m.busy.reset()
+	m.resetBusy()
 	s := PFXDecisionState[d]
 	m.prec, m.collect = prec, true
 	m.filter, m.rule = PFXDecisionLoopEntry[d], PFXStateRule[s]
 	m.suppressed.reset()
 	for i := PFXTransStart[s]; i < PFXTransStart[s+1]; i++ {
-		m.closure(PFXFlagConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0, false}, &m.set, 0)
+		m.closure(PFXFlagConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0, 0, false}, &m.set, 0)
 	}
 	m.collect = false
 	if m.filter {
@@ -964,7 +1057,7 @@ func (m *PFXSLLFailure) precedenceFilter(set *PFXFlagSet) {
 	n := 0
 	for _, c := range set.list {
 		if c.alt != 1 {
-			_, spared := m.suppressed.get(uint64(uint32(c.state))<<32 | uint64(uint32(c.alt)))
+			_, spared := m.suppressed.get(c.config().setKey())
 			if ctx, ok := alt1[c.state]; ok && ctx == c.ctx && !spared {
 				continue
 			}
@@ -975,7 +1068,7 @@ func (m *PFXSLLFailure) precedenceFilter(set *PFXFlagSet) {
 	set.list = set.list[:n]
 	set.at.reset()
 	for i, c := range set.list {
-		set.at.put(uint64(uint32(c.state))<<32|uint64(uint32(c.alt)), int32(i))
+		set.at.put(c.config().setKey(), int32(i))
 	}
 }
 
@@ -988,12 +1081,12 @@ func (m *PFXSLLFailure) target(d int, st int32, t int32) int32 {
 		for i := PFXTransStart[c.state]; i < PFXTransStart[c.state+1]; i++ {
 			k := PFXTransKind[i]
 			if (k == PFXKindAtom || k == PFXKindSet) && PFXMatches(i, t) {
-				m.mid.add(PFXFlagConfig{PFXTransTarget[i], c.alt, c.ctx, c.left}, &m.pool)
+				m.mid.add(PFXFlagConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem, c.left}, &m.pool)
 			}
 		}
 	}
 	m.set.reset()
-	m.busy.reset()
+	m.resetBusy()
 	for _, c := range m.mid.list {
 		m.closure(c, &m.set, 0)
 	}
@@ -1011,7 +1104,7 @@ func (m *PFXSLLFailure) target(d int, st int32, t int32) int32 {
 func (m *PFXSLLFailure) settled(list []PFXFlagConfig) bool {
 	v := m.view[:0]
 	for _, c := range list {
-		v = append(v, PFXConfig{c.state, c.alt, c.ctx})
+		v = append(v, c.config())
 	}
 	m.view = v
 	return PFXUniqueAlt(v) != 0 || m.pr.conflict(v)
@@ -1028,6 +1121,9 @@ func (m *PFXSLLFailure) share(d int, set *PFXFlagSet) int32 {
 		k = binary.LittleEndian.AppendUint32(k, uint32(c.state))
 		k = binary.LittleEndian.AppendUint32(k, uint32(c.alt))
 		k = binary.LittleEndian.AppendUint32(k, uint32(c.ctx))
+		if PFXHasPreds {
+			k = binary.LittleEndian.AppendUint32(k, uint32(c.sem))
+		}
 	}
 	if set.dips {
 		k = append(k, 1)

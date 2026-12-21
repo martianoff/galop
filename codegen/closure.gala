@@ -22,14 +22,31 @@ val ClosPrec = 3
 // loop entry.
 val ClosLoop = 4
 
+// ClosPred is the kind of a static closure item at a semantic predicate
+// (State = its target, Arg = its number: see PredicateNumbers), which
+// prediction may evaluate.
+val ClosPred = 5
+
+// ClosAction is the kind of a static closure item at an embedded action
+// (State = its target), listed only in a grammar with predicates: ANTLR's
+// closure stops collecting predicates past an action.
+val ClosAction = 6
+
 // ClosureItem is one thing a configuration reaches from a state without
 // consuming a token and without leaving the state's rule: a state that consumes
 // (ClosAdd), a rule call (ClosCall, State = the rule's start, Arg = the follow
 // state), the rule's end (ClosStop), a precedence predicate (ClosPrec, State
 // = its target, Arg = its level), whose outcome depends on the prediction, or
 // the loop entry of a left-recursive rule (ClosLoop), whose way into the loop
-// depends on the context (ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule).
+// depends on the context (ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule),
+// a semantic predicate (ClosPred) or an action in a grammar with predicates
+// (ClosAction).
 struct ClosureItem(Kind int, State int, Arg int)
+
+// PredicateNumbers numbers a's semantic predicates in the order of its
+// code sites (atn.ATN.Codes): by the state each leaves, its number.
+func PredicateNumbers(a atn.ATN) HashMap[int, int] =
+    a.Codes.Filter(_.Predicate).ZipWithIndex().FoldLeft(EmptyHashMap[int, int](), (m, ci) => m.Put(ci.V1.State, ci.V2))
 
 // StaticClosure is the part of ANTLR's closure that does not depend on the
 // prediction context: everything reachable from state s through epsilon,
@@ -37,10 +54,26 @@ struct ClosureItem(Kind int, State int, Arg int)
 // entries in loops, in the order ANTLR's closure meets it. A state met again
 // on another path is listed once: a closure that meets it again does nothing
 // new. A target's runtime handles only rule calls and returns itself.
-func StaticClosure(a atn.ATN, loops HashSet[int], s int) Array[ClosureItem] =
-    visitClosure(a, loops, s, Tuple(EmptyArray[ClosureItem](), EmptyHashSet[int]())).V1
+//
+// preds numbers the semantic predicates (see PredicateNumbers) of a runtime
+// that evaluates them: the closure stops at each, and at every action, and
+// lists them as ClosPred and ClosAction items. Empty, predicates and
+// actions are passed through like epsilon transitions.
+func StaticClosure(
+    a atn.ATN,
+    loops HashSet[int],
+    s int,
+    preds HashMap[int, int] = EmptyHashMap[int, int](),
+) Array[ClosureItem] =
+    visitClosure(a, loops, preds, s, Tuple(EmptyArray[ClosureItem](), EmptyHashSet[int]())).V1
 
-func visitClosure(a atn.ATN, loops HashSet[int], s int, acc Tuple[Array[ClosureItem], HashSet[int]]) Tuple[Array[ClosureItem], HashSet[int]] {
+func visitClosure(
+    a atn.ATN,
+    loops HashSet[int],
+    preds HashMap[int, int],
+    s int,
+    acc Tuple[Array[ClosureItem], HashSet[int]],
+) Tuple[Array[ClosureItem], HashSet[int]] {
     if acc.V2.Contains(s) {
         return acc
     }
@@ -54,7 +87,10 @@ func visitClosure(a atn.ATN, loops HashSet[int], s int, acc Tuple[Array[ClosureI
             st.Out.FoldLeft(start, (next, t) => t match {
                 case atn.RuleCall(target, _, follow) => Tuple(next.V1.Append(ClosureItem(ClosCall, target, follow)), next.V2)
                 case atn.PrecedencePredicate(target, _, level) => Tuple(next.V1.Append(ClosureItem(ClosPrec, target, level)), next.V2)
-                case _ if t.IsEpsilon() => visitClosure(a, loops, t.Target(), next)
+                case atn.Predicate(target, _, _) if preds.NonEmpty() =>
+                    Tuple(next.V1.Append(ClosureItem(ClosPred, target, preds.GetOrElse(s, -1))), next.V2)
+                case atn.Action(target, _, _) if preds.NonEmpty() => Tuple(next.V1.Append(ClosureItem(ClosAction, target, 0)), next.V2)
+                case _ if t.IsEpsilon() => visitClosure(a, loops, preds, t.Target(), next)
                 case _ => next
             })
         }

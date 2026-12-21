@@ -260,6 +260,16 @@ func (r *PFXRecovery) action(a int32) {}
 
 func (r *PFXRecovery) after() {}
 
+// predicate evaluates semantic predicate k at the current token, and
+// predicateFail is its fail option's message once it failed (see sempred).
+func (r *PFXRecovery) predicate(k int32) bool { return r.e.p.sempred(k) }
+
+func (r *PFXRecovery) predicateFail(k int32) string { return r.e.p.predicateFail(k) }
+
+// predicting prepares a prediction's predicates: the native parser's are
+// read at its current token already.
+func (r *PFXRecovery) predicting() {}
+
 // enterOuterAlt makes the rule being parsed the labeled alternative alt:
 // ANTLR replaces the rule's context with the alternative's, which keeps none
 // of its children.
@@ -663,6 +673,17 @@ func (r *PFXRecovery) parse(rule int) int32 {
 				}
 				continue
 			}
+		case PFXKindPred:
+			// So does a semantic predicate, whose fail option, if any, makes
+			// the error's message once it fails.
+			r.state = s
+			if k := PFXTransArg[i]; !r.predicate(k) {
+				r.pend(PFXFailedSemPred(p.pos, s, k, r.predicateFail(k)))
+				if s, root = r.leave(); root >= 0 {
+					return root
+				}
+				continue
+			}
 		case PFXKindAtom:
 			r.state = s
 			r.matchToken(s, t, p.la(1) == PFXTransArg[i], true)
@@ -728,6 +749,8 @@ func (r *PFXRecovery) decide(d int, s int32, fromBack bool) (int, bool) {
 		}
 	}
 	if !ll1 {
+		// Semantic predicates read the parser as it is at the decision.
+		r.predicting()
 		alt, err := e.predict(d)
 		if err != nil {
 			r.pend(err)
