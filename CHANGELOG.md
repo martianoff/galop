@@ -294,9 +294,9 @@ lists every merged pull request.
   it parses, with a context maker per rule, where it used to build a native
   tree and then walk it; its lexer keeps input classes in a plain array and
   counts lines on the code points it already holds. It is no longer slower
-  than ANTLR's SLL parse on short inputs: on SigNoz's filter expressions it
-  went from 0.6× to 1.05× of `antlr4` with SLL prediction, on CEL from 0.9×
-  to 1.25× (see the [README](README.md) for the numbers).
+  than ANTLR's SLL parse anywhere: as fast on SigNoz's short filter
+  expressions, 1.1× to 1.3× faster on SigNoz's queries and CEL, 2.6× on the
+  GALA corpus (see the [README](README.md) for the numbers).
 - **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
   -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
   listener and visitor ANTLR's TypeScript target generates on the `antlr4`
