@@ -1,0 +1,613 @@
+package lexgen
+
+import (
+    gostrings "strings"
+
+    . "martianoff/gala/collection_immutable"
+)
+
+// The Java target's `antlr` flavor lexer for a grammar with code (embedded
+// actions, predicates or named actions) or a lexer grammar with a superClass
+// option. As ANTLR 4.13's Java target does, the lexer class gets the
+// grammar's code as its action and sempred methods and its members, the
+// lexer's header before its imports, and extends the superclass. It leaves
+// the token loop to the runtime's Lexer, which the superclass may override,
+// and replaces only its interpreter (javaAntlrSimulatorTemplate), as the
+// Python and TypeScript targets do for a superclass.
+
+// javaAntlrSuppress is the annotation ANTLR's Java target puts on its
+// classes, which keeps javac from warning about the grammar's code.
+val javaAntlrSuppress = "@SuppressWarnings({\"all\", \"warnings\", \"unchecked\", \"unused\", \"cast\", \"CheckReturnValue\", \"this-escape\"})\n"
+
+// javaAntlrCodeTemplate is javaAntlrLexerTemplate for a lexer that runs
+// grammar code or extends a superclass: it imports what ANTLR's generated
+// lexer imports, after the lexer's header, extends @BASE@ (Lexer without a
+// superclass), declares the grammar's members, and runs each match in a
+// _GalopSimulator. @METHODS@ are the methods that run the grammar's code.
+val javaAntlrCodeTemplate = replaceAll(javaAntlrHeadTemplate,
+    "@PACKAGE@import java.util.ArrayList;\n",
+    "@PACKAGE@@HEADER@import java.util.ArrayList;\n",
+    "import org.antlr.v4.runtime.atn.LexerATNSimulator;\n",
+    "import org.antlr.v4.runtime.atn.LexerATNSimulator;\n" +
+        "// The rest of what ANTLR's generated lexer imports, which the grammar's code\n// may use.\n" +
+        "import org.antlr.v4.runtime.*;\nimport org.antlr.v4.runtime.atn.*;\nimport org.antlr.v4.runtime.dfa.DFA;\nimport org.antlr.v4.runtime.misc.*;\n",
+    " * anywhere: in a CommonTokenStream, in front of ANTLR's parser. As in ANTLR's\n" +
+        " * lexer, the current line and column live in the interpreter, a\n" +
+        " * LexerATNSimulator that only counts: it holds no ATN, and getATN returns\n" +
+        " * null.\n",
+    " * anywhere: in a CommonTokenStream, in front of ANTLR's parser. As ANTLR's\n" +
+        " * lexer does, it extends @BASE@ and leaves the token loop to Lexer's\n" +
+        " * nextToken, or the superclass's own; each match runs in the interpreter, a\n" +
+        " * _GalopSimulator, where ANTLR's runs in a LexerATNSimulator: it matches,\n" +
+        " * runs the token's commands and embedded actions on the lexer, and keeps\n" +
+        " * the current line and column. It holds no ATN, and getATN returns null.\n" +
+        " *\n" +
+        " * <p>The grammar's embedded actions and predicates run in its action and\n" +
+        " * sempred methods, as in ANTLR's lexer, while it matches: predicates where\n" +
+        " * ANTLR's simulator evaluates them, actions once the token is matched.\n",
+    "public class @CLASS@ extends Lexer {\n",
+    javaAntlrSuppress + "public class @CLASS@ extends @BASE@ {\n",
+) + "@MEMBERS@" + replaceAll(javaAntlrCtorTemplate,
+    "    _interp = new LexerATNSimulator(this, null, null, null);\n",
+    "    _interp = new _GalopSimulator(this);\n",
+) + "@METHODS@" + javaAntlrSimulatorTemplate + replaceAll(javaAntlrScannerTemplate,
+    "    // token type, channel and mode operations, and where the scan stopped.\n",
+    "    // token type, channel and mode operations, where the scan stopped, and,\n" +
+        "    // when the token runs embedded actions, all its actions as id, offset\n" +
+        "    // pairs (see _CODE_LISTS).\n",
+    "    int[] mOps = _MODE_OPS[0];\n\n    _Scanner(int[] classes) {\n      this.classes = classes;\n",
+    "    int[] mOps = _MODE_OPS[0];\n    int[] mActs = _NO_ACTS;\n    // The simulator that evaluates predicates.\n    final _GalopSimulator sim;\n\n" +
+        "    _Scanner(int[] classes, _GalopSimulator sim) {\n      this.classes = classes;\n      this.sim = sim;\n",
+) + javaAntlrEndTemplate
+
+// javaAntlrSimulatorTemplate is the interpreter of a lexer that runs grammar
+// code or extends a superclass. @CLASS@ is the lexer class.
+val javaAntlrSimulatorTemplate = `  /**
+   * _GalopSimulator is the lexer's interpreter. It is a LexerATNSimulator with
+   * no ATN, for the line and column, which live in its line and
+   * charPositionInLine, and for consume, which Lexer calls to skip a code
+   * point after an error; match is its own.
+   *
+   * <p>It reads the character stream's code points through LA, as ANTLR's
+   * lexer does, once for each stream; the stream must support seek and size,
+   * as the runtime's CharStreams do.
+   */
+  private static final class _GalopSimulator extends LexerATNSimulator {
+    private final @CLASS@ lexer;
+    // The code points of the stream, and the stream and size they were read
+    // from.
+    private int[] codePoints = new int[0];
+    private CharStream input;
+    private int size = -1;
+    // The scanner over the input classes of the stream's code points.
+    private _Scanner scanner;
+    // Where the current match started: its index, line and column.
+    private int from;
+    private int fromLine = 1;
+    private int fromColumn;
+
+    _GalopSimulator(@CLASS@ lexer) {
+      super(lexer, null, null, null);
+      this.lexer = lexer;
+    }
+
+    /**
+     * match matches a token from the input's position in lexer mode mode, as
+     * LexerATNSimulator.match: the longest match, the earliest rule on a tie.
+     * It leaves the input, line and column at the token's end, runs its
+     * commands and embedded actions on the lexer, and returns its rule's
+     * type. When no token matches, it throws LexerNoViableAltException, the
+     * input, line and column where the match stopped; at the end of the
+     * input, it returns EOF.
+     */
+    @Override
+    public int match(CharStream input, int mode) {
+      this.mode = mode;
+      if (input != this.input || input.size() != size) {
+        read(input);
+      }
+      _Scanner sc = scanner;
+      int[] cps = codePoints;
+      int n = sc.n;
+      int at = input.index();
+      int line = this.line;
+      int column = charPositionInLine;
+      startIndex = at;
+      from = at;
+      fromLine = line;
+      fromColumn = column;
+      sc.match(at, mode);
+      int end = sc.mEnd;
+      int ttype = sc.mType;
+      int stop = sc.mStop;
+      boolean failed = end < 0;
+      if (failed) {
+        if (stop >= n && stop == at) {
+          input.seek(at);
+          this.line = line;
+          charPositionInLine = column;
+          return Token.EOF;
+        }
+        end = stop;
+      }
+      // Count lines as ANTLR's lexer does: one after each "\n".
+      for (int i = at; i < end; i++) {
+        if (cps[i] == '\n') {
+          line++;
+          column = 0;
+        } else {
+          column++;
+        }
+      }
+      this.line = line;
+      charPositionInLine = column;
+      input.seek(end);
+      if (failed) {
+        throw new LexerNoViableAltException(lexer, input, at, null);
+      }
+      int[] acts = sc.mActs;
+      if (acts.length > 0) {
+        // As in ANTLR's LexerActionExecutor, the input goes back to the end
+        // only when the last embedded action was met before it: an action at
+        // the end of the rule may move the input.
+        boolean reseek = false;
+        try {
+          for (int k = 0; k < acts.length; k += 2) {
+            int a = acts[k];
+            int offset = acts[k + 1];
+            if (offset >= 0) {
+              input.seek(at + offset);
+              reseek = at + offset != end;
+            } else if (_ACT_CUSTOM[a] != 0) {
+              input.seek(end);
+              reseek = false;
+            }
+            lexer._galopAct(a);
+          }
+        } finally {
+          if (reseek) {
+            input.seek(end);
+          }
+        }
+        return ttype;
+      }
+      // The token's commands, as the lexer's methods. A type command's type
+      // is the one returned (see _ACC_TYPE).
+      if (ttype == SKIP) {
+        lexer.skip();
+      } else if (ttype == MORE) {
+        lexer.more();
+      }
+      if (sc.mChannel >= 0) {
+        lexer.setChannel(sc.mChannel);
+      }
+      // The token's mode commands, in order.
+      int[] ops = sc.mOps;
+      for (int k = 0; k < ops.length; k += 2) {
+        int kind = ops[k];
+        if (kind == 1) {
+          lexer.mode(ops[k + 1]);
+        } else if (kind == 2) {
+          lexer.pushMode(ops[k + 1]);
+        } else {
+          lexer.popMode();
+        }
+      }
+      return ttype;
+    }
+
+    /**
+     * pred evaluates predicate p with the input, line and column at index at,
+     * for the match that started at from, as ANTLR's simulator evaluates it.
+     */
+    boolean pred(int p, int at) {
+      int[] cps = codePoints;
+      int line = fromLine;
+      int column = fromColumn;
+      for (int i = from; i < at; i++) {
+        if (cps[i] == '\n') {
+          line++;
+          column = 0;
+        } else {
+          column++;
+        }
+      }
+      this.line = line;
+      charPositionInLine = column;
+      input.seek(at);
+      return lexer.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
+    }
+
+    // read reads input's code points through LA, which is what ANTLR's lexer
+    // matches, and their input classes; the stream's position is left where
+    // it was.
+    private void read(CharStream input) {
+      int at = input.index();
+      int size = input.size();
+      int[] cps = new int[size];
+      int[] classes = new int[size];
+      for (int i = 0; i < size; i++) {
+        input.seek(i);
+        int c = input.LA(1);
+        cps[i] = c;
+        classes[i] = c < 0 ? 0 : _classOf(c);
+      }
+      input.seek(at);
+      this.input = input;
+      this.size = size;
+      codePoints = cps;
+      scanner = new _Scanner(classes, this);
+    }
+  }
+
+`
+
+// javaCodeMatchTemplate is the scanner's match method for a lexer that runs
+// grammar code: the scan evaluates predicates with the simulator and reports
+// the accepted token's actions when they include embedded ones. @SIM@ is the
+// ATN simulator's (javaCodeSimTemplate or javaCodeNoSimTemplate).
+val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's start, through its predicate
+    // decisions, evaluating each predicate with the input at index at: it
+    // returns a state, -1 or _DYNAMIC.
+    int resolve(int e, int at) {
+      while (e <= _NODE_EDGE) {
+        int k = _NODE_EDGE - e;
+        e = sim.pred(_NODE_PRED[k], at) ? _NODE_TRUE[k] : _NODE_FALSE[k];
+      }
+      return e;
+    }
+
+    // match runs the DFA from index i in lexer mode mode: ANTLR's
+    // LexerATNSimulator.execATN, with the simulator evaluating predicates.
+    // It leaves its result in mEnd, mType, mChannel, mStop, mOps and mActs.
+    void match(int i, int mode) {
+      int start = i;
+      int[] classes = this.classes;
+      int[] edges = _EDGES;
+      int[] acc = _ACC_TYPE;
+      int s = resolve(_MODE_STARTS[mode], i);
+      if (s < 0) {
+        if (s == _DYNAMIC) {
+          matchATN(start, mode);
+          return;
+        }
+        mEnd = -1;
+        mType = 0;
+        mChannel = -1;
+        mStop = i;
+        mOps = _MODE_OPS[0];
+        mActs = _NO_ACTS;
+        return;
+      }
+      int best = acc[s] != 0 ? s : -1;
+      int end = i;
+      for (;;) {
+        if (i >= n) {
+          // Once the input runs out, ANTLR's lexer tries EOF, which consumes
+          // nothing, until a state accepts or none follows. A cycle of states
+          // that do not accept would make ANTLR's lexer loop forever; this
+          // stops it.
+          if (_EOF_CLASS >= 0) {
+            for (int k = 0; k < acc.length; k++) {
+              s = edges[s * _NUM_CLASSES + _EOF_CLASS];
+              if (s <= _NODE_EDGE) {
+                s = resolve(s, i);
+              }
+              if (s < 0) {
+                if (s == _DYNAMIC) {
+                  matchATN(start, mode);
+                  return;
+                }
+                break;
+              }
+              if (acc[s] != 0) {
+                best = s;
+                end = i;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        s = edges[s * _NUM_CLASSES + classes[i]];
+        if (s <= _NODE_EDGE) {
+          s = resolve(s, i + 1);
+        }
+        if (s < 0) {
+          if (s == _DYNAMIC) {
+            matchATN(start, mode);
+            return;
+          }
+          break;
+        }
+        i++;
+        if (acc[s] != 0) {
+          best = s;
+          end = i;
+        }
+      }
+      if (best >= 0 && _ACC_CODE[best] < 0) {
+        // A token whose embedded actions run before its end is matched again
+        // on the ATN, which notes where they were met.
+        matchATN(start, mode);
+        return;
+      }
+      mStop = i;
+      mActs = _NO_ACTS;
+      if (best < 0) {
+        mEnd = -1;
+        mType = 0;
+        mChannel = -1;
+        mOps = _MODE_OPS[0];
+        return;
+      }
+      mEnd = end;
+      mType = acc[best];
+      mChannel = _ACC_CHANNEL[best];
+      mOps = _MODE_OPS[_ACC_MODES[best]];
+      if (_ACC_CODE[best] > 0) {
+        mActs = _CODE_LISTS[_ACC_CODE[best] - 1];
+      }
+    }
+@SIM@`
+
+// javaCodeMatch is javaCodeMatchTemplate for DFA d.
+func javaCodeMatch(d DFA) string = fill(javaCodeMatchTemplate, "@SIM@", if (d.NeedsATN()) javaCodeSimTemplate else javaCodeNoSimTemplate)
+
+// javaCodeNoSimTemplate stands in for the simulator when no token needs it.
+val javaCodeNoSimTemplate = `
+    // matchATN is never called: this DFA has no dynamic edges, and no
+    // embedded action runs before its token's end.
+    void matchATN(int i, int mode) {
+      throw new RuntimeException("galop: dynamic DFA edge without an ATN");
+    }
+`
+
+// javaCodeSimTemplate is javaSimTemplate for a lexer that runs grammar code:
+// its closure evaluates predicates (kind 4) with the simulator, with the
+// input at pos, and notes where embedded actions were met, off code points
+// past the match's start, for LexerIndexedCustomAction.
+val javaCodeSimTemplate = `
+    // matchATN matches one token on the ATN in lexer mode mode, with no limit
+    // on rule-call depth: ANTLR's execATN without a DFA cache, with the
+    // simulator evaluating predicates. It leaves what match leaves.
+    void matchATN(int i, int mode) {
+      int start = i;
+      List<_Config> configs = new ArrayList<>();
+      HashSet<_Config> seen = new HashSet<>();
+      int[] targets = _MODE_TARGETS[mode];
+      for (int k = 0; k < targets.length; k++) {
+        _closure(configs, seen, new _Config(targets[k], k + 1, false, null, null), false, false, sim, i, 0);
+      }
+      mEnd = -1;
+      mType = 0;
+      mChannel = -1;
+      mOps = _MODE_OPS[0];
+      mActs = _NO_ACTS;
+      int type = 0;
+      int channel = -1;
+      int[] ops = _MODE_OPS[0];
+      int[] acts = _NO_ACTS;
+      if (accept(configs)) {
+        mEnd = i;
+        type = mType;
+        channel = mChannel;
+        ops = mOps;
+        acts = mActs;
+      }
+      int end = mEnd;
+      for (;;) {
+        if (i >= n) {
+          // The end-of-input step, as in match.
+          if (_EOF_CLASS >= 0) {
+            for (int k = 0; k <= _STATE_FLAGS.length; k++) {
+              List<_Config> reach = _reach(configs, _EOF_CLASS, sim, i, i - start);
+              if (reach.isEmpty()) {
+                break;
+              }
+              configs = reach;
+              if (accept(configs)) {
+                end = i;
+                type = mType;
+                channel = mChannel;
+                ops = mOps;
+                acts = mActs;
+                break;
+              }
+            }
+          }
+          break;
+        }
+        List<_Config> reach = _reach(configs, classes[i], sim, i + 1, i + 1 - start);
+        if (reach.isEmpty()) {
+          break;
+        }
+        i++;
+        configs = reach;
+        if (accept(configs)) {
+          end = i;
+          type = mType;
+          channel = mChannel;
+          ops = mOps;
+          acts = mActs;
+        }
+      }
+      mEnd = end;
+      mType = type;
+      mChannel = channel;
+      mOps = ops;
+      mActs = acts;
+      mStop = i;
+    }
+
+    // accept sets mType, mChannel, mOps and mActs to what configs accept: the
+    // type, channel and mode operations of the first configuration at a rule
+    // stop state, after its actions, or, when they include embedded ones, the
+    // rule's type and the actions as id, offset pairs; it reports whether one
+    // is.
+    boolean accept(List<_Config> configs) {
+      for (_Config c : configs) {
+        if ((_STATE_FLAGS[c.state] & 1) == 0) {
+          continue;
+        }
+        List<_Acts> ids = new ArrayList<>();
+        boolean custom = false;
+        for (_Acts a = c.acts; a != null; a = a.next) {
+          ids.add(a);
+          custom = custom || _ACT_CUSTOM[a.id] != 0;
+        }
+        int ttype = _STATE_TYPE[c.state];
+        int channel = -1;
+        _Ints ops = new _Ints(4);
+        _Ints acts = new _Ints(4);
+        for (int j = ids.size() - 1; j >= 0; j--) {
+          int a = ids.get(j).id;
+          if (custom) {
+            acts.add(a);
+            acts.add(ids.get(j).at);
+            continue;
+          }
+          if (_ACT_TYPE[a] != 0) {
+            ttype = _ACT_TYPE[a];
+          }
+          if (_ACT_CHANNEL[a] >= 0) {
+            channel = _ACT_CHANNEL[a];
+          }
+          if (_ACT_MODE_KIND[a] != 0) {
+            ops.add(_ACT_MODE_KIND[a]);
+            ops.add(_ACT_MODE_ARG[a]);
+          }
+        }
+        mType = ttype;
+        mChannel = channel;
+        mOps = ops.toArray();
+        mActs = acts.toArray();
+        return true;
+      }
+      return false;
+    }
+`
+
+// javaCodeSimHelpers are javaSimHelpers for a lexer that runs grammar code:
+// an action list notes, with each embedded action, where it was met.
+val javaCodeSimHelpers = replaceAll(javaSimHelpers,
+    "  // _Acts is a list of action ids, the latest first, hashed as _Frame is.\n" +
+        "  private static final class _Acts {\n    final int id;\n    final _Acts next;\n    final int hash;\n\n" +
+        "    _Acts(int id, _Acts next) {\n      this.id = id;\n      this.next = next;\n" +
+        "      this.hash = 31 * (next == null ? 0 : next.hash) + id + 1;\n    }\n",
+    "  // _Acts is a list of action ids, the latest first, hashed as _Frame is,\n" +
+        "  // each embedded action with the offset from the match's start where it\n" +
+        "  // was met (at), and every other with -1.\n" +
+        "  private static final class _Acts {\n    final int id;\n    final int at;\n    final _Acts next;\n    final int hash;\n\n" +
+        "    _Acts(int id, int at, _Acts next) {\n      this.id = id;\n      this.at = at;\n      this.next = next;\n" +
+        "      this.hash = 31 * (31 * (next == null ? 0 : next.hash) + id + 1) + at;\n    }\n",
+    "        if (a == null || b == null || a.hash != b.hash || a.id != b.id) {\n",
+    "        if (a == null || b == null || a.hash != b.hash || a.id != b.id || a.at != b.at) {\n",
+    "  // nothing (ANTLR's treatEofAsEpsilon).\n" +
+        "  private static boolean _closure(List<_Config> configs, HashSet<_Config> seen, _Config c, boolean reached, boolean eof) {\n",
+    "  // nothing (ANTLR's treatEofAsEpsilon). Predicates are evaluated with sim,\n" +
+        "  // with the input at pos; embedded actions are noted off code points past\n" +
+        "  // the match's start.\n" +
+        "  private static boolean _closure(List<_Config> configs, HashSet<_Config> seen, _Config c, boolean reached, boolean eof,\n" +
+        "      _GalopSimulator sim, int pos, int off) {\n",
+    "reached, eof);", "reached, eof, sim, pos, off);",
+    "reached, eof)) {", "reached, eof, sim, pos, off)) {",
+    "            acts = new _Acts(a, acts);\n",
+    "            acts = new _Acts(a, _ACT_CUSTOM[a] != 0 ? off : -1, acts);\n",
+    "      } else if (kind == 2 && eof && _SETS[arg].get(_EOF_CLASS)) {\n",
+    "      } else if (kind == 4) {\n" +
+        "        if (sim.pred(arg, pos)) {\n" +
+        "          reached = _closure(configs, seen, c.moved(target, c.stack, c.acts), reached, eof, sim, pos, off);\n" +
+        "        }\n" +
+        "      } else if (kind == 2 && eof && _SETS[arg].get(_EOF_CLASS)) {\n",
+    "  // point of class k.\n  private static List<_Config> _reach(List<_Config> configs, int k) {\n",
+    "  // point of class k, with the input at pos, off code points past the\n" +
+        "  // match's start.\n" +
+        "  private static List<_Config> _reach(List<_Config> configs, int k, _GalopSimulator sim, int pos, int off) {\n",
+)
+
+// javaCodeTables are the tables a lexer that runs code adds: the predicate
+// decisions, each accepting state's code (see codeLists), each predicate's
+// rule and index, and which actions are embedded ones.
+func javaCodeTables(d DFA) string {
+    val (lists, codes) = codeLists(d)
+    val m = d.Model
+    ArrayOf(
+        s"  // _NODE_EDGE is the edge to predicate decision 0; _NODE_EDGE-k leads to\n  // decision k.\n  private static final int _NODE_EDGE = $NodeEdge;\n",
+        JavaInts("_NODE_PRED", d.Nodes.Map(_.Pred), "is the predicate each decision evaluates."),
+        JavaInts("_NODE_TRUE", d.Nodes.Map(_.IfTrue), "is where each decision leads when its predicate holds, as an edge."),
+        JavaInts("_NODE_FALSE", d.Nodes.Map(_.IfFalse), "is where each decision leads when its predicate fails, as an edge."),
+        JavaInts("_ACC_CODE", codes, "is each state's action list in _CODE_LISTS, plus one, when its token\n// runs embedded actions; negative when they need where they were met (0:\n// none)."),
+        JavaIntLists("_CODE_LISTS", lists, "are the actions of tokens that run embedded actions, in order, as\n// id, offset pairs; offset -1 is the token's end."),
+        "  // _NO_ACTS is the action list of a token that runs no embedded action.\n  private static final int[] _NO_ACTS = {};\n",
+        JavaInts("_PRED_RULE", m.Preds.Map(_.Rule), "is each predicate's rule."),
+        JavaInts("_PRED_INDEX", m.Preds.Map(_.Index), "is each predicate's index, as sempred takes it."),
+        JavaInts("_ACT_CUSTOM", m.Actions.Map((a) => if (a.IsCustom()) 1 else 0), "marks the embedded actions among the action ids."),
+    ).MkString("\n")
+}
+
+// javaCodeMethods are the lexer class's methods that run d's code: ANTLR's
+// action and sempred dispatch, with a method per rule, as ANTLR's Java
+// target writes them, and the action runner _galopAct.
+func javaCodeMethods(d DFA) string {
+    val m = d.Model
+    val rules = m.ATN.RuleNames
+    val actions = ruleCode(m, false)
+    val preds = ruleCode(m, true)
+    val actionPart = if (actions.IsEmpty()) "" else
+        "  @Override\n  public void action(RuleContext _localctx, int ruleIndex, int actionIndex) {\n    switch (ruleIndex) {\n" +
+            actions.Map((ra) => s"    case ${ra.V1}:\n      ${rules.Get(ra.V1)}_action(_localctx, actionIndex);\n      break;\n").MkString("") +
+            "    }\n  }\n\n" +
+            actions.Map((ra) => s"  private void ${rules.Get(ra.V1)}_action(RuleContext _localctx, int actionIndex) {\n    switch (actionIndex) {\n" +
+                ra.V2.Map((ib) => s"    case ${ib.V1}:\n      " + indented(gostrings.TrimSpace(ib.V2), "      ") + "\n      break;\n").MkString("") +
+                "    }\n  }\n\n").MkString("")
+    val predPart = if (preds.IsEmpty()) "" else
+        "  @Override\n  public boolean sempred(RuleContext _localctx, int ruleIndex, int predIndex) {\n    switch (ruleIndex) {\n" +
+            preds.Map((rp) => s"    case ${rp.V1}:\n      return ${rules.Get(rp.V1)}_sempred(_localctx, predIndex);\n").MkString("") +
+            "    }\n    return true;\n  }\n\n" +
+            preds.Map((rp) => s"  private boolean ${rules.Get(rp.V1)}_sempred(RuleContext _localctx, int predIndex) {\n    switch (predIndex) {\n" +
+                rp.V2.Map((ib) => s"    case ${ib.V1}:\n      return " + indented(gostrings.TrimSpace(ib.V2), "      ") + ";\n").MkString("") +
+                "    }\n    return true;\n  }\n\n").MkString("")
+    val runner = "  // _galopAct runs action a, as ANTLR's runtime runs its lexer actions.\n" +
+        "  private void _galopAct(int a) {\n    switch (a) {\n" +
+        m.Actions.ZipWithIndex().Map((ai) => s"    case ${ai.V2}:\n      " + javaActionCall(ai.V1) + "\n      break;\n").MkString("") +
+        "    }\n  }\n\n"
+    actionPart + predPart + runner
+}
+
+// javaActionCall is the Java statement that runs a, as ANTLR's Java runtime
+// runs its lexer actions.
+func javaActionCall(a Action) string = a match {
+    case SkipAction() => "skip();"
+    case MoreAction() => "more();"
+    case TypeAction(t) => s"setType($t);"
+    case ChannelAction(c) => s"setChannel($c);"
+    case ModeAction(m) => s"mode($m);"
+    case PushModeAction(m) => s"pushMode($m);"
+    case PopModeAction() => "popMode();"
+    case CustomAction(r, i, _) => s"action(null, $r, $i);"
+}
+
+// javaAntlrAlias is a class named antlrName, the name of ANTLR's lexer class,
+// that extends the lexer class className, so that the grammar's code may name the
+// lexer's constants and static members as ANTLR's (`Calc.BLOCK`).
+func javaAntlrAlias(antlrName string, className string) string =
+    s"  // $antlrName is the name of ANTLR's lexer class: a class of that name\n" +
+        "  // extends this one, so that the grammar's code may name the lexer's\n" +
+        "  // constants and static members through it.\n" +
+        s"  private abstract static class $antlrName extends $className {\n" +
+        s"    private $antlrName() {\n      super((CharStream) null);\n    }\n  }\n\n"
+
+// javaAntlrCodeFill are the fill pairs of javaAntlrCodeTemplate beyond those
+// of javaAntlrLexerTemplate: the lexer's header and members, its superclass
+// (Lexer without one), and the methods that run the grammar's code, with the
+// class antlrName (see javaAntlrAlias) for the lexer class className.
+func javaAntlrCodeFill(d DFA, named HashMap[string, string], superClass Option[string], antlrName string, className string) Array[string] {
+    val members = namedAction(named, "members", "  ")
+    ArrayOf(
+        "@HEADER@", namedAction(named, "header", ""),
+        "@MEMBERS@", if (members == "") "" else members + "\n",
+        "@BASE@", superClass.GetOrElse("Lexer"),
+        "@METHODS@", javaCodeMethods(d) + javaAntlrAlias(antlrName, className),
+    )
+}

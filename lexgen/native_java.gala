@@ -182,21 +182,16 @@ func JavaIntLists(name string, lists Array[Array[int]], doc string) string =
         s"      _ints(${javaChunks(JavaEncode(codegen.Offsets(lists.Map(_.Size()))))}));\n"
 
 // javaTables renders the DFA and, when it has dynamic edges, the lexer ATN
-// and its simulator.
-func javaTables(d DFA) string {
+// and its simulator; with code, the tables of a lexer that runs grammar code
+// (javaCodeTables), and the ATN when a token needs it (DFA.NeedsATN).
+func javaTables(d DFA, code bool = false) string {
     val m = d.Model
     val numClasses = m.Classes.Size()
-    val accepts = d.States.Map((st) => st.Accept match {
-        case Some(acc) => {
-            val effect = m.EffectOf(acc.Actions)
-            Tuple(effect.Type.GetOrElse(acc.Prediction), effect.Channel.GetOrElse(-1))
-        }
-        case None() => Tuple(TypeInvalid, -1)
-    })
+    val accepts = codeAccepts(d)
     val ranges = m.ClassRanges()
     val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
     val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
-    val (opLists, accModes) = modeOpLists(d)
+    val (opLists, accModes) = if (code) codeModeOps(d) else modeOpLists(d)
     val tables = ArrayOf(
         s"  // _NUM_CLASSES is the number of input classes: code points every\n  // transition treats alike.\n  private static final int _NUM_CLASSES = $numClasses;\n",
         s"  // _DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n  // keeps; the token is then matched on the ATN.\n  private static final int _DYNAMIC = $DynamicEdge;\n",
@@ -212,7 +207,8 @@ func javaTables(d DFA) string {
         JavaInts("_ACC_MODES", accModes, "indexes each accepting state's mode operations in _MODE_OPS."),
         JavaIntLists("_MODE_OPS", opLists, "are the mode operations a token's commands run, in order, as\n// kind, mode pairs: 1 mode(m), 2 pushMode(m), 3 popMode."),
     )
-    tables.MkString("\n") + (if (d.HasDynamicEdges()) javaATNTables(m) else "")
+    val withATN = if (code) d.NeedsATN() else d.HasDynamicEdges()
+    tables.MkString("\n") + (if (withATN) javaATNTables(m) else "") + (if (code) "\n" + javaCodeTables(d) else "")
 }
 
 // javaATNTables renders the lexer ATN for the runtime simulator.
@@ -224,9 +220,7 @@ func javaATNTables(m Model) string {
         case Call(target, follow) => ArrayOf(1, target, follow)
         case Consume(target, _, in) => ArrayOf(2, target, sets.IndexOf(bitString(in)))
         case Act(target, acts) => ArrayOf(3, target, actLists.IndexOf(acts.MkString(",")))
-        // The Java target rejects grammars with predicates (java.Check), so
-        // none reaches its tables.
-        case Pred(target, _) => ArrayOf(0, target, 0)
+        case Pred(target, p) => ArrayOf(4, target, p)
     }))
     val flags = ArrayTabulate(m.Out.Size(), (s) =>
         (if (m.IsStop.Get(s)) 1 else 0) + (if (m.NonGreedy.Get(s)) 2 else 0) + (if (m.EpsilonOnly.Get(s)) 4 else 0)
@@ -249,7 +243,7 @@ func javaATNTables(m Model) string {
         JavaInts("_STATE_FLAGS", flags, "holds each ATN state's flags: 1 rule stop, 2 non-greedy decision, 4\n// epsilon only."),
         JavaInts("_STATE_TYPE", stateType, "is the token type of each rule stop state's rule (0 for fragments)."),
         JavaInts("_TRANS_START", codegen.Offsets(trans.Map(_.Size() / 3)), "indexes each ATN state's first transition in _TRANS, in threes."),
-        JavaInts("_TRANS", trans.FlatMap((out) => out), "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n// 1 rule call, 2 consume, 3 actions), target state, and the follow state,\n// set or action list."),
+        JavaInts("_TRANS", trans.FlatMap((out) => out), "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n// 1 rule call, 2 consume, 3 actions, 4 predicate), target state, and the\n// follow state, set, action list or predicate."),
         JavaIntLists("_SET_LISTS", classSets, "are the classes each consuming transition's set matches."),
         "  // _SETS are _SET_LISTS as sets.\n  private static final BitSet[] _SETS = _bitSets(_SET_LISTS);\n",
         JavaIntLists("_ACT_LISTS", actLists.Map((l) => ArrayFromSlice(gostrings.Split(l, ",")).Map((a) => intArg(a).GetOrElse(0))), "are the action ids each actions transition appends."),

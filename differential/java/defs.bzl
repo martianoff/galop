@@ -177,6 +177,98 @@ def java_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
         ],
     )
 
+def java_flavor_lexer_test(name, grammar, grammar_name, inputs, alphabet, defines = [], base = None):
+    """Checks galop's antlr-flavor Java lexer of a lexer grammar with code.
+
+    It generates ANTLR 4.13.1's lexer of the grammar (package antlrgen) and
+    galop's antlr-flavor lexer (package galopgen), both with base as the
+    superclass when it is given, and runs ActionsTest.java over the inputs as
+    `<name>_test`. galop's class is compiled with every javac lint warning an
+    error, without the annotation that turns them off for the grammar's code,
+    so that the grammar's code must compile cleanly too.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the label of a lexer grammar.
+      grammar_name: the name the grammar declares.
+      inputs: a file of inputs, one a line, with backslash escapes.
+      alphabet: the name of the alphabet the mutants draw from (see
+        ActionsTest.java).
+      defines: -D options for galop (`lexerDepth=2`).
+      base: the qualified name of the superclass, a class of :actions_base.
+    """
+    flavor_class = galop_antlr_lexer_class(grammar_name, True)
+    super_define = ["superClass=" + base] if base else []
+    native.genrule(
+        name = name + "_antlr_java",
+        srcs = [grammar],
+        outs = [name + "/antlr/" + grammar_name + ".java"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java -package {pkg} -no-listener {defines} \
+                -Xexact-output-dir -o "$$out" $(location {grammar})
+            cp "$$out"/{cls}.java $@
+            rm -rf "$$out"
+        """.format(
+            name = name,
+            grammar = grammar,
+            cls = grammar_name,
+            pkg = ANTLR_PACKAGE,
+            defines = " ".join(["-D" + d for d in super_define]),
+        ),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    native.genrule(
+        name = name + "_galop_antlr_java",
+        srcs = ["//cmd/galop", grammar],
+        outs = [name + "/galop_antlr/" + flavor_class + ".java"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}/galop_antlr_out
+            $(location //cmd/galop) -Dlanguage=Java -Dflavor=antlr -package {pkg} {defines} -Xexact-output-dir -o "$$out" $(location {grammar})
+            grep -v '^@SuppressWarnings({{"all"' "$$out"/{cls}.java > $@
+            rm -rf "$$out"
+        """.format(
+            name = name,
+            grammar = grammar,
+            cls = flavor_class,
+            pkg = GALOP_PACKAGE,
+            defines = " ".join(["-D" + d for d in defines + super_define]),
+        ),
+    )
+    base_deps = [":actions_base"] if base else []
+    java_library(
+        name = name + "_antlr_lib",
+        srcs = [":" + name + "_antlr_java"],
+        deps = [_RUNTIME] + base_deps,
+    )
+    java_library(
+        name = name + "_galop_antlr_lib",
+        srcs = [":" + name + "_galop_antlr_java"],
+        javacopts = _GALOP_JAVACOPTS,
+        deps = [_RUNTIME] + base_deps,
+    )
+    java_test(
+        name = name + "_test",
+        size = "medium",
+        main_class = "galopdiff.ActionsTest",
+        use_testrunner = False,
+        args = [
+            ANTLR_PACKAGE + "." + grammar_name,
+            GALOP_PACKAGE + "." + flavor_class,
+            "$(rlocationpath " + inputs + ")",
+            alphabet,
+        ],
+        data = [inputs],
+        runtime_deps = [
+            ":harness",
+            ":" + name + "_antlr_lib",
+            ":" + name + "_galop_antlr_lib",
+        ] + base_deps,
+    )
+
 def java_perfgate(name, baseline, parsers, workloads):
     """`bazel run :<name>` is the Java performance gate (PerfGate.java).
 
