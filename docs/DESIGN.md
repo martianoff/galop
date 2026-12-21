@@ -1038,6 +1038,18 @@ parser builds them, while it parses:
 | A left-recursive rule: `EnterRecursionRule` starts its context without adding it to the parent; a labeled primary alternative's context copies it (`recRuleReplaceContext`); each op alternative makes a context from the rule's parent and invoking state, sets its left operand label, and `PushNewRecursionContext` ends the context so far (stop at the last token read, invoking state the rule's start state) and makes it the new one's first child; `UnrollRecursionContexts` adds the last one to the parent | the same, in the rule methods as in the walk (`recursionStart`) |
 | `NotifyErrorListeners` | the error listeners are called with the galop parser as the recognizer, its context and current token set to ANTLR's |
 
+A rule method first runs the fast parse, which builds ANTLR's contexts for
+input without errors. When that parse fails and the rule ends with EOF, the
+method goes straight to the walk: it skips the replay that finds ANTLR's first
+error (the walk finds every error), and the LL rerun when the failed pass met
+no SLL conflict (every decision it made was LL's, so LL mode fails at the same
+token). A rule that does not end with EOF keeps the replay, which finds where
+ANTLR falls back on an alternative and stops without an error, and caches that
+for inputs of the same shape (`FallbackCache`). The single-use parsers take
+the replay's scratch (its SLL simulation's maps and slices) from a pool shared
+by all parses, and an error listener's `GetExpectedTokens()` set is built when
+the listener first asks for it.
+
 The galop parser embeds an instance of ANTLR's generated parser, which never
 parses: it holds the error listeners, the token factory and the parser API a
 listener calls (`GetParserRuleContext`, `GetRuleInvocationStack`, the token and

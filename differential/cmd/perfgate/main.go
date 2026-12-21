@@ -7,7 +7,8 @@
 // subset's top-level declarations, whose first pass the search settles item
 // by item (see largeInput), and the subset's smaller files with a
 // declaration left unfinished, parsed with error recovery as the GALA
-// compiler parses (see recoveryInput). The sixth, milvus, is Milvus's
+// compiler parses (see recoveryInput) and as the antlr flavor's recovering
+// entry method parses them in place of ANTLR's generated parser. The sixth, milvus, is Milvus's
 // filter expressions with Milvus's Plan.g4, whose expression rule is
 // left-recursive (see //differential/milvus): its times have a third side,
 // Milvus's own driver around ANTLR's parser, and its counters are both
@@ -87,7 +88,7 @@ var (
 	runs        = flag.Int("runs", 5, "fresh processes per first-pass time, one per round (the median is kept)")
 	passes      = flag.Int("passes", 5, "warm samples per time, one per round (the median is kept)")
 	times       = flag.Bool("times", true, "measure wall-clock times (false: counters only)")
-	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:milvus, counters:milvus-antlr or time:<input>:<phase>:<workers>)")
+	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:recovery, counters:recovery-antlr, counters:milvus, counters:milvus-antlr or time:<input>:<phase>:<workers>)")
 	inputFile   = flag.String("input_file", "", "internal, with -child: the input to measure, in galop-sample's format")
 	milvusExprs = flag.String("milvus", "", "Milvus's filter expressions, a JSON array of strings, by runfiles location or path")
 	galop       = flag.String("galop", "", "the galop binary, by runfiles location or path: times generating the -gen_grammars grammars")
@@ -100,9 +101,9 @@ var (
 // galaInputs are the inputs parsed with gala.g4's parsers.
 var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 
-// inputNames are the measured inputs. recovery is gala.g4's too, but only
-// the native flavor recovers as galop's own code (the antlr flavor's
-// recovery is ANTLR's), and it has no conversion to time.
+// inputNames are the measured inputs. recovery is gala.g4's too, parsed
+// with error recovery by both flavors (see recoveryCounters and
+// recoveryANTLRCounters), and it has no conversion to time.
 var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain")
 
 // flavors are galop's two output flavors, as the counters name them.
@@ -232,6 +233,7 @@ func measureCounters(files map[string]string) map[string]int64 {
 		}
 	}
 	add("recovery", "native", "recovery")
+	add("recovery", "antlrflavor", "recovery-antlr")
 	add("milvus", "native", "milvus")
 	add("milvus", "antlrflavor", "milvus-antlr")
 	add("chain", "native", "chain")
@@ -280,13 +282,17 @@ func generationAlloc(grammar string) (string, int64) {
 // has none: ANTLR's SLL pass fails on it and its LL pass takes seconds, too
 // long to time in every round, so galop's time there is judged against the
 // lexer's. So is chain's, which guards galop's caches rather than its pace
-// against ANTLR's.
+// against ANTLR's. recovery also times the antlr flavor's recovering entry
+// method (antlrflavor), which is compared with ANTLR's generated method alone
+// (antlr-ll), not with the native flavor's reference.
 func timedPhases(input string) []string {
 	switch input {
 	case "milvus":
 		return []string{"native", "antlr", "driver", "lexer"}
 	case "large", "chain":
 		return []string{"native", "lexer"}
+	case "recovery":
+		return []string{"native", "antlr", "antlrflavor", "antlr-ll", "lexer"}
 	}
 	return []string{"native", "antlr", "lexer"}
 }
@@ -336,7 +342,12 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 		for when, ms := range map[string]map[string][]float64{"warm": warmMS, "first": firstMS} {
 			key := fmt.Sprintf("%s/w%d/%s/", name, workers, when)
 			for _, ref := range timed {
-				if ref != "native" && ref != "lexer" {
+				switch ref {
+				case "native", "lexer", "antlrflavor":
+				case "antlr-ll":
+					// The antlr flavor against the ANTLR method it replaces.
+					r.Ratios[key+"antlrflavor-vs-antlr-ll"] = medianRatio(ms["antlrflavor"], ms[ref])
+				default:
 					r.Ratios[key+"galop-vs-"+ref] = medianRatio(ms["native"], ms[ref])
 				}
 			}
@@ -425,11 +436,15 @@ func phasesOf(input string) map[string]func(string) {
 		}
 	case "recovery":
 		// ANTLR's side is the GALA compiler's strategy, as on the other
-		// inputs: its LL pass recovers with the default error strategy.
+		// inputs: its LL pass recovers with the default error strategy. The
+		// antlr flavor's recovering entry method is timed against what it
+		// replaces: ANTLR's generated method, one LL parse that recovers.
 		return map[string]func(string){
-			"native": func(src string) { nativegala.ParseWithRecovery(src) },
-			"antlr":  func(src string) { gala.Lenient(gala.Tokens(src)) },
-			"lexer":  func(src string) { nativegala.Tokens(src) },
+			"native":      func(src string) { nativegala.ParseWithRecovery(src) },
+			"antlr":       func(src string) { gala.Lenient(gala.Tokens(src)) },
+			"antlrflavor": func(src string) { antlrgala.RecoverGalop(gala.GalopTokens(src)) },
+			"antlr-ll":    func(src string) { gala.RecoverLL(gala.Tokens(src)) },
+			"lexer":       func(src string) { nativegala.Tokens(src) },
 		}
 	}
 	return map[string]func(string){
@@ -456,6 +471,9 @@ func runChild(srcs []string) {
 			return
 		case "recovery":
 			check(json.NewEncoder(os.Stdout).Encode(recoveryCounters(srcs)))
+			return
+		case "recovery-antlr":
+			check(json.NewEncoder(os.Stdout).Encode(recoveryANTLRCounters(srcs)))
 			return
 		}
 		check(json.NewEncoder(os.Stdout).Encode(counters(rest, srcs)))
@@ -541,6 +559,27 @@ func recoveryCounters(srcs []string) map[string]int64 {
 	c["allocs-per-pass"] = warmAllocs(func() {
 		for _, src := range srcs {
 			nativegala.ParseWithRecovery(src)
+		}
+	})
+	return c
+}
+
+// recoveryANTLRCounters parses srcs once with the antlr flavor's recovering
+// entry method (see antlrgala.RecoverGalop), in a fresh process, and counts
+// the files it found no error in; then warm passes count the allocations
+// (see warmAllocs). The antlr flavor's parsers are single-use, so this counts
+// what a drop-in for ANTLR's parser allocates on input with a syntax error:
+// the failed first pass, the recovering parse and its replay's scratch.
+func recoveryANTLRCounters(srcs []string) map[string]int64 {
+	c := map[string]int64{"files": int64(len(srcs)), "accepted": 0}
+	for _, src := range srcs {
+		if antlrgala.RecoverGalop(gala.GalopTokens(src)) == 0 {
+			c["accepted"]++
+		}
+	}
+	c["allocs-per-pass"] = warmAllocs(func() {
+		for _, src := range srcs {
+			antlrgala.RecoverGalop(gala.GalopTokens(src))
 		}
 	})
 	return c

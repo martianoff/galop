@@ -103,6 +103,27 @@ type PFXEmu struct {
 	precs []int32
 }
 
+// PFXEmuScratch holds the replays' scratch between parses. A replay's SLL
+// simulation (see PFXSLLFailure) fills maps and slices several times the size
+// of a short input's tree; the antlr flavor's parsers are single-use, so
+// without the pool each parse with a syntax error would allocate them again.
+var PFXEmuScratch = sync.Pool{New: func() any { return new(PFXEmu) }}
+
+// newEmu is an empty replay of p's parse on pooled scratch; release returns
+// the scratch. Its fallbacks are its own, so p may keep them.
+func (p *PARSER) newEmu() *PFXEmu {
+	e := PFXEmuScratch.Get().(*PFXEmu)
+	*e = PFXEmu{p: p, sll: e.sll.reused(), precs: e.precs[:0]}
+	return e
+}
+
+// release returns e's scratch to PFXEmuScratch, without its parser, error
+// and fallbacks.
+func (e *PFXEmu) release() {
+	*e = PFXEmu{sll: e.sll, precs: e.precs}
+	PFXEmuScratch.Put(e)
+}
+
 // PFXFallback is a prediction of decision d at token pos that found no
 // viable alternative, where ANTLR predicts alt instead of failing (see
 // sllFailure).
@@ -153,7 +174,8 @@ func (p *PARSER) antlrError(start int32, err error) error {
 		p.rp.indexRecs()
 		defer func() { p.rp.byPos = nil }()
 	}
-	e := PFXEmu{p: p}
+	e := p.newEmu()
+	defer e.release()
 	switch found := e.run(start); {
 	case found != nil:
 		return p.syntaxErrorAt(found.at, found.msg)

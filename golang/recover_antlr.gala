@@ -65,8 +65,12 @@ type PFXRecovery struct {
 // stream and the embedded parser as ANTLR's parse leaves them.
 func (p *PARSER) recoverParse(rule int) (antlr.ParserRuleContext, int) {
 	p.ll, p.group, p.peek = true, false, 0
-	r := &PFXRecovery{e: PFXEmu{p: p}, lastIndex: -1}
+	// The replay's scratch is pooled (see PFXEmuScratch).
+	e := p.newEmu()
+	r := &PFXRecovery{e: *e, lastIndex: -1}
 	r.parse(rule)
+	e.sll, e.precs = r.e.sll, r.e.precs
+	e.release()
 	p.flushLexErrors(r.read())
 	p.input.Seek(p.toks[p.pos].GetTokenIndex())
 	p.SetParserRuleContext(nil)
@@ -326,7 +330,7 @@ func (r *PFXRecovery) notify(err *PFXEmuError, exc antlr.RecognitionException) {
 	r.syncParser()
 	p := r.e.p
 	p.syntaxErrors++
-	p.expected = p.expectedSet(r.e.expected(r.state).types())
+	p.expected, p.expectedTypes = nil, r.e.expected(r.state).types()
 	tok := p.toks[err.at]
 	// The token recognition errors ANTLR's parse has lexed come first.
 	p.flushLexErrors(r.read())
@@ -359,10 +363,14 @@ func (p *PARSER) expectedSet(types []int32) *antlr.IntervalSet {
 // GetExpectedTokens at that error: the tokens that can follow the parser's
 // state through the rules being parsed. galop answers it from its own state
 // machine (ANTLR's would need ANTLR's state numbers); outside an error
-// report it is the last error's set, or empty.
+// report it is the last error's set, or empty. The set is built when first
+// asked for: most listeners never ask.
 func (p *PARSER) GetExpectedTokens() *antlr.IntervalSet {
 	if p.expected == nil {
-		return antlr.NewIntervalSet()
+		if p.syntaxErrors == 0 {
+			return antlr.NewIntervalSet()
+		}
+		p.expected = p.expectedSet(p.expectedTypes)
 	}
 	return p.expected
 }

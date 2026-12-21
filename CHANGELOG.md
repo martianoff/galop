@@ -14,6 +14,22 @@ lists every merged pull request.
   the `antlr` flavor follow; until then a grammar without lexer rules, or
   with embedded actions or semantic predicates, is an error for the Java
   target (see [design](docs/DESIGN.md#the-java-target)).
+- **Faster:** the Go antlr flavor on input with a syntax error. A rule
+  method that ends with EOF (`p.Prog()`) no longer replays ANTLR's parse up
+  to the first error before its recovering parse, which finds every error
+  itself. In both Go flavors, a failed first pass with no SLL conflict no
+  longer runs again in LL mode, where it would fail at the same token, and
+  the replay's scratch is pooled across parses rather than allocated by
+  each parse (the antlr flavor's parsers are single-use); and
+  the expected-token set an error listener can ask for is built only when
+  it asks. On 1,628 prefixes of numscript's scripts with a syntax error
+  (cut every 37 characters, about 83 bytes each), a drop-in parse went from 0.54 times
+  ANTLR's speed (81 µs against 44 µs, 49 KB and 480 allocations against
+  19 KB and 281) to about ANTLR's (45 µs, 19 KB and 276 allocations).
+  Errors and trees are unchanged on all 139,676 scripts and prefixes. The Go
+  performance gate now times and counts the antlr flavor's recovering
+  method on its `recovery` input, against ANTLR's generated method.
+
 - **Added:** Unicode property escapes in lexer sets, `\p{...}` and
   `\P{...}`, for every target and flavor: general categories (`\p{Lu}`,
   `\p{Letter}`), scripts and blocks (`\p{Greek}`, `\p{Script=Latin}`,

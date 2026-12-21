@@ -144,6 +144,11 @@ The `antlr` flavor is a drop-in: galop's lexer and parser classes in place of
 ANTLR's, the rest of the program unchanged. In a real program the gain also
 depends on what it does with the tree: omegaconf's uncached parses, evaluation
 included, run 1.7 to 2.1 times faster than with ANTLR's.
+On input with a syntax error, where the rule methods recover as ANTLR does,
+the drop-in keeps pace with ANTLR: on every broken prefix of numscript's
+scripts (short inputs, the case of an editor's parse while someone types) it
+takes about ANTLR's time and allocates as much, where galop 0.16.0 took twice
+the time and 2.5 times the memory.
 
 On more than 60,000 broken files from both corpora, galop's first syntax error
 has the same message, line and column as ANTLR's when ANTLR parses that input in

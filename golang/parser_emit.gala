@@ -198,12 +198,14 @@ type PARSER struct {
 	types []int32
 	pos   intPREDICTOR
 
-	// expected is what GetExpectedTokens answers, and syntaxErrors the
-	// number of errors reported (see recoverParse); state is galop's number
-	// of the state GetState gives, ANTLR's (see syncParser).
-	expected     *antlr.IntervalSet
-	syntaxErrors int
-	state        int32
+	// expected is what GetExpectedTokens answers, built from expectedTypes
+	// when first asked for, and syntaxErrors the number of errors reported
+	// (see recoverParse); state is galop's number of the state GetState
+	// gives, ANTLR's (see syncParser).
+	expected      *antlr.IntervalSet
+	expectedTypes []int32
+	syntaxErrors  int
+	state         int32
 	// lexErrs are, for each run of token recognition errors the lexer holds
 	// back (see NewPARSER), the token ANTLR's parse first reads after it (an
 	// index into the parser's tokens); lexSrc is the lexer, and lexNext the
@@ -399,7 +401,7 @@ func plainEntryMethod(e env, r atn.RuleIR) string {
     fill(`// METHOD parses the input as RULE, as ANTLRPARSER's METHOD does: on a
 // syntax error it reports each error ANTLR reports to the parser's error
 // listeners, and returns the context ANTLR's default error strategy builds.
-func (p *PARSER) METHOD() IFACE {
+func (p *PARSER) METHOD() IFACE {KEEPERR
 	ctx, err := p.parse(RULEREF, START, REPAIR)
 	// Token recognition errors past the parse's end are reported where
 	// ANTLR's parse reads them, which its recovering replay finds.
@@ -421,8 +423,18 @@ func (p *PARSER) ParseMETHOD() (IFACE, error) {
 	return ctx.(IFACE), nil
 }
 `, "METHOD", method, "IFACE", iface, "PARSER", e.parserType, "ANTLRPARSER", e.names.ParserType(), "RULEREF", antlrRuleRef(e, r),
-        "RULE", r.Name, "INDEX", s"${r.Index}", "REPAIR", s"${e.repairPlan.Repairs(r.Index)}", "START", s"${e.parser.RuleStart.Get(r.Index)}")
+        "RULE", r.Name, "INDEX", s"${r.Index}", "REPAIR", s"${e.repairPlan.Repairs(r.Index)}", "START", s"${e.parser.RuleStart.Get(r.Index)}",
+        "KEEPERR", keepErrFor(e, r))
 }
+
+// keepErrFor is the line of rule r's recovering entry method that skips the
+// first-error replay (see errorsHook) when the parse fails: the recovering
+// parse after it finds ANTLR's errors itself. Only for a rule that ends with
+// EOF, where an input the parse rejects is one ANTLR reports an error for. A
+// rule that does not can meet ANTLR's fallback with no error (see deadEnd),
+// which the replay finds, and caches, for a parse that takes it.
+func keepErrFor(e env, r atn.RuleIR) string =
+    if (repair.EndsWithEOF(e.rules, r)) "\n\tp.keepErr = true" else ""
 
 // antlrRuleRef is rule r's function as an entry point calls it: a rewritten
 // left-recursive rule's with precedence 0, as ANTLR's entry method calls it.

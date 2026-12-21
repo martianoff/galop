@@ -202,12 +202,18 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   `ParseSourceFileWithRecovery`, the GALA compiler's entry point: the parse
   fails at the unfinished declaration and error recovery parses the rest.
   ANTLR's side is the GALA compiler's strategy, whose LL pass recovers with
-  ANTLR's default error strategy. Its counters are the native flavor's (the
-  antlr flavor's recovery is ANTLR's own code): the predictions of the first
-  pass and the recovering parse, the caches' states, and `allocs-per-pass` of
-  the entry point, which reuses a pooled parser's recovery scratch: one that
-  made a new parser for every call, as 0.14.0 did, allocates about five times
-  as often;
+  ANTLR's default error strategy. Its native counters are the predictions of
+  the first pass and the recovering parse, the caches' states, and
+  `allocs-per-pass` of the entry point, which reuses a pooled parser's
+  recovery scratch: one that made a new parser for every call, as 0.14.0
+  did, allocates about five times as often. The same files are also parsed
+  with the antlr flavor's recovering rule method (`SourceFile()`, a new
+  parser per file, as a drop-in for ANTLR's parser runs), timed against
+  ANTLR's generated method alone, one LL parse that recovers
+  (`recovery/w1/*/antlrflavor-vs-antlr-ll`), and counted
+  (`antlrflavor/recovery/allocs-per-pass`): before the antlr flavor's rule
+  methods stopped replaying to the first error and pooled the replay's
+  scratch, such a parse was about twice as slow as ANTLR's on short inputs;
 - **milvus:** the 1,613 filter expressions of Milvus's plan parser tests
   ([`differential/milvus`](../differential/milvus), about 33 bytes each), parsed
   with Milvus's `Plan.g4`.
@@ -240,6 +246,7 @@ goroutine in a fresh process, so the process-wide caches start empty. They are t
 for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files` and
 `accepted`, for both flavors; on recovery, for the native flavor:
 `predictions`, `full-context`, `sll-states`, `full-context-states`,
+`allocs-per-pass`, `files` and `accepted`, and for the antlr flavor
 `allocs-per-pass`, `files` and `accepted`; on chain, for the native flavor: `predictions`,
 `full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
 `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
@@ -288,6 +295,8 @@ ratios measured in the same job:
 
 - **`…/galop-vs-antlr`:** galop's time over ANTLR's.
 - **`milvus/…/galop-vs-driver`:** galop's time over Milvus's driver's.
+- **`recovery/…/antlrflavor-vs-antlr-ll`:** the antlr flavor's recovering rule
+  method's time over ANTLR's generated method's (one LL parse that recovers).
 - **`…/galop-vs-lexer`:** galop's time over the lexer's warm time. The lexer's first
   pass is too short to time well.
 
