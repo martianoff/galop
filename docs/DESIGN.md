@@ -1093,7 +1093,7 @@ parser builds them, while it parses:
 | label assignments after each match and rule call | the same, through `setLabel`, generated per context type |
 | `SetError` makes the exception when the error arises; `errorExit` sets it on the rule's context and reports it | the same: `pend` makes the exception, so it records the token, context and state of that moment |
 | A left-recursive rule: `EnterRecursionRule` starts its context without adding it to the parent; a labeled primary alternative's context copies it (`recRuleReplaceContext`); each op alternative makes a context from the rule's parent and invoking state, sets its left operand label, and `PushNewRecursionContext` ends the context so far (stop at the last token read, invoking state the rule's start state) and makes it the new one's first child; `UnrollRecursionContexts` adds the last one to the parent | the same, in the rule methods as in the walk (`recursionStart`) |
-| `NotifyErrorListeners` | the error listeners are called with the galop parser as the recognizer, its context and current token set to ANTLR's |
+| `NotifyErrorListeners`: the error listeners get the `*antlr.BaseParser` as the recognizer | the same, its state, context and current token set to ANTLR's |
 
 A rule method first runs the fast parse, which builds ANTLR's contexts for
 input without errors. When that parse fails and the rule ends with EOF, the
@@ -1111,13 +1111,17 @@ The galop parser embeds an instance of ANTLR's generated parser, which never
 parses: it holds the error listeners, the token factory and the parser API a
 listener calls (`GetParserRuleContext`, `GetRuleInvocationStack`, the token and
 rule names). The galop parser passes it to the contexts it makes, as ANTLR's
-code passes itself. Its state while an error listener runs, the contexts'
+code passes itself, and its `*antlr.BaseParser` is the recognizer the error
+listeners get, as ANTLR's runtime passes it. Its state while an error listener runs, the contexts'
 invoking states and the exceptions' offending states are ANTLR's numbers (see
 [ANTLR's state numbers](#antlrs-state-numbers)): the walk keeps its own state
 and the call states of the rules being parsed in galop's numbers, and gives
 ANTLR's to what it hands out. A failed precedence predicate is a
-`FailedPredicateException`, made by ANTLR's runtime at that state. Some
-answers come from galop's tables, as ANTLR's do while an error listener runs: `GetExpectedTokens` gives the replay's expected set, turned into an
+`FailedPredicateException`, made by ANTLR's runtime at that state. So what a
+listener asks of the `BaseParser` (`GetExpectedTokens`, `IsExpectedToken`,
+`GetExpectedTokensWithinCurrentRule`, the rule invocation stack) is ANTLR's own
+answer, from ANTLR's ATN at ANTLR's state and contexts. Called on the galop
+parser, the same methods answer from galop's tables: `GetExpectedTokens` gives the replay's expected set, turned into an
 `antlr.IntervalSet` by ANTLR's own `NextTokens` over a throwaway state (the
 runtime exports no other way to fill one); `IsExpectedToken` whether that set
 holds a token; and `GetExpectedTokensWithinCurrentRule` the state's next tokens

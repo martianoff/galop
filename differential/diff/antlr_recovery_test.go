@@ -15,7 +15,8 @@ import (
 )
 
 // observed is everything an error listener sees of a parser, ANTLR's or the
-// antlr flavor's: each error's position, message, offending token and
+// antlr flavor's: the recognizer's type (ANTLR's *antlr.BaseParser), each
+// error's position, message, offending token and
 // exception, and the parser's expected tokens (also within the current rule,
 // and whether EOF is), rule stack and context (its type and number of
 // children) when the error is reported, with the parser's state and the
@@ -33,8 +34,8 @@ func (l *observed) SyntaxError(rec antlr.Recognizer, offending interface{}, line
 	if e != nil && e.GetOffendingToken() != nil {
 		offendingOfE = fmt.Sprint(e.GetOffendingToken().GetTokenIndex())
 	}
-	l.reports = append(l.reports, fmt.Sprintf("%d:%d: %s | token %d | %T %s at %d | state %d | expected %v | within rule %v | expects EOF %v | stack %v | %T with %d children",
-		line, column, msg, offending.(antlr.Token).GetTokenIndex(), e, offendingOfE, offendingState(reflect.ValueOf(e)), p.GetState(), types(p.GetExpectedTokens()),
+	l.reports = append(l.reports, fmt.Sprintf("%T %d:%d: %s | token %d | %T %s at %d | state %d | expected %v | within rule %v | expects EOF %v | stack %v | %T with %d children",
+		rec, line, column, msg, offending.(antlr.Token).GetTokenIndex(), e, offendingOfE, offendingState(reflect.ValueOf(e)), p.GetState(), types(p.GetExpectedTokens()),
 		types(rec.(withinRule).GetExpectedTokensWithinCurrentRule()), rec.(withinRule).IsExpectedToken(antlr.TokenEOF),
 		p.GetRuleInvocationStack(nil), ctx, ctx.GetChildCount()))
 }

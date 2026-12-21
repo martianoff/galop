@@ -336,9 +336,11 @@ func (r *PFXRecovery) reportPending(err *PFXEmuError) {
 }
 
 // notify passes err and its exception to the parser's error listeners, as
-// ANTLR's NotifyErrorListeners does but with the galop parser as the
-// recognizer (see GetExpectedTokens), unless the parser is in error recovery
-// mode; and enters that mode.
+// ANTLR's NotifyErrorListeners does, unless the parser is in error recovery
+// mode; and enters that mode. As in ANTLR's runtime, the recognizer the
+// listeners get is the embedded *antlr.BaseParser, whose state, context and
+// current token syncParser has set to ANTLR's, so that what a listener asks
+// of it (GetExpectedTokens, the rule invocation stack) is ANTLR's answer.
 func (r *PFXRecovery) notify(err *PFXEmuError, exc antlr.RecognitionException) {
 	if r.recovering {
 		return
@@ -356,7 +358,7 @@ func (r *PFXRecovery) notify(err *PFXEmuError, exc antlr.RecognitionException) {
 	tok := p.toks[err.at]
 	// The token recognition errors ANTLR's parse has lexed come first.
 	p.flushLexErrors(r.read())
-	p.GetErrorListenerDispatch().SyntaxError(p, tok, tok.GetLine(), tok.GetColumn(), err.msg, exc)
+	p.GetErrorListenerDispatch().SyntaxError(p.BaseParser, tok, tok.GetLine(), tok.GetColumn(), err.msg, exc)
 }
 
 // syncParser sets the embedded parser's state, context and current token to
@@ -383,10 +385,11 @@ func (p *PARSER) expectedSet(types []int32) *antlr.IntervalSet {
 
 // GetExpectedTokens is, while an error listener runs, ANTLR's
 // GetExpectedTokens at that error: the tokens that can follow the parser's
-// state through the rules being parsed. galop answers it from its own state
-// machine (ANTLR's would need ANTLR's state numbers); outside an error
-// report it is the last error's set, or empty. The set is built when first
-// asked for: most listeners never ask.
+// state through the rules being parsed. The listeners get the embedded
+// BaseParser (see notify), whose own method gives ANTLR's answer; called on
+// the galop parser, galop answers it from its own state machine. Outside an
+// error report it is the last error's set, or empty. The set is built when
+// first asked for: most listeners never ask.
 func (p *PARSER) GetExpectedTokens() *antlr.IntervalSet {
 	if p.expected == nil {
 		if p.syntaxErrors == 0 {
@@ -399,8 +402,7 @@ func (p *PARSER) GetExpectedTokens() *antlr.IntervalSet {
 
 // IsExpectedToken reports whether symbol can follow the parser's state
 // through the rules being parsed, as ANTLR's does: while an error listener
-// runs, whether GetExpectedTokens holds it. BaseParser's would index ANTLR's
-// ATN with galop's state number.
+// runs, whether GetExpectedTokens holds it.
 func (p *PARSER) IsExpectedToken(symbol int) bool {
 	for _, iv := range p.GetExpectedTokens().GetIntervals() {
 		if iv.Start <= symbol && symbol < iv.Stop {
