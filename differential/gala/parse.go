@@ -127,6 +127,16 @@ func ANTLRParser(mode int) Parser {
 	}
 }
 
+// RecoverLL parses stream as ANTLR's generated parser does by default: LL
+// prediction, recovering from syntax errors with the default error strategy,
+// and no error listener. It returns the number of syntax errors it found.
+func RecoverLL(stream antlr.TokenStream) int {
+	p := antlrgala.NewgalaParser(stream)
+	setUp(p.BaseParser, LL, antlr.NewDefaultErrorListener(), nil)
+	p.SourceFile()
+	return p.GetNumberOfSyntaxErrors()
+}
+
 // Lenient is the GALA compiler's strategy: parse with SLL prediction and, if
 // that reports a syntax error, parse again from the start with LL. The tree
 // and errors are those of the attempt that is kept.

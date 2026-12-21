@@ -26,3 +26,13 @@ func ParseGalopByRerun(stream antlr.TokenStream) (antlr.ParserRuleContext, error
 	p := NewgalaGalopParser(stream)
 	return p.parse(p.ruleSourceFile, galaGalopRuleStartState[galaParserRULE_sourceFile], false)
 }
+
+// RecoverGalop parses stream with galop's antlr flavor as ANTLR's generated
+// SourceFile method does, recovering from syntax errors, with no error
+// listener, and returns the number of syntax errors it found.
+func RecoverGalop(stream antlr.TokenStream) int {
+	p := NewgalaGalopParser(stream)
+	p.RemoveErrorListeners()
+	p.SourceFile()
+	return p.GetNumberOfSyntaxErrors()
+}
