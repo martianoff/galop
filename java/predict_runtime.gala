@@ -674,6 +674,12 @@ val predictTemplate = `
   private static final HashSet<_Key> _FULL_SEEN = new HashSet<>();
   private static final int _FULL_MAX = 4096;
 
+  // _FRESH caches a replay's fallback at a DFA state (see _freshAlt) by the
+  // decision and the precedences and tokens of the edges the replay first
+  // reached the state along. It holds at most _FULL_MAX answers, is emptied
+  // when full, and is under _LOCK.
+  private static final HashMap<_Key, Integer> _FRESH = new HashMap<>();
+
   // _From is where a replay first reached a DFA state from: the state, the
   // token and the precedence.
   private static final class _From {
@@ -699,7 +705,7 @@ val predictTemplate = `
   // replay reports what ANTLR reports parsing the tokens in a fresh process:
   // it notes, in fresh, the state and token it first reached each DFA state
   // from, and at a fallback builds the configurations again along those
-  // edges, as a DFA built by this parse alone holds them (see _freshConfigs).
+  // edges, as a DFA built by this parse alone holds them (see _freshAlt).
   //
   // With sll set (a first pass, see _firstPass), an SLL conflict takes the
   // smallest alternative left instead of predicting with full context, as
@@ -774,8 +780,7 @@ val predictTemplate = `
         if (nxt == _ERROR) {
           int alt;
           synchronized (_LOCK) {
-            _Configs configs = fresh == null ? s.configs : _freshConfigs(d, s);
-            alt = _finishedEntryRule(configs.items);
+            alt = fresh == null ? _finishedEntryRule(s.configs.items) : _freshAlt(d, s);
           }
           return alt != 0 ? alt : _deadEnd(d, i);
         }
@@ -793,6 +798,32 @@ val predictTemplate = `
           i++;
         }
       }
+    }
+
+    // _freshAlt is the fallback alternative at DFA state s of decision d as
+    // a DFA built by this replay alone gives it. It depends only on d and the
+    // edges the replay first reached s along from a start state, which key
+    // it in _FRESH. It holds _LOCK.
+    int _freshAlt(int d, _DFAState s) {
+      if (!fresh.containsKey(s)) {
+        return _finishedEntryRule(s.configs.items);
+      }
+      _Ints k = new _Ints(16);
+      k.add(d);
+      for (_From from = fresh.get(s); from != null; from = fresh.get(from.state)) {
+        k.add(from.prec);
+        k.add(from.token);
+      }
+      _Key key = new _Key(k.toArray());
+      Integer alt = _FRESH.get(key);
+      if (alt == null) {
+        if (_FRESH.size() >= _FULL_MAX) {
+          _FRESH.clear();
+        }
+        alt = _finishedEntryRule(_freshConfigs(d, s).items);
+        _FRESH.put(key, alt);
+      }
+      return alt;
     }
 
     // _freshConfigs is the configurations of DFA state s of decision d as a

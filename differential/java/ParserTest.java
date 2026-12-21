@@ -66,11 +66,12 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  *   <li>where ANTLR reports a syntax error (parsing again with empty DFAs,
  *       as in a fresh process: galop reports what ANTLR reports there),
  *       parse&lt;Start&gt; must throw ParseError with ANTLR's first error;
- *   <li>where ANTLR reports any error, lexical or syntactic,
- *       parse&lt;Start&gt;WithRecovery must give the tree ANTLR's error
- *       recovery builds and, merged with the lexer's errors (mergeErrors),
- *       every error ANTLR reports, in order, and the typed API of the tree
- *       must give what ANTLR's contexts give, error nodes included.
+ *   <li>parse&lt;Start&gt;WithRecovery must give the tree ANTLR builds
+ *       (where ANTLR reports any error, lexical or syntactic, the tree its
+ *       error recovery builds in a fresh process) and, merged with the
+ *       lexer's errors (mergeErrors), every error ANTLR reports, in order,
+ *       and the typed API of the tree must give what ANTLR's contexts give,
+ *       error nodes included.
  * </ul>
  *
  * <p>It exits 1 on any mismatch, or when no input is valid.
@@ -147,6 +148,31 @@ public final class ParserTest {
   }
 
   /** antlrParse parses text with ANTLR; fresh gives the parser empty DFAs, as in a fresh process. */
+  // checkRecovered adds to problems where the recovering parse of text
+  // differs from ref, ANTLR's parse with its default error strategy: in the
+  // tree, the errors (merged with the lexer's) or the typed API.
+  void checkRecovered(String brief, String text, AntlrParse ref, List<String> problems)
+      throws ReflectiveOperationException {
+    Object recovered = recover.invoke(null, lex.invoke(null, text));
+    Object rroot = recovered.getClass().getField("root").get(recovered);
+    String rtree = (String) node.getMethod("toStringTree").invoke(rroot);
+    List<String> rerrors = new ArrayList<>();
+    for (Object e : (List<?>) mergeErrors.invoke(null, recovered)) {
+      Class<?> c = e.getClass();
+      rerrors.add(c.getField("line").get(e) + ":" + c.getField("column").get(e) + " " + c.getField("msg").get(e));
+    }
+    if (!rtree.equals(ref.text)) {
+      problems.add(brief + ": different recovered trees:\n  ANTLR " + ref.text + "\n  galop " + rtree);
+    } else if (!rerrors.equals(ref.recorder.errors)) {
+      problems.add(brief + ": different errors:\n  ANTLR " + ref.recorder.errors + "\n  galop " + rerrors);
+    } else {
+      String p = apiProblems(ref.tree, rroot);
+      if (p != null) {
+        problems.add(brief + ": the typed API of the recovered tree differs: " + p);
+      }
+    }
+  }
+
   AntlrParse antlrParse(String text, boolean fresh) throws ReflectiveOperationException {
     AntlrParse out = new AntlrParse();
     Lexer lexer = (Lexer) antlrLexer.getConstructor(org.antlr.v4.runtime.CharStream.class)
@@ -645,6 +671,7 @@ public final class ParserTest {
             problems.add(brief + ": the typed API differs: " + p);
           }
         }
+        t.checkRecovered(brief, text, want, problems);
         continue;
       }
       AntlrParse fresh = t.antlrParse(text, true);
@@ -661,24 +688,7 @@ public final class ParserTest {
           problems.add(brief + ": different first errors:\n  ANTLR " + fresh.counter.first + "\n  galop " + first);
         }
       }
-      Object recovered = t.recover.invoke(null, t.lex.invoke(null, text));
-      Object rroot = recovered.getClass().getField("root").get(recovered);
-      String rtree = (String) t.node.getMethod("toStringTree").invoke(rroot);
-      List<String> rerrors = new ArrayList<>();
-      for (Object e : (List<?>) t.mergeErrors.invoke(null, recovered)) {
-        Class<?> c = e.getClass();
-        rerrors.add(c.getField("line").get(e) + ":" + c.getField("column").get(e) + " " + c.getField("msg").get(e));
-      }
-      if (!rtree.equals(fresh.text)) {
-        problems.add(brief + ": different recovered trees:\n  ANTLR " + fresh.text + "\n  galop " + rtree);
-      } else if (!rerrors.equals(fresh.recorder.errors)) {
-        problems.add(brief + ": different errors:\n  ANTLR " + fresh.recorder.errors + "\n  galop " + rerrors);
-      } else {
-        String p = t.apiProblems(fresh.tree, rroot);
-        if (p != null) {
-          problems.add(brief + ": the typed API of the recovered tree differs: " + p);
-        }
-      }
+      t.checkRecovered(brief, text, fresh, problems);
     }
     System.out.printf("%d inputs (%d valid), %d problems; ANTLR %.2fs, galop %.2fs; the typed API compared on %d nodes%n",
         inputs.size(), valid, problems.size(), antlrNanos / 1e9, galopNanos / 1e9, t.apiNodes);

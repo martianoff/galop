@@ -14,8 +14,6 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -485,6 +483,8 @@ val setsTemplate = `
   private static final class _TSet {
     final int[] vals;
     final boolean[] bits;
+    // mask has bit t + 1 for each type t, as _Types has.
+    final long[] mask;
 
     _TSet(int[] vals) {
       this.vals = vals;
@@ -493,8 +493,10 @@ val setsTemplate = `
         max = Math.max(max, v);
       }
       bits = new boolean[max + 2];
+      mask = new long[(max + 65) / 64];
       for (int v : vals) {
         bits[v + 1] = true;
+        mask[(v + 1) >> 6] |= 1L << (v + 1);
       }
     }
 
@@ -778,9 +780,12 @@ val parseTemplate = `
 
   private static <T extends Node> Recovered<T> _parseWithRecovery(@LEXER@.Tokens ts, int rule, Class<T> c) {
     _checkTokens(ts);
-    _Parser p;
+    _Parser p = new _Parser(ts);
+    // Where the SLL pass fails, recovery parses as the LL pass would until
+    // the first error, so it runs in the LL pass's place.
+    p.sll = _SLL_FIRST[rule] != 0;
     try {
-      p = _firstPass(ts, rule);
+      p.root = _runRule(p, rule);
     } catch (_Stop e) {
       _Recovery r = new _Recovery(ts);
       int root = r.recover(rule);

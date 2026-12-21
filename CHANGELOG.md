@@ -20,6 +20,11 @@ lists every merged pull request.
   and 3,000 mutants. The superClass, contextSuperClass and TokenLabelType
   options and arguments of left-recursive rules are rejected (see
   [design](docs/DESIGN.md#code-in-parser-rules)).
+- **Performance:** the Java target's recovering parse is faster: where the
+  SLL first pass fails, recovery runs in place of the LL pass; expected-token
+  sets are bit sets; and the fallback a failed prediction takes is cached
+  across parses. On the gate's recovering workload (`parse-signoz-errors`)
+  it now runs in ANTLR's time or less, warm.
 - **Fixed:** `-check` printed "ok" for grammars whose generation then
   failed or came out incomplete. It now reports, for every target and
   flavor, everything generation rejects, with generation's message and
