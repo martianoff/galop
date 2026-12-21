@@ -94,7 +94,8 @@ func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, c
         "@NAMES@", names,
         "@MAXTYPE@", strconv.Itoa(vocab.MaxType()),
         "@TABLES@", javaTables(d),
-        "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate,
+        "@HELPERS@", javaHelpersTemplate,
+        "@MATCH@", javaMatch(d),
         "@BITSETS@", if (d.HasDynamicEdges()) javaSimHelpers else "",
         "@DECODERS@", JavaDecoders,
     )
@@ -517,45 +518,7 @@ public final class @CLASS@ {
     return s.replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r");
   }
 
-  // _classOf is the input class of code point c.
-  private static int _classOf(int c) {
-    if (c < 128) {
-      return _ASCII[c];
-    }
-    int lo = 0;
-    int hi = _RANGE_LO.length;
-    while (lo < hi) {
-      int mid = (lo + hi) >>> 1;
-      if (_RANGE_LO[mid] <= c) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    return _RANGE_CLASS[lo - 1];
-  }
-
-  // _Ints is a growable int array.
-  private static final class _Ints {
-    int[] a;
-    int n;
-
-    _Ints(int capacity) {
-      a = new int[capacity];
-    }
-
-    void add(int v) {
-      if (n == a.length) {
-        a = Arrays.copyOf(a, 2 * n + 1);
-      }
-      a[n++] = v;
-    }
-
-    int[] toArray() {
-      return Arrays.copyOf(a, n);
-    }
-  }
-
+@HELPERS@
   // _Scanner lexes one input: its code points' input classes, and what the
   // last match found.
   private static final class _Scanner {
@@ -755,7 +718,58 @@ public final class @CLASS@ {
     // match runs the DFA from code point i in lexer mode mode: ANTLR's
     // LexerATNSimulator.execATN. It leaves its result in mEnd, mType,
     // mChannel, mStop and mOps.
-    void match(int i, int mode) {
+@MATCH@  }
+
+@DECODERS@@BITSETS@@TABLES@}
+`
+
+// javaHelpersTemplate is what the native and the antlr flavor's lexers
+// share besides the scanner: _classOf, from the class tables, and _Ints.
+val javaHelpersTemplate = `  // _classOf is the input class of code point c.
+  private static int _classOf(int c) {
+    if (c < 128) {
+      return _ASCII[c];
+    }
+    int lo = 0;
+    int hi = _RANGE_LO.length;
+    while (lo < hi) {
+      int mid = (lo + hi) >>> 1;
+      if (_RANGE_LO[mid] <= c) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return _RANGE_CLASS[lo - 1];
+  }
+
+  // _Ints is a growable int array.
+  private static final class _Ints {
+    int[] a;
+    int n;
+
+    _Ints(int capacity) {
+      a = new int[capacity];
+    }
+
+    void add(int v) {
+      if (n == a.length) {
+        a = Arrays.copyOf(a, 2 * n + 1);
+      }
+      a[n++] = v;
+    }
+
+    int[] toArray() {
+      return Arrays.copyOf(a, n);
+    }
+  }
+`
+
+// javaMatchTemplate is the scanner's match method and, in @SIM@, the ATN
+// simulator's (javaSimTemplate or javaNoSimTemplate): what the native and
+// the antlr flavor's lexers share of their _Scanner, which holds the input
+// classes in classes and their number in n.
+val javaMatchTemplate = `    void match(int i, int mode) {
       int start = i;
       int[] classes = this.classes;
       int[] edges = _EDGES;
@@ -815,10 +829,10 @@ public final class @CLASS@ {
       mChannel = _ACC_CHANNEL[best];
       mOps = _MODE_OPS[_ACC_MODES[best]];
     }
-@SIM@  }
+@SIM@`
 
-@DECODERS@@BITSETS@@TABLES@}
-`
+// javaMatch is javaMatchTemplate for DFA d.
+func javaMatch(d DFA) string = fill(javaMatchTemplate, "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate)
 
 // javaNoSimTemplate stands in for the simulator when the DFA has no dynamic
 // edge.
@@ -1170,11 +1184,27 @@ val JavaDecoders = `  // _ints decodes a table JavaEncode wrote: numbers in digi
 `
 
 // JavaLiteralValue is the string ANTLR's generated Java code holds for
-// literal name l (atn.LiteralName's text, whose escapes are Java's): the
-// escapes read as Java reads them, `\u{...}` as its code point.
+// literal name l (atn.LiteralName's text): ANTLR's Java target keeps the
+// escapes of n, r, t, b and f, reads `\\` as a backslash, and writes a code
+// point given as `\u` escape, or outside printable ASCII, as `\u` and four
+// upper-case hex digits (a code point past the BMP as its two surrogates),
+// so `'\u00e9'` and `'é'` are both `'\u00E9'`.
 func JavaLiteralValue(l string) string {
-    val braced = regexp.MustCompile(`\\\\|\\u\{([0-9a-fA-F]+)\}`)
-    val goText = braced.ReplaceAllStringFunc(gostrings.ReplaceAll(l, "\"", "\\\""), (m) =>
-        if (m == "\\\\") m else "\\U" + leftPad(gostrings.TrimSuffix(gostrings.TrimPrefix(m, "\\u{"), "}"), 8))
-    Try(strconv.Unquote("\"" + goText + "\"")).GetOrElse(l)
+    val escaped = regexp.MustCompile(`\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|.)|[^\x20-\x7e]`)
+    escaped.ReplaceAllStringFunc(l, (m) => m match {
+        case "\\\\" => "\\"
+        case _ if gostrings.HasPrefix(m, "\\u{") => javaUnicodeEscape(hexValue(gostrings.TrimSuffix(gostrings.TrimPrefix(m, "\\u{"), "}")))
+        case _ if gostrings.HasPrefix(m, "\\u") => javaUnicodeEscape(hexValue(gostrings.TrimPrefix(m, "\\u")))
+        case _ if gostrings.HasPrefix(m, "\\") => m
+        case _ => javaUnicodeEscape(int(ArrayFromSlice(ToRunes(m)).Head()))
+    })
 }
+
+// hexValue is the number hex digits h spell.
+func hexValue(h string) int = Try(strconv.ParseInt(h, 16, 32)).Map((v) => int(v)).GetOrElse(0)
+
+// javaUnicodeEscape is code point c as `\u` escapes: one, or past the BMP
+// one per surrogate.
+func javaUnicodeEscape(c int) string =
+    if (c > 0xFFFF) javaUnicodeEscape(0xD800 + ((c - 0x10000) >> 10)) + javaUnicodeEscape(0xDC00 + ((c - 0x10000) & 0x3FF))
+    else "\\u" + leftPad(gostrings.ToUpper(strconv.FormatInt(int64(c), 16)), 4)

@@ -16,10 +16,11 @@ import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 
 /**
- * TokensTest checks galop's native Java lexer against ANTLR's Java lexer for
- * the same grammar, on ANTLR's Java runtime.
+ * TokensTest checks galop's native Java lexer and its antlr flavor's lexer
+ * against ANTLR's Java lexer for the same grammar, on ANTLR's Java runtime.
  *
  * <p>Usage: TokensTest &lt;ANTLR lexer class&gt; &lt;galop lexer class&gt;
+ * &lt;galop antlr-flavor lexer class&gt;
  * [inputs:&lt;rloc&gt; | samples:&lt;rloc&gt; | manifest:&lt;rloc&gt;]...
  *
  * <p>The inputs are files of escaped lines (inputs:), galop-sample sentences
@@ -32,6 +33,12 @@ import org.antlr.v4.runtime.Token;
  * more modes than it pushed must fail on both. The token constants of ANTLR's
  * lexer must be the galop class's too.
  *
+ * <p>The antlr flavor's lexer must also give each token's start and stop
+ * index, and must declare ANTLR's constants under ANTLR's names, and the same
+ * vocabulary, token, rule, channel and mode names and grammar file name. One
+ * instance of it lexes every input, reset with setInputStream, as one of
+ * ANTLR's lexer does.
+ *
  * <p>It exits 1 on any mismatch.
  */
 public final class TokensTest {
@@ -39,8 +46,21 @@ public final class TokensTest {
 
   /** antlrTokens are ANTLR's lexer's tokens of text, as galopTokens shows galop's. */
   static String antlrTokens(Class<?> lexerClass, String text) throws ReflectiveOperationException {
-    Lexer lexer = (Lexer) lexerClass.getConstructor(org.antlr.v4.runtime.CharStream.class)
+    return lexerTokens(newLexer(lexerClass, ""), text, false);
+  }
+
+  /** newLexer is a lexer of class lexerClass over text. */
+  static Lexer newLexer(Class<?> lexerClass, String text) throws ReflectiveOperationException {
+    return (Lexer) lexerClass.getConstructor(org.antlr.v4.runtime.CharStream.class)
         .newInstance(CharStreams.fromString(text));
+  }
+
+  /**
+   * lexerTokens are the tokens lexer gives for text, its input set to text,
+   * with each token's start and stop index when indices is set.
+   */
+  static String lexerTokens(Lexer lexer, String text, boolean indices) {
+    lexer.setInputStream(CharStreams.fromString(text));
     lexer.removeErrorListeners();
     StringBuilder tokens = new StringBuilder();
     StringBuilder errors = new StringBuilder();
@@ -55,6 +75,10 @@ public final class TokensTest {
       for (;;) {
         Token t = lexer.nextToken();
         token(tokens, t.getType(), t.getChannel(), t.getText(), t.getLine(), t.getCharPositionInLine());
+        if (indices) {
+          tokens.setLength(tokens.length() - 1);
+          tokens.append(" [").append(t.getStartIndex()).append(", ").append(t.getStopIndex()).append("]\n");
+        }
         if (t.getChannel() == Token.DEFAULT_CHANNEL) {
           defaults[0]++;
         }
@@ -143,16 +167,64 @@ public final class TokensTest {
     return out;
   }
 
+  /**
+   * declarationProblems lists what the antlr flavor's lexer declares
+   * differently from ANTLR's: a constant, or a name the lexer gives.
+   */
+  static List<String> declarationProblems(Class<?> antlr, Class<?> galop) throws ReflectiveOperationException {
+    List<String> out = new ArrayList<>();
+    for (Field f : antlr.getDeclaredFields()) {
+      int m = f.getModifiers();
+      if (!Modifier.isStatic(m) || !Modifier.isPublic(m) || f.getType() != int.class) {
+        continue;
+      }
+      try {
+        Field g = galop.getField(f.getName());
+        if (g.getInt(null) != f.getInt(null)) {
+          out.add("constant " + f.getName() + ": ANTLR " + f.getInt(null) + ", galop " + g.getInt(null));
+        }
+      } catch (NoSuchFieldException e) {
+        out.add("constant " + f.getName() + ": galop's antlr-flavor lexer has no such constant");
+      }
+    }
+    Lexer a = newLexer(antlr, "");
+    Lexer g = newLexer(galop, "");
+    compare(out, "ruleNames", Arrays.asList(a.getRuleNames()), Arrays.asList(g.getRuleNames()));
+    compare(out, "channelNames", Arrays.asList(a.getChannelNames()), Arrays.asList(g.getChannelNames()));
+    compare(out, "modeNames", Arrays.asList(a.getModeNames()), Arrays.asList(g.getModeNames()));
+    compare(out, "grammarFileName", a.getGrammarFileName(), g.getGrammarFileName());
+    compare(out, "maxTokenType", a.getVocabulary().getMaxTokenType(), g.getVocabulary().getMaxTokenType());
+    for (int t = 0; t <= a.getVocabulary().getMaxTokenType() + 1; t++) {
+      compare(out, "literal name " + t, a.getVocabulary().getLiteralName(t), g.getVocabulary().getLiteralName(t));
+      compare(out, "symbolic name " + t, a.getVocabulary().getSymbolicName(t), g.getVocabulary().getSymbolicName(t));
+      compare(out, "display name " + t, a.getVocabulary().getDisplayName(t), g.getVocabulary().getDisplayName(t));
+    }
+    @SuppressWarnings("deprecation")
+    List<String> want = Arrays.asList(a.getTokenNames());
+    @SuppressWarnings("deprecation")
+    List<String> got = Arrays.asList(g.getTokenNames());
+    compare(out, "tokenNames", want, got);
+    return out;
+  }
+
+  static void compare(List<String> out, String what, Object want, Object got) {
+    if (want == null ? got != null : !want.equals(got)) {
+      out.add(what + ": ANTLR " + want + ", galop " + got);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Class<?> antlr = Class.forName(args[0]);
     Class<?> galop = Class.forName(args[1]);
+    Class<?> galopAntlr = Class.forName(args[2]);
     Method lex = galop.getMethod("lex", String.class);
     List<String> problems = constantProblems(antlr, galop);
+    problems.addAll(declarationProblems(antlr, galopAntlr));
 
     List<String[]> inputs = new ArrayList<>();
     List<String> sentences = new ArrayList<>();
     List<String[]> files = new ArrayList<>();
-    for (int i = 2; i < args.length; i++) {
+    for (int i = 3; i < args.length; i++) {
       String a = args[i];
       String rloc = a.substring(a.indexOf(':') + 1);
       if (a.startsWith("inputs:")) {
@@ -184,6 +256,9 @@ public final class TokensTest {
     inputs.addAll(files);
 
     int mismatches = 0;
+    int flavorMismatches = 0;
+    Lexer antlrLexer = newLexer(antlr, "");
+    Lexer flavorLexer = newLexer(galopAntlr, "");
     for (String[] in : inputs) {
       String want = antlrTokens(antlr, in[1]);
       String got = galopTokens(lex, in[1]);
@@ -193,10 +268,23 @@ public final class TokensTest {
           problems.add(in[0] + " " + Debug.quote(Debug.cut(in[1], 80)) + ":\n" + Debug.diff(want, got));
         }
       }
+      String wantIndexed = lexerTokens(antlrLexer, in[1], true);
+      String gotIndexed = lexerTokens(flavorLexer, in[1], true);
+      if (!wantIndexed.equals(gotIndexed)) {
+        flavorMismatches++;
+        if (flavorMismatches <= 5) {
+          problems.add("antlr flavor: " + in[0] + " " + Debug.quote(Debug.cut(in[1], 80)) + ":\n"
+              + Debug.diff(wantIndexed, gotIndexed));
+        }
+      }
     }
-    System.out.println(inputs.size() + " inputs, " + mismatches + " mismatches");
+    System.out.println(inputs.size() + " inputs, " + mismatches + " mismatches, " + flavorMismatches
+        + " in the antlr flavor");
     if (mismatches > 5) {
       problems.add("... " + mismatches + " inputs differ in all");
+    }
+    if (flavorMismatches > 5) {
+      problems.add("... " + flavorMismatches + " inputs differ in all in the antlr flavor");
     }
     for (String p : problems) {
       System.out.println(p);

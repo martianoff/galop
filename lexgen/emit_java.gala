@@ -1,0 +1,372 @@
+package lexgen
+
+import (
+    "strconv"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+)
+
+// The Java target's `antlr` flavor lexer: a subclass of ANTLR's Java
+// runtime's Lexer that overrides nextToken, so it replaces the lexer ANTLR's
+// Java target generates in front of ANTLR's parser (see the class's comment
+// in javaAntlrLexerTemplate). It runs the scanner the native Java lexer runs,
+// from the same tables.
+
+// JavaAntlrReserved are the words ANTLR's Java target escapes with a
+// trailing underscore in the names it generates (its JavaTarget's reserved
+// words).
+val JavaAntlrReserved = ArrayOf(
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue",
+    "default", "do", "double", "else", "enum", "extends", "false", "final", "finally", "float", "for", "goto",
+    "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "null", "package",
+    "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch",
+    "synchronized", "this", "throw", "throws", "transient", "true", "try", "void", "volatile", "while",
+    "rule", "parserRule",
+)
+
+// JavaAntlrName is name as ANTLR's Java target writes it: with a trailing
+// underscore when it is one of JavaAntlrReserved.
+func JavaAntlrName(name string) string = if (JavaAntlrReserved.Contains(name)) name + "_" else name
+
+// JavaAntlrLexerFile generates the antlr flavor's Java lexer of in's grammar
+// as file name, class className in package opts.Package. The DFA keeps
+// rule-call stacks up to the `lexerDepth` define (default 12), as for Go.
+func JavaAntlrLexerFile(in codegen.Input, opts codegen.Options, name string, className string) Either[Array[string], codegen.OutputFile] =
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitJavaAntlr(d, in.Grammar.Name, className, in.Grammar.Channels, isCombined(in.Grammar), opts.Package)))
+
+// EmitJavaAntlr renders d as the antlr flavor's lexer class className, in
+// package pkg, which declares what the class ANTLR's Java target generates
+// declares: the token types, the channels but the first two and the modes
+// but the first as constants, the channel, mode and rule names, and the
+// vocabulary. As in ANTLR, the lexer of a combined grammar knows only the
+// token types its lexer rules and implicit literals define (see EmitPython).
+func EmitJavaAntlr(d DFA, grammar string, className string, channels Array[string], combined bool, pkg string) string {
+    val m = d.Model
+    val all = m.ATN.Vocab
+    val vocab = if (combined) all.Copy(Names = all.Names.ZipWithIndex().Map((ni) =>
+        if (ni.V2 == 0 || all.Implicit.Get(ni.V2) || m.ATN.RuleNames.Contains(ni.V1)) ni.V1 else "")) else all
+    val tokenConsts = ArrayTabulate(vocab.MaxType(), (k) => k + 1)
+        .Collect({ case t if vocab.Names.Get(t) != "" => s"  public static final int ${JavaAntlrName(vocab.Names.Get(t))} = $t;" })
+    val channelConsts = channels.ZipWithIndex().Map((ci) => s"  public static final int ${JavaAntlrName(ci.V1)} = ${ci.V2 + 2};")
+    // ANTLR declares every mode but the first as a constant.
+    val modes = modeNames(m)
+    val modeConsts = modes.ZipWithIndex().Drop(1).Map((mi) => s"  public static final int ${JavaAntlrName(mi.V1)} = ${mi.V2};")
+    val consts = tokenConsts.AppendAll(channelConsts).AppendAll(modeConsts).MkString("\n")
+    val literals = trimNulls(literalNames(vocab).Map((l) => if (l == "") "null" else JavaQuote(JavaLiteralValue(l))))
+    val symbols = trimNulls(symbolicNames(vocab).Map((n) => if (n == "") "null" else strconv.Quote(n)))
+    val names = ArrayOf(
+        javaStaticList("public static String[] channelNames", ArrayOf("DEFAULT_TOKEN_CHANNEL", "HIDDEN").AppendAll(channels).Map(strconv.Quote)),
+        javaStaticList("public static String[] modeNames", modes.Map(strconv.Quote)),
+        javaStaticList("public static final String[] ruleNames", m.ATN.RuleNames.Map(strconv.Quote)),
+        javaStaticList("private static final String[] _LITERAL_NAMES", literals),
+        javaStaticList("private static final String[] _SYMBOLIC_NAMES", symbols),
+    ).MkString("\n")
+    fill(
+        javaAntlrLexerTemplate,
+        "@PACKAGE@", JavaPackage(pkg),
+        "@CLASS@", className,
+        "@GRAMMAR@", grammar,
+        "@GRAMMARFILE@", grammar + ".g4",
+        "@STATS@", dfaStats(d),
+        "@CONSTS@", consts,
+        "@NAMES@", names,
+        "@HELPERS@", javaHelpersTemplate,
+        "@MATCH@", javaMatch(d),
+        "@BITSETS@", if (d.HasDynamicEdges()) javaSimHelpers else "",
+        "@DECODERS@", JavaDecoders,
+        "@TABLES@", javaTables(d),
+    )
+}
+
+// javaStaticList renders a static array declaration decl of string
+// expressions, eight to a line.
+func javaStaticList(decl string, values Array[string]) string =
+    s"  $decl = {\n" + values.Grouped(8).Map((row) => "    " + row.MkString(", ") + ",").MkString("\n") + "\n  };\n"
+
+// javaAntlrLexerTemplate is the antlr flavor's lexer class. @CLASS@ is its
+// name.
+val javaAntlrLexerTemplate = `// Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
+@PACKAGE@import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.HashSet;
+import java.util.List;
+import org.antlr.v4.runtime.CharStream;
+import org.antlr.v4.runtime.Lexer;
+import org.antlr.v4.runtime.LexerNoViableAltException;
+import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.Vocabulary;
+import org.antlr.v4.runtime.VocabularyImpl;
+import org.antlr.v4.runtime.atn.ATN;
+import org.antlr.v4.runtime.atn.LexerATNSimulator;
+
+/**
+ * The lexer of the @GRAMMAR@ grammar, generated by galop.
+ *
+ * <p>It produces the tokens the lexer ANTLR 4.13's Java target generates
+ * produces for the same input (type, text, channel, start, stop, line and
+ * column, through the EOF token) and reports token recognition errors the
+ * way it does, to the lexer's error listeners. It extends ANTLR's Java
+ * runtime's Lexer and declares what ANTLR's lexer class declares (its
+ * constants, names and vocabulary), so it stands in for ANTLR's lexer
+ * anywhere: in a CommonTokenStream, in front of ANTLR's parser. As in ANTLR's
+ * lexer, the current line and column live in the interpreter, a
+ * LexerATNSimulator that only counts: it holds no ATN, and getATN returns
+ * null.
+ *
+ * <p>It reads its character stream through LA, as ANTLR's lexer does, so a
+ * stream that overrides LA (to match case insensitively, say) works
+ * unchanged; the stream must support seek and size, as the runtime's
+ * CharStreams do. Token texts come from the stream's getText.
+ *
+ * <p>Matching runs a DFA computed when the code was generated (@STATS@).
+ */
+public class @CLASS@ extends Lexer {
+@CONSTS@
+
+@NAMES@
+  public static final Vocabulary VOCABULARY = new VocabularyImpl(_LITERAL_NAMES, _SYMBOLIC_NAMES);
+
+  /**
+   * @deprecated Use {@link #VOCABULARY} instead.
+   */
+  @Deprecated
+  public static final String[] tokenNames;
+
+  static {
+    tokenNames = new String[_SYMBOLIC_NAMES.length];
+    for (int i = 0; i < tokenNames.length; i++) {
+      tokenNames[i] = VOCABULARY.getLiteralName(i);
+      if (tokenNames[i] == null) {
+        tokenNames[i] = VOCABULARY.getSymbolicName(i);
+      }
+      if (tokenNames[i] == null) {
+        tokenNames[i] = "<INVALID>";
+      }
+    }
+  }
+
+  // The code points of the stream, and the stream and size they were read
+  // from.
+  private int[] _galopCodePoints = new int[0];
+  private CharStream _galopInput;
+  private int _galopSize = -1;
+  // The scanner over the input classes of the stream's code points.
+  private _Scanner _galopScanner;
+
+  // The constructor makes the interpreter with this lexer, as the
+  // constructor of ANTLR's lexer does.
+  @SuppressWarnings("this-escape")
+  public @CLASS@(CharStream input) {
+    super(input);
+    _interp = new LexerATNSimulator(this, null, null, null);
+  }
+
+  /** @deprecated Use {@link #getVocabulary} instead. */
+  @Override
+  @Deprecated
+  public String[] getTokenNames() {
+    return tokenNames;
+  }
+
+  @Override
+  public Vocabulary getVocabulary() {
+    return VOCABULARY;
+  }
+
+  @Override
+  public String getGrammarFileName() {
+    return "@GRAMMARFILE@";
+  }
+
+  @Override
+  public String[] getRuleNames() {
+    return ruleNames;
+  }
+
+  @Override
+  public String[] getChannelNames() {
+    return channelNames;
+  }
+
+  @Override
+  public String[] getModeNames() {
+    return modeNames;
+  }
+
+  /** getATN is null: galop's lexer matches with a DFA, not ANTLR's ATN. */
+  @Override
+  public ATN getATN() {
+    return null;
+  }
+
+  /**
+   * nextToken is the next token: the longest match, the earliest rule on a
+   * tie, with skip, more, type and channel commands applied, as ANTLR's
+   * Lexer.nextToken. At the end of the input it returns EOF tokens.
+   */
+  @Override
+  public Token nextToken() {
+    CharStream input = _input;
+    if (input == null) {
+      throw new IllegalStateException("nextToken requires a non-null input stream.");
+    }
+    // The stream's code points are read once, when the stream changes.
+    if (input != _galopInput || input.size() != _galopSize) {
+      _galopRead(input);
+    }
+    int tokenStartMarker = input.mark();
+    try {
+      return _galopNext(input);
+    } finally {
+      input.release(tokenStartMarker);
+    }
+  }
+
+  private Token _galopNext(CharStream input) {
+    _Scanner sc = _galopScanner;
+    int[] cps = _galopCodePoints;
+    int n = sc.n;
+    LexerATNSimulator interp = getInterpreter();
+    // The position is kept in locals and written to the input stream and the
+    // interpreter before anything else can read it: before a token is
+    // emitted and before an error is reported.
+    int at = input.index();
+    int line = interp.getLine();
+    int column = interp.getCharPositionInLine();
+    for (;;) {
+      if (_hitEOF) {
+        input.seek(at);
+        interp.setLine(line);
+        interp.setCharPositionInLine(column);
+        emitEOF();
+        return _token;
+      }
+      _token = null;
+      _text = null;
+      int start = at;
+      int startLine = line;
+      int startColumn = column;
+      int channel = Token.DEFAULT_CHANNEL;
+      int ttype = MORE;
+      while (ttype == MORE) {
+        sc.match(at, _mode);
+        int end = sc.mEnd;
+        ttype = sc.mType;
+        int stop = sc.mStop;
+        if (end < 0) {
+          if (stop >= n && stop == at) {
+            // A "more" token ran into the end of the input: ANTLR emits EOF
+            // from where that token started.
+            ttype = Token.EOF;
+            end = at;
+          } else {
+            end = stop;
+          }
+        }
+        // Count lines as ANTLR's lexer does: one after each "\n".
+        for (int i = at; i < end; i++) {
+          if (cps[i] == '\n') {
+            line++;
+            column = 0;
+          } else {
+            column++;
+          }
+        }
+        if (ttype == 0) {
+          // ANTLR's lexer reports the error with the input at the code point
+          // the scan stopped at, then skips that one.
+          input.seek(stop);
+          interp.setLine(line);
+          interp.setCharPositionInLine(column);
+          _tokenStartCharIndex = start;
+          _tokenStartLine = startLine;
+          _tokenStartCharPositionInLine = startColumn;
+          LexerNoViableAltException e = new LexerNoViableAltException(this, input, at, null);
+          notifyListeners(e);
+          recover(e);
+          at = input.index();
+          line = interp.getLine();
+          column = interp.getCharPositionInLine();
+          ttype = SKIP;
+        } else {
+          at = end;
+          if (sc.mChannel >= 0) {
+            channel = sc.mChannel;
+          }
+          // The token's mode commands, in order.
+          int[] ops = sc.mEnd >= 0 ? sc.mOps : _MODE_OPS[0];
+          for (int k = 0; k < ops.length; k += 2) {
+            int kind = ops[k];
+            if (kind == 1) {
+              mode(ops[k + 1]);
+            } else if (kind == 2) {
+              pushMode(ops[k + 1]);
+            } else {
+              popMode();
+            }
+          }
+        }
+        if (at >= n) {
+          _hitEOF = true;
+        }
+      }
+      if (ttype != SKIP) {
+        input.seek(at);
+        interp.setLine(line);
+        interp.setCharPositionInLine(column);
+        _tokenStartCharIndex = start;
+        _tokenStartLine = startLine;
+        _tokenStartCharPositionInLine = startColumn;
+        _channel = channel;
+        _type = ttype;
+        return emit();
+      }
+    }
+  }
+
+  // _galopRead reads input's code points through LA, which is what ANTLR's
+  // lexer matches, and their input classes; the stream's position is left
+  // where it was.
+  private void _galopRead(CharStream input) {
+    int at = input.index();
+    int size = input.size();
+    int[] cps = new int[size];
+    int[] classes = new int[size];
+    for (int i = 0; i < size; i++) {
+      input.seek(i);
+      int c = input.LA(1);
+      cps[i] = c;
+      classes[i] = c < 0 ? 0 : _classOf(c);
+    }
+    input.seek(at);
+    _galopInput = input;
+    _galopSize = size;
+    _galopCodePoints = cps;
+    _galopScanner = new _Scanner(classes);
+  }
+
+  // _Scanner matches tokens over the input classes of a stream's code points.
+  private static final class _Scanner {
+    final int[] classes;
+    final int n;
+    // What match found: where the longest match ends (-1 for none), its
+    // token type, channel and mode operations, and where the scan stopped.
+    int mEnd = -1;
+    int mType;
+    int mChannel = -1;
+    int mStop;
+    int[] mOps = _MODE_OPS[0];
+
+    _Scanner(int[] classes) {
+      this.classes = classes;
+      this.n = classes.length;
+    }
+
+@MATCH@  }
+
+@HELPERS@
+@DECODERS@@BITSETS@@TABLES@}
+`
