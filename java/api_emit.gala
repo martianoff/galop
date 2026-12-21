@@ -1,0 +1,291 @@
+package java
+
+import (
+    galastrings "martianoff/gala/strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// The typed API of the native Java tree, so that code written against
+// ANTLR's generated contexts ports by renaming: a class per rule and labeled
+// alternative (codegen.Handles) with ANTLR's getters, constants for the
+// labeled alternatives and the labels, and, as the options ask, a visitor
+// and a listener with walk. It is code over the tree the parse builds,
+// which a parse does not run: it only makes its root an instance of the
+// root's class (see _node).
+
+// nodeMembers are the methods of Node and of Java's Object that a getter
+// must not be named: a getter named like one gets a trailing underscore.
+val nodeMembers = ArrayOf(
+    "tree", "index", "rule", "ruleName", "alt", "start", "stop", "children", "childCount", "getChild", "parent",
+    "getText", "toStringTree", "toString", "hashCode", "equals", "getClass", "notify", "notifyAll", "wait",
+    "clone", "finalize",
+)
+
+// GetterName is the name of the getter of a rule or token, `expr()`, or of
+// a label, `op()`: escaped with a trailing underscore when it is a Java
+// keyword or a method of Node.
+func GetterName(name string) string =
+    if (lexgen.JavaReserved.Contains(name) || nodeMembers.Contains(name)) name + "_" else name
+
+// visitorName and listenerName are the visitor's and the listener's
+// classes, named as ANTLR names them from the grammar: `CalcVisitor`.
+func visitorName(grammar string) string = grammar + "Visitor"
+
+func listenerName(grammar string) string = grammar + "Listener"
+
+// typedAPI renders the typed API: the constants, the classes and how a node
+// gets its class, then the visitor and the listener the options ask for.
+func typedAPI(e penv) string {
+    val handles = e.rules.Map((r) => codegen.Handles(e.vocab, r))
+    val classes = handles.Map((hs) => hs.Map((h) => emitClass(e, h)).MkString("\n")).MkString("\n")
+    val factory = "  // _node is node i of tree, as an instance of its class.\n  private static Node _node(Tree tree, int i) {\n    switch (tree.rule[i]) {\n" +
+        handles.Map((hs) => hs.HeadOption().Map((first) => s"      case ${first.Rule}:\n" + (hs match {
+            case Array(h) => s"        return new ${codegen.NodeClass(h.Name)}(tree, i);"
+            case _ => "        switch (tree.alt[i]) {\n" + hs.Drop(1).Map((h) => s"          case ${h.Alt}:\n            return new ${codegen.NodeClass(h.Name)}(tree, i);").MkString("\n") +
+                s"\n          default:\n            return new ${codegen.NodeClass(first.Name)}(tree, i);\n        }"
+        })).GetOrElse("")).MkString("\n") +
+        "\n      default:\n        return new Node(tree, i);\n    }\n  }\n"
+    val visitor = if (e.visitor) "\n" + emitVisitor(e, handles) else ""
+    val listener = if (e.listener) "\n" + emitListener(e, handles) else ""
+    "\n" + apiConstants(e) + "\n" + classes + "\n" + factory + visitor + listener
+}
+
+// apiConstants are the numbers of the labeled alternatives (ALT_, and their
+// names by rule, ALT_NAMES) and of the labels (LABEL_), as the tree holds
+// them.
+func apiConstants(e penv) string {
+    val alts = e.rules.FlatMap((r) => codegen.AltLabels(r).ZipWithIndex().Map((li) => Tuple(s"ALT_${li.V1}", li.V2 + 1)))
+    val labels = e.rules.FlatMap((r) => codegen.RuleLabels(r).ZipWithIndex().Map((li) => Tuple(s"LABEL_${r.Name}_${li.V1}", li.V2 + 1)))
+    val names = e.rules.Map((r) => codegen.AltLabels(r) match {
+        case Array() => "      List.of(),"
+        case ls => "      List.of(\"\", " + ls.Map((l) => lexgen.JavaQuote(l)).MkString(", ") + "),"
+    })
+    val consts = (cs Array[Tuple[string, int]], doc string) => cs.HeadOption() match {
+        case Some(first) => s"  /** ${first.V1} and the constants below $doc */\n" + cs.Map((c) => s"  public static final int ${c.V1} = ${c.V2};").MkString("\n") + "\n\n"
+        case None() => ""
+    }
+    val namesList = if (e.rules.IsEmpty()) "List.of()" else "List.of(\n" + galastrings.S(names.MkString("\n")).DropRight(1).ToString() + ")"
+    consts(alts, "are the numbers of the labeled alternatives, by rule, as Node.alt() has them.") +
+        "  /**\n   * ALT_NAMES are the labels of each rule's labeled alternatives, by rule\n" +
+        "   * index and then by Node.alt() (so entry 0 is \"\"); empty for a rule without\n   * them.\n   */\n" +
+        s"  public static final List<List<String>> ALT_NAMES = $namesList;\n\n" +
+        consts(labels, "are the numbers of the labels, by rule, as Tree.nodeLabel and Tree.tokenLabels hold them.")
+}
+
+// emitClass renders the class of handle h, with its getters.
+func emitClass(e penv, h codegen.Handle) string {
+    val name = codegen.NodeClass(h.Name)
+    val rule = e.rules.Get(h.Rule).Name
+    val doc = if (h.Alt > 0) s"$name is a node of rule $rule's labeled alternative ${h.Name}."
+        else if (h.Methods) s"$name is a node of rule $rule."
+        else s"$name is a node of rule $rule: of one of its labeled alternatives'\n   * classes, or, in a tree a recovering parse built, a node ANTLR's recovery\n   * left before it chose one."
+    val base = if (h.Alt > 0) codegen.NodeClass(rule) else "Node"
+    val modifier = if (h.Alt > 0 || !hasAlts(e, h.Rule)) "final " else ""
+    val members = h.Getters.Map((g) => if (g.Elem.IsRule) ruleGetter(e.rules.Get(g.Elem.Id).Name, g.Many) else tokenGetter(e, g.Elem.Id, g.Many))
+        .AppendAll(h.Labels.Map((l) => labelGetter(e, l)))
+    s"  /**\n   * $doc\n   */\n  public static ${modifier}class $name extends $base {\n    $name(Tree tree, int index) {\n      super(tree, index);\n    }\n" +
+        members.Map((m) => "\n" + m).MkString("") + "  }\n"
+}
+
+// hasAlts says whether rule has labeled alternatives, whose classes extend
+// its own.
+func hasAlts(e penv, rule int) bool = codegen.AltLabels(e.rules.Get(rule)).NonEmpty()
+
+// ruleGetter renders ANTLR's getters of rule: `expr()` for one child, or the
+// children with `expr()` and the i-th with `expr(i)` when the rule may occur
+// more than once.
+func ruleGetter(rule string, many bool) string {
+    val g = GetterName(rule)
+    val c = codegen.NodeClass(rule)
+    if (many) s"    /** $g() is the node's $rule children. */\n    public List<$c> $g() {\n      return __kids(RULE_$rule, $c.class);\n    }\n\n" +
+        s"    /** $g(i) is the node's i-th $rule child, or null. */\n    public $c $g(int i) {\n      return __kid(RULE_$rule, i, $c.class);\n    }\n"
+    else s"    /** $g() is the node's $rule child, or null. */\n    public $c $g() {\n      return __kid(RULE_$rule, 0, $c.class);\n    }\n"
+}
+
+// tokenGetter renders ANTLR's getters of token type t, as ruleGetter does
+// for a rule.
+func tokenGetter(e penv, t int, many bool) string {
+    val name = e.vocab.Name(t)
+    val g = GetterName(name)
+    val ref = e.tokenRef(t)
+    if (many) s"    /** $g() is the node's $name tokens. */\n    public List<Terminal> $g() {\n      return __toks($ref);\n    }\n\n" +
+        s"    /** $g(i) is the node's i-th $name token, or null. */\n    public Terminal $g(int i) {\n      return __tok($ref, i);\n    }\n"
+    else s"    /** $g() is the node's $name token, or null. */\n    public Terminal $g() {\n      return __tok($ref, 0);\n    }\n"
+}
+
+// labelGetter renders the getter of label l, ANTLR's field: the node or
+// token stored under it (its last match, as in ANTLR), or all of them for a
+// list label (`+=`).
+func labelGetter(e penv, l codegen.LabelGroup) string {
+    val g = GetterName(l.Use.Name)
+    val n = l.Number
+    val label = l.Use.Name
+    (l.Use.Rule, l.List) match {
+        case (Some(r), true) => {
+            val c = codegen.NodeClass(e.rules.Get(r).Name)
+            s"    /** $g() is the nodes stored under label $label. */\n    public List<$c> $g() {\n      return __labeled($n, $c.class);\n    }\n"
+        }
+        case (Some(r), false) => {
+            val c = codegen.NodeClass(e.rules.Get(r).Name)
+            s"    /** $g() is the node stored under label $label (its last match), or null. */\n    public $c $g() {\n      return __lastLabeled($n, $c.class);\n    }\n"
+        }
+        case (_, true) => s"    /** $g() is the tokens stored under label $label. */\n    public List<Terminal> $g() {\n      return __labeledToks($n);\n    }\n"
+        case _ => s"    /** $g() is the token stored under label $label (its last match), or null. */\n    public Terminal $g() {\n      return __lastLabeledTok($n);\n    }\n"
+    }
+}
+
+// method is the visitor's or listener's method of handle h, after prefix:
+// `visitMul`.
+func method(prefix string, h codegen.Handle) string = prefix + galastrings.S(h.Name).Capitalize().ToString()
+
+// dispatch renders a switch, by rule and alternative number, over node n
+// that calls method prefix of the visitor or listener (v) for a handle with
+// methods, and runs other (a statement) for one without; with result, the
+// calls return what the method returns.
+func dispatch(handles Array[Array[codegen.Handle]], prefix string, other string, result bool) string {
+    val ret = if (result) "return " else ""
+    val call = (h codegen.Handle) => if (h.Methods) s"${ret}v.${method(prefix, h)}((${codegen.NodeClass(h.Name)}) n);" else other
+    "      switch (n.rule()) {\n" + handles.Map((hs) => hs.HeadOption().Map((first) => s"        case ${first.Rule}:\n" + (hs match {
+        case Array(h) => s"          ${call(h)}" + (if (result) "" else "\n          break;")
+        case _ => "          switch (n.alt()) {\n" + hs.Drop(1).Map((h) => s"            case ${h.Alt}:\n              ${call(h)}" + (if (result) "" else "\n              break;")).MkString("\n") +
+            s"\n            default:\n              ${call(first)}" + (if (result) "" else "\n              break;") + "\n          }" + (if (result) "" else "\n          break;")
+    })).GetOrElse("")).MkString("\n") + s"\n        default:\n          $other" + (if (result) "" else "\n          break;") + "\n      }\n"
+}
+
+// emitVisitor renders the visitor: ANTLR's generated visitor, with
+// AbstractParseTreeVisitor's way to combine results.
+func emitVisitor(e penv, handles Array[Array[codegen.Handle]]) string {
+    val v = visitorName(e.grammar)
+    val methods = handles.FlatMap((hs) => hs).Collect({ case h if h.Methods => {
+        val m = method("visit", h)
+        val c = codegen.NodeClass(h.Name)
+        s"\n    /** $m visits node, a $c; by default, its children. */\n    public R $m($c node) {\n      return visitChildren(node);\n    }\n"
+    }}).MkString("")
+    val visitNode = "\n    /** visit visits a node: the method of its rule or labeled alternative. */\n    public R visit(Node n) {\n" +
+        s"      $v<R> v = this;\n" + dispatch(handles, "visit", "return v.visitChildren(n);", true) + "    }\n"
+    fill(visitorTemplate, "@V@", v) + visitNode + methods + "  }\n"
+}
+
+// emitListener renders the listener, whose methods do nothing, and walk.
+func emitListener(e penv, handles Array[Array[codegen.Handle]]) string {
+    val l = listenerName(e.grammar)
+    val methods = handles.FlatMap((hs) => hs).Collect({ case h if h.Methods => {
+        val c = codegen.NodeClass(h.Name)
+        val enter = method("enter", h)
+        val exit = method("exit", h)
+        s"\n    /** $enter is called as a walk enters node, a $c. */\n    public void $enter($c node) {}\n" +
+            s"\n    /** $exit is called as a walk leaves node, a $c. */\n    public void $exit($c node) {}\n"
+    }}).MkString("")
+    val enter = s"\n  private static void _enter($l v, Node n) {\n" + dispatch(handles, "enter", "", false) + "  }\n"
+    val exit = s"\n  private static void _exit($l v, Node n) {\n" + dispatch(handles, "exit", "", false) + "  }\n"
+    fill(listenerTemplate, "@L@", l) + methods + "  }\n" + enter + exit + fill(walkTemplate, "@L@", l)
+}
+
+// visitorTemplate is the visitor class up to the rules' methods.
+val visitorTemplate = `
+  /**
+   * @V@ visits a tree as the visitor ANTLR generates with -visitor does:
+   * visit(node) calls the method of the node's rule or labeled alternative
+   * (visitMul for a MulNode; visitChildren for a node of a labeled rule that
+   * ANTLR's recovery left before it chose an alternative), and those visit
+   * the children by default. visitChildren combines the children's results
+   * as ANTLR's AbstractParseTreeVisitor does: from defaultResult(), with
+   * aggregateResult, while shouldVisitNextChild.
+   */
+  public static class @V@<R> {
+    /** visit visits a token: visitTerminal. */
+    public R visit(Terminal t) {
+      return visitTerminal(t);
+    }
+
+    /** visitChildren visits node's children in order and combines their results. */
+    public R visitChildren(Node node) {
+      R result = defaultResult();
+      for (Object child : node.children()) {
+        if (!shouldVisitNextChild(node, result)) {
+          break;
+        }
+        R r = child instanceof Node ? visit((Node) child) : visit((Terminal) child);
+        result = aggregateResult(result, r);
+      }
+      return result;
+    }
+
+    /** visitTerminal visits a token; by default it gives defaultResult(). */
+    public R visitTerminal(Terminal node) {
+      return defaultResult();
+    }
+
+    /** defaultResult is the result of a node without children, and where visitChildren starts; by default null. */
+    protected R defaultResult() {
+      return null;
+    }
+
+    /** aggregateResult combines the result so far with a child's; by default the child's. */
+    protected R aggregateResult(R aggregate, R nextResult) {
+      return nextResult;
+    }
+
+    /** shouldVisitNextChild says whether visitChildren goes on to the next child. */
+    protected boolean shouldVisitNextChild(Node node, R currentResult) {
+      return true;
+    }
+`
+
+// listenerTemplate is the listener class up to the rules' methods.
+val listenerTemplate = `
+  /**
+   * @L@ hears a walk of a tree (see walk) as the listener ANTLR generates
+   * does: enterX and exitX for each rule and labeled alternative X, around
+   * enterEveryRule and exitEveryRule, and visitTerminal for the tokens. Its
+   * methods do nothing; a subclass overrides those it needs.
+   */
+  public static class @L@ {
+    /** enterEveryRule is called as a walk enters any node, before its enterX. */
+    public void enterEveryRule(Node node) {}
+
+    /** exitEveryRule is called as a walk leaves any node, after its exitX. */
+    public void exitEveryRule(Node node) {}
+
+    /** visitTerminal is called for each token. */
+    public void visitTerminal(Terminal node) {}
+`
+
+// walkTemplate is walk.
+val walkTemplate = `
+  /**
+   * walk walks tree depth first as ANTLR's ParseTreeWalker does, and tells
+   * listener as it enters and leaves each node and meets each token. It
+   * keeps a stack of its own, so a deep tree cannot overflow Java's.
+   */
+  public static void walk(@L@ listener, Node tree) {
+    Tree t = tree.tree;
+    ArrayList<int[]> stack = new ArrayList<>();
+    listener.enterEveryRule(tree);
+    _enter(listener, tree);
+    stack.add(new int[] {tree.index, t.kidStart[tree.index]});
+    while (!stack.isEmpty()) {
+      int[] top = stack.get(stack.size() - 1);
+      if (top[1] < t.kidStart[top[0] + 1]) {
+        int k = t.kidList[top[1]++];
+        if (k >= 0) {
+          Node child = _node(t, k);
+          listener.enterEveryRule(child);
+          _enter(listener, child);
+          stack.add(new int[] {k, t.kidStart[k]});
+        } else {
+          listener.visitTerminal(new Terminal(t, -1 - k));
+        }
+      } else {
+        Node node = _node(t, top[0]);
+        _exit(listener, node);
+        listener.exitEveryRule(node);
+        stack.remove(stack.size() - 1);
+      }
+    }
+  }
+`

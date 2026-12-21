@@ -1,6 +1,7 @@
 package lexgen
 
 import (
+    "regexp"
     "strconv"
     gostrings "strings"
     galastrings "martianoff/gala/strings"
@@ -33,10 +34,10 @@ val javaNativeNames = ArrayOf(
     "RULE_NAMES", "mergeErrors",
 )
 
-// javaReserved are Java's keywords and literals, and the contextual keywords
-// a field cannot be named. Token names start with an upper-case letter, so
+// JavaReserved are Java's keywords and literals, and the contextual keywords
+// a field or method cannot be named. Token names start with an upper-case letter, so
 // only channel and mode names can be one.
-val javaReserved = ArrayOf(
+val JavaReserved = ArrayOf(
     "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
     "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float",
     "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native",
@@ -50,8 +51,9 @@ val javaReserved = ArrayOf(
 // hide it where the code calls a static method (`String.valueOf`). A test
 // (java/target_test.gala) checks that the generated classes name no other.
 val JavaGlobals = ArrayOf(
-    "ArrayList", "Arrays", "BitSet", "Character", "HashMap", "HashSet", "Integer", "List", "Math", "Object",
-    "Override", "RuntimeException", "String", "StringBuilder", "System", "java",
+    "ArrayList", "Arrays", "BitSet", "Boolean", "Character", "Class", "ConcurrentHashMap", "HashMap", "HashSet",
+    "IllegalArgumentException", "IllegalStateException", "Integer", "Iterable", "List", "Long", "Math", "Object",
+    "Override", "RuntimeException", "Set", "String", "StringBuilder", "System", "TreeSet", "java",
 )
 
 // NativeJavaName is a token, channel or mode name's constant in the native
@@ -59,7 +61,7 @@ val JavaGlobals = ArrayOf(
 // itself, uses it as a type, the language reserves it, or it starts with an
 // underscore (the classes' private names do).
 func NativeJavaName(name string) string =
-    if (javaNativeNames.Contains(name) || JavaGlobals.Contains(name) || javaReserved.Contains(name) || gostrings.HasPrefix(name, "_")) name + "_" else name
+    if (javaNativeNames.Contains(name) || JavaGlobals.Contains(name) || JavaReserved.Contains(name) || gostrings.HasPrefix(name, "_")) name + "_" else name
 
 // EmitNativeJava renders d as the native flavor's Java lexer class
 // className, in package pkg, for the grammar named grammar, with its
@@ -77,7 +79,7 @@ func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, c
         // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
         .AppendAll(modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => s"  public static final int ${NativeJavaName(mi.V1)} = ${mi.V2};"))
     val names = ArrayOf(
-        JavaStrings("LITERAL_NAMES", literalNames(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
+        JavaStrings("LITERAL_NAMES", literalNames(vocab).Map((l) => if (l == "") l else JavaLiteralValue(l)), "are the token types' literal names, by type, as ANTLR lists them."),
         JavaStrings("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
     fill(
@@ -94,6 +96,7 @@ func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, c
         "@TABLES@", javaTables(d),
         "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate,
         "@BITSETS@", if (d.HasDynamicEdges()) javaSimHelpers else "",
+        "@DECODERS@", JavaDecoders,
     )
 }
 
@@ -811,67 +814,7 @@ public final class @CLASS@ {
     }
 @SIM@  }
 
-  // _ints decodes a table JavaEncode wrote: numbers in digits of five bits,
-  // lowest first, from '0' with the backslash left out; a digit from 32 up is
-  // followed by more. Each number is zigzag-encoded.
-  private static int[] _ints(String[] chunks) {
-    int count = 0;
-    for (String s : chunks) {
-      for (int i = 0; i < s.length(); i++) {
-        if (_digit(s.charAt(i)) < 32) {
-          count++;
-        }
-      }
-    }
-    int[] out = new int[count];
-    int k = 0;
-    int z = 0;
-    int shift = 0;
-    for (String s : chunks) {
-      for (int i = 0; i < s.length(); i++) {
-        int d = _digit(s.charAt(i));
-        if (d >= 32) {
-          z |= (d - 32) << shift;
-          shift += 5;
-        } else {
-          z |= d << shift;
-          out[k++] = (z >>> 1) ^ -(z & 1);
-          z = 0;
-          shift = 0;
-        }
-      }
-    }
-    return out;
-  }
-
-  private static int _digit(char c) {
-    return c > '\\' ? c - '1' : c - '0';
-  }
-
-  // _split cuts values into lists: list i is values[starts[i]:starts[i+1]].
-  private static int[][] _split(int[] values, int[] starts) {
-    int[][] out = new int[starts.length - 1][];
-    for (int i = 0; i < out.length; i++) {
-      out[i] = Arrays.copyOfRange(values, starts[i], starts[i + 1]);
-    }
-    return out;
-  }
-
-  // _strings decodes a list of strings, each ended by a NUL character.
-  private static List<String> _strings(String[] chunks) {
-    String all = String.join("", chunks);
-    List<String> out = new ArrayList<>();
-    int from = 0;
-    for (int i = 0; i < all.length(); i++) {
-      if (all.charAt(i) == 0) {
-        out.add(all.substring(from, i));
-        from = i + 1;
-      }
-    }
-    return List.copyOf(out);
-  }
-
-@BITSETS@@TABLES@}
+@DECODERS@@BITSETS@@TABLES@}
 `
 
 // javaNoSimTemplate stands in for the simulator when the DFA has no dynamic
@@ -1158,3 +1101,77 @@ val javaSimHelpers = `  // _Frame is a rule-call stack, its innermost return sta
   }
 
 `
+
+// JavaDecoders are the methods that decode what JavaInts, JavaIntLists and
+// JavaStrings write, for the classes that hold such tables.
+val JavaDecoders = `  // _ints decodes a table JavaEncode wrote: numbers in digits of five bits,
+  // lowest first, from '0' with the backslash left out; a digit from 32 up is
+  // followed by more. Each number is zigzag-encoded.
+  private static int[] _ints(String[] chunks) {
+    int count = 0;
+    for (String s : chunks) {
+      for (int i = 0; i < s.length(); i++) {
+        if (_digit(s.charAt(i)) < 32) {
+          count++;
+        }
+      }
+    }
+    int[] out = new int[count];
+    int k = 0;
+    int z = 0;
+    int shift = 0;
+    for (String s : chunks) {
+      for (int i = 0; i < s.length(); i++) {
+        int d = _digit(s.charAt(i));
+        if (d >= 32) {
+          z |= (d - 32) << shift;
+          shift += 5;
+        } else {
+          z |= d << shift;
+          out[k++] = (z >>> 1) ^ -(z & 1);
+          z = 0;
+          shift = 0;
+        }
+      }
+    }
+    return out;
+  }
+
+  private static int _digit(char c) {
+    return c > '\\' ? c - '1' : c - '0';
+  }
+
+  // _split cuts values into lists: list i is values[starts[i]:starts[i+1]].
+  private static int[][] _split(int[] values, int[] starts) {
+    int[][] out = new int[starts.length - 1][];
+    for (int i = 0; i < out.length; i++) {
+      out[i] = Arrays.copyOfRange(values, starts[i], starts[i + 1]);
+    }
+    return out;
+  }
+
+  // _strings decodes a list of strings, each ended by a NUL character.
+  private static List<String> _strings(String[] chunks) {
+    String all = String.join("", chunks);
+    List<String> out = new ArrayList<>();
+    int from = 0;
+    for (int i = 0; i < all.length(); i++) {
+      if (all.charAt(i) == 0) {
+        out.add(all.substring(from, i));
+        from = i + 1;
+      }
+    }
+    return List.copyOf(out);
+  }
+
+`
+
+// JavaLiteralValue is the string ANTLR's generated Java code holds for
+// literal name l (atn.LiteralName's text, whose escapes are Java's): the
+// escapes read as Java reads them, `\u{...}` as its code point.
+func JavaLiteralValue(l string) string {
+    val braced = regexp.MustCompile(`\\\\|\\u\{([0-9a-fA-F]+)\}`)
+    val goText = braced.ReplaceAllStringFunc(gostrings.ReplaceAll(l, "\"", "\\\""), (m) =>
+        if (m == "\\\\") m else "\\U" + leftPad(gostrings.TrimSuffix(gostrings.TrimPrefix(m, "\\u{"), "}"), 8))
+    Try(strconv.Unquote("\"" + goText + "\"")).GetOrElse(l)
+}

@@ -15,8 +15,8 @@ import (
 // javaTarget generates Java (`-Dlanguage=Java`, ANTLR's name for it).
 struct javaTarget()
 
-// Target is the Java code generator: lexers in the native flavor (see
-// JavaFlavors). Parsers are not written yet.
+// Target is the Java code generator: lexers and parsers in the native
+// flavor (see JavaFlavors).
 func Target() codegen.Target = javaTarget()
 
 func (t javaTarget) Language() string = "Java"
@@ -24,11 +24,11 @@ func (t javaTarget) Language() string = "Java"
 // JavaFlavors are the values of the Java target's `flavor` option; the first
 // is the default.
 //
-//   - `native`: `<Grammar>Lexer.java`, a class with galop's own token arrays
-//     and no dependency.
+//   - `native`: `<Grammar>Lexer.java` and `<Grammar>Parser.java`, classes
+//     with galop's own token arrays and tree and no dependency.
 //
-// The native parser and an `antlr` flavor, API-compatible with ANTLR's
-// generated Java parsers, are not written yet.
+// An `antlr` flavor, API-compatible with ANTLR's generated Java parsers, is
+// not written yet.
 val JavaFlavors = ArrayOf("native")
 
 func (t javaTarget) Flavors() Array[string] = JavaFlavors
@@ -43,39 +43,87 @@ func LexerClass(g g4.Grammar) string = g.Kind match {
     case _ => g.Name + "Lexer"
 }
 
-// FileNames lists the lexer's class file, for a grammar with lexer rules.
-func (t javaTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    c.Lexer.Map((_) => ArrayOf(LexerClass(g) + ".java")).GetOrElse(EmptyArray[string]())
+// ParserClass names the native parser class of grammar g as LexerClass
+// names its lexer: `CalcParser` for both `grammar Calc;` and `parser grammar
+// CalcParser;`.
+func ParserClass(g g4.Grammar) string = g.Kind match {
+    case g4.ParserOnly() if g.Name != "Parser" => strings.TrimSuffix(g.Name, "Parser") + "Parser"
+    case _ => g.Name + "Parser"
+}
 
-// Generate writes the lexer of a lexer or combined grammar.
+// vocabLexerClass is the native lexer class of the lexer grammar a parser
+// grammar's tokenVocab option names (`ExprLexer` gives `ExprLexer`, `Voc`
+// gives `VocLexer`).
+func vocabLexerClass(g g4.Grammar) Option[string] = g4.TokenVocabName(g).Map((name) =>
+    if (name != "Lexer") strings.TrimSuffix(name, "Lexer") + "Lexer" else name + "Lexer")
+
+// FileNames lists the lexer's class file, for a grammar with lexer rules,
+// and the parser's, for a combined grammar or a parser grammar with the
+// tokenVocab option.
+func (t javaTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = ArrayOf(
+    c.Lexer.Map((_) => LexerClass(g) + ".java"),
+    c.Parser.Filter((_) => c.Lexer.IsDefined() || vocabLexerClass(g).IsDefined()).Map((_) => ParserClass(g) + ".java"),
+).Collect((n) => n)
+
+// Generate writes the lexer of a lexer or combined grammar and the parser of
+// a combined or parser grammar: the parser reads the native lexer's tokens
+// (a parser grammar's, those of the lexer grammar its tokenVocab option
+// names).
 func (t javaTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
     t.Check(in.Grammar, in.Compiled, opts) match {
         case Array() => in.Compiled.Lexer match {
             case Some(_) => {
                 val class = LexerClass(in.Grammar)
-                lexgen.NativeJavaLexerFile(in, opts, class + ".java", class).Map((f) => ArrayOf(f))
+                val lexer = lexgen.NativeJavaLexerFile(in, opts, class + ".java", class)
+                lexer match {
+                    case Right(l) => Right(ArrayOf(l).AppendAll(parserFile(in, opts, class)))
+                    case Left(le) => Left(le)
+                }
             }
-            case None() => Right(EmptyArray[codegen.OutputFile]())
+            case None() => Right(vocabLexerClass(in.Grammar).Map((lc) => parserFile(in, opts, lc)).GetOrElse(EmptyArray[codegen.OutputFile]()))
         }
         case problems => Left(problems)
     }
 
-// Check lists what Generate rejects: a grammar without lexer rules, whose
-// parser the target cannot write yet; embedded actions and semantic
-// predicates, in the parser's rules as in the lexer's; and what the lexer
-// uses that galop's lexers do not support (lexgen.Problems).
+// parserFile is the parser class of a grammar with parser rules, which reads
+// the tokens of lexer class lexerClass; none otherwise.
+func parserFile(in codegen.Input, opts codegen.Options, lexerClass string) Array[codegen.OutputFile] =
+    (in.Compiled.Parser, in.Analysis) match {
+        case (Some(p), Some(an)) => ArrayOf(codegen.OutputFile(ParserClass(in.Grammar) + ".java", nativeParser(penv(
+            grammar = in.Grammar.Name,
+            lexerClass = lexerClass,
+            parserClass = ParserClass(in.Grammar),
+            pkg = opts.Package,
+            vocab = in.Compiled.Vocab,
+            parser = p,
+            rules = in.Compiled.Rules,
+            plans = an.Plans,
+            analysis = an,
+            listener = opts.Listener,
+            visitor = opts.Visitor,
+        ))))
+        case _ => EmptyArray[codegen.OutputFile]()
+    }
+
+// Check lists what Generate rejects: embedded actions and semantic
+// predicates, in the parser's rules as in the lexer's; what the lexer uses
+// that galop's lexers do not support (lexgen.Problems); a parser grammar
+// without the tokenVocab option; and names the parser class would declare
+// twice (apiClashes).
 func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
     val code = codeRules(c)
-    val actions = if (code.NonEmpty()) ArrayOf(actionsUnsupported(code)) else EmptyArray[string]()
-    c.Lexer match {
-        case Some(_) if code.NonEmpty() => actions
-        case Some(_) => lexgen.Problems(c, g.Channels, opts)
-        case None() => ArrayOf(noLexer).AppendAll(actions)
+    val clashes = if (c.Parser.IsDefined()) apiClashes(c, opts) else EmptyArray[string]()
+    if (code.NonEmpty()) ArrayOf(actionsUnsupported(code))
+    else c.Lexer match {
+        case Some(_) => lexgen.Problems(c, g.Channels, opts).AppendAll(clashes)
+        case None() if vocabLexerClass(g).IsEmpty() => ArrayOf(noVocab)
+        case None() => clashes
     }
 }
 
-// noLexer is Check's error for a grammar without lexer rules.
-val noLexer = "Java target: the grammar has no lexer rules, and the Java target writes only lexers so far"
+// noVocab is Check's error for a parser grammar without the tokenVocab
+// option.
+val noVocab = "Java target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"
 
 // codeRules are the rules with embedded actions or semantic predicates:
 // parser rules first, then lexer rules.
@@ -98,3 +146,17 @@ func isCode(s atn.Step) bool = s match {
 // semantic predicates: diag.Unsupported's message (error 500).
 func actionsUnsupported(rules Array[string]) string =
     diag.Unsupported.New(s"embedded actions and semantic predicates in the Java target (rules ${rules.MkString(", ")})").Message
+
+// entryClashes says which rules would get entry methods of the same name:
+// rule x's are parseX and parseXWithRecovery, so rules x and xWithRecovery
+// both get parseXWithRecovery.
+func entryClashes(rules Array[atn.RuleIR]) Array[string] =
+    codegen.NameClashes("Java target", rules.Map(_.Name), (r) => ArrayOf(EntryName(r), EntryName(r) + "WithRecovery"))
+
+// apiClashes are the names the parser class would declare twice: entry
+// methods (entryClashes), names of the typed API (codegen.APIClashes) and
+// getters of one class (codegen.GetterClashes).
+func apiClashes(c atn.Compiled, opts codegen.Options) Array[string] =
+    entryClashes(c.Rules)
+        .AppendAll(codegen.APIClashes("Java target", c.Rules, opts.Listener, opts.Visitor))
+        .AppendAll(codegen.GetterClashes("Java target", c.Vocab, c.Rules, GetterName, GetterName))

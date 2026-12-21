@@ -1,0 +1,909 @@
+package java
+
+// predictTemplate is the runtime predictor of the native Java parser, the
+// TypeScript target's in Java. It reproduces the prediction of ANTLR's Java
+// runtime 4.13 in its default LL mode (ParserATNSimulator.adaptivePredict:
+// execATN over an SLL DFA cached across parses; execATNWithFullContext with
+// the parser's call stack when SLL meets a conflict; closure,
+// computeReachSet, the conflict checks of PredictionMode, and
+// PredictionContext merging) over the ATN tables the class carries.
+//
+// Precedence predicates of a left-recursive rule are evaluated while a start
+// state is computed, in the decision's own rule invocation, as the Go target
+// does: a path whose predicate fails stops there, and the start states of
+// that rule's decisions are cached per precedence.
+//
+// The caches (contexts, merges, DFAs, full-context automata) are shared by
+// every parse of the process, on any thread. What builds or reads their
+// insides holds _LOCK. A DFA state's answer and edges are read without it:
+// its answer is in final fields, and an edge, once set, never changes, so a
+// warm parse takes no lock.
+val predictTemplate = `
+  private static final int _EMPTY_RET = 0x7fffffff;
+
+  // _LOCK guards the prediction caches (see predictTemplate in galop's
+  // java/predict_runtime.gala).
+  private static final Object _LOCK = new Object();
+
+  // _Key is an int array as a hash key.
+  private static final class _Key {
+    final int[] a;
+    final int hash;
+
+    _Key(int[] a) {
+      this.a = a;
+      this.hash = Arrays.hashCode(a);
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      return o instanceof _Key && Arrays.equals(a, ((_Key) o).a);
+    }
+  }
+
+  // Prediction contexts are graph-structured stacks, interned so that equal
+  // contexts have equal ids: _CTX_RET.get(id) and _CTX_PAR.get(id) are a
+  // context's return states, ascending, and their parents' ids. Context 0 is
+  // EMPTY, whose only pair is (_EMPTY_RET, -1).
+  private static final ArrayList<int[]> _CTX_RET = new ArrayList<>();
+  private static final ArrayList<int[]> _CTX_PAR = new ArrayList<>();
+  private static final HashMap<_Key, Integer> _CTX_ID = new HashMap<>();
+  // _MERGED_SLL and _MERGED_LL cache merges, by the pair of contexts.
+  private static final HashMap<Long, Integer> _MERGED_SLL = new HashMap<>();
+  private static final HashMap<Long, Integer> _MERGED_LL = new HashMap<>();
+
+  static {
+    _intern(new int[] {_EMPTY_RET}, new int[] {-1});
+  }
+
+  private static int _intern(int[] rets, int[] pars) {
+    int[] key = Arrays.copyOf(rets, rets.length + pars.length);
+    System.arraycopy(pars, 0, key, rets.length, pars.length);
+    _Key k = new _Key(key);
+    Integer id = _CTX_ID.get(k);
+    if (id == null) {
+      id = _CTX_RET.size();
+      _CTX_RET.add(rets);
+      _CTX_PAR.add(pars);
+      _CTX_ID.put(k, id);
+    }
+    return id;
+  }
+
+  private static int _singleton(int parent, int ret) {
+    if (parent == -1 && ret == _EMPTY_RET) {
+      return 0;
+    }
+    return _intern(new int[] {ret}, new int[] {parent});
+  }
+
+  private static boolean _hasEmptyPath(int ctx) {
+    int[] rets = _CTX_RET.get(ctx);
+    return rets[rets.length - 1] == _EMPTY_RET;
+  }
+
+  // _merge is ANTLR's PredictionContext.merge; wildcard is rootIsWildcard (SLL).
+  private static int _merge(int a, int b, boolean wildcard) {
+    if (a == b) {
+      return a;
+    }
+    HashMap<Long, Integer> cache = wildcard ? _MERGED_SLL : _MERGED_LL;
+    long key = ((long) a << 32) | (b & 0xffffffffL);
+    Integer m = cache.get(key);
+    if (m == null) {
+      m = _mergeUncached(a, b, wildcard);
+      cache.put(key, m);
+    }
+    return m;
+  }
+
+  private static int _mergeUncached(int a, int b, boolean wildcard) {
+    if (_CTX_RET.get(a).length == 1 && _CTX_RET.get(b).length == 1) {
+      return _mergeSingletons(a, b, wildcard);
+    }
+    if (wildcard) {
+      if (a == 0) {
+        return a;
+      }
+      if (b == 0) {
+        return b;
+      }
+    }
+    return _mergeArrays(a, b, wildcard);
+  }
+
+  private static int _mergeSingletons(int a, int b, boolean wildcard) {
+    int ra = _CTX_RET.get(a)[0];
+    int pa = _CTX_PAR.get(a)[0];
+    int rb = _CTX_RET.get(b)[0];
+    int pb = _CTX_PAR.get(b)[0];
+    if (wildcard) {
+      if (a == 0 || b == 0) {
+        return 0;
+      }
+    } else {
+      if (a == 0) {
+        return _intern(new int[] {rb, _EMPTY_RET}, new int[] {pb, -1});
+      }
+      if (b == 0) {
+        return _intern(new int[] {ra, _EMPTY_RET}, new int[] {pa, -1});
+      }
+    }
+    if (ra == rb) {
+      int parent = _merge(pa, pb, wildcard);
+      if (parent == pa) {
+        return a;
+      }
+      if (parent == pb) {
+        return b;
+      }
+      return _singleton(parent, ra);
+    }
+    if (ra > rb) {
+      int r = ra;
+      ra = rb;
+      rb = r;
+      int p = pa;
+      pa = pb;
+      pb = p;
+    }
+    return _intern(new int[] {ra, rb}, new int[] {pa, pb});
+  }
+
+  private static int _mergeArrays(int a, int b, boolean wildcard) {
+    int[] ra = _CTX_RET.get(a);
+    int[] pa = _CTX_PAR.get(a);
+    int[] rb = _CTX_RET.get(b);
+    int[] pb = _CTX_PAR.get(b);
+    int i = 0;
+    int j = 0;
+    _Ints rets = new _Ints(ra.length + rb.length);
+    _Ints pars = new _Ints(ra.length + rb.length);
+    while (i < ra.length && j < rb.length) {
+      if (ra[i] == rb[j]) {
+        rets.add(ra[i]);
+        pars.add(pa[i] == pb[j] ? pa[i] : _merge(pa[i], pb[j], wildcard));
+        i++;
+        j++;
+      } else if (ra[i] < rb[j]) {
+        rets.add(ra[i]);
+        pars.add(pa[i]);
+        i++;
+      } else {
+        rets.add(rb[j]);
+        pars.add(pb[j]);
+        j++;
+      }
+    }
+    for (; i < ra.length; i++) {
+      rets.add(ra[i]);
+      pars.add(pa[i]);
+    }
+    for (; j < rb.length; j++) {
+      rets.add(rb[j]);
+      pars.add(pb[j]);
+    }
+    if (rets.n == 1) {
+      return _singleton(pars.a[0], rets.a[0]);
+    }
+    return _intern(rets.toArray(), pars.toArray());
+  }
+
+  // _Config is an ATN configuration: state, alternative, context,
+  // reachesIntoOuterContext and precedenceFilterSuppressed.
+  private static final class _Config {
+    final int state;
+    final int alt;
+    int ctx;
+    int outer;
+    boolean sup;
+
+    _Config(int state, int alt, int ctx, int outer, boolean sup) {
+      this.state = state;
+      this.alt = alt;
+      this.ctx = ctx;
+      this.outer = outer;
+      this.sup = sup;
+    }
+  }
+
+  // _Configs is an ATN configuration set (ANTLR's ATNConfigSet): one
+  // configuration per (state, alt), their contexts merged.
+  private static final class _Configs {
+    final ArrayList<_Config> items = new ArrayList<>();
+    final HashMap<Long, Integer> index = new HashMap<>();
+    final boolean full;
+
+    _Configs(boolean full) {
+      this.full = full;
+    }
+
+    void add(int state, int alt, int ctx, int outer, boolean sup) {
+      long key = ((long) state << 32) | (alt & 0xffffffffL);
+      Integer i = index.get(key);
+      if (i == null) {
+        index.put(key, items.size());
+        items.add(new _Config(state, alt, ctx, outer, sup));
+        return;
+      }
+      _Config c = items.get(i);
+      c.ctx = _merge(c.ctx, ctx, !full);
+      if (outer > c.outer) {
+        c.outer = outer;
+      }
+      if (sup) {
+        c.sup = true;
+      }
+    }
+
+    void addConfig(_Config c) {
+      add(c.state, c.alt, c.ctx, c.outer, c.sup);
+    }
+  }
+
+  // _Prediction is one prediction's fixed facts: the decision, the precedence
+  // its rule was called with, whether its DFA is a precedence DFA (a
+  // left-recursive rule's loop entry) and the decision's rule.
+  private static final class _Prediction {
+    final int decision;
+    final int prec;
+    final boolean loopEntry;
+    final int rule;
+
+    _Prediction(int decision, int prec) {
+      this.decision = decision;
+      this.prec = prec;
+      this.loopEntry = _DEC_LOOP_ENTRY[decision] != 0;
+      this.rule = _S_RULE[_DEC_STATE[decision]];
+    }
+  }
+
+  // _closure is ANTLR's closureCheckingStopState.
+  private static void _closure(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+      HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
+    if (_S_STOP[st] != 0) {
+      if (ctx != 0) {
+        int[] rets = _CTX_RET.get(ctx);
+        int[] pars = _CTX_PAR.get(ctx);
+        for (int i = 0; i < rets.length; i++) {
+          if (rets[i] == _EMPTY_RET) {
+            if (full) {
+              out.add(st, alt, 0, outer, sup);
+            } else {
+              _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+            }
+            continue;
+          }
+          _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
+        }
+        return;
+      }
+      if (full) {
+        out.add(st, alt, ctx, outer, sup);
+        return;
+      }
+    }
+    _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+  }
+
+  // _closureWork is ANTLR's closure_. Within a rule, what a state reaches
+  // without consuming a token is the same in every context, so it comes from
+  // the state's static closure (_CLOS), as in the Go target, in the order
+  // ANTLR's closure meets it: only rule calls, rule ends, precedence
+  // predicates and a left-recursive rule's loop entry are followed here. A
+  // rule's end, and a closure after EOF, where transitions that match EOF
+  // count as epsilon, walk the ATN instead (_closureWalk).
+  private static void _closureWork(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+      HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
+    if (eof || _S_STOP[st] != 0) {
+      _closureWalk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+      return;
+    }
+    int end = _CLOS_START[st + 1];
+    for (int i = _CLOS_START[st]; i < end; i++) {
+      int kind = _CLOS[3 * i];
+      int target = _CLOS[3 * i + 1];
+      int arg = _CLOS[3 * i + 2];
+      if (kind == 0) {
+        out.add(target, alt, ctx, outer, sup);
+      } else if (kind == 1) {
+        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+            depth >= 0 ? depth + 1 : depth, false);
+      } else if (kind == 2) {
+        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+      } else if (kind == 3) {
+        // A precedence predicate, precpred(_p, arg): see _closureWalk.
+        if (collect && depth == 0 && arg < pr.prec) {
+          continue;
+        }
+        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+      } else {
+        // A loop entry, whose first transition _canDrop may skip.
+        _closureWalk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+      }
+    }
+  }
+
+  // _closureWalk is ANTLR's closure_ over the state's transitions themselves.
+  private static void _closureWalk(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+      HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
+    if (_S_EPS[st] == 0) {
+      out.add(st, alt, ctx, outer, sup);
+    }
+    if (_S_STOP[st] != 0) {
+      // A rule's end goes on after every call of the rule (ANTLR's rule stop
+      // state's follow links), into the outer context.
+      int rule = _S_RULE[st];
+      int end = _FOLLOW_START[rule + 1];
+      for (int i = _FOLLOW_START[rule]; i < end; i++) {
+        int follow = _FOLLOW[2 * i];
+        boolean s = sup || (_FOLLOW[2 * i + 1] != 0 && pr.loopEntry && rule == pr.rule);
+        if (!busy.add(new _Key(new int[] {follow, alt, ctx, s ? 1 : 0}))) {
+          continue;
+        }
+        _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof);
+      }
+      return;
+    }
+    int end = _TRANS_START[st + 1];
+    for (int i = _TRANS_START[st]; i < end; i++) {
+      if (i == _TRANS_START[st] && _S_PREC_LOOP[st] != 0 && _canDrop(st, ctx)) {
+        continue;
+      }
+      int kind = _TRANS[3 * i];
+      int target = _TRANS[3 * i + 1];
+      int arg = _TRANS[3 * i + 2];
+      if (kind == 0) {
+        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+      } else if (kind == 1) {
+        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+            depth >= 0 ? depth + 1 : depth, eof);
+      } else if (kind == 4) {
+        // A precedence predicate, precpred(_p, arg): evaluated while a start
+        // state is computed, in the decision's own invocation.
+        if (collect && depth == 0 && arg < pr.prec) {
+          continue;
+        }
+        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+      } else if (eof && (kind == 2 ? arg == -1 : _TSETS[arg].has(-1))) {
+        if (!busy.add(new _Key(new int[] {target, alt, ctx, sup ? 1 : 0}))) {
+          continue;
+        }
+        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+      }
+    }
+  }
+
+  // _canDrop is ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule: every
+  // return state of ctx leads straight back to the loop entry st.
+  private static boolean _canDrop(int st, int ctx) {
+    if (ctx == 0 || _hasEmptyPath(ctx)) {
+      return false;
+    }
+    for (int ret : _CTX_RET.get(ctx)) {
+      if (_LOOP_RETURN[ret] != st) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // _start is ANTLR's computeStartState, with applyPrecedenceFilter for an
+  // SLL start state of a precedence DFA.
+  private static _Configs _start(_Prediction pr, int ctx, boolean full) {
+    _Configs out = new _Configs(full);
+    int st = _DEC_STATE[pr.decision];
+    int first = _TRANS_START[st];
+    for (int i = first; i < _TRANS_START[st + 1]; i++) {
+      _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new HashSet<>(), true, full, 0, false);
+    }
+    if (full || !pr.loopEntry) {
+      return out;
+    }
+    HashMap<Integer, Integer> alt1 = new HashMap<>();
+    _Configs kept = new _Configs(false);
+    for (_Config c : out.items) {
+      if (c.alt == 1) {
+        alt1.put(c.state, c.ctx);
+        kept.addConfig(c);
+      }
+    }
+    for (_Config c : out.items) {
+      if (c.alt != 1) {
+        Integer ctx1 = alt1.get(c.state);
+        if (c.sup || ctx1 == null || ctx1 != c.ctx) {
+          kept.addConfig(c);
+        }
+      }
+    }
+    return kept;
+  }
+
+  // _reach is ANTLR's computeReachSet: the configurations after token t, or
+  // null.
+  private static _Configs _reach(_Prediction pr, _Configs configs, int t, boolean full) {
+    _Configs intermediate = new _Configs(full);
+    ArrayList<_Config> skipped = new ArrayList<>();
+    for (_Config c : configs.items) {
+      int st = c.state;
+      if (_S_STOP[st] != 0) {
+        if (full || t == EOF) {
+          skipped.add(c);
+        }
+        continue;
+      }
+      int end = _TRANS_START[st + 1];
+      for (int i = _TRANS_START[st]; i < end; i++) {
+        int kind = _TRANS[3 * i];
+        if ((kind == 2 && _TRANS[3 * i + 2] == t) || (kind == 3 && _TSETS[_TRANS[3 * i + 2]].has(t))) {
+          intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
+        }
+      }
+    }
+    _Configs reach = null;
+    if (skipped.isEmpty() && t != EOF && !intermediate.items.isEmpty()) {
+      if (intermediate.items.size() == 1 || _uniqueAlt(intermediate.items) != 0) {
+        reach = intermediate;
+      }
+    }
+    if (reach == null) {
+      reach = new _Configs(full);
+      HashSet<_Key> busy = new HashSet<>();
+      for (_Config c : intermediate.items) {
+        _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t == EOF);
+      }
+    }
+    if (t == EOF) {
+      // After EOF only configurations at the end of a rule matter.
+      boolean allStop = true;
+      for (_Config c : reach.items) {
+        if (_S_STOP[c.state] == 0) {
+          allStop = false;
+          break;
+        }
+      }
+      if (!allStop) {
+        _Configs kept = new _Configs(full);
+        for (_Config c : reach.items) {
+          if (_S_STOP[c.state] != 0) {
+            kept.addConfig(c);
+          }
+        }
+        reach = kept;
+      }
+    }
+    if (!skipped.isEmpty()) {
+      boolean anyStop = false;
+      for (_Config c : reach.items) {
+        if (_S_STOP[c.state] != 0) {
+          anyStop = true;
+          break;
+        }
+      }
+      if (!full || !anyStop) {
+        for (_Config c : skipped) {
+          reach.addConfig(c);
+        }
+      }
+    }
+    return reach.items.isEmpty() ? null : reach;
+  }
+
+  private static int _uniqueAlt(List<_Config> items) {
+    int alt = items.get(0).alt;
+    for (_Config c : items) {
+      if (c.alt != alt) {
+        return 0;
+      }
+    }
+    return alt;
+  }
+
+  // _altSubsets is PredictionMode.getConflictingAltSubsets: the alternatives
+  // of each (state, context).
+  private static Iterable<BitSet> _altSubsets(List<_Config> items) {
+    HashMap<Long, BitSet> groups = new HashMap<>();
+    for (_Config c : items) {
+      groups.computeIfAbsent(((long) c.state << 32) | (c.ctx & 0xffffffffL), (k) -> new BitSet()).set(c.alt);
+    }
+    return groups.values();
+  }
+
+  // _sllConflict is PredictionMode.hasSLLConflictTerminatingPrediction in LL
+  // mode.
+  private static boolean _sllConflict(List<_Config> items) {
+    boolean allStop = true;
+    for (_Config c : items) {
+      if (_S_STOP[c.state] == 0) {
+        allStop = false;
+        break;
+      }
+    }
+    if (allStop) {
+      return true;
+    }
+    boolean conflict = false;
+    for (BitSet alts : _altSubsets(items)) {
+      if (alts.cardinality() > 1) {
+        conflict = true;
+        break;
+      }
+    }
+    if (!conflict) {
+      return false;
+    }
+    HashMap<Integer, BitSet> byState = new HashMap<>();
+    for (_Config c : items) {
+      byState.computeIfAbsent(c.state, (k) -> new BitSet()).set(c.alt);
+    }
+    for (BitSet alts : byState.values()) {
+      if (alts.cardinality() == 1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // _singleViable is PredictionMode.resolvesToJustOneViableAlt: the
+  // alternative every conflict subset's lowest is, or 0.
+  private static int _singleViable(List<_Config> items) {
+    BitSet viable = new BitSet();
+    for (BitSet alts : _altSubsets(items)) {
+      viable.set(alts.nextSetBit(0));
+    }
+    return viable.cardinality() == 1 ? viable.nextSetBit(0) : 0;
+  }
+
+  // _finishedEntryRule is getAltThatFinishedDecisionEntryRule: ANTLR's
+  // fallback where no alternative is viable, the lowest one that left the
+  // decision's rule.
+  private static int _finishedEntryRule(List<_Config> items) {
+    int alt = 0;
+    for (_Config c : items) {
+      if (c.outer > 0 || (_S_STOP[c.state] != 0 && _hasEmptyPath(c.ctx))) {
+        if (alt == 0 || c.alt < alt) {
+          alt = c.alt;
+        }
+      }
+    }
+    return alt;
+  }
+
+  // _DFAState is a state of a decision's SLL DFA: its configurations, its
+  // edges by token type + 1, and its answer: alt when one alternative is
+  // left, or full on an SLL conflict, where minAlt is the smallest
+  // alternative left (what an SLL first pass takes, see _Predictor). The
+  // answer is final, so a parse reads it without _LOCK; an edge is set once,
+  // under _LOCK.
+  private static final class _DFAState {
+    final _Configs configs;
+    final _DFAState[] edges = new _DFAState[_NUM_EDGES];
+    final int alt;
+    final boolean full;
+    final int minAlt;
+
+    _DFAState(_Configs configs, boolean answers) {
+      this.configs = configs;
+      List<_Config> items = configs.items;
+      int unique = answers && !items.isEmpty() ? _uniqueAlt(items) : 0;
+      boolean conflict = answers && unique == 0 && !items.isEmpty() && _sllConflict(items);
+      int min = 0;
+      if (conflict) {
+        for (_Config c : items) {
+          if (min == 0 || c.alt < min) {
+            min = c.alt;
+          }
+        }
+      }
+      this.alt = unique;
+      this.full = conflict;
+      this.minAlt = min;
+    }
+  }
+
+  private static final _DFAState _ERROR = new _DFAState(new _Configs(false), false);
+
+  // _DFA is a decision's SLL DFA, cached across parses as ANTLR caches it:
+  // its start states (one per precedence for a left-recursive rule's
+  // decision) and its states by configurations (under _LOCK).
+  private static final class _DFA {
+    final ConcurrentHashMap<Integer, _DFAState> starts = new ConcurrentHashMap<>();
+    final HashMap<_Key, _DFAState> states = new HashMap<>();
+
+    _DFAState state(_Configs configs) {
+      int n = configs.items.size();
+      _Config[] sorted = configs.items.toArray(new _Config[0]);
+      Arrays.sort(sorted, (x, y) -> x.state != y.state ? Integer.compare(x.state, y.state)
+          : x.alt != y.alt ? Integer.compare(x.alt, y.alt)
+          : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : Boolean.compare(x.sup, y.sup));
+      int[] key = new int[n * 4];
+      for (int i = 0; i < n; i++) {
+        _Config c = sorted[i];
+        key[4 * i] = c.state;
+        key[4 * i + 1] = c.alt;
+        key[4 * i + 2] = c.ctx;
+        key[4 * i + 3] = c.sup ? 1 : 0;
+      }
+      _Key k = new _Key(key);
+      _DFAState st = states.get(k);
+      if (st == null) {
+        st = new _DFAState(configs, true);
+        states.put(k, st);
+      }
+      return st;
+    }
+  }
+
+  private static final _DFA[] _DFAS = _dfas();
+
+  private static _DFA[] _dfas() {
+    _DFA[] out = new _DFA[_DEC_STATE.length];
+    for (int i = 0; i < out.length; i++) {
+      out[i] = new _DFA();
+    }
+    return out;
+  }
+
+  // _FullState is a state of full-context prediction: its configurations,
+  // and by token type the next state (a _FullState), or the answer (an
+  // Integer: an alternative; 0 where prediction fails with no alternative to
+  // fall back on).
+  private static final class _FullState {
+    final _Configs configs;
+    final HashMap<Integer, Object> edges = new HashMap<>();
+
+    _FullState(_Configs configs) {
+      this.configs = configs;
+    }
+  }
+
+  // Full-context prediction is a function of the decision, the precedence
+  // its rule was called with, the call stack and the tokens it reads, and
+  // ANTLR keeps none of it in its DFA. _FULL caches it as an automaton per
+  // (decision, precedence, call stack), so prediction that repeats an
+  // earlier one reads its answer instead of computing closures. A key gets
+  // its automaton the second time it is predicted (_FULL_SEEN holds the keys
+  // seen once). _FULL holds at most _FULL_MAX start states, and both are
+  // emptied when it is full. Both are under _LOCK.
+  private static final HashMap<_Key, _FullState> _FULL = new HashMap<>();
+  private static final HashSet<_Key> _FULL_SEEN = new HashSet<>();
+  private static final int _FULL_MAX = 4096;
+
+  // _From is where a replay first reached a DFA state from: the state, the
+  // token and the precedence.
+  private static final class _From {
+    final _DFAState state;
+    final int token;
+    final int prec;
+
+    _From(_DFAState state, int token, int prec) {
+      this.state = state;
+      this.token = token;
+      this.prec = prec;
+    }
+  }
+
+  // _Predictor is runtime prediction for a parser: what _Parser and _Replay
+  // share. It predicts over _DFAS, the decisions' SLL DFAs every parse
+  // shares.
+  //
+  // ANTLR's prediction falls back on an alternative, where no alternative is
+  // viable, by flags the configurations of its cached DFA state keep from
+  // when the state was built (how far each reached into the outer context),
+  // so what it reports can depend on what the process parsed before. A
+  // replay reports what ANTLR reports parsing the tokens in a fresh process:
+  // it notes, in fresh, the state and token it first reached each DFA state
+  // from, and at a fallback builds the configurations again along those
+  // edges, as a DFA built by this parse alone holds them (see _freshConfigs).
+  //
+  // With sll set (a first pass, see _firstPass), an SLL conflict takes the
+  // smallest alternative left instead of predicting with full context, as
+  // ANTLR's SLL mode does; see the Python target's _Predictor for why a
+  // first pass that parses the whole input that way has built the LL tree.
+  private abstract static class _Predictor {
+    final @LEXER@.Tokens ts;
+    final int[] types;
+    int pos;
+    final _Ints stack = new _Ints(16);
+    // peek is the furthest token prediction read.
+    int peek;
+    boolean sll;
+    // fresh, in a replay, maps each DFA state the replay reached to where it
+    // first reached it from; null in a first pass.
+    HashMap<_DFAState, _From> fresh;
+    // deadAt is where full-context prediction failed (see _predictFull).
+    int deadAt;
+
+    _Predictor(@LEXER@.Tokens ts) {
+      this.ts = ts;
+      this.types = ts.types;
+    }
+
+    abstract int _deadEnd(int decision, int at);
+
+    int _outerCtx() {
+      int ctx = 0;
+      for (int i = 0; i < stack.n; i++) {
+        ctx = _singleton(ctx, stack.a[i]);
+      }
+      return ctx;
+    }
+
+    // _adaptive is ANTLR's adaptivePredict in LL mode for decision d, whose
+    // rule was called with precedence prec.
+    int _adaptive(int d, int prec) {
+      _DFA dfa = _DFAS[d];
+      _DFAState start = dfa.starts.get(prec);
+      if (start == null) {
+        synchronized (_LOCK) {
+          start = dfa.starts.get(prec);
+          if (start == null) {
+            // A start state only gives the configurations to move from: as
+            // in ANTLR, it is never an answer itself.
+            start = new _DFAState(_start(new _Prediction(d, prec), 0, false), false);
+            dfa.starts.put(prec, start);
+          }
+        }
+      }
+      _DFAState s = start;
+      int[] types = this.types;
+      int i = pos;
+      for (;;) {
+        int t = types[i];
+        _DFAState nxt = t + 1 < _NUM_EDGES ? s.edges[t + 1] : null;
+        if (nxt == null) {
+          synchronized (_LOCK) {
+            nxt = t + 1 < _NUM_EDGES ? s.edges[t + 1] : null;
+            if (nxt == null) {
+              _Configs reach = _reach(new _Prediction(d, prec), s.configs, t, false);
+              nxt = reach == null ? _ERROR : dfa.state(reach);
+              if (t + 1 < _NUM_EDGES) {
+                s.edges[t + 1] = nxt;
+              }
+            }
+          }
+        }
+        if (i > peek) {
+          peek = i;
+        }
+        if (nxt == _ERROR) {
+          int alt;
+          synchronized (_LOCK) {
+            _Configs configs = fresh == null ? s.configs : _freshConfigs(d, s);
+            alt = _finishedEntryRule(configs.items);
+          }
+          return alt != 0 ? alt : _deadEnd(d, i);
+        }
+        if (fresh != null && !fresh.containsKey(nxt)) {
+          fresh.put(nxt, new _From(s, t, prec));
+        }
+        if (nxt.full) {
+          return sll ? nxt.minAlt : _predictFull(new _Prediction(d, prec));
+        }
+        if (nxt.alt != 0) {
+          return nxt.alt;
+        }
+        s = nxt;
+        if (t != EOF) {
+          i++;
+        }
+      }
+    }
+
+    // _freshConfigs is the configurations of DFA state s of decision d as a
+    // DFA built by this replay alone holds them: a start state's, which
+    // depend on nothing else, or those of the state the replay first reached
+    // s from, built again, moved over the token it read. It holds _LOCK.
+    _Configs _freshConfigs(int d, _DFAState s) {
+      ArrayList<_From> path = new ArrayList<>();
+      for (_From from = fresh.get(s); from != null; from = fresh.get(from.state)) {
+        path.add(from);
+      }
+      _Configs configs = path.isEmpty() ? s.configs : path.get(path.size() - 1).state.configs;
+      for (int k = path.size() - 1; k >= 0; k--) {
+        configs = _reach(new _Prediction(d, path.get(k).prec), configs, path.get(k).token, false);
+      }
+      return configs;
+    }
+
+    // _predictFull is ANTLR's execATNWithFullContext, from the parser's call
+    // stack, through the automaton _FULL caches.
+    int _predictFull(_Prediction pr) {
+      int alt;
+      synchronized (_LOCK) {
+        alt = _predictFullLocked(pr);
+      }
+      return alt != 0 ? alt : _deadEnd(pr.decision, deadAt);
+    }
+
+    private int _predictFullLocked(_Prediction pr) {
+      int[] k = new int[stack.n + 2];
+      k[0] = pr.decision;
+      k[1] = pr.prec;
+      System.arraycopy(stack.a, 0, k, 2, stack.n);
+      _Key key = new _Key(k);
+      _FullState cached = _FULL.get(key);
+      if (cached == null) {
+        if (!_FULL_SEEN.contains(key)) {
+          if (_FULL_SEEN.size() >= _FULL_MAX) {
+            _FULL_SEEN.clear();
+          }
+          _FULL_SEEN.add(key);
+          return _predictFullStack(pr);
+        }
+        if (_FULL.size() >= _FULL_MAX) {
+          _FULL.clear();
+          _FULL_SEEN.clear();
+        }
+        cached = new _FullState(_start(pr, _outerCtx(), true));
+        _FULL.put(key, cached);
+      }
+      _FullState st = cached;
+      int[] types = this.types;
+      int i = pos;
+      for (;;) {
+        int t = types[i];
+        Object nxt = st.edges.get(t);
+        if (nxt == null) {
+          _Configs reach = _reach(pr, st.configs, t, true);
+          if (reach == null) {
+            nxt = _finishedEntryRule(st.configs.items);
+          } else {
+            int alt = _uniqueAlt(reach.items);
+            if (alt == 0) {
+              alt = _singleViable(reach.items);
+            }
+            nxt = alt != 0 ? (Object) alt : new _FullState(reach);
+          }
+          st.edges.put(t, nxt);
+        }
+        if (i > peek) {
+          peek = i;
+        }
+        if (nxt instanceof Integer) {
+          deadAt = i;
+          return (Integer) nxt;
+        }
+        st = (_FullState) nxt;
+        if (t != EOF) {
+          i++;
+        }
+      }
+    }
+
+    // _predictFullStack is execATNWithFullContext from the call stack,
+    // uncached.
+    private int _predictFullStack(_Prediction pr) {
+      _Configs prev = _start(pr, _outerCtx(), true);
+      int[] types = this.types;
+      int i = pos;
+      for (;;) {
+        int t = types[i];
+        _Configs reach = _reach(pr, prev, t, true);
+        if (i > peek) {
+          peek = i;
+        }
+        if (reach == null) {
+          deadAt = i;
+          return _finishedEntryRule(prev.items);
+        }
+        int alt = _uniqueAlt(reach.items);
+        if (alt == 0) {
+          alt = _singleViable(reach.items);
+        }
+        if (alt != 0) {
+          return alt;
+        }
+        prev = reach;
+        if (t != EOF) {
+          i++;
+        }
+      }
+    }
+  }
+`

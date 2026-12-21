@@ -20,7 +20,7 @@ ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
 > **Status: early development.** galop generates Go, Python and TypeScript
-> lexers and parsers, and Java lexers, that produce exactly ANTLR's tokens and
+> lexers and parsers, and Java lexers and parsers, that produce exactly ANTLR's tokens and
 > trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
 > the whole GALA source
 > corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
@@ -128,11 +128,21 @@ ANTLR's TypeScript parsers run in LL mode unless the program switches them to
 SLL, as SigNoz's front end does not: against that default, galop is 55× to
 110× faster on SigNoz's queries.
 
-In Java, galop writes lexers so far; its parsers come next. Against ANTLR 4.13's
-generated Java lexers on ANTLR's Java runtime, warm after a second of JIT
-warm-up (median of seven rounds) and in a fresh JVM (one pass, class loading
-included, median of seven JVMs). From `bazel run //differential/java:perfgate`,
-JDK 17, same machine:
+In Java, against ANTLR 4.13's generated Java lexers and parsers on ANTLR's
+Java runtime, warm after a second of JIT warm-up (median of seven rounds) and
+in a fresh JVM (one pass, class loading included, median of seven JVMs).
+ANTLR's parser runs at its fastest, SLL prediction with `BailErrorStrategy`
+and LL where that fails; the first column is ANTLR as it runs by default (LL),
+warm. Inputs every engine parses without an error. From
+`bazel run //differential/java:perfgate`, JDK 17, same machine:
+
+| Lex and parse | ANTLR 4.13, LL (default), warm | ANTLR, SLL then LL, warm | galop, warm | ANTLR, SLL then LL, fresh JVM | galop, fresh JVM |
+|---|---:|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 18.6 ms | 1.34 ms | 1.10 ms (1.2×) | 122 ms | 52 ms (2.3×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 58.1 ms | 3.87 ms | 2.49 ms (1.6×) | 149 ms | 69 ms (2.2×) |
+| GALA compiler corpus, every third file (239 inputs) | 1.79 s | 85.2 ms | 23.4 ms (3.6×) | 1.31 s | 881 ms (1.5×) |
+
+The lexers alone:
 
 | Lex | ANTLR 4.13, warm | galop, warm | ANTLR, fresh JVM | galop, fresh JVM |
 |---|---:|---:|---:|---:|
@@ -320,15 +330,18 @@ galop options:
   `tsc --strict`. It does not read grammars with actions or predicates, and
   has no `antlr` flavor yet (see
   [design](docs/DESIGN.md#the-typescript-target)).
-- **Java.** `-Dlanguage=Java` writes the native flavor's lexer so far:
+- **Java.** `-Dlanguage=Java` writes the native flavor:
   `<Grammar>Lexer.java`, a class with no dependency (in the package
   `-package` names) whose `lex(src)` returns the tokens ANTLR's Java lexer
-  gives as arrays, its token recognition errors included. Any number of
-  threads may lex at once. It compiles with `javac -Xlint:all -Werror` for
-  Java 11 and later. The parser, error recovery and the `antlr` flavor come
-  next; until then a combined grammar gets its lexer alone, and a grammar
-  without lexer rules or with actions or predicates is an error (see
-  [design](docs/DESIGN.md#the-java-target)).
+  gives as arrays, its token recognition errors included, and for a combined
+  grammar or a parser grammar with `tokenVocab`, `<Grammar>Parser.java`,
+  whose `parse<Rule>(tokens)` builds the tree ANTLR's Java parser builds and
+  throws `ParseError` with ANTLR's first syntax error. The tree has a class
+  per rule and labeled alternative with ANTLR's getters, a listener and,
+  with `-visitor`, a visitor. Any number of threads may lex and parse at
+  once. Both compile with `javac -Xlint:all -Werror` for Java 11 and later.
+  Error recovery and the `antlr` flavor come next; a grammar with actions or
+  predicates is an error (see [design](docs/DESIGN.md#the-java-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
