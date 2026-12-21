@@ -17,14 +17,30 @@ lists every merged pull request.
   that name. `//differential/java`'s `ActionsTest.java` checks the tokens,
   errors and what the actions and an overriding superclass see against
   ANTLR's Java runtime. The native flavor still rejects lexer code.
+- **Added:** the Java target's `antlr` flavor parser: `-Dlanguage=Java
+  -Dflavor=antlr` also writes `<base>GalopParser.java`, a subclass of ANTLR's
+  Java runtime's `Parser` whose rule methods parse with galop and return the
+  contexts of the parser ANTLR generates (`CalcParser.ExprContext`), built
+  with the parser's own methods: parse listeners, listeners and visitors
+  walking the tree, error listeners and `BailErrorStrategy` see what they see
+  with ANTLR's parser, error recovery included. It declares what ANTLR's
+  parser declares, so a program swaps `new CalcParser(tokens)` for `new
+  CalcGalopParser(tokens)`; ANTLR's rule methods are final, so it extends
+  the runtime's `Parser`, not `CalcParser`. A grammar whose parser rules have
+  code gets ANTLR's parser, unchanged. `//differential/java`'s
+  `<grammar>_parser_antlr_test` checks it against ANTLR's parser on every
+  test grammar, one of them behind a lexer with code and a superclass, and
+  the Java performance gate times it (`antlrflavor-*`).
+- **Fixed:** the antlr flavor's Java lexer of a grammar with a token named
+  like a class its code calls (`Math`, `Arrays`, `List`) did not compile:
+  the flavor's code now writes those classes with their packages.
 - **Added:** the Java target's `antlr` flavor lexer: `-Dlanguage=Java
   -Dflavor=antlr` writes `<base>GalopLexer.java`, a subclass of ANTLR's Java
   runtime's `Lexer` that runs the native Java lexer's DFA and stands in for
   the lexer ANTLR generates, in front of ANTLR's parser. It declares ANTLR's
   constants, names and vocabulary, and gives ANTLR's tokens (start and stop
   indexes included) and token recognition errors; `//differential/java`'s
-  lexer tests check it beside the native lexer. The flavor's parser comes
-  next; `-check` reports its absence as the flavor's shortfall.
+  lexer tests check it beside the native lexer.
 - **Fixed:** the native Java classes' literal names now hold what ANTLR's
   Java target's hold: a literal's `\n`, `\r`, `\t`, `\b` and `\f` escapes
   kept, and a code point outside printable ASCII as a `\u` escape (`'\u00E9'`).

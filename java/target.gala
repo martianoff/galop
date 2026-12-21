@@ -15,8 +15,8 @@ import (
 // javaTarget generates Java (`-Dlanguage=Java`, ANTLR's name for it).
 struct javaTarget()
 
-// Target is the Java code generator: lexers and parsers in the native
-// flavor, lexers in the antlr flavor (see JavaFlavors).
+// Target is the Java code generator: lexers and parsers, in two flavors
+// (see JavaFlavors).
 func Target() codegen.Target = javaTarget()
 
 func (t javaTarget) Language() string = "Java"
@@ -26,11 +26,12 @@ func (t javaTarget) Language() string = "Java"
 //
 //   - `native`: `<Grammar>Lexer.java` and `<Grammar>Parser.java`, classes
 //     with galop's own token arrays and tree and no dependency.
-//   - `antlr`: `<base>GalopLexer.java`, a subclass of ANTLR's Java runtime's
-//     Lexer (or of the lexer grammar's superclass) that stands in for the
-//     lexer ANTLR generates, in front of ANTLR's parser, and runs the
-//     grammar's lexer code as ANTLR's does. Its parser, which builds ANTLR's contexts, is not
-//     written yet: a program keeps ANTLR's.
+//   - `antlr`: `<base>GalopLexer.java` and `<base>GalopParser.java`,
+//     subclasses of ANTLR's Java runtime's Lexer (or of the lexer grammar's
+//     superclass) and Parser that stand in for the lexer and parser ANTLR
+//     generates: the lexer runs the grammar's lexer code as ANTLR's does,
+//     and the parser returns the contexts of ANTLR's parser, which a program
+//     still compiles.
 val JavaFlavors = ArrayOf("native", "antlr")
 
 func (t javaTarget) Flavors() Array[string] = JavaFlavors
@@ -73,7 +74,7 @@ func vocabLexerClass(g g4.Grammar) Option[string] = g4.TokenVocabName(g).Map((na
 // and the parser's, for a combined grammar or a parser grammar with the
 // tokenVocab option.
 func (t javaTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    if (antlrFlavor(opts)) ArrayOf(c.Lexer.Map((_) => AntlrLexerClass(g) + ".java")).Collect((n) => n)
+    if (antlrFlavor(opts)) ArrayOf(c.Lexer.Map((_) => AntlrLexerClass(g) + ".java"), c.Parser.Map((_) => AntlrParserClass(g) + ".java")).Collect((n) => n)
     else ArrayOf(
     c.Lexer.Map((_) => LexerClass(g) + ".java"),
     c.Parser.Filter((_) => c.Lexer.IsDefined() || vocabLexerClass(g).IsDefined()).Map((_) => ParserClass(g) + ".java"),
@@ -86,8 +87,9 @@ func (t javaTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options
 func (t javaTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
     t.Check(in.Grammar, in.Compiled, opts) match {
         case Array() if antlrFlavor(opts) => in.Compiled.Lexer match {
-            case Some(_) => lexgen.JavaAntlrLexerFile(in, opts, AntlrLexerClass(in.Grammar) + ".java", AntlrLexerClass(in.Grammar)).Map((l) => ArrayOf(l))
-            case None() => Right(EmptyArray[codegen.OutputFile]())
+            case Some(_) => lexgen.JavaAntlrLexerFile(in, opts, AntlrLexerClass(in.Grammar) + ".java", AntlrLexerClass(in.Grammar))
+                .Map((l) => ArrayOf(codegen.OutputFile(l.Name, javaQualify(l.Content))).AppendAll(antlrParserFile(in, opts)))
+            case None() => Right(antlrParserFile(in, opts))
         }
         case Array() => in.Compiled.Lexer match {
             case Some(_) => {
@@ -148,11 +150,14 @@ func nativeCheck(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[strin
     }
 }
 
-// Shortfalls is, in the antlr flavor, that it writes no parser: a program
-// keeps the parser ANTLR generates, in front of which galop's lexer runs.
-// The native flavor writes all of a grammar it accepts.
+// Shortfalls is, in the antlr flavor, a grammar whose parser rules have
+// code: its parser class is ANTLR's, unchanged (see antlrFallback). The
+// native flavor writes all of a grammar it accepts.
 func (t javaTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    if (antlrFlavor(opts) && c.Parser.IsDefined()) ArrayOf("Java target: the antlr flavor writes no parser yet; use the parser ANTLR generates")
+    if (antlrFlavor(opts) && c.Parser.IsDefined()) parserCodeRules(g, c) match {
+        case Array() => EmptyArray[string]()
+        case rules => ArrayOf(s"Java target: the antlr flavor's parser is ANTLR's, unchanged: galop cannot parse with rules ${rules.MkString(", ")}, which have code")
+    }
     else EmptyArray[string]()
 
 // superClassUnsupported is the native flavor's error for a lexer grammar's
@@ -171,9 +176,11 @@ val noVocab = "Java target: a parser grammar needs the tokenVocab option, naming
 // codeRules are the rules with embedded actions or semantic predicates, or
 // with arguments, return values, locals, @init or @after: parser rules
 // first, then lexer rules.
-func codeRules(g g4.Grammar, c atn.Compiled) Array[string] =
+func codeRules(g g4.Grammar, c atn.Compiled) Array[string] = parserCodeRules(g, c).AppendAll(lexerCodeRules(c))
+
+// parserCodeRules are the parser rules with code.
+func parserCodeRules(g g4.Grammar, c atn.Compiled) Array[string] =
     c.Rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) || g.Rules.Exists((q) => q.Name == r.Name && q.HasCode()) => r.Name })
-        .AppendAll(lexerCodeRules(c))
 
 // lexerCodeRules are the lexer rules with embedded actions or semantic
 // predicates.

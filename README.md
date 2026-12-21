@@ -165,6 +165,25 @@ time over ANTLR's:
 |---|---:|---:|---:|---:|
 | SigNoz filter expressions with errors (131 inputs) | 2.09 ms | 1.70 ms (0.86× ANTLR's time) | 136 ms | 116 ms (0.85× ANTLR's time) |
 
+The `antlr` flavor runs on ANTLR's Java runtime and stands in for ANTLR's
+lexer and parser: it parses with galop and then builds ANTLR's contexts with
+the runtime's own methods. On the same inputs, the performance gate's CI
+measures (ubuntu-latest, one run, as its baseline holds them), the cell in
+parentheses galop's time over ANTLR's at its fastest:
+
+| Lex and parse, `antlr` flavor | ANTLR 4.13, LL (default), warm | ANTLR, SLL then LL, warm | galop, warm | ANTLR, SLL then LL, fresh JVM | galop, fresh JVM |
+|---|---:|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 13.7 ms | 1.08 ms | 1.57 ms (1.45× ANTLR's time) | 94 ms | 81 ms (0.87× ANTLR's time) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 40.9 ms | 2.92 ms | 3.74 ms (1.29× ANTLR's time) | 103 ms | 91 ms (0.89× ANTLR's time) |
+| GALA compiler corpus, every third file (239 inputs) | 1.25 s | 64.1 ms | 37.8 ms (0.59× ANTLR's time) | 1.14 s | 1.07 s (0.94× ANTLR's time) |
+| SigNoz filter expressions with errors, recovering (131 inputs) | | 0.75 ms | 1.31 ms (1.74× ANTLR's time) | 78 ms | 113 ms (1.45× ANTLR's time) |
+
+Building ANTLR's contexts costs about what ANTLR's SLL parse of a short
+expression costs: warm, the flavor is slower than ANTLR at its best on
+SigNoz's expressions and faster on the GALA corpus; in a fresh JVM it is
+faster where the input parses and slower where it recovers. Against ANTLR as
+it runs by default (LL), it is 9× to 33× faster warm.
+
 The lexers alone:
 
 | Lex | ANTLR 4.13, warm | galop, warm | ANTLR, fresh JVM | galop, fresh JVM |
@@ -382,12 +401,16 @@ galop options:
   threads may lex and parse at once. Both compile with
   `javac -Xlint:all -Werror` for Java 11 and later. A grammar with actions
   or predicates is an error (see [design](docs/DESIGN.md#the-java-target)).
-  `-Dflavor=antlr` writes `<base>GalopLexer.java` (`CalcGalopLexer`), a subclass of ANTLR's
-  Java runtime's `Lexer` that stands in for ANTLR's generated lexer in front
-  of ANTLR's parser, and runs the grammar's lexer actions and predicates and
-  extends its `superClass`, as ANTLR's does; the flavor's parser, which
-  builds ANTLR's contexts, comes next (see
-  [design](docs/DESIGN.md#the-java-antlr-flavor)).
+  `-Dflavor=antlr` writes `<base>GalopLexer.java` and `<base>GalopParser.java`
+  (`CalcGalopLexer`, `CalcGalopParser`), subclasses of ANTLR's Java
+  runtime's `Lexer` and `Parser` that stand in for the classes ANTLR
+  generates: the lexer runs the grammar's lexer actions and predicates and
+  extends its `superClass`, as ANTLR's does, and the parser's rule methods return the contexts of ANTLR's
+  generated parser, and listeners, visitors and error listeners see what they
+  see with ANTLR's parser, error recovery and `BailErrorStrategy` included.
+  ANTLR's rule methods are final, so the parser extends `Parser`, not
+  `CalcParser`: a program declares it as `CalcGalopParser` (see
+  [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.

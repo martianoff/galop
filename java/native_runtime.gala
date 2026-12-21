@@ -66,10 +66,22 @@ val treeTemplate = `
     public final int token;
     public final int start;
     public final int read;
+    // node, kids and lexed are, for an error of parse<Rule>WithRecovery,
+    // the node of the rule being parsed when ANTLR reported it (-1 for
+    // another), its number of children then, and how many of the lexer's
+    // errors ANTLR reports before it.
+    final int node;
+    final int kids;
+    final int lexed;
 
     // trace is false for the errors parse<Rule>WithRecovery returns: a
     // stack trace would show only the parser, and cost more than the rest.
     ParseError(int line, int column, String msg, int token, int start, int read, boolean trace) {
+      this(line, column, msg, token, start, read, trace, -1, 0, 0);
+    }
+
+    ParseError(int line, int column, String msg, int token, int start, int read, boolean trace, int node, int kids,
+        int lexed) {
       super("line " + line + ":" + column + " " + msg, null, true, trace);
       this.line = line;
       this.column = column;
@@ -77,21 +89,30 @@ val treeTemplate = `
       this.token = token;
       this.start = start;
       this.read = read;
+      this.node = node;
+      this.kids = kids;
+      this.lexed = lexed;
     }
 
     /** kind is the RecognitionException ANTLR reports the error with. */
     public int kind() {
-      if (msg.startsWith("no viable alternative")) {
-        return NO_VIABLE_ALT;
-      }
-      if (msg.startsWith("mismatched input")) {
-        return INPUT_MISMATCH;
-      }
-      if (msg.startsWith("rule ")) {
-        return FAILED_PREDICATE;
-      }
-      return 0;
+      return _exceptionKind(msg);
     }
+  }
+
+  // _exceptionKind is the RecognitionException ANTLR reports an error of
+  // message msg with.
+  private static int _exceptionKind(String msg) {
+    if (msg.startsWith("no viable alternative")) {
+      return NO_VIABLE_ALT;
+    }
+    if (msg.startsWith("mismatched input")) {
+      return INPUT_MISMATCH;
+    }
+    if (msg.startsWith("rule ")) {
+      return FAILED_PREDICATE;
+    }
+    return 0;
   }
 
   /**
@@ -123,8 +144,18 @@ val treeTemplate = `
     private final int[] conjured;
     private final String[] conjuredText;
     // read is how far ANTLR's parse read (see ParseError), -1 when no lexer
-    // error needs it.
+    // error needs it. A recovering parse also records, for the antlr
+    // flavor's build, each error that ended a rule (exceptions, four numbers
+    // each: node, token, kind, start), where it first read the token after
+    // each of the lexer's errors (lexerPoints, three each: node, kids, how),
+    // and the iterations of a left-recursive rule's loop that an error ended
+    // before they made their context (openIterations, four each: node, kids,
+    // errors, lexer points). These are the TypeScript and Python targets'
+    // Tree fields.
     int read = -1;
+    int[] exceptions = new int[0];
+    int[] lexerPoints = new int[0];
+    int[] openIterations = new int[0];
     private int[] parents;
 
     Tree(@LEXER@.Tokens tokens, int[] rule, int[] alt, int[] start, int[] stop, int[] kidStart, int[] kidList,
@@ -562,7 +593,7 @@ val parserTemplate = `
     final _Ints kidList = new _Ints(128);
     final _Ints nodeLabel = new _Ints(64);
     final _Ints tokenLabels = new _Ints(16);
-    int root = -1;
+    int root = -1;@CALLFIELD@
 
     _Parser(@LEXER@.Tokens ts) {
       super(ts);
@@ -806,7 +837,11 @@ val parseTemplate = `
     }
     return new Recovered<>(c.cast(_node(tree, p.root)), new ArrayList<>());
   }
+`
 
+// firstPassTemplate is _firstPass, which the native and the antlr flavor's
+// parsers call.
+val firstPassTemplate = `
   // _firstPass parses tokens as rule: an SLL first pass where _SLL_FIRST
   // allows it (see _Predictor), then, if that fails, in LL mode. It returns
   // the parser, its root in root; it throws _STOP where LL fails.

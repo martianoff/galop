@@ -2963,19 +2963,24 @@ use and its rules like `Node`'s methods.
 
 ### The Java antlr flavor
 
-`-Dlanguage=Java -Dflavor=antlr` writes, for code that uses the lexer and
-parser ANTLR 4.13's Java target generates on ANTLR's Java runtime,
-`<base>GalopLexer.java` (`lexgen/emit_java.gala`): `CalcGalopLexer` for
-`grammar Calc;` and for `lexer grammar CalcLexer;`. The flavor's parser,
-which builds ANTLR's contexts as the TypeScript and Python flavors' do,
-comes next; until then a program keeps the parser ANTLR generates, and
-`-check` reports that as the flavor's shortfall.
+`-Dlanguage=Java -Dflavor=antlr` writes, for code that uses the lexer,
+parser, contexts, listener and visitor ANTLR 4.13's Java target generates on
+ANTLR's Java runtime, `<base>GalopLexer.java` (`lexgen/emit_java.gala`) and
+`<base>GalopParser.java` (`java/antlr_emit.gala`, `java/antlr_runtime.gala`):
+`CalcGalopLexer` and `CalcGalopParser` for `grammar Calc;`, and for `lexer
+grammar CalcLexer;` and `parser grammar CalcParser;`. The parser is the
+TypeScript flavor's (see [the TypeScript antlr
+flavor](#the-typescript-antlr-flavor)) in Java, with what Java's runtime and
+generated code make different.
 
 ```mermaid
 flowchart LR
-    G[grammar.g4] --> A["ANTLR: CalcParser.java"]
+    G[grammar.g4] --> A["ANTLR: CalcParser.java,<br/>CalcListener.java, CalcVisitor.java"]
     G --> L[galop: CalcGalopLexer.java]
-    L -->|tokens| S[CommonTokenStream] --> A
+    G --> P[galop: CalcGalopParser.java]
+    A -->|"context classes, ATN, names"| P
+    L -->|tokens| S[CommonTokenStream] --> P
+    P -->|"ANTLR's contexts"| W["the program's listeners<br/>and visitors"]
 ```
 
 - **The lexer** is a public subclass of the runtime's `Lexer` that overrides
@@ -3013,8 +3018,44 @@ flowchart LR
   reported to the lexer's error listeners with ANTLR's message and position,
   and the lexer skips what ANTLR's skips (`Lexer.recover`); a `popMode` with
   no saved mode throws `EmptyStackException`, as in ANTLR.
+- **The parser** is a public subclass of the runtime's `Parser`, not of
+  ANTLR's `CalcParser`: ANTLR's Java target makes every rule method `public
+  final`. It declares what `CalcParser` declares, reading it from there:
+  the token and `RULE_` constants, `ruleNames`, `VOCABULARY`, the deprecated
+  `tokenNames`, `_serializedATN` and `_ATN`, and their getters; and a rule
+  method per rule, `public final CalcParser.ExprContext expr()`, which
+  returns `_galopParse(this, rule)`. The contexts are ANTLR's classes, made
+  with their constructors (`new CalcParser.ExprContext(parent,
+  invokingState)`, `new CalcParser.MulContext(ctx)` for a labeled
+  alternative); labels are set through reflection on their public fields,
+  each class's fields looked up once. The native parser's code, in the same
+  class, is not public.
+- The build is the TypeScript flavor's: the direct build for a parse without
+  errors, parse listeners or overridden tree-building methods; the replay
+  through the parser's `enterRule`, `enterOuterAlt`, `exitRule` and
+  left-recursion methods otherwise; errors to the error listeners where
+  ANTLR reports them, with ANTLR's exceptions and state numbers; and
+  `BailErrorStrategy` through the parser's own strategy. Two things are
+  Java's own: once a rule has matched EOF (`Parser.matchedEOF`), `exitRule`
+  makes EOF the stop token of every context it ends, and the build sets that
+  field as `match` and a set match do; and the `InputMismatchException` of
+  a failed match after a sync noted a state is in the noted state and
+  context (`DefaultErrorStrategy.nextTokensState` and
+  `nextTokensContext`), which the recovering walk records.
+- The classes declare the grammar's tokens, channels and modes as ANTLR
+  names them, so a token named `Math` or `Arrays` is a field that hides the
+  class of that name: the flavor's code writes the classes it calls static
+  members of with their packages (`java.util.Arrays.copyOf`,
+  `javaQualify` in `java/`), the grammar's lexer code included, outside its
+  comments and string and character literals. A token's name starts with an upper-case letter, so
+  none hides `java` or `org`; a lexer mode or channel named `java` or `org`
+  does, and the lexer class does not compile.
+- A grammar whose parser rules have code (actions, predicates, arguments,
+  return values, locals, `@init`, `@after`) gets `CalcGalopParser extends
+  CalcParser`, ANTLR's parser unchanged, with the reasons in its comment;
+  `-check` reports that as the flavor's shortfall.
 
-`//differential/java`'s lexer tests check it beside the native lexer
+`//differential/java`'s lexer tests check the lexer beside the native lexer
 (`TokensTest.java`): on every input, the same tokens as ANTLR's lexer
 (type, channel, text, start and stop index, line and column, through EOF),
 the same errors after the same tokens, and one lexer instance reused through
@@ -3023,6 +3064,32 @@ name. `ActionsTest.java` checks the lexers of grammars with code, with and
 without a superclass, against ANTLR's (see the two sections above); their
 classes compile with `javac -Xlint:all -Werror` once ANTLR's
 `@SuppressWarnings` is taken off, the grammar's code included.
+`<grammar>_parser_antlr_test` checks the lexer and parser against
+ANTLR's lexer, parser, listener and visitor on the inputs and grammars of
+the native parser's test (`AntlrParserTest.java`), as the TypeScript
+flavor's test does: parse listener events with the lexer's and parser's
+errors among them, every context, `toStringTree`, the grammar's listener
+walked and visitor visiting, the stream's position, the parser's state and
+its count of syntax errors; the same without a parse listener; and with
+`BailErrorStrategy`; and that the class declares `CalcParser`'s public
+static fields, with the same values, and its public methods. One of them,
+`javacode_parser_antlr_test`, has a lexer with code and a superclass
+(`JavaCodeLexer.g4`), whose tokens the parser reads.
+
+**Differences** from ANTLR's Java parser:
+
+- A program declares the parser as `CalcGalopParser` (or the runtime's
+  `Parser`), not `CalcParser`, which it does not extend. A program that
+  subclasses `CalcParser` to override its methods keeps ANTLR's parser.
+- The Python and TypeScript flavors' differences hold: the parser's state
+  between errors, LL prediction where the parser is in SLL mode, the
+  lexer's errors recorded while the stream fills (and reported where
+  ANTLR's stream would read the token after them), the temporary field of a
+  list label's set match (`_tset<n>`) left unset, and nothing for parse
+  listeners under `BailErrorStrategy` when a parse fails.
+- The parser's interpreter (`getInterpreter()`) has DFAs of its own, which
+  only the error strategy reads; galop's prediction fills neither them nor
+  `CalcParser`'s.
 
 ## Code generation (`codegen`, `golang`)
 

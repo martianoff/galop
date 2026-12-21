@@ -1,5 +1,5 @@
 load("@rules_java//java:java_library.bzl", "java_library")
-load(":defs.bzl", "java_flavor_lexer_test", "java_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
+load(":defs.bzl", "java_antlr_flavor", "java_flavor_lexer_test", "java_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
 
 # Globals.g4 is also one of //targets:targets_test's grammars.
 exports_files(["Globals.g4"])
@@ -9,6 +9,7 @@ java_library(
     name = "harness",
     srcs = [
         "ActionsTest.java",
+        "AntlrParserTest.java",
         "Debug.java",
         "Inputs.java",
         "ParserTest.java",
@@ -112,10 +113,11 @@ java_lexer_test(
     ("voc", "//differential/vocab:VocLexer.g4", "VocLexer", "//differential/vocab:voc_inputs.txt"),
 ]]
 
-# galop's native Java parsers against ANTLR's Java parsers (see
-# ParserTest.java), on the grammars the TypeScript target's parsers are
-# checked on, with their entry rules: trees, the first syntax error and the
-# typed API.
+# galop's Java parsers against ANTLR's Java parsers, on the grammars the
+# TypeScript target's parsers are checked on, with their entry rules: the
+# native flavor as <name>_test (see ParserTest.java: trees, the first syntax
+# error and the typed API), the antlr flavor as <name>_antlr_test (see
+# AntlrParserTest.java: ANTLR's contexts, listeners and errors).
 [java_parser_test(
     name = name + "_parser",
     grammar = grammar,
@@ -178,16 +180,31 @@ java_parser_test(
 # VocLexer.g4.
 [java_parser_test(
     name = name + "_parser",
+    api = api,
     grammar = grammar,
     grammar_name = grammar_name,
     lexer = lexer,
     samples = samples,
     start = start,
-) for name, grammar, grammar_name, lexer, samples, start in [
-    ("omegaconf", "//testdata/grammars:OmegaConfGrammarParser.g4", "OmegaConfGrammar", "//testdata/grammars:OmegaConfGrammarLexer.g4", "//differential/omegaconf:omegaconf_inputs.txt", "configValue"),
-    ("voc", "//differential/vocab:Voc.g4", "Voc", "//differential/vocab:VocLexer.g4", "//differential/vocab:voc_inputs.txt", "prog"),
-    ("more", "//differential/more:MoreParser.g4", "More", "//differential/more:MoreLexer.g4", "//differential/more:more_inputs.txt", "prog"),
+) for name, grammar, grammar_name, lexer, samples, start, api in [
+    ("omegaconf", "//testdata/grammars:OmegaConfGrammarParser.g4", "OmegaConfGrammar", "//testdata/grammars:OmegaConfGrammarLexer.g4", "//differential/omegaconf:omegaconf_inputs.txt", "configValue", None),
+    ("voc", "//differential/vocab:Voc.g4", "Voc", "//differential/vocab:VocLexer.g4", "//differential/vocab:voc_inputs.txt", "prog", "Voc"),
+    ("more", "//differential/more:MoreParser.g4", "More", "//differential/more:MoreLexer.g4", "//differential/more:more_inputs.txt", "prog", None),
 ]]
+
+# The antlr flavor's parser in front of its lexer of a lexer grammar with
+# code and a superclass (JavaCodeLexer.g4, JavaActionsBase), which the native
+# flavor rejects.
+java_parser_test(
+    name = "javacode_parser",
+    native_flavor = False,
+    deps = [":actions_base"],
+    grammar = "JavaCodeParser.g4",
+    grammar_name = "JavaCode",
+    lexer = "JavaCodeLexer.g4",
+    samples = "JavaCode.samples",
+    start = "file",
+)
 
 # gala.g4 on the GALA corpus too: 723 files, 1.8 MB.
 java_parser_test(
@@ -209,6 +226,16 @@ java_parser_test(
     ("gala", "//testdata/grammars:gala.g4", "gala"),
 ]]
 
+# The antlr flavor's, beside ANTLR's classes it builds the contexts of.
+[java_antlr_flavor(
+    name = name + "_bench",
+    grammar = grammar,
+    grammar_name = grammar_name,
+) for name, grammar, grammar_name in [
+    ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery"),
+    ("gala", "//testdata/grammars:gala.g4", "gala"),
+]]
+
 # The Java performance gate (see PerfGate.java and docs/FUZZ_AND_PERF.md):
 #   bazel run //differential/java:perfgate                 # report against the baseline
 #   bazel run //differential/java:perfgate -- --enforce=true
@@ -218,9 +245,15 @@ java_parser_test(
 # joined into 1 KB queries, and every third file of the GALA corpus, lexed
 # (signoz, signoz-1k, gala) and parsed (parse-...); and mutants of SigNoz's
 # expressions with syntax errors, parsed recovering (parse-signoz-errors).
+# The antlr flavor's lexer and parser against ANTLR's, parsing the same
+# (antlrflavor-...).
 java_perfgate(
     name = "perfgate",
     baseline = "//differential/perf:java_baseline.json",
+    flavors = [
+        "filterquery_bench",
+        "gala_bench",
+    ],
     parsers = [
         "filterquery_bench",
         "gala_bench",
@@ -233,6 +266,10 @@ java_perfgate(
         ("parse-signoz-1k", "antlrgen.FilterQuery#query", "galopgen.FilterQuery#query", "join:1000:100://differential/signoz:exprs.json"),
         ("parse-gala", "antlrgen.gala#sourceFile", "galopgen.gala#sourceFile", "nth:3://differential:corpus"),
         ("parse-signoz-errors", "antlrgen.FilterQuery#query", "galopgen.FilterQuery#query", "mutants:300:json://differential/signoz:exprs.json"),
+        ("antlrflavor-signoz", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "json://differential/signoz:exprs.json"),
+        ("antlrflavor-signoz-1k", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "join:1000:100://differential/signoz:exprs.json"),
+        ("antlrflavor-gala", "antlrgen.gala#sourceFile", "flavor:antlrflavor.galaGalop#sourceFile", "nth:3://differential:corpus"),
+        ("antlrflavor-signoz-errors", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "mutants:300:json://differential/signoz:exprs.json"),
     ],
 )
 
