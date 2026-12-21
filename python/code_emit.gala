@@ -4,7 +4,6 @@ import (
     "strconv"
     "strings"
     galastrings "martianoff/gala/strings"
-    "martianoff/gala/stream"
 
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/go_interop"
@@ -206,70 +205,12 @@ func pyRune(r rune) string = r match {
 }
 
 // failMessage is the Python expression of a fail option's message: a string
-// literal as ANTLR's Python3 target writes it (failLiteral), or the code's
+// literal as ANTLR's Python3 target writes it (codegen.FailLiteral), or the code's
 // value, translated by code.
 func failMessage(fail Option[string], code func(string) string) string = fail match {
-    case Some(v) if strings.HasPrefix(v, "'") => failLiteral(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"))
+    case Some(v) if strings.HasPrefix(v, "'") => codegen.FailLiteral(strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'"))
     case Some(v) => code(strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
     case None() => "None"
-}
-
-// failLiteral is the Python string literal ANTLR's Python3 target writes for
-// a fail option's string literal (its body), as
-// Target.getTargetStringLiteralFromANTLRStringLiteral writes it with
-// escapeSpecial: the escapes \n, \r, \t, \b, \f and \uXXXX, and characters
-// outside printable ASCII, are written with their backslash escaped, so that
-// the message holds them as text (`too\tsmall`); an escaped backslash is a
-// backslash, and any other escaped character is itself. A double quote,
-// which ANTLR writes as it is after a backslash, breaking its literal, is
-// escaped.
-func failLiteral(body string) string = "\"" + failPieces(ArrayFromSlice(ToRunes(body)), 0, EmptyArray[string]()).MkString("") + "\""
-
-// failPieces adds the pieces of failLiteral's literal for rs from rune i on
-// to out: an escape sequence, which spans two runes or more, or one rune.
-func failPieces(rs Array[rune], i int, out Array[string]) Array[string] {
-    if i >= rs.Size() {
-        return out
-    }
-    val c = rs.Get(i)
-    if c != '\\' || i + 1 >= rs.Size() {
-        return failPieces(rs, i + 1, out.Append(literalChar(c)))
-    }
-    val e = rs.Get(i + 1)
-    if e != 'u' {
-        val piece = if (strings.ContainsRune("nrtbf", e)) "\\\\" + string(e)
-            else if (e == '\\') "\\\\"
-            else literalChar(e)
-        return failPieces(rs, i + 2, out.Append(piece))
-    }
-    // \uXXXX, or \u{X...}, which runs to its closing brace.
-    val end = if (i + 2 < rs.Size() && rs.Get(i + 2) == '{') {
-        stream.Range(i + 3, rs.Size()).Find((k) => rs.Get(k) == '}').GetOrElse(rs.Size()) + 1
-    } else i + 6
-    if end > rs.Size() {
-        return out
-    }
-    val cps = atn.DecodeLiteral(string(rs.Slice(i, end).ToGoSlice())).Fold((_) => EmptyArray[int](), (c) => c)
-    failPieces(rs, end, out.Append(cps.HeadOption().Map(escapedCodePoint).GetOrElse("")))
-}
-
-// literalChar is c in failLiteral's literal.
-func literalChar(c rune) string = c match {
-    case '"' => "\\\""
-    case _ if c < 0x20 || c == '\\' || c >= 0x7F => escapedCodePoint(int(c))
-    case _ => string(c)
-}
-
-// escapedCodePoint is code point cp as ANTLR writes it in a literal with its
-// backslash escaped, a surrogate pair's second half not escaped.
-func escapedCodePoint(cp int) string =
-    if (cp >= 0x10000) "\\" + hex4(0xD800 + ((cp - 0x10000) >> 10)) + hex4(0xDC00 + ((cp - 0x10000) & 0x3FF))
-    else "\\" + hex4(cp)
-
-// hex4 is \uXXXX for cp, upper case.
-func hex4(cp int) string {
-    val h = strings.ToUpper(strconv.FormatInt(int64(cp), 16))
-    "\\u" + strings.Repeat("0", 4 - h.Size()) + h
 }
 
 // actionIndex maps the state each action leaves to its number, in the order
