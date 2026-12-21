@@ -120,29 +120,35 @@ struct lookStep(State int, Returns List[int], Called List[int])
 // after every call of the rule. ANTLR's code generator makes no LL(1) switch
 // of a decision with such an alternative: it predicts adaptively.
 func HitsPrecedencePredicate(a atn.ATN, from int) bool =
-    hitsPrecedencePredicate(a, ListOf(lookStep(from, EmptyList[int](), EmptyList[int]())), m.EmptyHashSet[string]())
+    hitsPredicate(a, ListOf(lookStep(from, EmptyList[int](), EmptyList[int]())), m.EmptyHashSet[string](), false)
 
-// hitsPrecedencePredicate goes on with HitsPrecedencePredicate's work list;
-// seen holds the steps already visited.
-func hitsPrecedencePredicate(a atn.ATN, work List[lookStep], seen Ptr[m.HashSet[string]]) bool = work match {
+// HitsPredicate is HitsPrecedencePredicate for any predicate, semantic or
+// precedence: the LL1Analyzer's HIT_PRED is for both.
+func HitsPredicate(a atn.ATN, from int) bool =
+    hitsPredicate(a, ListOf(lookStep(from, EmptyList[int](), EmptyList[int]())), m.EmptyHashSet[string](), true)
+
+// hitsPredicate goes on with HitsPrecedencePredicate's work list; seen holds
+// the steps already visited, and semantic says semantic predicates count.
+func hitsPredicate(a atn.ATN, work List[lookStep], seen Ptr[m.HashSet[string]], semantic bool) bool = work match {
     case Cons(step, rest) => {
         val st = a.State(step.State)
-        if (!seen.Add(s"${step.State}/${step.Returns.MkString(",")}")) hitsPrecedencePredicate(a, rest, seen)
-        else if (st.IsRuleStop()) hitsPrecedencePredicate(a, step.Returns match {
+        if (!seen.Add(s"${step.State}/${step.Returns.MkString(",")}")) hitsPredicate(a, rest, seen, semantic)
+        else if (st.IsRuleStop()) hitsPredicate(a, step.Returns match {
             case Cons(ret, outer) => rest.Prepend(lookStep(ret, outer, step.Called.Filter(_ != st.Rule)))
             case _ => a.Callers(st.Rule).FoldLeft(rest, (w, c) => w.Prepend(lookStep(c.Follow, step.Returns, step.Called)))
-        }, seen)
+        }, seen, semantic)
         else if (st.Out.Exists((t) => t match {
             case atn.PrecedencePredicate(_, _, _) => true
+            case atn.Predicate(_, _, _) => semantic
             case _ => false
         })) true
-        else hitsPrecedencePredicate(a, st.Out.FoldLeft(rest, (w, t) => t match {
+        else hitsPredicate(a, st.Out.FoldLeft(rest, (w, t) => t match {
             case atn.RuleCall(target, rule, follow) =>
                 if (step.Called.Contains(rule)) w
                 else w.Prepend(lookStep(target, step.Returns.Prepend(follow), step.Called.Prepend(rule)))
             case _ if t.IsEpsilon() => w.Prepend(lookStep(t.Target(), step.Returns, step.Called))
             case _ => w
-        }), seen)
+        }), seen, semantic)
     }
     case _ => false
 }

@@ -1,6 +1,7 @@
 package golang
 
 import (
+    "strconv"
     "strings"
 
     . "martianoff/gala/collection_immutable"
@@ -213,7 +214,7 @@ func callSites(e env) Array[callSite] = e.rules.FlatMap((ir) => {
 
 // codeFunctions are the functions the walk calls to run a code grammar's
 // code (see codeWalkHooks): runAction, runInit, runAfter, newContext's
-// arguments and setImplicit. They are ANTLR's Go code for each piece, with
+// arguments, setImplicit and the predicates' (see antlrPredicates). They are ANTLR's Go code for each piece, with
 // localctx the context the piece sees and p the galop parser, which embeds
 // ANTLR's.
 func codeFunctions(e env) string {
@@ -232,23 +233,31 @@ func codeFunctions(e env) string {
             s"\tcase ${ir.Index}:\n\t\t$prefix${strings.TrimSpace(code)}"
         })
     })
-    val sw = (cases Array[string], v string) => if (cases.IsEmpty()) "" else s"\tswitch $v {\n${cases.MkString("\n")}\n\t}\n"
+    val sw = (cases Array[string], v string) => if (cases.IsEmpty()) "" else asANTLR(e) + s"\tswitch $v {\n${cases.MkString("\n")}\n\t}\n"
     ArrayOf(
         s"// runAction runs action a (see ${e.pfx}StateAction) in the context localctx.",
-        s"func (p *$p) runAction(a int32, localctx antlr.ParserRuleContext) {",
+        s"func (g *$p) runAction(a int32, localctx antlr.ParserRuleContext) {",
         sw(actions, "a") + "}",
         "",
         "// runInit runs rule's @init action in its new context localctx.",
-        s"func (p *$p) runInit(rule int32, localctx antlr.ParserRuleContext) {",
+        s"func (g *$p) runInit(rule int32, localctx antlr.ParserRuleContext) {",
         sw(ruleActions("init", ""), "rule") + "}",
         "",
         "// runAfter runs rule's @after action in its context localctx.",
-        s"func (p *$p) runAfter(rule int32, localctx antlr.ParserRuleContext) {",
+        s"func (g *$p) runAfter(rule int32, localctx antlr.ParserRuleContext) {",
         sw(ruleActions("after", "localctx.SetStop(p.GetTokenStream().LT(-1))\n\t\t"), "rule") + "}",
         "",
         implicitSetter(e),
+        "",
+        antlrPredicates(e, e.preds),
     ).MkString("\n") + "\n"
 }
+
+// asANTLR starts a function that runs the grammar's code, whose receiver is
+// g: in the code, p is the embedded ANTLR parser, as in ANTLR's generated
+// code, so a method of the grammar's members means the same as there even
+// where the galop parser has one of the same name.
+func asANTLR(e env) string = s"\tp := g.${e.names.ParserType()}\n\t_ = p\n"
 
 // implicitSetter emits setImplicit, which stores tok, or child's context, in
 // ctx's implicit label (PFXStateImplicit's encoding), as ANTLR's code does.
@@ -278,7 +287,7 @@ func implicitSetter(e env) string {
 // ANTLR's generated code evaluates them before the call.
 func contextArgs(e env, rule int) Array[string] = callSites(e).Filter((c) => calleeOf(e, c.State) == rule).Map((c) => {
     val code = translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Args.Text)
-    s"\t\tcase ${c.State}:\n\t\t\tlocalctx := parent\n\t\t\t_ = localctx\n\t\t\treturn New${e.names.Context(e.ruleName(rule))}(p.${e.names.ParserType()}, parent, invoking, ${strings.TrimSpace(code)})"
+    s"\t\tcase ${c.State}:\n\t\t\tlocalctx := parent\n\t\t\t_ = localctx\n\t\t\tp := p.${e.names.ParserType()}\n\t\t\treturn New${e.names.Context(e.ruleName(rule))}(p, parent, invoking, ${strings.TrimSpace(code)})"
 })
 
 // calleeOf is the rule state s calls.
@@ -397,4 +406,184 @@ func (p *PARSER) runInit(rule int32, localctx antlr.ParserRuleContext) {}
 func (p *PARSER) runAfter(rule int32, localctx antlr.ParserRuleContext) {}
 
 func (p *PARSER) setImplicit(ctx antlr.ParserRuleContext, label uint16, tok antlr.Token, child antlr.ParserRuleContext) {}
-`, "PARSER", e.parserType)
+
+`, "PARSER", e.parserType) + antlrPredicates(e, EmptyArray[predInfo]())
+
+// Semantic predicates. Prediction evaluates a predicate through sempred,
+// where ANTLR's would: the native flavor's runs the predicate's text as
+// written, the antlr flavor's calls ANTLR's generated Sempred. Where the
+// parse meets one, checkPredicate (the native flavor's rule functions and
+// error replay) or the walk's predicate hook evaluates it as ANTLR's
+// generated code does, and its fail option makes the error's message.
+
+// predInfo is a semantic predicate as its generated code needs it: its code
+// site and its fail option's value as written (`'message'` or `{code}`), if
+// any.
+struct predInfo(Site atn.CodeSite, Fail Option[string])
+
+// predicateInfo lists the semantic predicates of g, compiled to a, by number
+// (codegen.PredicateNumbers). A predicate's fail option is on its node: the
+// j-th predicate site of an outer alternative is the j-th predicate written
+// in it.
+func predicateInfo(g g4.Grammar, a atn.ATN) Array[predInfo] {
+    val rules = g.Rules.Filter((r) => !r.IsLexer())
+    val sites = a.Codes.Filter(_.Predicate)
+    sites.ZipWithIndex().Map((ci) => {
+        val c = ci.V1
+        val j = sites.Take(ci.V2).Filter((o) => o.Rule == c.Rule && o.Alt == c.Alt).Size()
+        val r = rules.Get(c.Rule)
+        val starts = g4.AltStarts(r.Alts, 0).Append(r.Nodes().Size())
+        val located = r.Located()
+        val nodes = ArrayTabulate(starts.Get(c.Alt + 1) - starts.Get(c.Alt), (k) => starts.Get(c.Alt) + k).Filter((n) => located.Get(n).Element match {
+            case g4.Predicate(_) => true
+            case _ => false
+        })
+        val fail = nodes.GetOption(j).FlatMap((n) => r.OptionsOf(n)).FlatMap((o) => o.Options.Find(_.Name == "fail")).Map(_.Value)
+        predInfo(c, fail)
+    })
+}
+
+// failMessage is the Go expression of a fail option's message: a string
+// literal's text, or the code's value, with code as code renders it.
+func failMessage(fail Option[string], code func(string) string) string = fail match {
+    case Some(v) if strings.HasPrefix(v, "'") => {
+        val body = strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'")
+        val text = atn.DecodeLiteral(body).Fold((_) => body, (cps) => cps.Map((cp) => string(rune(cp))).MkString(""))
+        strconv.Quote(text)
+    }
+    case Some(v) => code(strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
+    case None() => "\"\""
+}
+
+// switchOf is a switch over k returning each case's value, or "" when
+// there are none.
+func switchOf(cases Array[string]) string =
+    if (cases.IsEmpty()) "" else s"\tswitch k {\n${cases.MkString("\n")}\n\t}\n"
+
+// nativePredicates are the native flavor's sempred, predicateFail and
+// checkPredicate: each predicate's text and fail code as written, with p the
+// parser at the token the predicate is evaluated at.
+func nativePredicates(e env, preds Array[predInfo]) string {
+    val p = e.parserType
+    val tests = preds.ZipWithIndex().Map((pi) => s"\tcase ${pi.V2}:\n\t\treturn ${strings.TrimSpace(pi.V1.Site.Body)}")
+    val fails = preds.ZipWithIndex().Collect({ case (pi, k) if pi.Fail.IsDefined() =>
+        s"\tcase $k:\n\t\treturn ${failMessage(pi.Fail, (c) => strings.TrimSpace(c))}" })
+    val text = ArrayOf(
+        "// sempred evaluates semantic predicate k (see PFXPredText) at the current",
+        "// token, where prediction or the parse meets it.",
+        s"func (p *$p) sempred(k int32) bool {",
+        switchOf(tests) + "\treturn true\n}",
+        "",
+        "// predicateFail is the message of predicate k's fail option, once it failed;",
+        "// \"\" without one.",
+        s"func (p *$p) predicateFail(k int32) string {",
+        switchOf(fails) + "\treturn \"\"\n}",
+        "",
+        checkPredicate(p, "p.sempred(k)", "p.predicateFail(k)"),
+    ).MkString("\n")
+    strings.ReplaceAll(text, "PFX", e.pfx) + "\n"
+}
+
+// checkPredicate is checkPredicate, which evaluates predicate k where the
+// parse meets it with test, and makes its fail message with fail.
+func checkPredicate(parser string, test string, fail string) string = ArrayOf(
+    "// checkPredicate evaluates semantic predicate k where the parse meets it,",
+    "// and gives its fail option's message when it fails.",
+    s"func (p *$parser) checkPredicate(k int32) (bool, string) {",
+    s"\tif $test {",
+    "\t\treturn true, \"\"",
+    "\t}",
+    s"\treturn false, $fail",
+    "}",
+).MkString("\n")
+
+// antlrPredicates are the antlr flavor's runPredicate, predicateFail,
+// checkPredicate and sempred for a code grammar's predicates preds: the
+// first three run ANTLR's Go translation of the predicate (and of its fail
+// code) in the context localctx, as ANTLR's generated code checks it where
+// the parse meets it; sempred is ANTLR's prediction's evaluation, through
+// the embedded parser's Sempred.
+func antlrPredicates(e env, preds Array[predInfo]) string {
+    val p = e.parserType
+    val code = (c atn.CodeSite, text string) => strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), text))
+    val tests = preds.ZipWithIndex().Map((pi) => s"\tcase ${pi.V2}:\n\t\treturn ${code(pi.V1.Site, pi.V1.Site.Body)}")
+    val fails = preds.ZipWithIndex().Collect({ case (pi, k) if pi.Fail.IsDefined() =>
+        s"\tcase $k:\n\t\treturn ${failMessage(pi.Fail, (c) => code(pi.Site, c))}" })
+    val text = ArrayOf(
+        "// runPredicate evaluates semantic predicate k (see PFXPredText) where ANTLR's",
+        "// generated code checks it, in the context localctx.",
+        s"func (g *$p) runPredicate(k int32, localctx antlr.ParserRuleContext) bool {",
+        (if (tests.IsEmpty()) "" else asANTLR(e)) + switchOf(tests) + "\treturn true\n}",
+        "",
+        "// predicateFail is the message of predicate k's fail option, evaluated in",
+        "// the context localctx once the predicate failed; \"\" without one.",
+        s"func (g *$p) predicateFail(k int32, localctx antlr.ParserRuleContext) string {",
+        (if (fails.IsEmpty()) "" else asANTLR(e)) + switchOf(fails) + "\treturn \"\"\n}",
+        "",
+        checkPredicate(p, "p.runPredicate(k, p.GetParserRuleContext())", "p.predicateFail(k, p.GetParserRuleContext())"),
+        "",
+        if (preds.IsEmpty()) noSempred(p) else fill(antlrSempredSource, "PARSER", p, "ANTLRP", e.names.ParserType()),
+    ).MkString("\n")
+    strings.ReplaceAll(text, "PFX", e.pfx) + "\n"
+}
+
+// noSempred is sempred in a parser without semantic predicates, which
+// nothing calls.
+func noSempred(parser string) string =
+    s"// sempred evaluates a semantic predicate; this grammar has none.\nfunc (p *$parser) sempred(k int32) bool { return true }"
+
+// antlrSempredSource is the antlr flavor's sempred, for a grammar with
+// semantic predicates.
+val antlrSempredSource = `// PFXPredIndex is ANTLR's record of a semantic predicate: its rule, its
+// number among the grammar's predicates, and whether it refers to
+// attributes (isCtxDependent).
+type PFXPredIndex struct {
+	rule, pred int
+	ctxDep     bool
+}
+
+// PFXPredIndexes holds, by predicate, ANTLR's record of it, read from the
+// embedded parser's ATN once (see PFXReadPredIndexes).
+var PFXPredIndexes struct {
+	once sync.Once
+	list []PFXPredIndex
+}
+
+// PFXReadPredIndexes reads ANTLR's record of each semantic predicate from
+// the predicate transition of its state in ATN a. ANTLR's runtime exports
+// neither the ATN's states nor a transition's numbers, so they are read by
+// reflection, without calling anything; a runtime whose layout differs
+// fails here, as does a predicate galop takes for context-dependent where
+// ANTLR does not, or the other way round.
+func PFXReadPredIndexes(a *antlr.ATN) []PFXPredIndex {
+	PFXPredIndexes.once.Do(func() {
+		states := reflect.ValueOf(a).Elem().FieldByName("states")
+		want := reflect.TypeOf(antlr.PredicateTransition{})
+		for k, s := range PFXPredState {
+			st := states.Index(int(PFXANTLRStateOf(s))).Elem().Elem()
+			t := st.FieldByName("transitions").Index(0).Elem().Elem()
+			if t.Type() != want {
+				panic("galop: ANTLR's state " + fmt.Sprint(PFXANTLRStateOf(s)) + " has no predicate transition")
+			}
+			n := PFXPredIndex{int(t.FieldByName("ruleIndex").Int()), int(t.FieldByName("predIndex").Int()), t.FieldByName("isCtxDependent").Bool()}
+			if n.ctxDep != PFXPredCtxDep[k] {
+				panic("galop: ANTLR and galop disagree on whether predicate {" + PFXPredText[k] + "}? refers to attributes")
+			}
+			PFXPredIndexes.list = append(PFXPredIndexes.list, n)
+		}
+	})
+	return PFXPredIndexes.list
+}
+
+// sempred evaluates semantic predicate k for prediction as ANTLR's does
+// (Predicate.evaluate): with the embedded parser's Sempred, in the parser's
+// current context if the predicate refers to attributes, or in none. The
+// embedded parser is where prediction found it (see predicting).
+func (p *PARSER) sempred(k int32) bool {
+	n := PFXReadPredIndexes(p.GetATN())[k]
+	var localctx antlr.RuleContext
+	if n.ctxDep {
+		localctx = p.GetParserRuleContext()
+	}
+	return p.ANTLRP.Sempred(localctx, n.rule, n.pred)
+}`

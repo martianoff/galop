@@ -9,6 +9,7 @@ import (
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/brackets"
+    "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/guess"
     "github.com/martianoff/galop/lexgen"
     "github.com/martianoff/galop/repair"
@@ -40,6 +41,8 @@ struct env(
     // code is set for a grammar with code the antlr flavor runs (see
     // code_emit.gala).
     code Option[codeInfo] = None[codeInfo](),
+    // preds are the parser's semantic predicates, by number.
+    preds Array[predInfo] = EmptyArray[predInfo](),
 )
 
 // Flavor is the output style of the Go target (see GoFlavors).
@@ -85,7 +88,8 @@ func antlrParser(e env, pkg string, version string, grammarFile string) string {
     val code = if (e.hasCode()) codeFunctions(e) else ""
     val strconvImport = if (strings.Contains(code, "strconv.")) ArrayOf("\"strconv\"") else EmptyArray[string]()
     val userImports = if (e.hasCode()) headerImports(e, code) else EmptyArray[string]()
-    val imports = ArrayOf("\"encoding/binary\"", "\"fmt\"", "\"math/bits\"", "\"slices\"").AppendAll(strconvImport)
+    val reflectImport = if (e.preds.NonEmpty()) ArrayOf("\"reflect\"") else EmptyArray[string]()
+    val imports = ArrayOf("\"encoding/binary\"", "\"fmt\"", "\"math/bits\"").AppendAll(reflectImport).AppendAll(ArrayOf("\"slices\"")).AppendAll(strconvImport)
         .AppendAll(ArrayOf("\"strings\"", "\"sync\"", "\"sync/atomic\"", "", "\"github.com/antlr4-go/antlr/v4\""))
         .AppendAll(if (userImports.IsEmpty()) EmptyArray[string]() else ArrayOf("").AppendAll(userImports))
     val parts = ArrayOf(
@@ -554,7 +558,12 @@ func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
         .AppendAll(emitSteps(e, body, ind + "\t", loopScope(sc, body)))
         .Append(s"$ind}")
     case atn.RunAction(body, _) => ArrayOf(ind + strings.TrimSpace(body))
-    case atn.CheckPredicate(body, _) => ArrayOf(s"${ind}if !(${strings.TrimSpace(body)}) {", s"$ind\tp.noViableAlt(-1)", s"$ind}")
+    // Only the native flavor's rules check predicates: the antlr flavor's
+    // walk parses a grammar with code.
+    case atn.CheckPredicate(_, state) => {
+        val k = codegen.PredicateNumbers(e.parser).GetOrElse(state, -1)
+        ArrayOf(s"${ind}if ok, fail := p.checkPredicate($k); !ok {", s"$ind\tp.failedPredicate($state, $k, fail)", s"$ind}")
+    }
     // A rewritten left-recursive rule's steps.
     case atn.CheckPrecedence(level) => ArrayOf(s"${ind}if $level < _p {", s"$ind\tp.noViableAlt(-1)", s"$ind}")
     case atn.RecursionStart(label, left) => e.flavor match {
@@ -742,7 +751,12 @@ func groupsOn(e env) string =
 // early may succeed with the lowest alternative of an SLL conflict, where
 // ANTLR's full-context prediction drops an alternative that ended the entry
 // rule once another one ends it further on.
-func llFirst(e env) string = s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]"
+//
+// A grammar with semantic predicates parses in LL mode from its first pass
+// too: a pass in SLL mode would evaluate its predicates where ANTLR's LL
+// parse does not, and run its actions a second time once LL mode reruns it.
+func llFirst(e env) string =
+    if (e.preds.NonEmpty()) "\n\tp.ll = true" else s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]"
 
 // resetPass clears what one pass of a parse leaves behind (see attempt): the
 // call stack, the conflict count and the guess points met; and it counts the

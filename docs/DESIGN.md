@@ -714,8 +714,7 @@ about 15,000.
 A repair replays the parse, which would run embedded actions more often than
 ANTLR's two passes do, and its argument needs a successful parse to end at
 EOF and prediction without semantic predicates. So the generator enables it
-only for grammars without actions, predicates or left recursion (the Go target
-rejects the last two today anyway), and an entry rule repairs only if every
+only for grammars without actions, predicates or left recursion, and an entry rule repairs only if every
 way through it ends by matching EOF (others rerun in LL mode, as ANTLR's prefix
 parses drop configurations that end early). An entry rule that some rule it
 calls can call again also reruns: there a full-context merge can drop the
@@ -756,7 +755,11 @@ first inputs' states for good, and every later prediction it lacked ran
 uncached. `PFXFullStats` reports its states, the most any generation held and
 the resets; `PFXFullReset` empties it; `PFXFullMaxStates`,
 `PFXFullMaxContexts`, `PFXFullMaxConfigs` and `PFXFullMaxFrames` set the
-bounds. It speeds up the
+bounds. A start state that collects a semantic predicate is not cached (its
+key is marked so): its configurations depend on what the predicate evaluates
+to. Which predicates a start state collects depends only on its key, and no
+later state collects any, so every other prediction of such a grammar is
+cached as before. It speeds up the
 conflicts the repair checks, and the whole-input rerun where that still runs.
 
 ### Why the first pass is exact
@@ -1189,10 +1192,11 @@ syntax error, after the code ANTLR runs before reporting it has run. The
 generated parser has no rule functions of its own then. On
 `differential/attrs`, whose actions format strings and read token text,
 that walk takes about 15% longer than ANTLR's generated parser (14.3 ms
-against 12.4 ms for 500 lines). **Not supported yet:** predicates (their
-evaluation in prediction) and arguments of a left-recursive rule (ANTLR
-passes them through each recursion context); the native flavor runs plain
-actions in its rule functions, as before, and rejects the rest; the Python
+against 12.4 ms for 500 lines). Semantic predicates are evaluated as the
+next section describes. **Not supported yet:** arguments of a left-recursive
+rule (ANTLR passes them through each recursion context); the native flavor
+runs plain actions in its rule functions, as before, and rejects the rest
+(and actions in a grammar with predicates); the Python
 antlr flavor falls back to ANTLR's own parser for such grammars, and the
 native Python and TypeScript modules reject them.
 
@@ -1200,6 +1204,82 @@ native Python and TypeScript modules reject them.
 grammar with every kind of reference: what the actions see, in order, the
 tree, the return value and the syntax errors, on valid programs and 2000
 mutants, and what `Parse<Rule>` returns and runs before its error.
+
+### Semantic predicates
+
+A semantic predicate `{...}?` in a parser rule is checked where the parse
+meets it, and evaluated by prediction where ANTLR 4.13.1's Go runtime
+evaluates it (`parser_atn_simulator.go`):
+
+- **Which predicates count.** Prediction collects predicates only while it
+  computes a start state, and a closure path collects none past an action
+  (`continueCollecting`). A predicate that reads `$` attributes
+  (`isCtxDependent`) counts only at depth 0, in the decision's own rule
+  invocation, whose context it would read; any other counts at any depth,
+  through calls and through returns into the caller. ANTLR's rewrite of a
+  left-recursive rule puts an empty action before its first primary
+  alternative, so prediction collects no predicate there; galop keeps that
+  action, with no code, in grammars with predicates.
+- **Full context** evaluates a collected predicate at once, with the input
+  at the decision's start: a failing path is dropped.
+- **SLL** ANDs it into the configuration's semantic context. Where a state
+  accepts, or conflicts with LL fallback, the predicates are evaluated
+  (`predicateDFAState`): an alternative passes if one of its configurations
+  has no predicate or one that holds. At an accept state none passing is no
+  viable alternative at the decision's first token, and otherwise the lowest
+  passing alternative wins; at a conflict exactly one passing alternative
+  wins, and otherwise full-context prediction decides. A failed prediction's
+  fallback (`getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule`)
+  prefers an alternative whose predicates hold.
+- **Failing in the parse.** A predicate that does not hold where the parse
+  meets it is ANTLR's `FailedPredicateException`: `rule r failed predicate:
+  {text}?`, or the `<fail=...>` option's message (a string, or code that
+  makes one).
+
+**The runtime.** A configuration carries a semantic context, an index into
+a table of interned conjunctions of predicate numbers (0 is none). The
+static closure lists a predicate as an item of its own (`ClosPred`), and an
+action too (`ClosAction`), past which the closure collects no predicate; a
+grammar without predicates gets
+neither, and its tables are as before. The closure's busy set keys a
+configuration by its semantic context too, and by whether it is collecting.
+An SLL state that accepts or conflicts keeps its alternatives' predicates,
+and every prediction that reaches it evaluates them, as ANTLR evaluates
+them on every prediction through a predicated DFA state. A grammar with
+predicates is parsed in LL mode from the start: a guessing first pass and
+an LL rerun would evaluate predicates (and run actions) twice. The
+full-context cache skips only the start states that collect a predicate.
+
+**The flavors.** In the antlr flavor a predicate is ANTLR's translation of
+its code, run in ANTLR's context: where the parse meets it, galop's own
+function evaluates it, and prediction calls the embedded ANTLR parser's
+`Sempred` with ANTLR's rule and predicate numbers, read from ANTLR's ATN
+(the fields are unexported, so by reflection, once per process), so a
+predicate that reads `$` attributes sees ANTLR's contexts. The native
+flavor runs a predicate's text as Go in a method of its parser (`p`), with
+no `$` references. It rejects actions in a grammar with predicates, since
+its error recovery runs no action and a predicate may read what an action
+sets; and its `Parse<Rule>WithRecovery` parses a second time after a
+syntax error, evaluating predicates again, so they should have no side
+effects. The converter to the native tree (`nativePackage`) aligns ANTLR's
+tree without evaluating predicates, so a grammar with them gets none.
+
+**Differences from ANTLR.** How often a predicate is evaluated can differ:
+ANTLR's closure order and busy set are not galop's, and ANTLR's Go runtime
+evaluates the predicates of a conjunction in the order of a hash set.
+Predicates with side effects can therefore see different counts; the
+checks below found none in their grammars.
+
+`differential/preds` compares the antlr flavor with ANTLR's Go target on a
+grammar whose predicates read members, the next tokens, labels and
+attributes and state that actions change, with fail options of both kinds,
+in decisions settled by SLL, by full-context prediction and by a
+left-recursive rule's precedence: what the actions see, in order, the tree
+and the syntax errors on valid programs and 3,000 mutants, and
+`ParseProg`'s first error. It also compares the native flavor with ANTLR on
+a grammar of side-effect-free predicates, on 3,000 inputs. Synnax's Arc
+grammar, whose predicates read the token stream, gives ANTLR's tree and
+errors on the project's 167 test inputs and 835 mutants of them.
 
 ## Lexer (`lexgen`)
 
@@ -2375,8 +2455,8 @@ The mapping:
   matches of the same children. A state that failed at a child is not tried
   there again, so the search is polynomial. A node whose rule ANTLR's parser
   recovered an error in, or that does not align, falls back to the fields.
-  The aligner runs no semantic predicates; the Go target rejects grammars
-  with them, so no converter meets one.
+  The aligner runs no semantic predicates, so a grammar with them gets no
+  converter.
 - **Errors.** ANTLR's error nodes become error tokens. A made-up token (token
   index -1) becomes a conjured token.
 
