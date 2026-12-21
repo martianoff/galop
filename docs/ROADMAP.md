@@ -250,13 +250,12 @@ Python and TypeScript targets and the Java antlr flavor, see [design](DESIGN.md#
 and [superclass](DESIGN.md#a-lexers-superclass)) are done; the
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
-`@init`, `@after` and attribute references) and semantic predicates run in the Go
-target's antlr flavor and the native Python and TypeScript parsers as ANTLR runs
-them; the Go native flavor runs predicates in grammars without actions. A parse of a
+`@init`, `@after` and attribute references) and semantic predicates run in both Go
+flavors and the native Python and TypeScript parsers as ANTLR runs them. A parse of a
 grammar whose only code is predicates starts with an exact SLL pass, as one without
 does, so galop is faster than ANTLR's SLL-then-LL route on such grammars too. What
-blocks the most now: parser code in the Go native flavor, and the superClass option
-(a parser class extending ANTLR's runtime).
+blocks the most now: the superClass option (a parser class extending ANTLR's
+runtime), in the native flavors.
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with

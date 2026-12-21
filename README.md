@@ -726,8 +726,8 @@ sources for a `go_library`.
   references in parser code (`$x`, `$v = e;`, `$ctx`, `$text`, `$start`,
   `$stop`, `$ID.text`, `$ID.int`, `$e.v`, `$e.text`, `$label`, `$list`,
   `$r::x`), with ANTLR's errors for references that resolve to nothing (57,
-  63-67, 79, 80, 135); in the Go target's `antlr` flavor (see
-  [below](#code-in-parser-rules))
+  63-67, 79, 80, 135); in both Go flavors and the Python and TypeScript
+  native parsers (see [below](#code-in-parser-rules))
 - element options on terminals, rule references, `.`, actions and predicates
   (`ID<x>`, `e<p=2>`, `{...}?<fail='msg'>`), with ANTLR's warnings 83 and 157;
   as in ANTLR, they do not change what the grammar matches
@@ -790,6 +790,35 @@ Go target on a grammar with each kind of reference
 time going to the grammar's own code. The `Parse<Rule>` method stops at the
 first syntax error, once the code before it has run.
 
+The `native` flavor, the default, runs it the same way: the code is ANTLR's
+Go translation of it, in a `<Grammar>Parser` type (`ExprParser`) with the
+`@members`, ANTLR's constants and the parser methods code calls
+(`p.GetTokenStream().LT(1)`, `GetCurrentToken`, `GetParserRuleContext`,
+`NotifyErrorListeners`, `Precpred`, `GetInvokingContext`, ...), on contexts
+shaped like ANTLR's (`IExprContext`, `AddContext`, with the getters `GetE`,
+`AllID`, `Expr(i)`), whose runtime types are generated in the package with
+the native prefix (`ExprParserRuleContext`, `ExprCommonToken`).
+`NewExprParser(ExprLex(src)).Prog(args)` runs the code and returns the
+rule's context; the parser's `Errors()` and `Root()` are the syntax errors
+and the native tree, built in the same walk. `ParseProg(ts, args)` and
+`ParseProgWithRecovery(ts, args)` return the native tree, as for a grammar
+without code. It is checked against ANTLR's Go target on `differential/attrs`,
+`differential/preds` and `differential/lexcode` (code in the lexer and the
+parser): what the code sees, the contexts' tree, the native tree and every
+error, on valid programs and thousands of mutants. Lex and parse, warm, one
+goroutine (GOMAXPROCS=1), Go 1.23 on the machine above, the median of 21
+rounds:
+
+| Grammar with code | ANTLR 4.13.1, LL (default) | galop `antlr` flavor | galop `native` flavor |
+|---|---:|---:|---:|
+| Attrs.g4, the performance gate's 40 programs (179 KB), an action, `@init` or `@after` on every statement | 66 ms | 63 ms (1.05×) | 58 ms (1.14×) |
+
+The actions format strings on every statement, which is most of the time on
+both sides. The superClass, contextSuperClass and TokenLabelType options are
+rejected in the native flavor, since the types they name extend ANTLR's
+runtime, and so are arguments of a left-recursive rule, in both (see
+[design](docs/DESIGN.md#code-in-parser-rules)).
+
 Semantic predicates (`{...}?`, with `<fail=...>`) decide alternatives
 where ANTLR's prediction evaluates them: at the decision, at the input
 position where it starts, in SLL and full-context prediction alike, with
@@ -801,18 +830,19 @@ are ANTLR's translation of the code, and prediction calls ANTLR's own
 `Sempred`; this is checked against ANTLR's Go target on
 `differential/preds`, a grammar whose predicates read members, the next
 tokens, attributes and state that actions change. The `native` flavor runs
-a predicate's text as Go in the generated package, with `p` the native
-parser, and checks the same on a grammar whose predicates read package
-state. It rejects actions in a grammar with predicates, since its error
-recovery runs no action and a predicate may read what one sets; and it
-evaluates a predicate again when it parses input with a syntax error a
-second time, so its predicates should have no side effects. A grammar with
-predicates gets no converter (`nativePackage`), which picks alternatives
-without evaluating them.
+the same grammar as a code grammar, as above. In a grammar whose only code is
+predicates that read no attribute, it runs a predicate's text as Go in the
+generated package, with `p` the native parser, and checks the same on a
+grammar whose predicates read package state; it evaluates such a predicate
+again when it parses input with a syntax error a second time, so those
+predicates should have no side effects. A grammar with predicates gets no
+converter (`nativePackage`), which picks alternatives without evaluating
+them.
 
 A parse of a grammar with predicates starts with a pass in SLL mode, as one
 without does, when its entry rule ends with EOF and the grammar runs no code
-but predicates (in the `antlr` flavor; the `native` flavor runs none): it
+but predicates (in the `antlr` flavor; in the `native` flavor, predicates
+that read no attribute): it
 takes ANTLR's LL tree, and LL mode parses only input that pass fails on (see
 [design](docs/DESIGN.md#semantic-predicates)). ANTLR's default LL mode
 settles such grammars with full-context prediction on most statements, and

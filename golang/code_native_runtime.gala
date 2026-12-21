@@ -1,0 +1,1196 @@
+package golang
+
+// nativeCodeRuntime is the part of ANTLR's Go runtime a code grammar's code
+// reads, for the native flavor: tokens, the token stream, parse trees and
+// contexts, and the parser, each named as ANTLR names it with the grammar's
+// exported prefix (`antlr.Token` is `*@X@CommonToken`, `antlr.TokenStream`
+// `*@X@TokenStream`, `antlr.ParserRuleContext` `@X@ParserRuleContext`, and so
+// on), with the methods of ANTLR's that galop's parse can answer. @XP@ is
+// ANTLR's parser type; PFX, PARSER and @X@ are filled as in
+// nativeCoreTemplate.
+//
+// The contexts are built by the recovering walk (see the hooks below) as
+// ANTLR's generated code builds them, and the code runs where that code runs
+// it; the runtime reads the walk's state (its current token, rule contexts
+// and ATN state) rather than keep its own.
+val nativeCodeRuntime = `
+// @X@CommonToken is a token as ANTLR's CommonToken shows it to a grammar's
+// code. Its index (GetTokenIndex) counts every token the lexer emitted, on
+// any channel, and its start and stop are code point offsets in the input,
+// as in ANTLR. The parser makes one per token, when code first reads it, so
+// a token is the same pointer however it is reached. A token ANTLR's error
+// recovery made up has index, start and stop -1.
+type @X@CommonToken struct {
+	tokenType, channel  int
+	start, stop         int
+	index, line, column int
+	// text is what SetText set, input the token's text in the input.
+	text, input string
+	// pos is the token's index in the parser's tokens (@X@Tokens.Tokens),
+	// -1 for an off-channel token or one error recovery made up.
+	pos int
+}
+
+// GetTokenType is the token's type.
+func (t *@X@CommonToken) GetTokenType() int { return t.tokenType }
+
+// GetChannel is the token's channel.
+func (t *@X@CommonToken) GetChannel() int { return t.channel }
+
+// GetStart is the code point offset of the token's first character.
+func (t *@X@CommonToken) GetStart() int { return t.start }
+
+// GetStop is the code point offset of the token's last character.
+func (t *@X@CommonToken) GetStop() int { return t.stop }
+
+// GetLine is the token's line, from 1.
+func (t *@X@CommonToken) GetLine() int { return t.line }
+
+// GetColumn is the token's column, in code points from 0.
+func (t *@X@CommonToken) GetColumn() int { return t.column }
+
+// GetTokenIndex is the token's index among all the tokens the lexer emitted.
+func (t *@X@CommonToken) GetTokenIndex() int { return t.index }
+
+// SetTokenIndex sets the token's index.
+func (t *@X@CommonToken) SetTokenIndex(v int) { t.index = v }
+
+// GetText is the token's text: what SetText set, or its text in the input
+// ("<EOF>" for EOF).
+func (t *@X@CommonToken) GetText() string {
+	if t.text != "" {
+		return t.text
+	}
+	return t.input
+}
+
+// SetText sets the token's text.
+func (t *@X@CommonToken) SetText(s string) { t.text = s }
+
+// String is the token as ANTLR's CommonToken.String shows it:
+// [@index,start:stop='text',<type>,line:column].
+func (t *@X@CommonToken) String() string {
+	txt := t.GetText()
+	if txt != "" {
+		txt = strings.ReplaceAll(txt, "\n", "\\n")
+		txt = strings.ReplaceAll(txt, "\r", "\\r")
+		txt = strings.ReplaceAll(txt, "\t", "\\t")
+	} else {
+		txt = "<no text>"
+	}
+	ch := ""
+	if t.channel > 0 {
+		ch = ",channel=" + strconv.Itoa(t.channel)
+	}
+	return "[@" + strconv.Itoa(t.index) + "," + strconv.Itoa(t.start) + ":" + strconv.Itoa(t.stop) + "='" +
+		txt + "',<" + strconv.Itoa(t.tokenType) + ">" + ch + "," + strconv.Itoa(t.line) + ":" + strconv.Itoa(t.column) + "]"
+}
+
+// @X@Interval is a range of token indexes, both ends included, as ANTLR's
+// Interval; {-1, -2} is none.
+type @X@Interval struct {
+	Start, Stop int
+}
+
+// @X@TokenStream is the parser's tokens as ANTLR's CommonTokenStream shows
+// them to a grammar's code, at the parser's current token: LT(1) is the
+// token the parser is at, LT(-1) the on-channel token before it.
+type @X@TokenStream struct {
+	ts *@X@Tokens
+	b  *@X@BaseParser
+	// all is every token in the order the lexer emitted them: i >= 0 for
+	// ts.Tokens[i], -h-1 for ts.Hidden[h]; at and hiddenAt are the indexes
+	// in all of ts.Tokens and ts.Hidden. toks holds ts.Tokens's tokens, made
+	// as code first reads each (a type of 0 is one not made yet), and hidden
+	// those of ts.Hidden made so far. They are built when code first reads a
+	// token.
+	all          []int32
+	at, hiddenAt []int32
+	toks         []@X@CommonToken
+	hidden       []*@X@CommonToken
+	// runes is the code point offset of each byte offset of the input, for
+	// input that is not ASCII; ascii is 0 until known, 1 for ASCII, 2 not.
+	runes []int32
+	ascii int8
+}
+
+// layout lists the tokens in the order the lexer emitted them.
+func (s *@X@TokenStream) layout() {
+	if s.all != nil {
+		return
+	}
+	ts := s.ts
+	s.all = make([]int32, 0, len(ts.Tokens)+len(ts.Hidden))
+	s.at, s.hiddenAt = make([]int32, len(ts.Tokens)), make([]int32, len(ts.Hidden))
+	s.toks, s.hidden = make([]@X@CommonToken, len(ts.Tokens)), make([]*@X@CommonToken, len(ts.Hidden))
+	h := 0
+	for i := range ts.Tokens {
+		for ; h < len(ts.Hidden) && int(ts.Hidden[h].Next) <= i; h++ {
+			s.hiddenAt[h] = int32(len(s.all))
+			s.all = append(s.all, int32(-h-1))
+		}
+		s.at[i] = int32(len(s.all))
+		s.all = append(s.all, int32(i))
+	}
+	for ; h < len(ts.Hidden); h++ {
+		s.hiddenAt[h] = int32(len(s.all))
+		s.all = append(s.all, int32(-h-1))
+	}
+}
+
+// offsets are the code point offsets of the first character of the text
+// from byte start to byte end and of its last.
+func (s *@X@TokenStream) offsets(start, end int32) (int, int) {
+	src := s.ts.Src
+	if s.ascii == 0 {
+		s.ascii = 1
+		for i := 0; i < len(src); i++ {
+			if src[i] >= utf8.RuneSelf {
+				s.ascii = 2
+				break
+			}
+		}
+		if s.ascii == 2 {
+			// ANTLR's input stream reads a byte that is not part of a valid
+			// encoding as one code point, as DecodeRuneInString does.
+			s.runes = make([]int32, len(src)+1)
+			n := int32(0)
+			for i := 0; i < len(src); n++ {
+				_, size := utf8.DecodeRuneInString(src[i:])
+				for j := 0; j < size; j++ {
+					s.runes[i+j] = n
+				}
+				i += size
+			}
+			s.runes[len(src)] = n
+		}
+	}
+	if s.ascii == 1 {
+		return int(start), int(end) - 1
+	}
+	return int(s.runes[start]), int(s.runes[end]) - 1
+}
+
+// token is ts.Tokens[i] as a token code sees.
+func (s *@X@TokenStream) token(i int) *@X@CommonToken {
+	s.layout()
+	t := &s.toks[i]
+	if t.tokenType != 0 {
+		return t
+	}
+	tok := &s.ts.Tokens[i]
+	*t = @X@CommonToken{tokenType: int(tok.Type), index: int(s.at[i]), line: int(tok.Line), column: int(tok.Column), input: s.ts.Text(i), pos: i}
+	t.start, t.stop = s.offsets(tok.Start, tok.End)
+	return t
+}
+
+// hiddenToken is ts.Hidden[h] as a token code sees.
+func (s *@X@TokenStream) hiddenToken(h int) *@X@CommonToken {
+	s.layout()
+	if t := s.hidden[h]; t != nil {
+		return t
+	}
+	tok := &s.ts.Hidden[h]
+	t := &@X@CommonToken{tokenType: int(tok.Type), channel: int(tok.Channel), index: int(s.hiddenAt[h]), line: int(tok.Line), column: int(tok.Column), input: s.ts.HiddenText(h), pos: -1}
+	t.start, t.stop = s.offsets(tok.Start, tok.End)
+	s.hidden[h] = t
+	return t
+}
+
+// pos is the index in ts.Tokens of the parser's current token.
+func (s *@X@TokenStream) pos() int {
+	if s.b.g == nil {
+		return s.b.pos
+	}
+	return s.b.g.pos
+}
+
+// LT is the k-th on-channel token from the current one: LT(1) is the current
+// token, LT(2) the next, LT(-1) the one before it; nil for LT(0) and before
+// the first token. Past the end it is EOF.
+func (s *@X@TokenStream) LT(k int) *@X@CommonToken {
+	pos := s.pos()
+	switch {
+	case k == 0:
+		return nil
+	case k < 0:
+		if pos+k < 0 {
+			return nil
+		}
+		return s.token(pos + k)
+	}
+	return s.token(min(pos+k-1, len(s.ts.Tokens)-1))
+}
+
+// LA is the type of LT(k), 0 where LT(k) is nil.
+func (s *@X@TokenStream) LA(k int) int {
+	if t := s.LT(k); t != nil {
+		return t.tokenType
+	}
+	return 0
+}
+
+// Get is the token of index index.
+func (s *@X@TokenStream) Get(index int) *@X@CommonToken {
+	s.layout()
+	if index < 0 || index >= len(s.all) {
+		panic("token index " + strconv.Itoa(index) + " out of range 0.." + strconv.Itoa(len(s.all)-1))
+	}
+	if c := s.all[index]; c >= 0 {
+		return s.token(int(c))
+	} else {
+		return s.hiddenToken(int(-c - 1))
+	}
+}
+
+// Index is the index of the current token.
+func (s *@X@TokenStream) Index() int {
+	s.layout()
+	return int(s.at[s.pos()])
+}
+
+// Size is the number of tokens, on all channels, EOF included.
+func (s *@X@TokenStream) Size() int {
+	s.layout()
+	return len(s.all)
+}
+
+// GetAllTokens are all the tokens, on all channels.
+func (s *@X@TokenStream) GetAllTokens() []*@X@CommonToken {
+	out := make([]*@X@CommonToken, s.Size())
+	for i := range out {
+		out[i] = s.Get(i)
+	}
+	return out
+}
+
+// GetTextFromInterval is the text of the tokens in iv, on all channels, up
+// to EOF.
+func (s *@X@TokenStream) GetTextFromInterval(iv @X@Interval) string {
+	start, stop := iv.Start, iv.Stop
+	if start < 0 || stop < 0 {
+		return ""
+	}
+	stop = min(stop, s.Size()-1)
+	var b strings.Builder
+	for i := start; i <= stop; i++ {
+		t := s.Get(i)
+		if t.tokenType == @EOF@ {
+			break
+		}
+		b.WriteString(t.GetText())
+	}
+	return b.String()
+}
+
+// GetAllText is the text of all the tokens.
+func (s *@X@TokenStream) GetAllText() string {
+	return s.GetTextFromInterval(@X@Interval{0, s.Size() - 1})
+}
+
+// GetTextFromTokens is the text from token start through token end, on all
+// channels; "" if either is nil.
+func (s *@X@TokenStream) GetTextFromTokens(start, end *@X@CommonToken) string {
+	if start == nil || end == nil {
+		return ""
+	}
+	return s.GetTextFromInterval(@X@Interval{start.index, end.index})
+}
+
+// GetTextFromRuleContext is the text of the tokens ctx spans.
+func (s *@X@TokenStream) GetTextFromRuleContext(ctx @X@RuleContext) string {
+	return s.GetTextFromInterval(ctx.GetSourceInterval())
+}
+
+// GetHiddenTokensToRight are the off-channel tokens after token tokenIndex
+// up to the next on-channel token, on channel channel (-1: any), or nil.
+func (s *@X@TokenStream) GetHiddenTokensToRight(tokenIndex, channel int) []*@X@CommonToken {
+	var out []*@X@CommonToken
+	for i := tokenIndex + 1; i < s.Size(); i++ {
+		t := s.Get(i)
+		if t.channel == 0 {
+			break
+		}
+		if channel == -1 || t.channel == channel {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// GetHiddenTokensToLeft are the off-channel tokens before token tokenIndex
+// back to the previous on-channel token, on channel channel (-1: any), or
+// nil.
+func (s *@X@TokenStream) GetHiddenTokensToLeft(tokenIndex, channel int) []*@X@CommonToken {
+	var out []*@X@CommonToken
+	for i := tokenIndex - 1; i >= 0; i-- {
+		t := s.Get(i)
+		if t.channel == 0 {
+			break
+		}
+		if channel == -1 || t.channel == channel {
+			out = append(out, t)
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// @X@ParseTree is a node of the tree of contexts and terminal nodes code
+// sees: ANTLR's Tree, SyntaxTree and ParseTree.
+type @X@ParseTree interface {
+	GetParent() @X@ParseTree
+	SetParent(@X@ParseTree)
+	GetPayload() interface{}
+	GetChild(i int) @X@ParseTree
+	GetChildCount() int
+	GetChildren() []@X@ParseTree
+	GetSourceInterval() @X@Interval
+	GetText() string
+	ToStringTree(ruleNames []string, recog @X@Recognizer) string
+}
+
+// @X@TerminalNode is a token in the tree.
+type @X@TerminalNode interface {
+	@X@ParseTree
+	GetSymbol() *@X@CommonToken
+}
+
+// @X@ErrorNode is a token error recovery consumed or made up.
+type @X@ErrorNode interface {
+	@X@TerminalNode
+	errorNode()
+}
+
+// @X@TerminalNodeImpl is a terminal node, as ANTLR's.
+type @X@TerminalNodeImpl struct {
+	parentCtx @X@ParseTree
+	symbol    *@X@CommonToken
+}
+
+// @X@NewTerminalNodeImpl makes a terminal node of symbol.
+func @X@NewTerminalNodeImpl(symbol *@X@CommonToken) *@X@TerminalNodeImpl {
+	return &@X@TerminalNodeImpl{symbol: symbol}
+}
+
+func (t *@X@TerminalNodeImpl) GetChild(_ int) @X@ParseTree { return nil }
+
+func (t *@X@TerminalNodeImpl) GetChildren() []@X@ParseTree { return nil }
+
+func (t *@X@TerminalNodeImpl) GetChildCount() int { return 0 }
+
+func (t *@X@TerminalNodeImpl) GetSymbol() *@X@CommonToken { return t.symbol }
+
+func (t *@X@TerminalNodeImpl) GetParent() @X@ParseTree { return t.parentCtx }
+
+func (t *@X@TerminalNodeImpl) SetParent(tree @X@ParseTree) { t.parentCtx = tree }
+
+func (t *@X@TerminalNodeImpl) GetPayload() interface{} { return t.symbol }
+
+func (t *@X@TerminalNodeImpl) GetSourceInterval() @X@Interval {
+	if t.symbol == nil {
+		return @X@Interval{-1, -2}
+	}
+	return @X@Interval{t.symbol.index, t.symbol.index}
+}
+
+func (t *@X@TerminalNodeImpl) GetText() string { return t.symbol.GetText() }
+
+func (t *@X@TerminalNodeImpl) String() string {
+	if t.symbol.tokenType == @EOF@ {
+		return "<EOF>"
+	}
+	return t.symbol.GetText()
+}
+
+func (t *@X@TerminalNodeImpl) ToStringTree(_ []string, _ @X@Recognizer) string { return t.String() }
+
+// @X@ErrorNodeImpl is an error node, as ANTLR's.
+type @X@ErrorNodeImpl struct {
+	*@X@TerminalNodeImpl
+}
+
+// @X@NewErrorNodeImpl makes an error node of token.
+func @X@NewErrorNodeImpl(token *@X@CommonToken) *@X@ErrorNodeImpl {
+	return &@X@ErrorNodeImpl{@X@NewTerminalNodeImpl(token)}
+}
+
+func (e *@X@ErrorNodeImpl) errorNode() {}
+
+// @X@RuleContext is a rule's context: ANTLR's RuleContext, which galop's
+// contexts are all ParserRuleContexts of.
+type @X@RuleContext = @X@ParserRuleContext
+
+// @X@ParserRuleContext is a rule's context, as ANTLR's ParserRuleContext.
+type @X@ParserRuleContext interface {
+	@X@ParseTree
+	GetInvokingState() int
+	SetInvokingState(int)
+	GetRuleIndex() int
+	IsEmpty() bool
+	GetAltNumber() int
+	SetAltNumber(altNumber int)
+	String(ruleNames []string, stop @X@RuleContext) string
+	GetRuleContext() @X@RuleContext
+	SetException(@X@RecognitionException)
+	AddTokenNode(token *@X@CommonToken) *@X@TerminalNodeImpl
+	AddErrorNode(badToken *@X@CommonToken) *@X@ErrorNodeImpl
+	SetStart(*@X@CommonToken)
+	GetStart() *@X@CommonToken
+	SetStop(*@X@CommonToken)
+	GetStop() *@X@CommonToken
+	AddChild(child @X@RuleContext) @X@RuleContext
+	RemoveLastChild()
+	GetToken(ttype int, i int) @X@TerminalNode
+	GetTokens(ttype int) []@X@TerminalNode
+}
+
+// @X@BaseParserRuleContext is what every context embeds, as ANTLR's
+// BaseParserRuleContext.
+type @X@BaseParserRuleContext struct {
+	parentCtx     @X@RuleContext
+	invokingState int
+	RuleIndex     int
+	start, stop   *@X@CommonToken
+	exception     @X@RecognitionException
+	children      []@X@ParseTree
+}
+
+// @X@NewBaseParserRuleContext makes a context of parent, called from state
+// invokingStateNumber.
+func @X@NewBaseParserRuleContext(parent @X@ParserRuleContext, invokingStateNumber int) *@X@BaseParserRuleContext {
+	prc := new(@X@BaseParserRuleContext)
+	@X@InitBaseParserRuleContext(prc, parent, invokingStateNumber)
+	return prc
+}
+
+// @X@InitBaseParserRuleContext sets prc up as a context of parent, called
+// from state invokingStateNumber (-1 without a parent).
+func @X@InitBaseParserRuleContext(prc *@X@BaseParserRuleContext, parent @X@ParserRuleContext, invokingStateNumber int) {
+	prc.parentCtx = parent
+	if parent == nil {
+		prc.invokingState = -1
+	} else {
+		prc.invokingState = invokingStateNumber
+	}
+	prc.RuleIndex = -1
+	prc.children = nil
+	prc.start, prc.stop = nil, nil
+	prc.exception = nil
+}
+
+func (prc *@X@BaseParserRuleContext) SetException(e @X@RecognitionException) { prc.exception = e }
+
+func (prc *@X@BaseParserRuleContext) GetChildren() []@X@ParseTree { return prc.children }
+
+// CopyFrom copies ctx's parent, invoking state, start and stop, but none of
+// its children.
+func (prc *@X@BaseParserRuleContext) CopyFrom(ctx *@X@BaseParserRuleContext) {
+	prc.parentCtx = ctx.parentCtx
+	prc.invokingState = ctx.invokingState
+	prc.children = nil
+	prc.start = ctx.start
+	prc.stop = ctx.stop
+}
+
+// GetText is the text of the context's tokens, without the off-channel ones.
+func (prc *@X@BaseParserRuleContext) GetText() string {
+	var b strings.Builder
+	for _, child := range prc.children {
+		b.WriteString(child.GetText())
+	}
+	return b.String()
+}
+
+func (prc *@X@BaseParserRuleContext) AddChild(child @X@RuleContext) @X@RuleContext {
+	if child == nil {
+		panic("Child may not be null")
+	}
+	prc.children = append(prc.children, child)
+	return child
+}
+
+func (prc *@X@BaseParserRuleContext) RemoveLastChild() {
+	if len(prc.children) > 0 {
+		prc.children = prc.children[:len(prc.children)-1]
+	}
+}
+
+func (prc *@X@BaseParserRuleContext) AddTokenNode(token *@X@CommonToken) *@X@TerminalNodeImpl {
+	node := @X@NewTerminalNodeImpl(token)
+	prc.children = append(prc.children, node)
+	node.parentCtx = prc
+	return node
+}
+
+func (prc *@X@BaseParserRuleContext) AddErrorNode(badToken *@X@CommonToken) *@X@ErrorNodeImpl {
+	node := @X@NewErrorNodeImpl(badToken)
+	prc.children = append(prc.children, node)
+	node.parentCtx = prc
+	return node
+}
+
+func (prc *@X@BaseParserRuleContext) GetChild(i int) @X@ParseTree {
+	if i >= 0 && i < len(prc.children) {
+		return prc.children[i]
+	}
+	return nil
+}
+
+func (prc *@X@BaseParserRuleContext) ToStringTree(ruleNames []string, recog @X@Recognizer) string {
+	return @X@TreesStringTree(prc, ruleNames, recog)
+}
+
+func (prc *@X@BaseParserRuleContext) GetRuleContext() @X@RuleContext { return prc }
+
+func (prc *@X@BaseParserRuleContext) SetStart(t *@X@CommonToken) { prc.start = t }
+
+func (prc *@X@BaseParserRuleContext) GetStart() *@X@CommonToken { return prc.start }
+
+func (prc *@X@BaseParserRuleContext) SetStop(t *@X@CommonToken) { prc.stop = t }
+
+func (prc *@X@BaseParserRuleContext) GetStop() *@X@CommonToken { return prc.stop }
+
+// GetToken is the i-th child token of type ttype, or nil.
+func (prc *@X@BaseParserRuleContext) GetToken(ttype int, i int) @X@TerminalNode {
+	for _, child := range prc.children {
+		if c, ok := child.(@X@TerminalNode); ok && c.GetSymbol().tokenType == ttype {
+			if i == 0 {
+				return c
+			}
+			i--
+		}
+	}
+	return nil
+}
+
+// GetTokens are the child tokens of type ttype.
+func (prc *@X@BaseParserRuleContext) GetTokens(ttype int) []@X@TerminalNode {
+	tokens := make([]@X@TerminalNode, 0)
+	for _, child := range prc.children {
+		if c, ok := child.(@X@TerminalNode); ok && c.GetSymbol().tokenType == ttype {
+			tokens = append(tokens, c)
+		}
+	}
+	return tokens
+}
+
+func (prc *@X@BaseParserRuleContext) GetPayload() interface{} { return prc }
+
+func (prc *@X@BaseParserRuleContext) GetChildCount() int { return len(prc.children) }
+
+// GetSourceInterval is the indexes of the context's first and last tokens.
+func (prc *@X@BaseParserRuleContext) GetSourceInterval() @X@Interval {
+	if prc.start == nil || prc.stop == nil {
+		return @X@Interval{-1, -2}
+	}
+	return @X@Interval{prc.start.index, prc.stop.index}
+}
+
+// String is the rule names, or invoking states, from the context up to stop:
+// [expr stat prog].
+func (prc *@X@BaseParserRuleContext) String(ruleNames []string, stop @X@RuleContext) string {
+	var p @X@ParserRuleContext = prc
+	s := "["
+	for p != nil && p != stop {
+		if ruleNames == nil {
+			if !p.IsEmpty() {
+				s += strconv.Itoa(p.GetInvokingState())
+			}
+		} else {
+			ri := p.GetRuleIndex()
+			if ri >= 0 && ri < len(ruleNames) {
+				s += ruleNames[ri]
+			} else {
+				s += strconv.Itoa(ri)
+			}
+		}
+		if p.GetParent() != nil && (ruleNames != nil || !p.GetParent().(@X@ParserRuleContext).IsEmpty()) {
+			s += " "
+		}
+		if pi := p.GetParent(); pi != nil {
+			p = pi.(@X@ParserRuleContext)
+		} else {
+			p = nil
+		}
+	}
+	return s + "]"
+}
+
+func (prc *@X@BaseParserRuleContext) SetParent(v @X@ParseTree) {
+	if v == nil {
+		prc.parentCtx = nil
+	} else {
+		prc.parentCtx = v.(@X@RuleContext)
+	}
+}
+
+func (prc *@X@BaseParserRuleContext) GetParent() @X@ParseTree {
+	if prc.parentCtx == nil {
+		return nil
+	}
+	return prc.parentCtx
+}
+
+func (prc *@X@BaseParserRuleContext) GetInvokingState() int { return prc.invokingState }
+
+func (prc *@X@BaseParserRuleContext) SetInvokingState(t int) { prc.invokingState = t }
+
+func (prc *@X@BaseParserRuleContext) GetRuleIndex() int { return prc.RuleIndex }
+
+func (prc *@X@BaseParserRuleContext) GetAltNumber() int { return 0 }
+
+func (prc *@X@BaseParserRuleContext) SetAltNumber(_ int) {}
+
+// IsEmpty says the context has no invoking state: nothing called its rule.
+func (prc *@X@BaseParserRuleContext) IsEmpty() bool { return prc.invokingState == -1 }
+
+// @X@TreesStringTree is tree in LISP form, (rule child1 .. childN), with the
+// rule names of recog, or ruleNames without one.
+func @X@TreesStringTree(tree @X@ParseTree, ruleNames []string, recog @X@Recognizer) string {
+	if recog != nil {
+		ruleNames = recog.GetRuleNames()
+	}
+	s := @X@EscapeWhitespace(PFXNodeText(tree, ruleNames))
+	c := tree.GetChildCount()
+	if c == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.WriteString("(" + s + " ")
+	for i := 0; i < c; i++ {
+		if i > 0 {
+			b.WriteString(" ")
+		}
+		b.WriteString(@X@TreesStringTree(tree.GetChild(i), ruleNames, nil))
+	}
+	b.WriteString(")")
+	return b.String()
+}
+
+// PFXNodeText is the text of node t in a tree: its rule's name, its token's
+// text.
+func PFXNodeText(t @X@ParseTree, ruleNames []string) string {
+	if ruleNames != nil {
+		switch n := t.(type) {
+		case @X@ParserRuleContext:
+			if alt := n.GetAltNumber(); alt != 0 {
+				return ruleNames[n.GetRuleIndex()] + ":" + strconv.Itoa(alt)
+			}
+			return ruleNames[n.GetRuleIndex()]
+		case *@X@ErrorNodeImpl:
+			return n.String()
+		case @X@TerminalNode:
+			if n.GetSymbol() != nil {
+				return n.GetSymbol().GetText()
+			}
+		}
+	}
+	if tok, ok := t.GetPayload().(*@X@CommonToken); ok {
+		return tok.GetText()
+	}
+	return ""
+}
+
+// PFXChild is the i-th child of ctx of type T, or T's zero value.
+func PFXChild[T any](ctx @X@ParserRuleContext, i int) T {
+	for _, c := range ctx.GetChildren() {
+		if t, ok := c.(T); ok {
+			if i == 0 {
+				return t
+			}
+			i--
+		}
+	}
+	var zero T
+	return zero
+}
+
+// PFXAllChildren are the children of ctx of type T.
+func PFXAllChildren[T any](ctx @X@ParserRuleContext) []T {
+	out := make([]T, 0)
+	for _, c := range ctx.GetChildren() {
+		if t, ok := c.(T); ok {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// @X@RecognitionException is the error a rule recovered from, as ANTLR's.
+type @X@RecognitionException interface {
+	GetOffendingToken() *@X@CommonToken
+	GetMessage() string
+}
+
+// PFXRecognitionError is the exception a rule's context gets when the rule
+// recovers from a syntax error: the token and ANTLR's message.
+type PFXRecognitionError struct {
+	token   *@X@CommonToken
+	message string
+}
+
+func (e *PFXRecognitionError) GetOffendingToken() *@X@CommonToken { return e.token }
+
+func (e *PFXRecognitionError) GetMessage() string { return e.message }
+
+// @X@Recognizer is the parser as a context's GetParser gives it (ANTLR's
+// Parser): a *@XP@.
+type @X@Recognizer interface {
+	GetRuleNames() []string
+	GetLiteralNames() []string
+	GetSymbolicNames() []string
+	GetState() int
+	GetTokenStream() *@X@TokenStream
+	GetCurrentToken() *@X@CommonToken
+	GetParserRuleContext() @X@ParserRuleContext
+	NotifyErrorListeners(msg string, offendingToken *@X@CommonToken, err @X@RecognitionException)
+	GetNumberOfSyntaxErrors() int
+}
+
+// PFXCode is the code of the grammar, which @XP@ runs (see codeParse).
+type PFXCode interface {
+	galopContext(rule int32, parent @X@ParserRuleContext, invoking int, call int32) @X@ParserRuleContext
+	galopAltContext(rule int32, alt uint8, ctx @X@ParserRuleContext) @X@ParserRuleContext
+	galopSetLabel(ctx @X@ParserRuleContext, label uint16, tok *@X@CommonToken, child @X@ParserRuleContext)
+	galopSetImplicit(ctx @X@ParserRuleContext, label uint16, tok *@X@CommonToken, child @X@ParserRuleContext)
+	galopAction(a int32, localctx @X@ParserRuleContext)
+	galopInit(rule int32, localctx @X@ParserRuleContext)
+	galopAfter(rule int32, localctx @X@ParserRuleContext)
+	galopPredicate(k int32, localctx @X@ParserRuleContext) bool
+	galopFail(k int32, localctx @X@ParserRuleContext) string
+}
+
+// @X@BaseParser is what @XP@ embeds, as ANTLR's parser embeds BaseParser:
+// the methods of ANTLR's parser a grammar's code calls, answered from the
+// parse in progress.
+type @X@BaseParser struct {
+	input *@X@TokenStream
+	code  PFXCode
+	// g is the parse in progress, on a pooled parser, or nil; pos is where
+	// the last one stopped.
+	g   *PARSER
+	pos int
+	// entry makes the entry rule's context, with the arguments the entry
+	// method was given; nil for a rule without arguments.
+	entry func(parent @X@ParserRuleContext, invoking int) @X@ParserRuleContext
+	root  @X@NodeRef
+	errs  []@X@ParseError
+}
+
+// PFXNewBaseParser makes the base of a parser of the tokens of ts, whose
+// code is code.
+func PFXNewBaseParser(ts *@X@Tokens, code PFXCode) *@X@BaseParser {
+	b := &@X@BaseParser{code: code}
+	b.input = &@X@TokenStream{ts: ts, b: b}
+	return b
+}
+
+// codeParse parses the tokens as rule (its index) with the recovering walk,
+// which runs the grammar's code as ANTLR's generated code runs it, and
+// returns the rule's context. With stop it stops at the first syntax error
+// ANTLR reports, code's own included, and returns it; otherwise Errors has
+// every error. Root is the parse's tree, without a syntax error with stop.
+func (b *@X@BaseParser) codeParse(rule int, stop bool) (ctx @X@ParserRuleContext, err error) {
+	ts := b.input.ts
+	b.root, b.errs = @X@NodeRef{}, nil
+	defer func() { b.entry = nil }()
+	if se := PFXNoEOF(ts); se != nil {
+		if stop {
+			return nil, se
+		}
+		b.errs = []@X@ParseError{{@X@SyntaxError: *se, Token: -1, Node: -1}}
+		return nil, nil
+	}
+	// The parse runs on a pooled parser, as ParseWithRecovery's does.
+	g := PFXGetParser(ts)
+	if g.rec == nil {
+		g.rec = &PFXRecovery{}
+	}
+	g.rec.code, g.rec.base, g.rec.stopFirst = b.code, b, stop
+	b.g = g
+	var t *@X@Tree
+	defer func() {
+		// The pool keeps no code, context or token of this parse.
+		r := g.rec
+		r.code, r.base, r.rootCtx = nil, nil, nil
+		clear(r.ctxs)
+		clear(r.conjToks)
+		clear(r.extra)
+		r.ctxs, r.conjToks, r.extra = r.ctxs[:0], r.conjToks[:0], r.extra[:0]
+		b.g, b.pos = nil, g.pos
+		g.put(t)
+	}()
+	if stop {
+		defer func() {
+			if r := recover(); r != nil {
+				se, ok := r.(*@X@SyntaxError)
+				if !ok {
+					panic(r)
+				}
+				ctx, err = nil, se
+			}
+		}()
+	}
+	t, b.root.i, b.errs = g.recoverParse(rule)
+	b.root.t = t
+	return g.rec.rootCtx, nil
+}
+
+// Root is the root of the native tree of the last parse: the tree ANTLR's
+// parser builds, as galop's converter converts it, with its error tokens.
+// Its Ok is false after a parse that stopped at a syntax error.
+func (b *@X@BaseParser) Root() @X@NodeRef { return b.root }
+
+// Errors are the syntax errors of the last parse, in order: those ANTLR's
+// default error strategy reports and those the grammar's code reported with
+// NotifyErrorListeners (see @X@ParseError).
+func (b *@X@BaseParser) Errors() []@X@ParseError { return b.errs }
+
+// GetTokenStream is the parser's tokens.
+func (b *@X@BaseParser) GetTokenStream() *@X@TokenStream { return b.input }
+
+// GetCurrentToken is the token the parser is at.
+func (b *@X@BaseParser) GetCurrentToken() *@X@CommonToken { return b.input.LT(1) }
+
+// rec is the parse in progress, or nil.
+func (b *@X@BaseParser) rec() *PFXRecovery {
+	if b.g == nil {
+		return nil
+	}
+	return b.g.rec
+}
+
+// GetParserRuleContext is the context of the rule being parsed, or nil.
+func (b *@X@BaseParser) GetParserRuleContext() @X@ParserRuleContext {
+	if r := b.rec(); r != nil && len(r.ctxs) > 0 {
+		return r.top()
+	}
+	return nil
+}
+
+// GetState is the state of ANTLR's ATN the parser is at, as ANTLR's
+// generated code sets it.
+func (b *@X@BaseParser) GetState() int {
+	r := b.rec()
+	switch {
+	case r == nil || len(r.ctxs) == 0:
+		return -1
+	case r.initState > 0:
+		return int(PFXANTLRStateOf(r.initState - 1))
+	}
+	return int(PFXANTLRStateOf(r.state))
+}
+
+// GetPrecedence is the precedence of the innermost left-recursive rule being
+// parsed, 0 outside one, as ANTLR's precedence stack has it.
+func (b *@X@BaseParser) GetPrecedence() int {
+	r := b.rec()
+	if r == nil {
+		return 0
+	}
+	for k := len(r.frames) - 1; k > 0; k-- {
+		if PFXRuleRecursive[r.frames[k].rule] {
+			return int(r.e.precs[k-1])
+		}
+	}
+	return 0
+}
+
+// Precpred says whether precedence is at least that of the innermost
+// left-recursive rule being parsed.
+func (b *@X@BaseParser) Precpred(localctx @X@RuleContext, precedence int) bool {
+	return precedence >= b.GetPrecedence()
+}
+
+// GetInvokingContext is the innermost context of rule ruleIndex being
+// parsed, or nil.
+func (b *@X@BaseParser) GetInvokingContext(ruleIndex int) @X@ParserRuleContext {
+	for ctx := b.GetParserRuleContext(); ctx != nil; {
+		if ctx.GetRuleIndex() == ruleIndex {
+			return ctx
+		}
+		parent, _ := ctx.GetParent().(@X@ParserRuleContext)
+		ctx = parent
+	}
+	return nil
+}
+
+// GetRuleInvocationStack is the names of the rules from c (the current
+// context for nil) out to the entry rule.
+func (b *@X@BaseParser) GetRuleInvocationStack(c @X@ParserRuleContext) []string {
+	if c == nil {
+		c = b.GetParserRuleContext()
+	}
+	stack := make([]string, 0)
+	for c != nil {
+		stack = append(stack, @X@RuleNames[c.GetRuleIndex()])
+		parent, _ := c.GetParent().(@X@ParserRuleContext)
+		c = parent
+	}
+	return stack
+}
+
+// InContext says whether context is the name of the rule being parsed.
+func (b *@X@BaseParser) InContext(context string) bool {
+	ctx := b.GetParserRuleContext()
+	return ctx != nil && @X@RuleNames[ctx.GetRuleIndex()] == context
+}
+
+// NotifyErrorListeners reports a syntax error with message msg at
+// offendingToken (the current token for nil), as ANTLR's does: it is one of
+// Errors, or ends a parse that stops at the first error.
+func (b *@X@BaseParser) NotifyErrorListeners(msg string, offendingToken *@X@CommonToken, err @X@RecognitionException) {
+	if offendingToken == nil {
+		offendingToken = b.GetCurrentToken()
+	}
+	if r := b.rec(); r != nil {
+		r.codeError(msg, offendingToken)
+	}
+}
+
+// GetNumberOfSyntaxErrors is the number of syntax errors reported so far.
+func (b *@X@BaseParser) GetNumberOfSyntaxErrors() int {
+	if r := b.rec(); r != nil {
+		return len(r.errs)
+	}
+	return len(b.errs)
+}
+
+// GetRuleNames are the rules' names, by index.
+func (b *@X@BaseParser) GetRuleNames() []string { return @X@RuleNames }
+
+// GetLiteralNames are the tokens' literals, by type, as ANTLR lists them.
+func (b *@X@BaseParser) GetLiteralNames() []string { return PFXLiteralNames }
+
+// GetSymbolicNames are the tokens' names, by type, as ANTLR lists them.
+func (b *@X@BaseParser) GetSymbolicNames() []string { return PFXSymbolicNames }
+
+// PFXANTLRStateOf is the number of galop's state s in ANTLR's ATN (see
+// PFXANTLRState); -1 for none.
+func PFXANTLRStateOf(s int32) int32 {
+	if s < 0 {
+		return -1
+	}
+	return PFXANTLRState[s]
+}
+
+// top is the context of the rule being parsed.
+func (r *PFXRecovery) top() @X@ParserRuleContext { return r.ctxs[len(r.ctxs)-1] }
+
+// codeToken is the token ref refers to (see take, conjure and missing): one
+// of the parser's, one single-token insertion made up, or nil for -1.
+func (r *PFXRecovery) codeToken(ref int32) *@X@CommonToken {
+	n := int32(len(r.e.p.ts.Tokens))
+	switch {
+	case ref == -1:
+		return nil
+	case ref < -1:
+		return r.extra[-ref-2]
+	case ref < n:
+		return r.base.input.token(int(ref))
+	}
+	return r.conjToks[ref-n]
+}
+
+// codeEnter starts the context of rule, called from state invoking, as
+// ANTLR's generated rule function does: the context is made with the call's
+// arguments, evaluated in the caller, starts at the current token and joins
+// its parent's children (a left-recursive rule's when it ends); then the
+// rule's init action runs, and a rule with one labeled alternative enters
+// it.
+func (r *PFXRecovery) codeEnter(rule, invoking int32) {
+	var parent @X@ParserRuleContext
+	if len(r.ctxs) > 0 {
+		parent = r.top()
+	}
+	ctx := r.code.galopContext(rule, parent, int(PFXANTLRStateOf(invoking)), invoking)
+	ctx.SetStart(r.base.input.token(r.e.p.pos))
+	if parent != nil && !PFXRuleRecursive[rule] {
+		parent.AddChild(ctx)
+	}
+	r.ctxs = append(r.ctxs, ctx)
+	r.initState = PFXRuleStartState[rule] + 1
+	r.code.galopInit(rule, ctx)
+	r.initState = 0
+	if alt := PFXRuleAlt[rule]; alt != 0 {
+		r.codeAlt(alt)
+	}
+}
+
+// codeAlt makes the rule being parsed the labeled alternative alt: ANTLR's
+// EnterOuterAlt with the alternative's new context, which copies the rule's
+// context but none of its children and takes its place in its parent.
+func (r *PFXRecovery) codeAlt(alt uint8) {
+	n := len(r.ctxs) - 1
+	old := r.ctxs[n]
+	ctx := r.code.galopAltContext(int32(old.GetRuleIndex()), alt, old)
+	if parent, ok := old.GetParent().(@X@ParserRuleContext); ok && !PFXRuleRecursive[old.GetRuleIndex()] {
+		parent.RemoveLastChild()
+		parent.AddChild(ctx)
+	}
+	r.ctxs[n] = ctx
+}
+
+// codeRecursion starts an iteration of a left-recursive rule's loop with op
+// alternative alt (0 for an unlabeled one), as ANTLR's generated code does:
+// a new context made from the rule's parent and invoking state, whose label
+// left (if not 0) gets the rule's context so far, which ends at the last
+// token read and becomes the new one's first child.
+func (r *PFXRecovery) codeRecursion(alt uint8, left uint16) {
+	n := len(r.ctxs) - 1
+	prev := r.ctxs[n]
+	rule := int32(prev.GetRuleIndex())
+	parent, _ := prev.GetParent().(@X@ParserRuleContext)
+	ctx := r.code.galopContext(rule, parent, prev.GetInvokingState(), -2)
+	if alt != 0 {
+		ctx = r.code.galopAltContext(rule, alt, ctx)
+	}
+	if left != 0 {
+		r.code.galopSetLabel(ctx, left, nil, prev)
+	}
+	prev.SetParent(ctx)
+	prev.SetInvokingState(int(PFXANTLRStateOf(PFXRuleStartState[rule])))
+	prev.SetStop(r.base.input.token(r.e.p.pos - 1))
+	ctx.SetStart(prev.GetStart())
+	ctx.AddChild(prev)
+	r.ctxs[n] = ctx
+}
+
+// codeExit ends the context of the rule being parsed, called from state
+// invoking (-1 for the entry rule): ANTLR's ExitRule, which sets its stop
+// token, then the caller's labels of it.
+func (r *PFXRecovery) codeExit(invoking int32) {
+	n := len(r.ctxs) - 1
+	ctx := r.ctxs[n]
+	r.ctxs = r.ctxs[:n]
+	if pos := r.e.p.pos; pos > 0 {
+		ctx.SetStop(r.base.input.token(pos - 1))
+	} else {
+		ctx.SetStop(nil)
+	}
+	if n == 0 {
+		r.rootCtx = ctx
+		return
+	}
+	if PFXRuleRecursive[ctx.GetRuleIndex()] {
+		r.top().AddChild(ctx)
+	}
+	if l := PFXStateLabel[invoking]; l != 0 {
+		r.code.galopSetLabel(r.top(), l, nil, ctx)
+	}
+	if l := PFXStateImplicit[invoking]; l != 0 {
+		r.code.galopSetImplicit(r.top(), l, nil, ctx)
+	}
+}
+
+// codeLabel stores the token tok refers to in the labels of the match at
+// state s, as ANTLR's generated code does.
+func (r *PFXRecovery) codeLabel(s int32, tok int32) {
+	if l := PFXStateLabel[s]; l != 0 {
+		r.code.galopSetLabel(r.top(), l, r.codeToken(tok), nil)
+	}
+	if l := PFXStateImplicit[s]; l != 0 {
+		r.code.galopSetImplicit(r.top(), l, r.codeToken(tok), nil)
+	}
+}
+
+// codeTake adds token i to the context of the rule being parsed, as an error
+// node when isErr.
+func (r *PFXRecovery) codeTake(i int, isErr bool) {
+	tok := r.base.input.token(i)
+	if isErr {
+		r.top().AddErrorNode(tok)
+	} else {
+		r.top().AddTokenNode(tok)
+	}
+}
+
+// codeMissing is the token ANTLR's GetMissingSymbol makes up, of type typ
+// with text text, at the line and column of token at.
+func (r *PFXRecovery) codeMissing(typ int32, text string, at @X@Token) *@X@CommonToken {
+	return &@X@CommonToken{tokenType: int(typ), start: -1, stop: -1, index: -1, line: int(at.Line), column: int(at.Column), text: text, pos: -1}
+}
+
+// codeExtra is a token single-token insertion makes up that is not added to
+// the tree (a set match's), for its label: a reference below -1.
+func (r *PFXRecovery) codeExtra(exp *PFXExpected) int32 {
+	p := r.e.p
+	typ := exp.first()
+	at := p.ts.Tokens[p.pos]
+	if at.Type == @EOF@ && p.pos > 0 {
+		at = p.ts.Tokens[p.pos-1]
+	}
+	r.extra = append(r.extra, r.codeMissing(typ, PFXMissingText(typ), at))
+	return int32(-len(r.extra) - 1)
+}
+
+// PFXMissingText is the text of the token ANTLR's error recovery makes up
+// for a missing token of type typ, as conjure's: ANTLR's GetMissingSymbol
+// reads the literal names alone, which end at the last literal.
+func PFXMissingText(typ int32) string {
+	switch {
+	case typ == @EOF@:
+		return "<missing EOF>"
+	case typ > 0 && int(typ) < len(PFXLiteralNames):
+		return "<missing " + PFXLiteralNames[typ] + ">"
+	}
+	return "<missing undefined>"
+}
+
+// codeReport stops a parse that stops at the first syntax error at err.
+func (r *PFXRecovery) codeReport(err *PFXEmuError) {
+	if r.stopFirst {
+		tok := r.e.p.ts.Tokens[err.at]
+		panic(&@X@SyntaxError{Line: int(tok.Line), Column: int(tok.Column), Msg: err.msg})
+	}
+}
+
+// codeException is the exception a rule's context gets for err.
+func (r *PFXRecovery) codeException(err *PFXEmuError) @X@RecognitionException {
+	return &PFXRecognitionError{token: r.base.input.token(err.at), message: err.msg}
+}
+
+// codeError reports a syntax error the grammar's code reports, as ANTLR's
+// NotifyErrorListeners does: whatever the error recovery mode, and without
+// entering it.
+func (r *PFXRecovery) codeError(msg string, tok *@X@CommonToken) {
+	if r.stopFirst {
+		panic(&@X@SyntaxError{Line: tok.line, Column: tok.column, Msg: msg})
+	}
+	if len(r.frames) == 0 {
+		return
+	}
+	at := tok.pos
+	if at < 0 {
+		at = r.e.p.pos
+	}
+	f := r.frames[len(r.frames)-1]
+	r.errs = append(r.errs, PFXRecError{PFXEmuError{at: at, msg: msg}, f.serial, len(r.kids) - f.kids, r.read(), r.e.expected(r.state).types(), tok})
+}
+
+// sempred evaluates semantic predicate k for prediction, as ANTLR's does:
+// in the context of the rule being parsed if it refers to attributes, or in
+// none.
+func (p *PARSER) sempred(k int32) bool {
+	r := p.rec
+	var ctx @X@ParserRuleContext
+	if PFXPredCtxDep[k] && len(r.ctxs) > 0 {
+		ctx = r.top()
+	}
+	return r.code.galopPredicate(k, ctx)
+}
+
+// predicateFail is the message of predicate k's fail option, once it failed,
+// in the context of the rule being parsed.
+func (p *PARSER) predicateFail(k int32) string { return p.rec.code.galopFail(k, p.rec.top()) }
+
+// checkPredicate evaluates semantic predicate k where the parse meets it,
+// and gives its fail option's message when it fails.
+func (p *PARSER) checkPredicate(k int32) (bool, string) {
+	if p.sempred(k) {
+		return true, ""
+	}
+	return false, p.predicateFail(k)
+}
+`

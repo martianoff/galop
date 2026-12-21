@@ -1,0 +1,478 @@
+package golang
+
+import (
+    "strconv"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+)
+
+// Code grammars in the native flavor. A grammar with code beyond semantic
+// predicates that read no attribute (see nativeRunsCode) is parsed by the
+// recovering walk alone, as the antlr flavor parses one (see
+// code_emit.gala), with the parts of ANTLR's Go target its code reads
+// generated next to the native parser: ANTLR's parser type (`ExprParser`),
+// whose methods the grammar's @members add to, ANTLR's context types with
+// their getters, and a runtime that answers the calls of ANTLR's runtime
+// code makes (nativeCodeRuntime). The code is ANTLR's Go translation of it,
+// as for the antlr flavor; the walk builds the contexts and the native tree
+// together, so a parse returns both.
+
+// nativeRunsCode says whether the native flavor parses grammar g, compiled
+// to c, as a code grammar: one with code in its parser rules other than
+// semantic predicates that read no attribute, which the native parser's
+// rule functions evaluate as plain Go (see nativePredicates).
+func nativeRunsCode(g g4.Grammar, c atn.Compiled) bool =
+    HasCode(g, c) && !(c.Parser.Exists(_.Codes.ForAll((s) => s.Predicate && !g4.UsesAttributes(s.Body))) &&
+        g.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()))
+
+// nativeCodeProblems are why the native flavor cannot parse code grammar g:
+// options naming classes of ANTLR's runtime, which galop's types do not
+// extend (see parserProblems).
+func nativeCodeProblems(g g4.Grammar) Array[string] {
+    val options = ArrayOf("superClass", "contextSuperClass", "TokenLabelType").Filter((o) => g.Options.Exists(_.Name == o))
+    if (options.IsEmpty()) EmptyArray[string]()
+    else ArrayOf(s"Go target: the native flavor does not support the ${options.MkString(", ")} option${if (options.Size() > 1) "s" else ""} yet: the types it names extend ANTLR's runtime; flavor=antlr does")
+}
+
+// nativeCodeParts are a code grammar's additions to the native parser: the
+// code runtime, ANTLR's parser type and constants, the contexts and the code
+// functions (see the package notes above).
+func nativeCodeParts(e env) string = ArrayOf(
+    "// Code may use fmt, as in ANTLR's Go parser file, which imports it.\nvar _ = fmt.Printf\n",
+    fill(nativeCodeRuntime, "@XP@", e.names.ParserType(), "@EOF@", e.exported() + "EOF", "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported()),
+    antlrStateTable(e),
+    symbolicNames(e),
+    nativeParserType(e),
+    e.rules.Map((r) => ruleContexts(e, r)).MkString("\n"),
+    nativeCodeFunctions(e),
+).MkString("\n")
+
+// symbolicNames is PFXSymbolicNames: each token type's symbolic name, as
+// ANTLR's parser lists them ("" for an implicit token), up to the last.
+func symbolicNames(e env) string {
+    val names = ArrayTabulate(e.vocab.MaxType() + 1, (t) => if (t == 0 || e.vocab.Implicit.GetOption(t).GetOrElse(false)) "" else e.vocab.Name(t))
+    val last = names.ZipWithIndex().Collect({ case (n, i) if n != "" => i }).LastOption().GetOrElse(0)
+    s"\n// ${e.pfx}SymbolicNames are the tokens' names, by type, as ANTLR's parser lists them.\n" +
+        goSlice(s"${e.pfx}SymbolicNames", "string", names.Take(last + 1).Map((n) => strconv.Quote(n)))
+}
+
+// nativeParserType is ANTLR's parser type and constants: the type embeds
+// galop's base parser, as ANTLR's embeds its BaseParser, and the grammar's
+// @members and @structmembers are ANTLR's.
+func nativeParserType(e env) string {
+    val xp = e.names.ParserType()
+    val x = e.exported()
+    val g = e.code.Get().Grammar
+    val tokens = ArrayTabulate(e.vocab.MaxType(), (k) => k + 1).Map((t) => s"\t${e.names.TokenConst(e.vocab.Name(t))} = $t")
+    val rules = e.rules.Map((r) => s"\t${e.names.RuleConst(r.Name)} = ${r.Index}")
+    val structMembers = parserAction(g, "structmembers").Map((b) => "\n\t// Grammar author supplied members of the instance struct\n" + b).GetOrElse("")
+    ArrayOf(
+        s"// $xp is the parser of the ${e.names.Grammar} grammar as ANTLR's Go target generates it, with the",
+        "// grammar's code: its methods parse a rule, running the code where ANTLR's",
+        "// parser runs it, and the grammar's @members add to them.",
+        s"type $xp struct {",
+        s"\t*${x}BaseParser$structMembers",
+        "}",
+        "",
+        s"// New$xp makes a parser of the tokens of ts.",
+        s"func New$xp(ts *${x}Tokens) *$xp {",
+        s"\tthis := new($xp)",
+        s"\tthis.${x}BaseParser = ${e.pfx}NewBaseParser(ts, this)",
+        "\treturn this",
+        "}",
+        "",
+        parserAction(g, "members").Map((b) => b + "\n").GetOrElse(""),
+        s"// $xp tokens.",
+        "const (",
+        s"\t${xp}EOF = ${x}EOF",
+    ).AppendAll(tokens).AppendAll(ArrayOf(")", "", s"// $xp rules.", "const (")).AppendAll(rules)
+        .AppendAll(ArrayOf(")", "", e.rules.Map((r) => nativeCodeEntry(e, r)).MkString("\n"))).MkString("\n")
+}
+
+// parserAction is the body of g's named action name for the parser (`@name`
+// or `@parser::name`), if any.
+func parserAction(g g4.Grammar, name string) Option[string] =
+    g.Actions.Find((a) => a.Name == name && a.Scope.GetOrElse("parser") == "parser").Map(_.Body)
+
+// nativeHeader is a code grammar's @header (or @parser::header), as ANTLR's
+// Go target places it after the imports, without the imports of packages
+// galop's parser imports already (Go rejects a package imported twice); "" for none.
+func nativeHeader(g g4.Grammar, imports Array[string]) string = parserAction(g, "header") match {
+    case Some(body) => {
+        val dup = (l string) => imports.Exists((i) => l == "\"" + i + "\"" || l == "import \"" + i + "\"")
+        ArrayFromSlice(strings.Split(body, "\n")).Filter((l) => !dup(strings.TrimSpace(l))).MkString("\n") + "\n"
+    }
+    case None() => ""
+}
+
+// nativeIncludes is a code grammar's @includes (or @parser::includes), which
+// ANTLR's Go target places in its import block, without the imports galop's
+// parser has.
+func nativeIncludes(g g4.Grammar, imports Array[string]) Array[string] = parserAction(g, "includes") match {
+    case Some(body) => ArrayFromSlice(strings.Split(body, "\n")).Map(strings.TrimSpace)
+        .Filter((l) => l != "" && !imports.Exists((i) => l == "\"" + i + "\""))
+    case None() => EmptyArray[string]()
+}
+
+// ctxField is a field of a context: its name, as ANTLR escapes it, and its
+// Go type.
+struct ctxField(Name string, Type string)
+
+// goType is the Go type ANTLR's Go target declares an attribute of type t
+// with (GoTypeMap).
+func goType(t string) string = if (t == "boolean") "bool" else t
+
+// ruleContexts are rule r's context types, as ANTLR's Go target declares
+// them (StructDecl, AltLabelStructDecl): the rule's interface and struct,
+// and its labeled alternatives' structs.
+func ruleContexts(e env, r atn.RuleIR) string {
+    val gr = e.grammarRule(r.Index)
+    val handles = codegen.Handles(e.vocab, r)
+    val labeled = handles.Size() > 1
+    val name = e.names.Context(r.Name)
+    val attrs = g4.RuleAttrs(gr).Map((a) => ctxField(escape(a.V2.Name), goType(a.V2.Type)))
+    val args = gr.Args().Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]()).Map((d) => ctxField(escape(d.Name), goType(d.Type)))
+    val ruleFields = (if (labeled) EmptyArray[ctxField]() else handleFields(e, handles.Head(), name)).AppendAll(attrs)
+    val ruleGetters = if (labeled) EmptyArray[Tuple[string, string]]() else getters(e, handles.Head())
+    val x = e.exported()
+    val ctx = s"${x}ParserRuleContext"
+    val base = s"${x}BaseParserRuleContext"
+    val ruleConst = e.names.RuleConst(r.Name)
+    val iface = ArrayOf(
+        s"// I$name is an interface to support dynamic dispatch.",
+        s"type I$name interface {",
+        s"\t$ctx",
+        "",
+        "\t// GetParser returns the parser.",
+        s"\tGetParser() ${x}Recognizer",
+    ).AppendAll(ruleFields.FlatMap((f) => ArrayOf(s"\tGet${capitalize(f.Name)}() ${f.Type}", s"\tSet${capitalize(f.Name)}(${f.Type})")))
+        .AppendAll(ruleGetters.Map((g) => "\t" + g.V1))
+        .AppendAll(ArrayOf("", s"\t// Is$name differentiates from other interfaces.", s"\tIs$name()", "}", ""))
+    val body = ArrayOf(
+        s"// $name is the context of rule ${r.Name}.",
+        s"type $name struct {",
+        s"\t$base",
+        s"\tparser ${x}Recognizer",
+    ).AppendAll(ruleFields.Map((f) => s"\t${f.Name} ${f.Type}")).AppendAll(ArrayOf(
+        "}",
+        "",
+        s"func NewEmpty$name() *$name {",
+        s"\tvar p = new($name)",
+        s"\t${x}InitBaseParserRuleContext(&p.$base, nil, -1)",
+        s"\tp.RuleIndex = $ruleConst",
+        "\treturn p",
+        "}",
+        "",
+        s"func InitEmpty$name(p *$name) {",
+        s"\t${x}InitBaseParserRuleContext(&p.$base, nil, -1)",
+        s"\tp.RuleIndex = $ruleConst",
+        "}",
+        "",
+        s"func (*$name) Is$name() {}",
+        "",
+        s"func New$name(parser ${x}Recognizer, parent $ctx, invokingState int${args.Map((a) => s", ${a.Name} ${a.Type}").MkString("")}) *$name {",
+        s"\tvar p = new($name)",
+        s"\t${x}InitBaseParserRuleContext(&p.$base, parent, invokingState)",
+        "\tp.parser = parser",
+        s"\tp.RuleIndex = $ruleConst",
+    )).AppendAll(args.Map((a) => s"\tp.${a.Name} = ${a.Name}")).AppendAll(ArrayOf(
+        "\treturn p",
+        "}",
+        "",
+        s"func (s *$name) GetParser() ${x}Recognizer { return s.parser }",
+        "",
+    )).AppendAll(accessorMethods(name, ruleFields)).AppendAll(ruleGetters.Map((g) => s"func (s *$name) ${g.V2}\n"))
+        .AppendAll(if (labeled) ArrayOf(
+            s"func (s *$name) CopyAll(ctx *$name) {",
+            s"\ts.CopyFrom(&ctx.$base)",
+        ).AppendAll(attrs.Map((f) => s"\ts.${f.Name} = ctx.${f.Name}")).AppendAll(ArrayOf("}", "")) else EmptyArray[string]())
+        .AppendAll(ArrayOf(
+            s"func (s *$name) GetRuleContext() ${x}RuleContext { return s }",
+            "",
+            s"func (s *$name) ToStringTree(ruleNames []string, recog ${x}Recognizer) string {",
+            s"\treturn ${x}TreesStringTree(s, ruleNames, recog)",
+            "}",
+            "",
+        ))
+    val alts = handles.Drop(1).Map((h) => {
+        val alt = e.names.Context(h.Name)
+        val fields = handleFields(e, h, alt)
+        ArrayOf(
+            s"// $alt is the context of rule ${r.Name}'s labeled alternative ${h.Name}.",
+            s"type $alt struct {",
+            s"\t$name",
+        ).AppendAll(fields.Map((f) => s"\t${f.Name} ${f.Type}")).AppendAll(ArrayOf(
+            "}",
+            "",
+            s"func New$alt(parser ${x}Recognizer, ctx $ctx) *$alt {",
+            s"\tvar p = new($alt)",
+            s"\tInitEmpty$name(&p.$name)",
+            "\tp.parser = parser",
+            s"\tp.CopyAll(ctx.(*$name))",
+            "\treturn p",
+            "}",
+            "",
+        )).AppendAll(accessorMethods(alt, fields)).AppendAll(ArrayOf(s"func (s *$alt) GetRuleContext() ${x}RuleContext { return s }", ""))
+            .AppendAll(getters(e, h).Map((g) => s"func (s *$alt) ${g.V2}\n")).MkString("\n")
+    })
+    iface.AppendAll(body).MkString("\n") + alts.Map((a) => "\n" + a).MkString("")
+}
+
+// accessorMethods are the Get and Set methods of the fields of context type t.
+func accessorMethods(t string, fields Array[ctxField]) Array[string] = fields.FlatMap((f) => ArrayOf(
+    s"func (s *$t) Get${capitalize(f.Name)}() ${f.Type} { return s.${f.Name} }",
+    "",
+    s"func (s *$t) Set${capitalize(f.Name)}(v ${f.Type}) { s.${f.Name} = v }",
+    "",
+))
+
+// handleFields are the label fields of context type ctxName, whose labels
+// and getters are handle h's: the labels, then the implicit labels ANTLR's
+// code stores what code refers to in.
+func handleFields(e env, h codegen.Handle, ctxName string) Array[ctxField] {
+    val tok = s"*${e.exported()}CommonToken"
+    val labels = h.Labels.Map((l) => {
+        val typ = l.Use.Rule match {
+            case Some(rule) => e.names.ContextInterface(e.ruleName(rule))
+            case None() => tok
+        }
+        ctxField(e.names.LabelField(l.Use.Name), if (l.List) "[]" + typ else typ)
+    })
+    val implicit = implicitSites(e).Filter((s) => siteCtx(e, s) == ctxName).Map(_.Name).Distinct().Map((n) =>
+        ctxField(n, if (e.rules.Exists((r) => "_" + r.Name == n)) e.names.ContextInterface(strings.TrimPrefix(n, "_")) else tok))
+    labels.AppendAll(implicit.Filter((f) => !labels.Exists(_.Name == f.Name)))
+}
+
+// siteCtx is the context type ANTLR's code stores implicit site s's label in.
+func siteCtx(e env, s implicitSite) string = e.altCtx(s.Rule, if (e.parser.OuterAlts.Get(s.State) < 0) 0 else e.parser.OuterAlts.Get(s.State))
+
+// getters are the child getters of handle h's context, each as its
+// interface signature and its method (without the receiver), as ANTLR's Go
+// target writes them.
+func getters(e env, h codegen.Handle) Array[Tuple[string, string]] =
+    h.Getters.FlatMap((g) => if (g.Elem.IsRule) ruleGetters(e, g) else tokenGetters(e, g))
+
+// ruleGetters are the getters of a rule's children: `X()`, or `AllX()` and
+// `X(i)` for a rule that may occur more than once.
+func ruleGetters(e env, g codegen.Getter) Array[Tuple[string, string]] {
+    val m = e.names.RuleMethod(e.ruleName(g.Elem.Id))
+    val i = e.names.ContextInterface(e.ruleName(g.Elem.Id))
+    if (g.Many) ArrayOf(
+        (s"All$m() []$i", s"All$m() []$i {\n\treturn ${e.pfx}AllChildren[$i](s)\n}"),
+        (s"$m(i int) $i", s"$m(i int) $i {\n\treturn ${e.pfx}Child[$i](s, i)\n}"),
+    ) else ArrayOf((s"$m() $i", s"$m() $i {\n\treturn ${e.pfx}Child[$i](s, 0)\n}"))
+}
+
+// tokenGetters are the getters of a token's children, as ruleGetters.
+func tokenGetters(e env, g codegen.Getter) Array[Tuple[string, string]] {
+    val term = e.exported() + "TerminalNode"
+    val name = e.vocab.Name(g.Elem.Id)
+    val m = capitalize(escape(name))
+    val c = e.names.TokenConst(name)
+    if (g.Many) ArrayOf(
+        (s"All$m() []$term", s"All$m() []$term {\n\treturn s.GetTokens($c)\n}"),
+        (s"$m(i int) $term", s"$m(i int) $term {\n\treturn s.GetToken($c, i)\n}"),
+    ) else ArrayOf((s"$m() $term", s"$m() $term {\n\treturn s.GetToken($c, 0)\n}"))
+}
+
+// nativeCodeFunctions are the parser type's methods that run the grammar's
+// code, which the walk calls through PFXCode: ANTLR's Go code for each
+// piece, with p the parser and localctx the context the piece sees.
+func nativeCodeFunctions(e env) string {
+    val xp = e.names.ParserType()
+    val ctx = e.exported() + "ParserRuleContext"
+    val tok = s"*${e.exported()}CommonToken"
+    val actions = e.parser.Codes.Filter((c) => !c.Predicate).ZipWithIndex().Map((ci) => {
+        val c = ci.V1
+        s"\tcase ${ci.V2}:\n\t\t${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Body))}"
+    })
+    // Before a rule's @after, ANTLR's rulePostamble sets the context's stop
+    // token, which the action may read.
+    val ruleActions = (name string, prefix string) => e.rules.Collect((ir) => {
+        val r = e.grammarRule(ir.Index)
+        r.Actions().Find(_.Name == name).Map((a) =>
+            s"\tcase ${ir.Index}:\n\t\t$prefix${strings.TrimSpace(translated(e, ir.Index, g4.RuleScope(r), e.names.Context(r.Name), a.Body))}")
+    })
+    val code = (c atn.CodeSite, text string) => strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), text))
+    val tests = e.preds.ZipWithIndex().Map((pi) => s"\tcase ${pi.V2}:\n\t\treturn ${code(pi.V1.Site, pi.V1.Site.Body)}")
+    val fails = e.preds.ZipWithIndex().Collect({ case (pi, k) if pi.Fail.IsDefined() =>
+        s"\tcase $k:\n\t\treturn ${failMessage(pi.Fail, (c) => code(pi.Site, c))}" })
+    val sw = (v string, cases Array[string]) => if (cases.IsEmpty()) "" else s"\tswitch $v {\n${cases.MkString("\n")}\n\t}\n"
+    // A rule with arguments gets them from its call (see contextArgs), or
+    // for the entry rule from the entry method.
+    val contexts = e.rules.Map((r) => {
+        val decls = e.grammarRule(r.Index).Args().Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]())
+        val ctor = s"New${e.names.Context(r.Name)}"
+        if (decls.IsEmpty()) s"\tcase ${r.Index}:\n\t\treturn $ctor(p, parent, invoking)"
+        else {
+            val calls = callSites(e).Filter((c) => calleeOf(e, c.State) == r.Index).Map((c) =>
+                s"\t\tcase ${c.State}:\n\t\t\tlocalctx := parent\n\t\t\t_ = localctx\n\t\t\treturn $ctor(p, parent, invoking, ${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Args.Text))})")
+            val zeros = decls.Map((d) => s"*new(${goType(d.Type)})").MkString(", ")
+            s"\tcase ${r.Index}:\n" + (if (calls.IsEmpty()) "" else s"\t\tswitch call {\n${calls.MkString("\n")}\n\t\t}\n") +
+                s"\t\tif call == -1 && p.entry != nil {\n\t\t\treturn p.entry(parent, invoking)\n\t\t}\n\t\treturn $ctor(p, parent, invoking, $zeros)"
+        }
+    })
+    val alts = e.rules.FlatMap((r) => codegen.AltLabels(r).ZipWithIndex().Map((li) =>
+        s"\tcase ${r.Index << 8 | (li.V2 + 1)}:\n\t\treturn New${e.names.Context(li.V1)}(p, ctx)"))
+    ArrayOf(
+        "// galopContext makes the context of rule (its index), as ANTLR's generated",
+        "// rule function does, for a call from state call (galop's number; -1 for",
+        "// the entry rule, -2 for a left-recursive rule's next iteration).",
+        s"func (p *$xp) galopContext(rule int32, parent $ctx, invoking int, call int32) $ctx {",
+        s"\tswitch rule {\n${contexts.MkString("\n")}\n\t}",
+        "\tpanic(\"no rule with this index\")",
+        "}",
+        "",
+        "// galopAltContext makes the context of labeled alternative alt (numbered",
+        "// from 1, in order of first appearance) of rule from the rule's ctx, as",
+        "// ANTLR's generated code does before EnterOuterAlt.",
+        s"func (p *$xp) galopAltContext(rule int32, alt uint8, ctx $ctx) $ctx {",
+        sw("rule<<8 | int32(alt)", alts) + "\tpanic(\"no labeled alternative with this number\")",
+        "}",
+        "",
+        labelStoreFunc(e, "galopSetLabel", s"(p *$xp)", ctx, tok, nativeLabelCases(e)),
+        "",
+        labelStoreFunc(e, "galopSetImplicit", s"(p *$xp)", ctx, tok, implicitCases(e)),
+        "",
+        s"// galopAction runs action a (see ${e.pfx}StateAction) in the context localctx.",
+        s"func (p *$xp) galopAction(a int32, localctx $ctx) {",
+        sw("a", actions) + "}",
+        "",
+        "// galopInit runs rule's @init action in its new context localctx.",
+        s"func (p *$xp) galopInit(rule int32, localctx $ctx) {",
+        sw("rule", ruleActions("init", "")) + "}",
+        "",
+        "// galopAfter runs rule's @after action in its context localctx.",
+        s"func (p *$xp) galopAfter(rule int32, localctx $ctx) {",
+        sw("rule", ruleActions("after", "localctx.SetStop(p.GetTokenStream().LT(-1))\n\t\t")) + "}",
+        "",
+        s"// galopPredicate evaluates semantic predicate k (see ${e.pfx}PredText) in the",
+        "// context localctx: the rule's where ANTLR's generated code checks it, or",
+        "// for prediction the decision's rule's if it refers to attributes, and nil",
+        "// if not.",
+        s"func (p *$xp) galopPredicate(k int32, localctx $ctx) bool {",
+        sw("k", tests) + "\treturn true\n}",
+        "",
+        "// galopFail is the message of predicate k's fail option, evaluated in the",
+        "// context localctx once the predicate failed; \"\" without one.",
+        s"func (p *$xp) galopFail(k int32, localctx $ctx) string {",
+        sw("k", fails) + "\treturn \"\"\n}",
+    ).MkString("\n") + "\n"
+}
+
+// labelStoreFunc emits func name, which stores tok, or child's context, in a
+// label field of ctx (label is setLabel's encoding), with cases, one per
+// context type.
+func labelStoreFunc(e env, name string, recv string, ctx string, tok string, cases Array[string]) string {
+    val body = if (cases.IsEmpty()) "" else s"\tswitch c := ctx.(type) {\n${cases.MkString("\n")}\n\t}\n"
+    s"// $name stores tok, or child's context, in ctx's label field label, as\n// ANTLR's generated code does.\n" +
+        s"func $recv $name(ctx $ctx, label uint16, tok $tok, child $ctx) {\n" + body + "}"
+}
+
+// nativeLabelCases are galopSetLabel's cases: as labelSetter's.
+func nativeLabelCases(e env) Array[string] {
+    val kinds = e.rules.FlatMap((r) => codegen.AltLabels(r) match {
+        case Array() => ArrayOf(contextLabels(e.names.Context(r.Name), r, atn.SourceAlts(r).FlatMap((a) => codegen.LabelUses(a.Steps))))
+        case names => names.Map((l) => contextLabels(e.names.Context(l), r, atn.SourceAlts(r).Filter(_.Label == Some(l)).FlatMap((a) => codegen.LabelUses(a.Steps))))
+    }).Filter(_.Uses.NonEmpty())
+    kinds.Map((k) => {
+        val numbered = codegen.RuleLabels(k.Rule)
+        val stores = k.Uses.Distinct().Map((u) => {
+            val code = numbered.IndexOf(u.Name) + 1 + (if (u.Append) maxRuleLabels + 1 else 0)
+            val field = s"c.${e.names.LabelField(u.Name)}"
+            val value = u.Rule match {
+                case Some(rule) => s"child.(${e.names.ContextInterface(e.ruleName(rule))})"
+                case None() => "tok"
+            }
+            val store = if (u.Append) s"$field = append($field, $value)" else s"$field = $value"
+            s"\t\tcase $code:\n\t\t\t$store"
+        })
+        s"\tcase *${k.CtxType}:\n\t\tswitch label {\n${stores.MkString("\n")}\n\t\t}"
+    })
+}
+
+// implicitCases are galopSetImplicit's cases: as implicitSetter's.
+func implicitCases(e env) Array[string] {
+    val byCtx = implicitSites(e).Map((s) => (siteCtx(e, s), s)).Distinct()
+    byCtx.Map(_.V1).Distinct().Map((ctx) => {
+        val stores = byCtx.Collect({ case (c, s) if c == ctx => (s.Rule, s.Name) }).Distinct().Map((rn) => {
+            val (rule, name) = rn
+            val value = if (e.rules.Exists((r) => "_" + r.Name == name)) s"child.(${e.names.ContextInterface(strings.TrimPrefix(name, "_"))})" else "tok"
+            s"\t\tcase ${implicitCode(e, rule, name)}:\n\t\t\tc.${name} = $value"
+        })
+        s"\tcase *$ctx:\n\t\tswitch label {\n${stores.MkString("\n")}\n\t\t}"
+    })
+}
+
+// nativeCodeEntry is a code grammar's entry points for rule r: ANTLR's
+// method on the parser type, ParseMETHOD on it, which stops at the first
+// syntax error, and the package functions ParseMETHOD and
+// ParseMETHODWithRecovery, which return the native tree.
+func nativeCodeEntry(e env, r atn.RuleIR) string {
+    val (params, pass) = ruleArgs(e, r.Index)
+    val ctor = s"New${e.names.Context(r.Name)}"
+    val x = e.exported()
+    val entry = if (pass == "") ""
+        else s"\tp.entry = func(parent ${x}ParserRuleContext, invoking int) ${x}ParserRuleContext {\n\t\treturn $ctor(p, parent, invoking, $pass)\n\t}\n"
+    fill(`// METHOD parses the tokens as RULE, as ANTLR's XP's METHOD does, running the
+// grammar's code where ANTLR's parser runs it, and returns the rule's
+// context, nil for tokens that do not end with EOF. It recovers from syntax
+// errors as ANTLR's default error strategy does: Errors() are the errors ANTLR
+// reports, and Root() the tree ANTLR's parser builds, as the native tree.
+func (p *XP) METHOD(PARAMS) IFACE {
+ENTRY	ctx, _ := p.codeParse(INDEX, false)
+	t, _ := ctx.(IFACE)
+	return t
+}
+
+// ParseMETHOD parses the tokens as RULE, running the grammar's code. On a
+// syntax error it returns the first error ANTLR reports, or the grammar's code
+// reports, and no context, once the code ANTLR's parser runs before that error
+// has run.
+func (p *XP) ParseMETHOD(PARAMS) (IFACE, error) {
+ENTRY	ctx, err := p.codeParse(INDEX, true)
+	if err != nil {
+		return nil, err
+	}
+	return ctx.(IFACE), nil
+}
+
+// ParseMETHOD parses the tokens of ts as RULE with a new XP, running the
+// grammar's code, and returns the tree's root. On a syntax error it returns
+// the error and no tree (see XP.ParseMETHOD).
+func ParseMETHOD(ts *@X@TokensCOMMAPARAMS) (HANDLE, error) {
+	p := NewXP(ts)
+	if _, err := p.ParseMETHOD(PASS); err != nil {
+		return HANDLE{}, err
+	}
+	return HANDLE{p.Root()}, nil
+}
+
+// ParseMETHODWithRecovery is ParseMETHOD that recovers from syntax errors as
+// ANTLR does, returning a tree and every error (see XP.METHOD).
+func ParseMETHODWithRecovery(ts *@X@TokensCOMMAPARAMS) (HANDLE, []@X@ParseError) {
+	p := NewXP(ts)
+	p.METHOD(PASS)
+	return HANDLE{p.Root()}, p.Errors()
+}
+`, "METHOD", e.names.RuleMethod(r.Name), "IFACE", e.names.ContextInterface(r.Name), "XP", e.names.ParserType(),
+        "RULE", r.Name, "INDEX", s"${r.Index}", "COMMA", if (params == "") "" else ", ", "PARAMS", params, "PASS", pass,
+        "ENTRY", entry, "HANDLE", nodeType(r.Name), "@X@", x)
+}
+
+// codeVariant keeps the lines of template for a code grammar's parser
+// (code) or another's: a line marked /*P*/ is only in the first, one marked
+// /*p*/ only in the second, without the mark.
+func codeVariant(template string, code bool) string {
+    val keep = if (code) "/*P*/" else "/*p*/"
+    val drop = if (code) "/*p*/" else "/*P*/"
+    ArrayFromSlice(strings.Split(template, "\n")).Collect({
+        case l if strings.HasPrefix(l, keep) => strings.TrimPrefix(l, keep)
+        case l if !strings.HasPrefix(l, drop) => l
+    }).MkString("\n")
+}

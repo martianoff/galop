@@ -241,6 +241,7 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
                     guess.PlanFor(parser, compiled.Rules, an.Plans, an.Brackets) else guess.NoPlan(),
                 code = f match {
                     case ANTLRFlavor() if HasCode(in.Grammar, compiled) => Some(codeInfo(in.Grammar))
+                    case NativeFlavor(_) if nativeRunsCode(in.Grammar, compiled) => Some(codeInfo(in.Grammar))
                     case _ => None[codeInfo]()
                 },
                 preds = predicateInfo(in.Grammar, parser),
@@ -262,28 +263,21 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
 }
 
 // parserProblems is why flavor f's parser of grammar g, compiled to c,
-// cannot be generated, before any analysis: code the native flavor does not
-// run (attributes, and actions in a grammar with semantic predicates: its
-// recovering walk runs no action, and a predicate may read what one sets),
-// semantic predicates in a grammar that gets a converter (with
-// converter set: the converter's aligner evaluates no predicate, so it could
-// take an alternative one rules out), arguments of a left-recursive rule, a
-// rule with more labels than a node can number, or rules whose entry points
+// cannot be generated, before any analysis: options of a native code
+// grammar that name types of ANTLR's runtime (nativeCodeProblems), semantic
+// predicates in a grammar that gets a converter (with converter set: the
+// converter's aligner evaluates no predicate, so it could take an
+// alternative one rules out), arguments of a left-recursive rule, a rule
+// with more labels than a node can number, or rules whose entry points
 // would have the same name. Only the first kind found is reported.
 func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor, converter bool) Array[string] {
     if converter && c.Parser.Exists(_.Codes.Exists(_.Predicate)) {
         return ArrayOf("Go target: nativePackage: the converter to the native tree does not evaluate semantic predicates, which this grammar has")
     }
     val parserRules = g.Rules.Filter((r) => !r.IsLexer())
-    val attributed = parserRules.Filter((r) => r.Args().IsDefined() || r.Returns().IsDefined() || r.Locals().IsDefined() || r.Actions().NonEmpty() ||
-        r.HasCode() && g4.CodeNodes(r).Exists((n) => g4.UsesAttributes(n.Text)))
-    if f != ANTLRFlavor() && attributed.NonEmpty() {
-        return ArrayOf(s"Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules ${attributed.Map(_.Name).MkString(", ")}); flavor=antlr does")
-    }
-    val codes = c.Parser.Map(_.Codes).GetOrElse(EmptyArray[atn.CodeSite]())
-    if (f != ANTLRFlavor() && codes.Exists(_.Predicate) && codes.Exists((s) => !s.Predicate)) {
-        val acting = codes.Collect({ case s if !s.Predicate => c.Rules.Get(s.Rule).Name }).Distinct()
-        return ArrayOf(s"Go target: the native flavor does not support actions in a grammar with semantic predicates yet (rules ${acting.MkString(", ")}); flavor=antlr does")
+    val native = f != ANTLRFlavor() && nativeRunsCode(g, c)
+    if native && nativeCodeProblems(g).NonEmpty() {
+        return nativeCodeProblems(g)
     }
     val recursiveArgs = parserRules.Filter((r) => r.Args().IsDefined() && atn.StartsWithItself(r))
     if recursiveArgs.NonEmpty() {
@@ -295,11 +289,12 @@ func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor, converter bool) Arra
         return ArrayOf(s"Go target: a rule may have at most $maxRuleLabels labels: ${crowded.MkString(", ")}")
     }
     // Rule x's native entry functions are ParseX and ParseXWithRecovery, so
-    // rules x and xWithRecovery clash; the antlr flavor's parser has methods
-    // X and ParseX, so rules x and parseX do.
+    // rules x and xWithRecovery clash; the antlr flavor's parser, and a native
+    // code grammar's, has methods X and ParseX, so rules x and parseX do.
     val names = Names(Grammar = g.Name, Combined = isCombined(g))
     codegen.NameClashes("Go target", c.Rules.Map(_.Name), (r) => f match {
         case NativeFlavor(_) => ArrayOf("Parse" + names.RuleMethod(r), "Parse" + names.RuleMethod(r) + "WithRecovery")
+            .AppendAll(if (native) ArrayOf(names.RuleMethod(r)) else EmptyArray[string]())
         case ANTLRFlavor() => ArrayOf(names.RuleMethod(r), "Parse" + names.RuleMethod(r))
     })
 }

@@ -251,6 +251,21 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   fastest route: SLL prediction, and LL again only after an SLL error.
   `//differential/flow:flow_test` checks that galop builds ANTLR's tree and
   reports ANTLR's errors on each program and on 3,000 mutants.
+- **attrs:** 40 programs of 200 top-level statements each (about 180 KB,
+  seeds 1 to 40) in `Attrs.g4`
+  ([`differential/attrs/workload`](../differential/attrs/workload)), whose
+  rule arguments, return values, locals, `@init` and `@after` actions and
+  embedded actions run on every statement. The native flavor parses it, its
+  code running on contexts shaped like ANTLR's (see
+  [DESIGN.md](DESIGN.md#code-in-parser-rules)); ANTLR's side is its
+  generated parser used out of the box, LL prediction, since a grammar with
+  actions has no second pass to take. Both lex first. It is timed on one
+  goroutine only: the actions append to a package variable. Its counters are
+  the actions run (`actions`), which `//differential/attrs/workload:workload_test`
+  holds to ANTLR's count, and `allocs-per-pass`.
+  `//differential/attrs:attrs_test` checks that the native parser's actions
+  see what ANTLR's see, in the same order, and that it builds ANTLR's tree
+  and reports ANTLR's errors, on each program and on 3,000 mutants.
 
 ### Counters
 
@@ -263,7 +278,9 @@ for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files`
 `allocs-per-pass`, `files` and `accepted`; on chain, for the native flavor: `predictions`,
 `full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
 `files` and `accepted`; on flow, for the antlr flavor: `replayed-files`,
-`predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
+`predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`; on
+attrs, for the native flavor: `actions`, `allocs-per-pass`, `files` and
+`accepted`. Milvus's expressions are short (about 33 bytes), so the
 antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's
 generated parser is used out of the box, is mostly what setting up a parse costs.
 
@@ -278,6 +295,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
 | `sll-contexts`, `full-context-contexts` | contexts the caches' current generations hold (chain only): the ones their states reach |
 | `full-context-resets` | how many times the full-context cache started over (chain only) |
+| `actions` | the lines the actions of a pass traced (attrs only): each action runs once, in ANTLR's order |
 | `allocs-per-pass` | allocations of a warm pass: the fewest of three, on one P (the parsers reuse themselves through a `sync.Pool`, which on several Ps makes a new parser at random), since the count is process-wide and the Go runtime adds a few at random |
 | `files`, `accepted` | the input's size and how much of it parses (reported, not judged: the parity tests check acceptance) |
 

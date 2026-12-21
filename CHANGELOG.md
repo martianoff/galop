@@ -61,6 +61,34 @@ lists every merged pull request.
   Before, they held the characters themselves, so an error's "expecting" set
   showed a newline where ANTLR shows `'\n'`. `differential/java/Literals.g4`
   covers it.
+- **Added:** code in parser rules in the Go target's native flavor, the
+  default: embedded actions together with semantic predicates (with
+  `<fail=...>`), rule arguments, return values and locals, `@init` and
+  `@after`, every `$` reference, `@header`, `@members` and
+  `@structmembers`, run as ANTLR 4.13's Go target runs them, once and in
+  ANTLR's order, through error recovery too. The code is ANTLR's Go
+  translation of it, in a `<Grammar>Parser` type with ANTLR's constants and
+  the methods code calls (`GetTokenStream().LT/LA`, `GetCurrentToken`,
+  `GetParserRuleContext`, `GetState`, `NotifyErrorListeners`, `Precpred`,
+  `GetInvokingContext`, ...), on contexts shaped like ANTLR's, with its
+  getters (`GetE`, `AllID`, `Expr(i)`, ...). `NewExprParser(ts).Expr(args)`
+  returns the rule's context, and `Errors()` and `Root()` the syntax errors
+  and the native tree; `ParseExpr(ts, args)` and
+  `ParseExprWithRecovery(ts, args)` return the native tree. A combined
+  grammar's native lexer with code gets ANTLR's lexer constants
+  (`ExprLexerSTRING`). `differential/attrs`, `differential/preds` and
+  `differential/lexcode` check it against ANTLR's Go target: what the code
+  sees, the contexts' tree, the native tree, and every error, on valid
+  programs and thousands of mutants; the performance gate's new `attrs`
+  input times it against ANTLR's generated parser. The superClass,
+  contextSuperClass and TokenLabelType options and arguments of
+  left-recursive rules are rejected (see
+  [design](docs/DESIGN.md#code-in-parser-rules)). A grammar whose only code
+  is predicates that read no attribute gets the parser it got before.
+- **Changed:** in the Go native flavor, a grammar with actions but no
+  attributes, whose actions ran in the rule functions alone (not in error
+  recovery, with `p` galop's internal parser), is now a code grammar as
+  above: its actions run once, in ANTLR's order, and see ANTLR's API.
 - **Added:** code in parser rules in the native TypeScript parser: embedded
   actions, semantic predicates (with `<fail=...>`), rule arguments, return
   values and locals, `@init` and `@after`, every `$` reference, `@header`

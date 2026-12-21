@@ -1170,7 +1170,7 @@ ANTLR copies a grammar's code into its generated parser: embedded actions,
 rule arguments, return values and locals (fields of the rule's context),
 `@init` and `@after`, and attribute references (`$e.v`), which its
 `ActionTranslator` rewrites through the target's templates. galop reads and
-checks all of it, and the Go target's antlr flavor and the native Python and
+checks all of it, and the Go target's flavors and the native Python and
 TypeScript parsers run it.
 
 **Reading.** In a parser rule, `[...]` is an argument list, read with
@@ -1244,15 +1244,89 @@ generated parser has no rule functions of its own then. On
 that walk takes about 15% longer than ANTLR's generated parser (14.3 ms
 against 12.4 ms for 500 lines). Semantic predicates are evaluated as the
 next section describes. **Not supported yet:** arguments of a left-recursive
-rule (ANTLR passes them through each recursion context); the native flavor
-runs plain actions in its rule functions, as before, and rejects the rest
-(and actions in a grammar with predicates); the Python and TypeScript
-antlr flavors fall back to ANTLR's own parser for such grammars.
+rule (ANTLR passes them through each recursion context); the Python and
+TypeScript antlr flavors fall back to ANTLR's own parser for such grammars.
 
 `differential/attrs` compares the antlr flavor with ANTLR's Go target on a
 grammar with every kind of reference: what the actions see, in order, the
 tree, the return value and the syntax errors, on valid programs and 2000
 mutants, and what `Parse<Rule>` returns and runs before its error.
+
+**Running it (Go, native flavor).** The native Go parser of a code grammar
+is ANTLR's Go target as far as the code can see, on a runtime of its own in
+the parser file (`golang/code_native_runtime.gala`) that mirrors the parts
+of ANTLR's Go runtime the code reads, with the native flavor's prefix in
+place of the `antlr.` package (`ExprParserRuleContext` for
+`antlr.ParserRuleContext`, `ExprCommonToken` for `antlr.CommonToken`):
+
+- The code is ANTLR's Go translation of it, as in the antlr flavor (the
+  same templates), and so are the contexts: `IExprContext` and
+  `ExprContext`, the alternatives' `AddContext`, with ANTLR's fields,
+  getters (`GetV`, `SetV`, `GetE`, `AllID`, `ID(i)`, `Expr(i)`, ...),
+  constructors (`NewExprContext(parser, parent, invokingState, args)`),
+  `GetParser`, `GetRuleContext` and `ToStringTree`, built as ANTLR's runtime
+  builds them, with their start, stop, invoking state, error nodes and
+  exception.
+- The parser type is `<Grammar>Parser` (`ExprParser`), which embeds
+  `*ExprBaseParser` as ANTLR's embeds `*antlr.BaseParser`, with the
+  `@structmembers`, ANTLR's token and rule constants (`ExprParserID`,
+  `ExprParserRULE_expr`) and the methods of ANTLR's parser code calls:
+  `GetTokenStream()`, whose `LT`, `LA`, `Get`, `Index`, `Size`,
+  `GetAllTokens`, `GetTextFromInterval`, `GetTextFromTokens`,
+  `GetTextFromRuleContext` and `GetHiddenTokensToLeft/Right` read the tokens
+  as ANTLR's `CommonTokenStream` does (hidden tokens included, token indexes
+  counting them), `GetCurrentToken`, `GetParserRuleContext`, `GetState`
+  (ANTLR's ATN state number), `NotifyErrorListeners`, `Precpred`,
+  `GetPrecedence`, `GetInvokingContext`, `GetRuleInvocationStack`,
+  `InContext`, `GetNumberOfSyntaxErrors`, `GetRuleNames`, `GetLiteralNames`
+  and `GetSymbolicNames`. The `@members` are top-level code of the file and
+  the `@header` follows its imports, as in ANTLR's Go target; the file
+  imports `fmt`, as ANTLR's does. A token is ANTLR's `CommonToken`, with its
+  type, channel, start and stop (code points), token index, line, column
+  and text; a token error recovery conjures is ANTLR's (`<missing ID>`,
+  index -1).
+- `NewExprParser(ts)` makes the parser for the tokens of the native lexer;
+  its rule methods (`p.Expr(args)`) take the rule's arguments and return
+  the rule's context, as ANTLR's do; the parse recovers from syntax errors,
+  and `p.Errors()` and `p.Root()` are its errors and its native tree, built
+  together with the contexts. `p.ParseExpr(args)` stops at the first syntax
+  error, once the code ANTLR runs before reporting it has run.
+  `ParseExpr(ts, args)` and `ParseExprWithRecovery(ts, args)` return the
+  native tree, as for a grammar without code; the `Expr` method is new, so a
+  rule whose name it shares with another entry point (`parseX` and `x`) is
+  rejected as a clash.
+- A grammar whose only code is semantic predicates that read no attribute
+  keeps the native flavor's rule functions, which evaluate them as plain Go
+  (see [Semantic predicates](#semantic-predicates)), and gets the parser it
+  got before.
+
+The walk, prediction and error recovery are those of grammars without code,
+the same templates with lines marked for code grammars only (`/*P*/`) or for
+the others (`/*p*/`), so that a grammar without code gets the parser it got
+before. A grammar with code has no rule functions, decisions or first pass;
+its parse is the recovering walk in LL mode, on a pooled parser as
+`ParseWithRecovery`'s is. **Rejected:** the superClass, contextSuperClass
+and TokenLabelType options (the types they name extend ANTLR's runtime;
+flavor=antlr runs them) and arguments of a left-recursive rule. **Differences
+from ANTLR:** the native lexer lexes the whole input before the parse, where
+ANTLR's token stream lexes as its parser reads ahead, so a lexer action runs
+before every parser action rather than between them (the tokens and their
+text are the same); a combined grammar's native lexer has ANTLR's lexer
+constants (`ExprLexerSTRING`) for its code; the runtime has no listeners or
+error strategies to install (`AddErrorListener`), as the parse reports its
+errors in `Errors()`.
+
+`differential/attrs` and `differential/preds` compare it with ANTLR's Go
+target on the antlr flavor's grammars, Attrs.g4 (every kind of reference)
+and Preds.g4 (predicates of every kind with actions that change what they
+read): the trace, the contexts' tree and the native tree, the return value
+and every syntax error, on valid programs and 3,000 (Attrs) and 5,000
+(Preds) mutants, and `Parse<Rule>`'s first error with the trace up to it.
+`differential/lexcode` does the same on a grammar with code in its lexer
+and parser rules. The performance gate's `attrs` input times it against
+ANTLR's generated parser: on 40 Attrs programs of 200 statements, whose
+actions format strings on every statement, lexing and parsing take about
+15% less time than ANTLR's (see [FUZZ_AND_PERF.md](FUZZ_AND_PERF.md)).
 
 **Running it (Python).** The native Python parser of a code grammar is
 ANTLR's Python3 target as far as the code can see, on a runtime of its own
@@ -1473,8 +1547,10 @@ full-context prediction takes. It is ANTLR's SLL-then-LL route made exact:
 ANTLR's own SLL mode can give a different tree on input it parses. Each
 flavor takes it where it can:
 
-- the native flavor's rule functions, in any grammar it accepts with
-  predicates, as it accepts no action in one. A pass that fails runs again
+- the native flavor's rule functions, in a grammar whose only code is
+  predicates that read no attribute (any other code makes it a code grammar,
+  parsed as the antlr flavor's is: see [Code in parser
+  rules](#code-in-parser-rules)). A pass that fails runs again
   in LL mode only if it met an SLL conflict, as in a grammar without
   predicates, and a conflict counts when its predicates leave more than one
   alternative or none: full-context prediction may decide it otherwise;
@@ -1498,12 +1574,13 @@ function evaluates it, and prediction calls the embedded ANTLR parser's
 `Sempred` with ANTLR's rule and predicate numbers, read from ANTLR's ATN
 (the fields are unexported, so by reflection, once per process), so a
 predicate that reads `$` attributes sees ANTLR's contexts. The native
-flavor runs a predicate's text as Go in a method of its parser (`p`), with
-no `$` references. It rejects actions in a grammar with predicates, since
-its error recovery runs no action and a predicate may read what an action
-sets; and its `Parse<Rule>WithRecovery` parses a second time after a
-syntax error, evaluating predicates again, so they should have no side
-effects. So does a parse whose SLL pass fails, in either flavor. The converter to the native tree (`nativePackage`) aligns ANTLR's
+flavor, in a grammar whose only code is predicates that read no attribute,
+runs a predicate's text as Go in a method of its parser (`p`); its
+`Parse<Rule>WithRecovery` parses a second time after a syntax error,
+evaluating predicates again, so they should have no side effects. In a
+grammar with other code, its predicates are evaluated as the antlr
+flavor's are, on its contexts shaped like ANTLR's (see [Code in parser
+rules](#code-in-parser-rules)), once where the parse meets them. So does a parse whose SLL pass fails, in either flavor. The converter to the native tree (`nativePackage`) aligns ANTLR's
 tree without evaluating predicates, so a grammar with them gets none.
 
 **Python.** The native Python parser evaluates predicates as above, where
