@@ -1,0 +1,100 @@
+package java
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/diag"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// javaTarget generates Java (`-Dlanguage=Java`, ANTLR's name for it).
+struct javaTarget()
+
+// Target is the Java code generator: lexers in the native flavor (see
+// JavaFlavors). Parsers are not written yet.
+func Target() codegen.Target = javaTarget()
+
+func (t javaTarget) Language() string = "Java"
+
+// JavaFlavors are the values of the Java target's `flavor` option; the first
+// is the default.
+//
+//   - `native`: `<Grammar>Lexer.java`, a class with galop's own token arrays
+//     and no dependency.
+//
+// The native parser and an `antlr` flavor, API-compatible with ANTLR's
+// generated Java parsers, are not written yet.
+val JavaFlavors = ArrayOf("native")
+
+func (t javaTarget) Flavors() Array[string] = JavaFlavors
+
+// LexerClass names the native lexer class of grammar g as ANTLR names the
+// lexer class of a combined grammar: the grammar's name and `Lexer`, without
+// a lexer grammar's own trailing `Lexer` (`CalcLexer` for both `grammar
+// Calc;` and `lexer grammar CalcLexer;`, `ModesLexer` for `lexer grammar
+// Modes;`).
+func LexerClass(g g4.Grammar) string = g.Kind match {
+    case g4.LexerOnly() if g.Name != "Lexer" => strings.TrimSuffix(g.Name, "Lexer") + "Lexer"
+    case _ => g.Name + "Lexer"
+}
+
+// FileNames lists the lexer's class file, for a grammar with lexer rules.
+func (t javaTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
+    c.Lexer.Map((_) => ArrayOf(LexerClass(g) + ".java")).GetOrElse(EmptyArray[string]())
+
+// Generate writes the lexer of a lexer or combined grammar.
+func (t javaTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
+    t.Check(in.Grammar, in.Compiled, opts) match {
+        case Array() => in.Compiled.Lexer match {
+            case Some(_) => {
+                val class = LexerClass(in.Grammar)
+                lexgen.NativeJavaLexerFile(in, opts, class + ".java", class).Map((f) => ArrayOf(f))
+            }
+            case None() => Right(EmptyArray[codegen.OutputFile]())
+        }
+        case problems => Left(problems)
+    }
+
+// Check lists what Generate rejects: a grammar without lexer rules, whose
+// parser the target cannot write yet; embedded actions and semantic
+// predicates, in the parser's rules as in the lexer's; and what the lexer
+// uses that galop's lexers do not support (lexgen.Problems).
+func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
+    val code = codeRules(c)
+    val actions = if (code.NonEmpty()) ArrayOf(actionsUnsupported(code)) else EmptyArray[string]()
+    c.Lexer match {
+        case Some(_) if code.NonEmpty() => actions
+        case Some(_) => lexgen.Problems(c, g.Channels, opts)
+        case None() => ArrayOf(noLexer).AppendAll(actions)
+    }
+}
+
+// noLexer is Check's error for a grammar without lexer rules.
+val noLexer = "Java target: the grammar has no lexer rules, and the Java target writes only lexers so far"
+
+// codeRules are the rules with embedded actions or semantic predicates:
+// parser rules first, then lexer rules.
+func codeRules(c atn.Compiled) Array[string] {
+    val parser = c.Rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) => r.Name })
+    val lexer = c.Lexer.Map((l) => l.States.FlatMap((st) => st.Out.Collect({
+        case atn.Predicate(_, rule, _) => l.RuleNames.Get(rule)
+        case atn.Action(_, rule, _) => l.RuleNames.Get(rule)
+    })).Distinct()).GetOrElse(EmptyArray[string]())
+    parser.AppendAll(lexer)
+}
+
+func isCode(s atn.Step) bool = s match {
+    case atn.RunAction(_) => true
+    case atn.CheckPredicate(_) => true
+    case _ => false
+}
+
+// actionsUnsupported is Check's error for rules with embedded actions or
+// semantic predicates: diag.Unsupported's message (error 500).
+func actionsUnsupported(rules Array[string]) string =
+    diag.Unsupported.New(s"embedded actions and semantic predicates in the Java target (rules ${rules.MkString(", ")})").Message

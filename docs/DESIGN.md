@@ -27,6 +27,7 @@ flowchart LR
 | `lexgen` | Lexer ATN → DFA with ANTLR's lexer semantics |
 | `codegen` | The `Target` interface; `cmd/galop` lists the targets a binary ships |
 | `golang` | The Go target |
+| `python`, `typescript`, `java` | The Python, TypeScript and Java targets |
 | `diag` | Diagnostics: ANTLR's error numbers and message formats, galop's own codes |
 | `tool` | The command line: argument parsing, output layout, the per-file pipeline |
 | `memlimit` | The soft memory limit `main` sets under a detected memory cap |
@@ -2033,6 +2034,68 @@ with ANTLR's contexts on every node of the test corpora
 `differential/python/parser_test.py`), and a visitor and a listener ported
 from ANTLR's contexts (`calc_port.ts`, compiled with `tsc --strict`, and
 `port_test.py`) must print what the originals print on ANTLR's trees.
+
+### The Java target
+
+`-Dlanguage=Java` (`java/`, and `lexgen/native_java.gala` for the lexer)
+writes the native flavor's lexer so far: `<Grammar>Lexer.java`, a class with
+no dependency, in the package `-package` names. It comes in stages, each
+checked against ANTLR's Java runtime before the next: the lexer (done), the
+native parser, error recovery, the `antlr` flavor (a drop-in for the parsers
+ANTLR generates for Java, building its `ParserRuleContext`s), and the
+prediction speedups of the Go target where they pay on the JVM. Until the
+parser stage, a grammar without lexer rules is an error for the Java target,
+and a combined grammar gets its lexer alone.
+
+```mermaid
+flowchart LR
+    G[grammar .g4] --> L[lexgen: DFA and lexer ATN]
+    L --> LX["&lt;Grammar&gt;Lexer.java: lex(src) → Tokens"]
+```
+
+- The class is named as ANTLR names a combined grammar's lexer: the
+  grammar's name and `Lexer` (`CalcLexer` for `grammar Calc;` and for
+  `lexer grammar CalcLexer;`, `ModesLexer` for `lexer grammar Modes;`). Its
+  token, channel and mode constants are `public static final int`s, as in
+  ANTLR's lexer class.
+- `lex(src)` and `lex(src, line, column, mode, stopAtError)` return
+  `Tokens`, as the TypeScript lexer does: the default-channel tokens'
+  types, starts, ends, lines and columns as `int[]`s, the off-channel tokens
+  (`List<HiddenToken>`), and the token recognition errors with the index of
+  the token a parser reads when ANTLR reports each. A `popMode` with no
+  saved mode throws `LexerModeError` (ANTLR's runtime throws
+  `EmptyStackException`). Starts and ends are `String` indexes, so that
+  `src.substring(start, end)` is a token's text; lines and columns count code
+  points, as ANTLR's do.
+- A Java class's static initializer cannot pass 64 KB of bytecode, which an
+  array initializer of a large DFA would. The tables (the DFA's edges, the
+  input classes, the lexer ATN) are strings instead, decoded once when the
+  class loads, as ANTLR's own serialized ATN is: each number zigzag-encoded
+  in digits of five bits, written in printable ASCII without the backslash,
+  in string constants of at most 10,000 characters (the class file format
+  limits one to 65,535 bytes).
+- All the scanner's state is in an object of one `lex` call, so any number
+  of threads may lex at once.
+- The generated code compiles with `javac -Xlint:all -Werror` for Java 11,
+  the oldest Java ANTLR 4.13's runtime runs on.
+- A token, channel or mode named like a name the class declares, a type it
+  names (`String`, `Math`, `List`; `lexgen.JavaGlobals`), a Java keyword, or
+  a name starting with an underscore gets a trailing underscore (`String_`).
+- Embedded actions and semantic predicates, in lexer or parser rules, are
+  galop's error 500 for the Java target ("galop does not support ... yet"),
+  reported as the target's error 505.
+
+ANTLR's Java runtime lexes as its Python one does, and so does galop's Java
+lexer: it reads code points (`CharStreams.fromString`, a lone surrogate a
+code point of its own), and a token recognition error escapes newlines,
+carriage returns and tabs in the text it shows (`Lexer.getErrorDisplay`).
+
+It is checked against ANTLR 4.13.1's Java lexers on ANTLR's Java runtime
+(4.13.2, from Maven) by `//differential/java`, with rules_java's JDK: the
+lexers of the corpus grammars and the test grammars on galop-sample's
+sentences and mutants of them, the lexer grammars on their inputs, and
+`gala.g4` on the GALA corpus (see the [differential
+README](../differential/README.md)).
 
 ## Code generation (`codegen`, `golang`)
 
