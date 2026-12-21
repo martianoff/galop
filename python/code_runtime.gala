@@ -1,0 +1,684 @@
+package python
+
+// codeRuntimeTemplate is what the grammar's code (actions, predicates, rule
+// arguments, return values, locals, @init and @after, and the @members) is
+// given in the parser module of a code grammar: the parts of ANTLR 4.13.1's
+// Python runtime that the code ANTLR's Python3 target generates reads, with
+// the runtime's behaviour. Token, ParserRuleContext, TerminalNodeImpl and
+// ErrorNodeImpl are the runtime's classes, built by the recovering walk
+// (_Recovery) as ANTLR's parser builds them; CommonTokenStream is the
+// parser's _input over the module's Tokens; _CodeParser is the base of the
+// generated parser class, with the members of ANTLR's Parser that grammar
+// code calls. A token is made when code first asks for it.
+val codeRuntimeTemplate = `
+
+class Token:
+    """A token as ANTLR's runtime has it for the grammar's code (its
+    CommonToken): its type, channel, start and stop (code point offsets, stop
+    inclusive), index in the token stream (hidden tokens included; -1 for one
+    error recovery made up), line, column and text."""
+
+    INVALID_TYPE = 0
+    EPSILON = -2
+    MIN_USER_TOKEN_TYPE = 1
+    EOF = -1
+    DEFAULT_CHANNEL = 0
+    HIDDEN_CHANNEL = 1
+
+    __slots__ = ("source", "type", "channel", "start", "stop", "tokenIndex", "line", "column", "_text")
+
+    def __init__(self, type, channel, start, stop, tokenIndex, line, column, text):
+        self.source = (None, None)
+        self.type = type
+        self.channel = channel
+        self.start = start
+        self.stop = stop
+        self.tokenIndex = tokenIndex
+        self.line = line
+        self.column = column
+        self._text = text
+
+    @property
+    def text(self):
+        return self._text
+
+    @text.setter
+    def text(self, text):
+        self._text = text
+
+    def getTokenSource(self):
+        return self.source[0]
+
+    def getInputStream(self):
+        return self.source[1]
+
+    def clone(self):
+        return _Token(self.type, self.channel, self.start, self.stop, self.tokenIndex, self.line, self.column, self._text)
+
+    def __str__(self):
+        txt = self.text
+        if txt is not None:
+            txt = txt.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        else:
+            txt = "<no text>"
+        return ("[@" + str(self.tokenIndex) + "," + str(self.start) + ":" + str(self.stop) + "='" + txt + "',<" +
+                str(self.type) + ">" + (",channel=" + str(self.channel) if self.channel > 0 else "") + "," +
+                str(self.line) + ":" + str(self.column) + "]")
+
+
+CommonToken = Token
+
+
+class ParseTree:
+    """A node of ANTLR's parse tree: a context or a terminal."""
+
+
+class RuleNode(ParseTree):
+    pass
+
+
+class TerminalNode(ParseTree):
+    pass
+
+
+class ErrorNode(TerminalNode):
+    pass
+
+
+class TerminalNodeImpl(TerminalNode):
+    """A token in ANTLR's parse tree."""
+
+    __slots__ = ("parentCtx", "symbol")
+
+    def __init__(self, symbol):
+        self.parentCtx = None
+        self.symbol = symbol
+
+    def getChild(self, i):
+        return None
+
+    def getSymbol(self):
+        return self.symbol
+
+    def getParent(self):
+        return self.parentCtx
+
+    def getPayload(self):
+        return self.symbol
+
+    def getSourceInterval(self):
+        if self.symbol is None:
+            return (-1, -2)
+        return (self.symbol.tokenIndex, self.symbol.tokenIndex)
+
+    def getChildCount(self):
+        return 0
+
+    def accept(self, visitor):
+        return visitor.visitTerminal(self)
+
+    def getText(self):
+        return self.symbol.text
+
+    def __str__(self):
+        if self.symbol.type == _Token.EOF:
+            return "<EOF>"
+        return self.symbol.text
+
+
+class ErrorNodeImpl(TerminalNodeImpl, ErrorNode):
+    """A token error recovery consumed or made up."""
+
+    def accept(self, visitor):
+        return visitor.visitErrorNode(self)
+
+
+class RecognitionException(Exception):
+    """The error that ended a rule, as its context's exception has it:
+    NoViableAltException, InputMismatchException or
+    FailedPredicateException."""
+
+    def __init__(self, message=None, recognizer=None, input=None, ctx=None):
+        super().__init__(message)
+        self.message = message
+        self.recognizer = recognizer
+        self.input = input
+        self.ctx = ctx
+        self.offendingToken = None
+        self.offendingState = -1
+        if recognizer is not None:
+            self.offendingState = recognizer.state
+
+
+class NoViableAltException(RecognitionException):
+    pass
+
+
+class InputMismatchException(RecognitionException):
+    pass
+
+
+class FailedPredicateException(RecognitionException):
+    pass
+
+
+class RuleContext(RuleNode):
+    """ANTLR's RuleContext: a rule invocation's parent and invoking state."""
+
+    def __init__(self, parent=None, invokingState=-1):
+        self.parentCtx = parent
+        self.invokingState = invokingState
+
+    def depth(self):
+        n = 0
+        p = self
+        while p is not None:
+            p = p.parentCtx
+            n += 1
+        return n
+
+    def isEmpty(self):
+        return self.invokingState == -1
+
+    def getRuleContext(self):
+        return self
+
+    def getPayload(self):
+        return self
+
+    def getText(self):
+        if self.getChildCount() == 0:
+            return ""
+        return "".join(child.getText() for child in self.getChildren())
+
+    def getRuleIndex(self):
+        return -1
+
+    def getAltNumber(self):
+        return 0
+
+    def setAltNumber(self, altNumber):
+        pass
+
+    def getChild(self, i):
+        return None
+
+    def getChildCount(self):
+        return 0
+
+    def getChildren(self):
+        yield from ()
+
+    def accept(self, visitor):
+        return visitor.visitChildren(self)
+
+
+class ParserRuleContext(RuleContext):
+    """A rule's context, as ANTLR's runtime builds it: the generated
+    <Rule>Context classes extend it with the rule's arguments, return values,
+    locals and labels."""
+
+    def __init__(self, parent=None, invokingStateNumber=None):
+        super().__init__(parent, invokingStateNumber)
+        self.children = None
+        self.start = None
+        self.stop = None
+        self.exception = None
+
+    def copyFrom(self, ctx):
+        self.parentCtx = ctx.parentCtx
+        self.invokingState = ctx.invokingState
+        self.children = None
+        self.start = ctx.start
+        self.stop = ctx.stop
+        if ctx.children is not None:
+            self.children = []
+            for child in ctx.children:
+                if isinstance(child, _ErrorNodeImpl):
+                    self.children.append(child)
+                    child.parentCtx = self
+
+    def enterRule(self, listener):
+        pass
+
+    def exitRule(self, listener):
+        pass
+
+    def addChild(self, child):
+        if self.children is None:
+            self.children = []
+        self.children.append(child)
+        return child
+
+    def removeLastChild(self):
+        if self.children is not None:
+            del self.children[len(self.children) - 1]
+
+    def addTokenNode(self, token):
+        node = _TerminalNodeImpl(token)
+        self.addChild(node)
+        node.parentCtx = self
+        return node
+
+    def addErrorNode(self, badToken):
+        node = _ErrorNodeImpl(badToken)
+        self.addChild(node)
+        node.parentCtx = self
+        return node
+
+    def getChild(self, i, ttype=None):
+        if ttype is None:
+            return self.children[i] if len(self.children) > i else None
+        for child in self.getChildren():
+            if not isinstance(child, ttype):
+                continue
+            if i == 0:
+                return child
+            i -= 1
+        return None
+
+    def getChildren(self, predicate=None):
+        if self.children is not None:
+            for child in self.children:
+                if predicate is not None and not predicate(child):
+                    continue
+                yield child
+
+    def getToken(self, ttype, i):
+        for child in self.getChildren():
+            if not isinstance(child, _TerminalNode):
+                continue
+            if child.symbol.type != ttype:
+                continue
+            if i == 0:
+                return child
+            i -= 1
+        return None
+
+    def getTokens(self, ttype):
+        return [c for c in self.getChildren() if isinstance(c, _TerminalNode) and c.symbol.type == ttype]
+
+    def getTypedRuleContext(self, ctxType, i):
+        return self.getChild(i, ctxType)
+
+    def getTypedRuleContexts(self, ctxType):
+        return [c for c in self.getChildren() if isinstance(c, ctxType)]
+
+    def getChildCount(self):
+        return len(self.children) if self.children else 0
+
+    def getSourceInterval(self):
+        if self.start is None or self.stop is None:
+            return (-1, -2)
+        return (self.start.tokenIndex, self.stop.tokenIndex)
+
+
+class CommonTokenStream:
+    """The parser's token stream (ANTLR's CommonTokenStream) for the grammar's
+    code: the parser's _input. Its index is the current token's, among all the
+    lexer's tokens, hidden ones included, and tokens are those it has read so
+    far, as ANTLR's stream reads them: one list, which grows as the parse
+    reads on, as ANTLR's does."""
+
+    __slots__ = ("_p", "_list")
+
+    def __init__(self, p):
+        self._p = p
+        self._list = []
+
+    @property
+    def index(self):
+        return self._p._lt(1).tokenIndex
+
+    @property
+    def tokens(self):
+        p = self._p
+        out = self._list
+        for i in range(len(out), p._fetched()):
+            out.append(p._raw_token(i))
+        return out
+
+    @property
+    def channel(self):
+        return _Token.DEFAULT_CHANNEL
+
+    def LT(self, k):
+        return self._p._lt(k)
+
+    def LA(self, i):
+        return self._p._lt(i).type
+
+    def get(self, index):
+        p = self._p
+        if index >= p._fetched():
+            raise IndexError("list index out of range")
+        return p._raw_token(index)
+
+    def fill(self):
+        self._p._fill()
+
+    def getText(self, start=None, stop=None):
+        p = self._p
+        p._fill()
+        n = len(p._raw())
+        if isinstance(start, _Token):
+            start = start.tokenIndex
+        elif start is None:
+            start = 0
+        if isinstance(stop, _Token):
+            stop = stop.tokenIndex
+        elif stop is None or stop >= n:
+            stop = n - 1
+        if start < 0 or stop < 0 or stop < start:
+            return ""
+        out = []
+        for i in range(start, stop + 1):
+            t = p._raw_token(i)
+            if t.type == _Token.EOF:
+                break
+            out.append(t.text)
+        return "".join(out)
+
+    def getTokens(self, start, stop, types=None):
+        if start < 0 or stop < 0:
+            return None
+        p = self._p
+        n = p._fetched()
+        if stop >= n:
+            stop = n - 1
+        out = []
+        for i in range(start, stop):
+            t = p._raw_token(i)
+            if t.type == _Token.EOF:
+                break
+            if types is None or t.type in types:
+                out.append(t)
+        return out
+
+    def nextTokenOnChannel(self, i, channel):
+        p = self._p
+        p._sync(i)
+        if i >= p._fetched():
+            return p._fetched() - 1
+        token = p._raw_token(i)
+        while token.channel != channel:
+            if token.type == _Token.EOF:
+                return i
+            i += 1
+            p._sync(i)
+            token = p._raw_token(i)
+        return i
+
+    def previousTokenOnChannel(self, i, channel):
+        p = self._p
+        while i >= 0 and p._raw_token(i).channel != channel:
+            i -= 1
+        return i
+
+    def getHiddenTokensToRight(self, tokenIndex, channel=-1):
+        n = self._p._fetched()
+        if tokenIndex < 0 or tokenIndex >= n:
+            raise Exception(str(tokenIndex) + " not in 0.." + str(n - 1))
+        nxt = self.nextTokenOnChannel(tokenIndex + 1, _Token.DEFAULT_CHANNEL)
+        to = (self._p._fetched() - 1) if nxt == -1 else nxt
+        return self._filter(tokenIndex + 1, to, channel)
+
+    def getHiddenTokensToLeft(self, tokenIndex, channel=-1):
+        n = self._p._fetched()
+        if tokenIndex < 0 or tokenIndex >= n:
+            raise Exception(str(tokenIndex) + " not in 0.." + str(n - 1))
+        prev = self.previousTokenOnChannel(tokenIndex - 1, _Token.DEFAULT_CHANNEL)
+        if prev == tokenIndex - 1:
+            return None
+        return self._filter(prev + 1, tokenIndex - 1, channel)
+
+    def _filter(self, left, right, channel):
+        p = self._p
+        hidden = []
+        for i in range(left, right + 1):
+            t = p._raw_token(i)
+            if channel == -1:
+                if t.channel != _Token.DEFAULT_CHANNEL:
+                    hidden.append(t)
+            elif t.channel == channel:
+                hidden.append(t)
+        return hidden or None
+
+    def getNumberOfOnChannelTokens(self):
+        p = self._p
+        p._fill()
+        n = 0
+        for i in range(len(p._raw())):
+            t = p._raw_token(i)
+            if t.channel == _Token.DEFAULT_CHANNEL:
+                n += 1
+            if t.type == _Token.EOF:
+                break
+        return n
+
+
+TokenStream = CommonTokenStream
+BufferedTokenStream = CommonTokenStream
+
+
+# The runtime's own names for its classes, which code in the @header that
+# imports other classes of these names leaves as they are.
+_Token = Token
+_TerminalNode = TerminalNode
+_TerminalNodeImpl = TerminalNodeImpl
+_ErrorNodeImpl = ErrorNodeImpl
+_NoViableAltException = NoViableAltException
+_InputMismatchException = InputMismatchException
+_FailedPredicateException = FailedPredicateException
+_CommonTokenStream = CommonTokenStream
+
+
+def _galop_args(*args, **kw):
+    """The arguments of a rule call, as the caller's code gives them."""
+    return args, kw
+
+
+class _CodeParser:
+    """The base of the generated parser class: the parse of one Tokens, and
+    the members of ANTLR's Parser the grammar's code calls, with the
+    runtime's behaviour. The walk (_Recovery) runs the code through the
+    generated class's rule generators (_GEN) and _galop_sempred."""
+
+    # buildParseTrees is always True: the walk builds the contexts.
+    buildParseTrees = True
+    _parseListeners = None
+
+    def __init__(self, input, output=None):
+        if isinstance(input, str):
+            input = lex(input)
+        if not input.types or input.types[-1] != EOF:
+            raise ParseError(1, 0, "the tokens do not end with EOF")
+        self._tokens = input
+        self._input = _CommonTokenStream(self)
+        self._walk = None
+        self._args = ()
+        self._kwargs = {}
+        self._syntaxErrors = 0
+        # _toks are the tokens made so far, by index; _raw_of maps a token
+        # stream index to a token's index (>= 0) or a hidden token's (-1 - its
+        # index), and _raw_index a token's index to its stream index.
+        self._toks = {}
+        self._raw_of = None
+        self._raw_index = None
+        self._hidden_toks = {}
+        # result is the context of the entry rule of the last parse, or None.
+        self.result = None
+
+    @property
+    def _ctx(self):
+        """The context of the rule being parsed, as ANTLR's parser's."""
+        w = self._walk
+        return w.ctxs[-1] if w is not None and w.ctxs else None
+
+    @property
+    def state(self):
+        """ANTLR's ATN state the parser last set, in ANTLR's numbering."""
+        w = self._walk
+        return -1 if w is None or w.state < 0 else _ANTLR_STATE[w.state]
+
+    def getTokenStream(self):
+        return self._input
+
+    def getInputStream(self):
+        return self._input
+
+    def getCurrentToken(self):
+        return self._lt(1)
+
+    def getNumberOfSyntaxErrors(self):
+        return self._syntaxErrors
+
+    def notifyErrorListeners(self, msg, offendingToken=None, e=None):
+        """Reports a syntax error with message msg at offendingToken (the
+        current token by default), as ANTLR's does: it is among the errors
+        parse_<rule>_with_recovery returns (with kind 0), and the error
+        parse_<rule> raises if it is the first."""
+        if offendingToken is None:
+            offendingToken = self.getCurrentToken()
+        self._syntaxErrors += 1
+        self._walk._notify(msg, offendingToken)
+
+    def precpred(self, localctx, precedence):
+        """ANTLR's: whether precedence is at least the current one."""
+        return precedence >= self.getPrecedence()
+
+    def getPrecedence(self):
+        """The precedence of the left-recursive rule being parsed, or 0."""
+        return self._walk._code_prec()
+
+    def getInvokingContext(self, ruleIndex):
+        ctx = self._ctx
+        while ctx is not None:
+            if ctx.getRuleIndex() == ruleIndex:
+                return ctx
+            ctx = ctx.parentCtx
+        return None
+
+    def getRuleInvocationStack(self, p=None):
+        if p is None:
+            p = self._ctx
+        stack = []
+        while p is not None:
+            i = p.getRuleIndex()
+            stack.append("n/a" if i < 0 else self.ruleNames[i])
+            p = p.parentCtx
+        return stack
+
+    def getRuleIndexMap(self):
+        return {name: i for i, name in enumerate(self.ruleNames)}
+
+    def _run(self, rule, stop, args, kw):
+        """Parses the tokens as rule with args, stopping at the first syntax
+        error when stop is set (it raises it), and returns the tree's root
+        and the errors."""
+        r = _Recovery(self._tokens)
+        r.p = self
+        r.stop_first = stop
+        self._walk = r
+        self._args = args
+        self._kwargs = kw
+        self._syntaxErrors = 0
+        self.result = None
+        root = r.recover(rule)
+        self.result = r.root_ctx
+        return r.tree().node(root), [] if stop else r.errors()
+
+    def _exception(self, err, ctx):
+        """The RecognitionException of err, as ANTLR's generated code makes
+        it where it raises, for ctx's exception."""
+        kind = _exception_kind(err.msg)
+        if kind == FAILED_PREDICATE:
+            e = _FailedPredicateException(err.msg[err.msg.index(" ", 5) + 1:], self, self._input, ctx)
+        elif kind == NO_VIABLE_ALT:
+            e = _NoViableAltException(None, self, self._input, ctx)
+        else:
+            e = _InputMismatchException(None, self, self._input, ctx)
+        e.offendingToken = self._token(err.at)
+        return e
+
+    def _raw(self):
+        """By token stream index, the token there: its index (>= 0) or a
+        hidden token's (-1 - its index in Tokens.hidden)."""
+        if self._raw_of is None:
+            ts = self._tokens
+            hidden = ts.hidden
+            raw = []
+            index = []
+            h = 0
+            for i in range(len(ts.types)):
+                while h < len(hidden) and hidden[h].next <= i:
+                    raw.append(-1 - h)
+                    h += 1
+                index.append(len(raw))
+                raw.append(i)
+            self._raw_of = raw
+            self._raw_index = index
+        return self._raw_of
+
+    def _token(self, i):
+        """Token i: one of the Tokens, or past them one error recovery made up."""
+        t = self._toks.get(i)
+        if t is None:
+            ts = self._tokens
+            if i >= len(ts.types):
+                typ, text, line, column = self._walk.conjured[i - len(ts.types)]
+                t = _Token(typ, _Token.DEFAULT_CHANNEL, -1, -1, -1, line, column, text)
+            else:
+                self._raw()
+                t = _Token(ts.types[i], _Token.DEFAULT_CHANNEL, ts.starts[i], ts.ends[i] - 1, self._raw_index[i],
+                          ts.lines[i], ts.columns[i], ts.text(i))
+            self._toks[i] = t
+        return t
+
+    def _raw_token(self, i):
+        """The token at token stream index i."""
+        k = self._raw()[i]
+        if k >= 0:
+            return self._token(k)
+        h = -1 - k
+        t = self._hidden_toks.get(h)
+        if t is None:
+            ht = self._tokens.hidden[h]
+            t = _Token(ht.type, ht.channel, ht.start, ht.end - 1, i, ht.line, ht.column, self._tokens.src[ht.start:ht.end])
+            self._hidden_toks[h] = t
+        return t
+
+    def _pos(self):
+        w = self._walk
+        return w.at if w.at >= 0 else w.pos
+
+    def _lt(self, k):
+        """The token stream's LT(k) where the parse is (or where prediction
+        evaluates a predicate), reading ahead as ANTLR's stream does."""
+        pos = self._pos()
+        if k == 0:
+            return None
+        if k < 0:
+            return None if pos + k < 0 else self._token(pos + k)
+        j = min(pos + k - 1, len(self._tokens.types) - 1)
+        self._walk._read(j)
+        return self._token(j)
+
+    def _fetched(self):
+        """How many tokens ANTLR's stream has fetched: up to the furthest
+        token the parse read."""
+        self._raw()
+        return self._raw_index[min(max(self._walk.read(), self._pos()), len(self._tokens.types) - 1)] + 1
+
+    def _sync(self, i):
+        """Makes ANTLR's stream fetch up to stream index i."""
+        raw = self._raw()
+        for j in range(min(i, len(raw) - 1), len(raw)):
+            if raw[j] >= 0:
+                self._walk._read(raw[j])
+                return
+
+    def _fill(self):
+        """Reads the whole stream, as the runtime's getText does."""
+        self._walk._read(len(self._tokens.types) - 1)
+`

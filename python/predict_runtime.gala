@@ -13,6 +13,14 @@ package python
 // state is computed, in the decision's own rule invocation, as the Go target
 // does: a path whose predicate fails stops there, and the start states of
 // that rule's decisions are cached per precedence.
+//
+// Semantic predicates are collected and evaluated where ANTLR's Python
+// runtime does (see docs/DESIGN.md, "Semantic predicates"); an action is a
+// transition of its own (kind 6), past which a closure collects none, and a
+// predicate kind 5, whose arg is its number. Lines marked /*P*/ are only in
+// the parser of a grammar with code (see variant), and lines marked /*p*/
+// only in the others, which get the predictor they got before code was
+// supported.
 val predictTemplate = `
 _EMPTY_RET = 0x7FFFFFFF
 
@@ -56,6 +64,36 @@ def _singleton(parent, ret):
 
 def _has_empty_path(ctx):
     return _CTX[ctx][-1][0] == _EMPTY_RET
+/*P*/
+/*P*/
+/*P*/# Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
+/*P*/# which keeps each operand once), interned so that equal contexts have equal
+/*P*/# ids: _SEM_AND[id] holds a context's predicate numbers, ascending. Context
+/*P*/# 0 is ANTLR's NONE. Prediction only conjoins them; where it decides, it
+/*P*/# disjoins an alternative's contexts as a list (see _pred_alts).
+/*P*/_SEM_AND = [()]
+/*P*/_SEM_ID = {(): 0}
+/*P*/
+/*P*/
+/*P*/def _sem_intern(preds):
+/*P*/    i = _SEM_ID.get(preds)
+/*P*/    if i is None:
+/*P*/        with _CTX_LOCK:
+/*P*/            i = _SEM_ID.get(preds)
+/*P*/            if i is None:
+/*P*/                _SEM_AND.append(preds)
+/*P*/                i = len(_SEM_AND) - 1
+/*P*/                _SEM_ID[preds] = i
+/*P*/    return i
+/*P*/
+/*P*/
+/*P*/def _and(a, b):
+/*P*/    """ANTLR's SemanticContext.andContext of contexts a and b."""
+/*P*/    if a == 0 or a == b:
+/*P*/        return b
+/*P*/    if b == 0:
+/*P*/        return a
+/*P*/    return _sem_intern(tuple(sorted(set(_SEM_AND[a]) | set(_SEM_AND[b]))))
 
 
 def _merge(a, b, wildcard):
@@ -132,8 +170,9 @@ def _merge_arrays(a, b, pa, pb, wildcard):
 
 class _Configs:
     """An ATN configuration set (ANTLR's ATNConfigSet): configurations are
-    [state, alt, context, reachesIntoOuterContext, precedenceFilterSuppressed],
-    one per (state, alt), their contexts merged."""
+    [state, alt, context, reachesIntoOuterContext, precedenceFilterSuppressed]
+    (and with semantic predicates, the semantic context), one per (state, alt)
+    (and semantic context), their contexts merged."""
 
     __slots__ = ("items", "index", "full")
 
@@ -142,12 +181,15 @@ class _Configs:
         self.index = {}
         self.full = full
 
-    def add(self, state, alt, ctx, outer, sup):
-        key = (state, alt)
+/*p*/    def add(self, state, alt, ctx, outer, sup):
+/*p*/        key = (state, alt)
+/*P*/    def add(self, state, alt, ctx, outer, sup, sem):
+/*P*/        key = (state, alt, sem)
         i = self.index.get(key)
         if i is None:
             self.index[key] = len(self.items)
-            self.items.append([state, alt, ctx, outer, sup])
+/*p*/            self.items.append([state, alt, ctx, outer, sup])
+/*P*/            self.items.append([state, alt, ctx, outer, sup, sem])
             return
         c = self.items[i]
         c[2] = _merge(c[2], ctx, not self.full)
@@ -162,35 +204,50 @@ class _Prediction:
     called with, and whether its DFA is a precedence DFA (a left-recursive
     rule's loop entry)."""
 
-    __slots__ = ("decision", "prec", "loop_entry", "rule")
+/*p*/    __slots__ = ("decision", "prec", "loop_entry", "rule")
+/*P*/    __slots__ = ("decision", "prec", "loop_entry", "rule", "ev", "at", "met")
 
     def __init__(self, decision, prec):
         self.decision = decision
         self.prec = prec
         self.loop_entry = _DEC_LOOP_ENTRY[decision]
         self.rule = _S_RULE[_DEC_STATE[decision]]
+/*P*/        # ev evaluates the semantic predicates full-context prediction
+/*P*/        # collects, with the input at token at (the decision's start, where
+/*P*/        # ANTLR's closure seeks the input back to); without it, met notes
+/*P*/        # that one was collected (see _predict_full).
+/*P*/        self.ev = None
+/*P*/        self.at = 0
+/*P*/        self.met = False
 
 
-def _closure(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+/*p*/def _closure(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+/*P*/def _closure(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof):
     """ANTLR's closureCheckingStopState."""
     if _S_STOP[st]:
         if ctx != 0:
             for ret, parent in _CTX[ctx]:
                 if ret == _EMPTY_RET:
                     if full:
-                        out.add(st, alt, 0, outer, sup)
+/*p*/                        out.add(st, alt, 0, outer, sup)
+/*P*/                        out.add(st, alt, 0, outer, sup, sem)
                     else:
-                        _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*p*/                        _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*P*/                        _closure_work(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
                     continue
-                _closure(pr, ret, alt, parent, outer, sup, out, busy, collect, full, depth - 1, eof)
+/*p*/                _closure(pr, ret, alt, parent, outer, sup, out, busy, collect, full, depth - 1, eof)
+/*P*/                _closure(pr, ret, alt, parent, outer, sup, sem, out, busy, collect, full, depth - 1, eof)
             return
         if full:
-            out.add(st, alt, ctx, outer, sup)
+/*p*/            out.add(st, alt, ctx, outer, sup)
+/*P*/            out.add(st, alt, ctx, outer, sup, sem)
             return
-    _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*p*/    _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*P*/    _closure_work(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
 
 
-def _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+/*p*/def _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+/*P*/def _closure_work(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof):
     """ANTLR's closure_. Within a rule, what a state reaches without consuming
     a token is the same in every context, so it comes from the state's static
     closure (_CLOS), as in the Go target, in the order ANTLR's closure meets
@@ -200,41 +257,56 @@ def _closure_work(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth,
     end, and a closure after EOF, where transitions that match EOF count as
     epsilon, walk the ATN instead (_closure_walk)."""
     if eof or _S_STOP[st]:
-        _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*p*/        _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*P*/        _closure_walk(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
         return
     for kind, target, arg in _CLOS[st]:
         if kind == 0:
-            out.add(target, alt, ctx, outer, sup)
+/*p*/            out.add(target, alt, ctx, outer, sup)
+/*P*/            out.add(target, alt, ctx, outer, sup, sem)
         elif kind == 1:
-            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*p*/            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
                      depth + 1 if depth >= 0 else depth, False)
         elif kind == 2:
-            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+/*p*/            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, False)
         elif kind == 3:
             # A precedence predicate, precpred(_p, arg): see _closure_walk.
             if collect and depth == 0 and arg < pr.prec:
                 continue
-            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+/*p*/            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, False)
+/*P*/        elif kind == 5:
+/*P*/            _pred(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, False, arg)
+/*P*/        elif kind == 6:
+/*P*/            # Past an action, ANTLR's closure collects no predicate.
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, False, full, depth, False)
         else:
             # A loop entry, whose first transition _can_drop may skip.
-            _closure_walk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+/*p*/            _closure_walk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, False)
+/*P*/            _closure_walk(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, False)
 
 
-def _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+/*p*/def _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof):
+/*P*/def _closure_walk(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof):
     """ANTLR's closure_ over the state's transitions themselves."""
     if not _S_EPS[st]:
-        out.add(st, alt, ctx, outer, sup)
+/*p*/        out.add(st, alt, ctx, outer, sup)
+/*P*/        out.add(st, alt, ctx, outer, sup, sem)
     if _S_STOP[st]:
         # A rule's end goes on after every call of the rule (ANTLR's rule
         # stop state's follow links), into the outer context.
         rule = _S_RULE[st]
         for follow, outermost in _FOLLOW[rule]:
             s = sup or (outermost and pr.loop_entry and rule == pr.rule)
-            key = (follow, alt, ctx, s)
+/*p*/            key = (follow, alt, ctx, s)
+/*P*/            key = (follow, alt, ctx, s, sem)
             if key in busy:
                 continue
             busy.add(key)
-            _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof)
+/*p*/            _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof)
+/*P*/            _closure(pr, follow, alt, ctx, outer + 1, s, sem, out, busy, collect, full, depth - 1, eof)
         return
     first = True
     for kind, target, arg in _TRANS[st]:
@@ -243,22 +315,51 @@ def _closure_walk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth,
             if st in _PREC_LOOPS and _can_drop(st, ctx):
                 continue
         if kind == 0:
-            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*p*/            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
         elif kind == 1:
-            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*p*/            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/            _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
                      depth + 1 if depth >= 0 else depth, eof)
         elif kind == 4:
             # A precedence predicate, precpred(_p, arg): evaluated while a
             # start state is computed, in the decision's own invocation.
             if collect and depth == 0 and arg < pr.prec:
                 continue
-            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*p*/            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
+/*P*/        elif kind == 5:
+/*P*/            _pred(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof, arg)
+/*P*/        elif kind == 6:
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, False, full, depth, eof)
         elif eof and (arg == -1 if kind == 2 else -1 in _TSETS[arg]):
-            key = (target, alt, ctx, sup)
+/*p*/            key = (target, alt, ctx, sup)
+/*P*/            key = (target, alt, ctx, sup, sem)
             if key in busy:
                 continue
             busy.add(key)
-            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*p*/            _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof)
+/*P*/            _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
+/*P*/
+/*P*/
+/*P*/
+/*P*/def _pred(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof, k):
+/*P*/    """Goes on with the closure past semantic predicate k, ANTLR's
+/*P*/    predTransition. While a start state is computed (collect), a predicate
+/*P*/    that refers to no attribute, or one met in the decision's own rule
+/*P*/    invocation (depth 0), whose context it would read, is collected:
+/*P*/    full-context prediction evaluates it at once and stops the path where
+/*P*/    it fails; SLL prediction conjoins it to the configuration's semantic
+/*P*/    context, which is evaluated where the prediction ends. Elsewhere it is
+/*P*/    epsilon."""
+/*P*/    if collect and (not _PRED_CTXDEP[k] or depth == 0):
+/*P*/        if not full:
+/*P*/            sem = _and(sem, _sem_intern((k,)))
+/*P*/        elif pr.ev is None:
+/*P*/            pr.met = True
+/*P*/        elif not pr.ev._eval_pred(k, pr.at):
+/*P*/            return
+/*P*/    _closure(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof)
 
 
 def _can_drop(st, ctx):
@@ -277,7 +378,8 @@ def _start(pr, ctx, full):
     start state of a precedence DFA."""
     out = _Configs(full)
     for i, (kind, target, arg) in enumerate(_TRANS[_DEC_STATE[pr.decision]]):
-        _closure(pr, target, i + 1, ctx, 0, False, out, set(), True, full, 0, False)
+/*p*/        _closure(pr, target, i + 1, ctx, 0, False, out, set(), True, full, 0, False)
+/*P*/        _closure(pr, target, i + 1, ctx, 0, False, 0, out, set(), True, full, 0, False)
     if full or not pr.loop_entry:
         return out
     alt1 = {}
@@ -304,7 +406,8 @@ def _reach(pr, configs, t, full):
             continue
         for kind, target, arg in _TRANS[st]:
             if (kind == 2 and arg == t) or (kind == 3 and t in _TSETS[arg]):
-                intermediate.add(target, c[1], c[2], c[3], c[4])
+/*p*/                intermediate.add(target, c[1], c[2], c[3], c[4])
+/*P*/                intermediate.add(target, c[1], c[2], c[3], c[4], c[5])
     reach = None
     if not skipped and t != EOF and intermediate.items:
         if len(intermediate.items) == 1 or _unique_alt(intermediate.items):
@@ -313,7 +416,8 @@ def _reach(pr, configs, t, full):
         reach = _Configs(full)
         busy = set()
         for c in intermediate.items:
-            _closure(pr, c[0], c[1], c[2], c[3], c[4], reach, busy, False, full, 0, t == EOF)
+/*p*/            _closure(pr, c[0], c[1], c[2], c[3], c[4], reach, busy, False, full, 0, t == EOF)
+/*P*/            _closure(pr, c[0], c[1], c[2], c[3], c[4], c[5], reach, busy, False, full, 0, t == EOF)
     if t == EOF:
         # After EOF only configurations at the end of a rule matter.
         if not all(_S_STOP[c[0]] for c in reach.items):
@@ -369,15 +473,45 @@ def _finished_entry_rule(items):
     alternative is viable, the lowest one that left the decision's rule."""
     alts = [c[1] for c in items if c[3] > 0 or (_S_STOP[c[0]] and _has_empty_path(c[2]))]
     return min(alts) if alts else 0
+/*P*/
+/*P*/
+/*P*/def _pred_alts(items):
+/*P*/    """ANTLR's predicateDFAState for a DFA state with configurations items
+/*P*/    that ends a prediction, all of whose alternatives are in play: by
+/*P*/    alternative, ascending, the disjunction of its configurations' semantic
+/*P*/    contexts (getPredsForAmbigAlts, getPredicatePredictions), each a list of
+/*P*/    conjunctions of predicate numbers, or None where one needs none. It is
+/*P*/    None where no alternative needs one: the state then predicts as it
+/*P*/    would without predicates."""
+/*P*/    if not any(c[5] for c in items):
+/*P*/        return None
+/*P*/    out = []
+/*P*/    needs = False
+/*P*/    for a in sorted({c[1] for c in items}):
+/*P*/        sems = []
+/*P*/        for c in items:
+/*P*/            if c[1] != a:
+/*P*/                continue
+/*P*/            if not c[5]:
+/*P*/                sems = None
+/*P*/                break
+/*P*/            if c[5] not in sems:
+/*P*/                sems.append(c[5])
+/*P*/        if sems is not None:
+/*P*/            needs = True
+/*P*/        out.append((a, None if sems is None else [_SEM_AND[x] for x in sems]))
+/*P*/    return out if needs else None
 
 
 class _DFAState:
     """A state of a decision's SLL DFA: its configurations, its edges by
     token type, and its answer: alt when one alternative is left, or full on
     an SLL conflict, where min_alt is the smallest alternative left (what an
-    SLL first pass takes, see _Predictor)."""
+    SLL first pass takes, see _Predictor). With semantic predicates, preds
+    are the predicates that decide such a state (see _pred_alts)."""
 
-    __slots__ = ("configs", "edges", "alt", "full", "min_alt")
+/*p*/    __slots__ = ("configs", "edges", "alt", "full", "min_alt")
+/*P*/    __slots__ = ("configs", "edges", "alt", "full", "min_alt", "preds")
 
     def __init__(self, configs):
         self.configs = configs
@@ -385,6 +519,7 @@ class _DFAState:
         self.alt = 0
         self.full = False
         self.min_alt = 0
+/*P*/        self.preds = None
 
 
 _ERROR = _DFAState(None)
@@ -402,7 +537,8 @@ class _DFA:
         self.states = {}
 
     def state(self, configs):
-        key = tuple(sorted((c[0], c[1], c[2], c[4]) for c in configs.items))
+/*p*/        key = tuple(sorted((c[0], c[1], c[2], c[4]) for c in configs.items))
+/*P*/        key = tuple(sorted((c[0], c[1], c[2], c[4], c[5]) for c in configs.items))
         st = self.states.get(key)
         if st is None:
             st = _DFAState(configs)
@@ -413,6 +549,8 @@ class _DFA:
             elif _sll_conflict(items):
                 st.full = True
                 st.min_alt = min(c[1] for c in items)
+/*P*/            if st.alt or st.full:
+/*P*/                st.preds = _pred_alts(items)
             self.states[key] = st
         return st
 
@@ -443,6 +581,10 @@ class _FullState:
 _FULL = {}
 _FULL_SEEN = set()
 _FULL_MAX = 4096
+/*P*/# _FULL_PRED holds the keys whose start state collects a semantic predicate:
+/*P*/# what it holds depends on what the predicate evaluates to, so their
+/*P*/# prediction is never cached.
+/*P*/_FULL_PRED = set()
 
 
 class _Predictor:
@@ -470,6 +612,38 @@ class _Predictor:
             ctx = _singleton(ctx, follow)
         return ctx
 
+/*P*/    def _eval_pred(self, k, at):
+/*P*/        """Evaluates semantic predicate k for prediction, with the input at
+/*P*/        token at; see _Recovery."""
+/*P*/        return True
+/*P*/
+/*P*/    def _eval_preds(self, preds):
+/*P*/        """ANTLR's evalSemanticContext over every alternative of preds (see
+/*P*/        _pred_alts), with the input at the decision's first token: how many
+/*P*/        alternatives the predicates let through, and the lowest."""
+/*P*/        n = low = 0
+/*P*/        for alt, ors in preds:
+/*P*/            if ors is None or any(all(self._eval_pred(k, self.pos) for k in conj) for conj in ors):
+/*P*/                n += 1
+/*P*/                if not low:
+/*P*/                    low = alt
+/*P*/        return n, low
+/*P*/
+/*P*/    def _finished(self, items):
+/*P*/        """getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule:
+/*P*/        _finished_entry_rule over the configurations whose semantic context
+/*P*/        holds (with the input at the decision's first token), then over the
+/*P*/        others."""
+/*P*/        valid = []
+/*P*/        invalid = []
+/*P*/        for c in items:
+/*P*/            if not c[5] or all(self._eval_pred(k, self.pos) for k in _SEM_AND[c[5]]):
+/*P*/                valid.append(c)
+/*P*/            else:
+/*P*/                invalid.append(c)
+/*P*/        alt = _finished_entry_rule(valid)
+/*P*/        return alt if alt or not invalid else _finished_entry_rule(invalid)
+/*P*/
     def _adaptive(self, d, prec=0):
         """ANTLR's adaptivePredict in LL mode for decision d, whose rule was
         called with precedence prec."""
@@ -493,11 +667,24 @@ class _Predictor:
             if i > self.peek:
                 self.peek = i
             if nxt is _ERROR:
-                alt = _finished_entry_rule(s.configs.items)
+/*p*/                alt = _finished_entry_rule(s.configs.items)
+/*P*/                alt = self._finished(s.configs.items)
                 return alt if alt else self._dead_end(d, i)
             if nxt.full:
-                return nxt.min_alt if self.sll else self._predict_full(pr)
+/*p*/                return nxt.min_alt if self.sll else self._predict_full(pr)
+/*P*/                # Predicates that let one alternative through settle the
+/*P*/                # conflict.
+/*P*/                if nxt.preds is not None:
+/*P*/                    n, low = self._eval_preds(nxt.preds)
+/*P*/                    if n == 1:
+/*P*/                        return low
+/*P*/                pr.at = self.pos
+/*P*/                return self._predict_full(pr)
             if nxt.alt:
+/*P*/                # An alternative needs one of its predicates to hold.
+/*P*/                if nxt.preds is not None:
+/*P*/                    n, low = self._eval_preds(nxt.preds)
+/*P*/                    return low if n else self._dead_end(d, self.pos)
                 return nxt.alt
             s = nxt
             if t != EOF:
@@ -507,6 +694,8 @@ class _Predictor:
         """ANTLR's execATNWithFullContext, from the parser's call stack,
         through the automaton _FULL caches."""
         key = (pr.decision, pr.prec, tuple(self.stack))
+/*P*/        if key in _FULL_PRED:
+/*P*/            return self._predict_full_stack(pr)
         st = _FULL.get(key)
         if st is None:
             if key not in _FULL_SEEN:
@@ -517,7 +706,14 @@ class _Predictor:
             if len(_FULL) >= _FULL_MAX:
                 _FULL.clear()
                 _FULL_SEEN.clear()
-            st = _FullState(_start(pr, self._outer_ctx(), True))
+/*p*/            st = _FullState(_start(pr, self._outer_ctx(), True))
+/*P*/            # With no evaluator, the start state notes the predicates it
+/*P*/            # collects.
+/*P*/            start = _start(pr, self._outer_ctx(), True)
+/*P*/            if pr.met:
+/*P*/                _FULL_PRED.add(key)
+/*P*/                return self._predict_full_stack(pr)
+/*P*/            st = _FullState(start)
             _FULL[key] = st
         types = self.types
         i = self.pos
@@ -541,6 +737,7 @@ class _Predictor:
 
     def _predict_full_stack(self, pr):
         """execATNWithFullContext from the call stack, uncached."""
+/*P*/        pr.ev = self
         prev = _start(pr, self._outer_ctx(), True)
         types = self.types
         i = self.pos

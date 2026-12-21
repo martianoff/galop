@@ -5,6 +5,21 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** code in parser rules in the native Python parser: embedded
+  actions, semantic predicates (with `<fail=...>`), rule arguments, return
+  values and locals, `@init` and `@after`, every `$` reference, `@header`
+  and `@members`, run as ANTLR 4.13's Python3 target runs them. The code is
+  ANTLR's Python translation of it, in a `<Grammar>Parser` class with
+  ANTLR's constants, the members code calls (`self._input`, `self._ctx`,
+  `self.state`, `getCurrentToken`, `notifyErrorListeners`, `precpred`,
+  `getInvokingContext`, ...) and ANTLR's context classes; the actions of a
+  rule invocation share local variables, as in ANTLR's rule method, and
+  predicates are evaluated where ANTLR's Python runtime evaluates them.
+  `differential/python/Code.g4` checks it against ANTLR's Python3 target:
+  what the actions see, the contexts, and every error, on valid programs
+  and 3,000 mutants. The superClass, contextSuperClass and TokenLabelType
+  options and arguments of left-recursive rules are rejected (see
+  [design](docs/DESIGN.md#code-in-parser-rules)).
 - **Added:** semantic predicates in parser rules (`{...}?`, with
   `<fail='msg'>` or `<fail={code}>`) in the Go target. Prediction evaluates
   them where ANTLR 4.13's does: at the decision, at the position where it

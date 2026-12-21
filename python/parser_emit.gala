@@ -22,12 +22,14 @@ import (
 // decision meets a token none of its cases takes, runtime prediction decides
 // too: it finds the alternative ANTLR falls back on (one that left the
 // decision's rule, so that an entry rule without EOF can stop early) or fails
-// where ANTLR's prediction does. Grammars with actions or predicates are not
-// supported (see unsupported). On a syntax error it raises ParseError with
-// the first error ANTLR reports (errorsTemplate).
+// where ANTLR's prediction does. On a syntax error it raises ParseError with
+// the first error ANTLR reports (errorsTemplate). A grammar with code in its
+// parser rules is parsed by the recovering walk alone, which runs the code
+// (see code_emit.gala).
 
 // penv is what emitting one grammar's parser needs; listener and visitor
-// add the typed API's listener and visitor (see typedAPI).
+// add the typed API's listener and visitor (see typedAPI), and code is the
+// grammar of a code grammar (see HasCode).
 struct penv(
     grammar string,
     lexerModule string,
@@ -39,6 +41,7 @@ struct penv(
     listener bool = false,
     visitor bool = false,
     antlr bool = false,
+    code Option[g4.Grammar] = None[g4.Grammar](),
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -57,10 +60,22 @@ func (e penv) precedenceDecision(d int) bool = e.recursive(e.parser.Decisions.Ge
 func (e penv) decideCall(d int) string = if (e.precedenceDecision(d)) s"self._d$d(_p)" else s"self._d$d()"
 
 // unsupported lists what the native Python parser cannot generate for a
-// grammar: actions and predicates, which are in another language.
-func unsupported(g g4.Grammar, rules Array[atn.RuleIR], plans Array[analysis.DecisionPlan]) Array[string] {
-    val code = rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) || g.Rules.Exists((q) => q.Name == r.Name && q.HasCode()) => r.Name })
+// grammar: in a code grammar, what codeProblems lists.
+func unsupported(g g4.Grammar, a atn.ATN, rules Array[atn.RuleIR]) Array[string] =
+    if (HasCode(g, a)) codeProblems(g, rules) else EmptyArray[string]()
+
+// antlrUnsupported lists what the antlr flavor's parser cannot generate for
+// a grammar: code in its parser rules, which ANTLR's parser runs (the
+// flavor's module is then ANTLR's parser, unchanged).
+func antlrUnsupported(g g4.Grammar, a atn.ATN, rules Array[atn.RuleIR]) Array[string] {
+    val code = rules.Collect({ case r if r.Alts.Exists((alt) => atn.HasStep(alt.Steps, isCode)) || g.Rules.Exists((q) => q.Name == r.Name && q.HasCode()) => r.Name })
     ArrayOf(When(code.NonEmpty(), s"actions, predicates, rule arguments, return values, locals, @init and @after are not supported: ${code.MkString(", ")}")).Collect((o) => o)
+}
+
+func isCode(s atn.Step) bool = s match {
+    case atn.RunAction(_, _) => true
+    case atn.CheckPredicate(_, _) => true
+    case _ => false
 }
 
 // needsRuntime says whether a lookahead tree leaves some input to runtime prediction.
@@ -70,12 +85,6 @@ func needsRuntime(l analysis.Lookahead) bool = l match {
     case analysis.Switch(_, cases) => cases.Exists((c) => needsRuntime(c.Then))
     case analysis.ByPrecedence(_, cases) => cases.Exists(needsRuntime)
     case _ => true
-}
-
-func isCode(s atn.Step) bool = s match {
-    case atn.RunAction(_, _) => true
-    case atn.CheckPredicate(_, _) => true
-    case _ => false
 }
 
 // nativeParser renders the parser module.
@@ -89,8 +98,11 @@ func nativeParser(e penv) string = fill(
 // parserBody is the parser module after its header, which declares the token
 // types, EOF and the lexer's Tokens and lex; the antlr flavor's module has it
 // too. nodes, after the tree, declares the nodes' classes: the native
-// flavor's typed API (typedAPI), the antlr flavor's plainNodes.
-func parserBody(e penv, nodes string) string {
+// flavor's typed API (typedAPI), the antlr flavor's plainNodes. A code
+// grammar's is codeParserBody.
+func parserBody(e penv, nodes string) string = if (e.hasCode()) codeParserBody(e) else plainParserBody(e, nodes)
+
+func plainParserBody(e penv, nodes string) string {
     val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
     val setKeys = setDefs.Map(_.String())
@@ -109,8 +121,8 @@ func parserBody(e penv, nodes string) string {
         "# Whether a parse of each rule may run an SLL first pass (see _Predictor).\n" +
         pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0)) +
         (if (e.rules.Exists((r) => itemsIn(e, r))) itemsSwitch else "")
-    ruleConsts + "\n\n" + ruleNames + "\n" + treeTemplate + "\n" + nodes + "\n" +
-        atnTables(e) + errorTables(e) + recoveryTables(e) + predictTemplate + parserState(e) + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsCode(e) + recoveryTemplate + parseTemplate + entries
+    ruleConsts + "\n\n" + ruleNames + "\n" + variant(treeTemplate, false) + "\n" + nodes + "\n" +
+        atnTables(e) + errorTables(e) + recoveryTables(e) + variant(predictTemplate, false) + parserState(e) + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsCode(e) + variant(recoveryTemplate, false) + recoveryParseTemplate + parseTemplate + entries
 }
 
 // stepSets are the token sets steps match with MatchSet.
@@ -302,8 +314,8 @@ func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
             .AppendAll(store).Append(s"${ind}self.kids.append(prev)").AppendAll(setAlt)
     }
     case atn.ReplaceContext(label) => ArrayOf(s"${ind}alt = ${sc.AltLabels.IndexOf(label) + 1}")
-    // unsupported keeps actions and predicates out.
-    case _ => ArrayOf(s"${ind}raise NotImplementedError(\"galop: actions and predicates are not supported by the Python target\")")
+    // A code grammar is parsed by the walk alone (see code_emit.gala).
+    case _ => ArrayOf(s"${ind}raise NotImplementedError(\"galop: code runs in the recovering walk\")")
 }
 
 // tokenStep matches a token and records its label, if any.
@@ -381,7 +393,9 @@ func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSe
 // whether it ends its rule and whether all its transitions are epsilon; its
 // transitions as (kind, target, arg) in ANTLR's order (kinds: 0 epsilon,
 // 1 rule call with the follow state, 2 token, 3 set, 4 precedence predicate
-// with its level); its static closure (codegen.StaticClosure) as (kind,
+// with its level, 5 semantic predicate with its number, 6 action with its
+// number, -1 for the action with no code a left-recursive rule's rewrite
+// keeps; only a code grammar has the last two); its static closure (codegen.StaticClosure) as (kind,
 // state, arg), kinds codegen.ClosAdd (0) to ClosLoop (4); by rule the states after
 // its calls, each with whether it
 // leaves an outermost call of a left-recursive rule (ANTLR's
@@ -395,6 +409,8 @@ func atnTables(e penv) string {
         if (acc.Exists(_.String() == set.String())) acc else acc.Append(set))
     val setKeys = sets.Map(_.String())
     val callers = ArrayTabulate(a.RuleNames.Size(), (r) => a.Callers(r))
+    val preds = codegen.PredicateNumbers(a)
+    val actions = actionIndex(a)
     val trans = states.Map((st) => "(" + st.Out.Map((t) => t match {
         case atn.Epsilon(target) => s"(0, $target, 0)"
         case atn.RuleCall(target, _, follow) => s"(1, $target, $follow)"
@@ -402,8 +418,8 @@ func atnTables(e penv) string {
         case atn.SetMatch(target, set) => s"(3, $target, ${setKeys.IndexOf(set.String())})"
         case atn.PrecedencePredicate(target, _, level) => s"(4, $target, $level)"
         case atn.LexerActions(target, _) => s"(0, $target, 0)"
-        case atn.Predicate(target, _, _) => s"(0, $target, 0)"
-        case atn.Action(target, _, _) => s"(0, $target, 0)"
+        case atn.Predicate(target, _, _) => s"(5, $target, ${preds.GetOrElse(st.Id, -1)})"
+        case atn.Action(target, _, _) => s"(6, $target, ${actions.GetOrElse(st.Id, -1)})"
     }).Map(_ + ",").MkString(" ") + "),")
     // A rule's end is epsilon-only when it has follow links, as ANTLR's rule
     // stop state has its follow transitions.
@@ -413,7 +429,7 @@ func atnTables(e penv) string {
     val loops = a.Decisions.Filter(_.Precedence).Map(_.State)
     val loopReturns = states.Collect({ case st if loopReturn(a, loops, st.Id, states.Size()) >= 0 => s"${st.Id}: ${loopReturn(a, loops, st.Id, states.Size())}" })
     val loopSet = HashSetFromSlice(loops.ToGoSlice())
-    val closures = states.Map((st) => "(" + codegen.StaticClosure(a, loopSet, st.Id).Map((c) => s"(${c.Kind}, ${c.State}, ${c.Arg}),").MkString(" ") + "),")
+    val closures = states.Map((st) => "(" + codegen.StaticClosure(a, loopSet, st.Id, preds).Map((c) => s"(${c.Kind}, ${c.State}, ${c.Arg}),").MkString(" ") + "),")
     ArrayOf(
         "",
         "# The parser ATN, for runtime prediction (see atnTables in galop's python/parser_emit.gala).",
@@ -443,6 +459,10 @@ func pyInts(name string, values Array[int]) string =
 func loopReturn(a atn.ATN, loops Array[int], s int, limit int) int = a.State(s).Out match {
     case Array(t) if limit > 0 => t match {
         case atn.RuleCall(_, _, _) => -1
+        // An action or a predicate on the path breaks ANTLR's shapes: the
+        // loop entry edge is kept (only a code grammar has them).
+        case atn.Action(_, _, _) => -1
+        case atn.Predicate(_, _, _) => -1
         case _ if t.IsEpsilon() =>
             if (loops.Contains(t.Target())) t.Target() else loopReturn(a, loops, t.Target(), limit - 1)
         case _ => -1

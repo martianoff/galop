@@ -296,9 +296,11 @@ galop options:
   reports, in order (`merge_errors` adds the lexer's where ANTLR reports
   them). The tree has a class per rule and labeled alternative with ANTLR's
   getters, a listener and, with `-visitor`, a visitor
-  ([below](#flavors)). It does not read grammars with actions or predicates
-  (see the [roadmap](docs/ROADMAP.md#the-python-parser)). Python 3.10 or
-  later.
+  ([below](#flavors)). A grammar with code in its parser rules (actions,
+  predicates, rule arguments, return values, locals, `@init`, `@after`)
+  gets ANTLR's `<Grammar>Parser` and context classes too, and runs the code
+  as ANTLR's Python3 target does ([below](#code-in-parser-rules)). Python
+  3.10 or later.
   Threads may parse with one module at once: the prediction caches it shares
   are safe for concurrent use, and a warm parse takes no lock (see
   [design](docs/DESIGN.md#the-native-python-parser)).
@@ -670,6 +672,32 @@ second time, so its predicates should have no side effects. A grammar with
 predicates gets no converter (`nativePackage`), which picks alternatives
 without evaluating them.
 
+The native Python parser runs a grammar's code as ANTLR's Python3 target
+does: the code is ANTLR's Python translation of it (`$e.v` is
+`localctx._e.v`, `$ID.text` is `(None if localctx._ID is None else
+localctx._ID.text)`), in a `<Grammar>Parser` class that holds the
+`@members`, ANTLR's constants and the context classes (`ExprContext`,
+`AddContext`), built as ANTLR's runtime builds them, with the `@header` at
+the top of the module. The actions of one rule invocation share local
+variables, as in ANTLR's rule method. The parser members the code calls are
+there (`self._input` with `LT`, `LA`, `tokens`, `getText` and the hidden
+tokens, `self._ctx`, `self.state`, `getCurrentToken`,
+`notifyErrorListeners`, `precpred`, `getInvokingContext`, ...), with
+ANTLR's `Token`. Predicates are evaluated where ANTLR's Python runtime
+evaluates them. `ExprParser(tokens).parse_prog(*args)` runs the code and
+returns the tree's root (`parser.result` is ANTLR's context); a module
+function `parse_prog(tokens, *args)` does the same with a new parser. It is
+checked against ANTLR's Python3 target on a grammar with every kind of
+reference and predicate (`differential/python/Code.g4`): what the actions
+see, the contexts with their attributes and labels, and every error, on
+valid programs and 3,000 mutants. Such a grammar is parsed in LL mode,
+ANTLR's default, by galop's recovering parse alone; on `Code.g4`, whose actions format
+strings, it takes about 25% less time than ANTLR's Python parser (260 ms to
+340 ms for 50 KB). The superClass,
+contextSuperClass and TokenLabelType options are rejected, since their
+classes extend ANTLR's runtime, as are arguments of a left-recursive rule
+(see [design](docs/DESIGN.md#code-in-parser-rules)).
+
 Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
@@ -677,7 +705,8 @@ Elsewhere galop rejects the grammar, with a message naming the rules:
 | Go, `antlr` flavor | yes | yes | yes |
 | Go, `native` flavor | yes, run in the generated rule functions; not with predicates | not yet | yes, plain Go without `$` references |
 | Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
-| Python and TypeScript, native | not yet | not yet | not yet |
+| Python, native | yes | yes, but arguments of left-recursive rules | yes |
+| TypeScript, native | not yet | not yet | not yet |
 
 Each module galop generates names which of these it lacks. ANTLR's errors
 for conflicting names (69-76, 136-143) are not reported yet.
