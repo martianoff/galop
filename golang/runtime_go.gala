@@ -389,16 +389,188 @@ func (cp *PFXCtxPool) mergeArrays(a, b int32) int32 {
 	return r
 }
 
-// PFXConfig is an ATN configuration: a state, the alternative it predicts and
-// its context (an id in the predictor's pool).
+// PFXConfig is an ATN configuration: a state, the alternative it predicts,
+// its context (an id in the predictor's pool) and its semantic context (see
+// PFXSems; 0, ANTLR's NONE, in a grammar without semantic predicates).
 type PFXConfig struct {
 	state int32
 	alt   int32
 	ctx   int32
+	sem   int32
 }
 
 func (c PFXConfig) key() uint64 {
 	return uint64(uint32(c.ctx))<<32 | uint64(uint32(c.state))<<12 | uint64(uint32(c.alt)&0xfff)
+}
+
+// setKey is c's key in a configuration set, which holds one configuration
+// per state, alternative and semantic context (see PFXSems for the bound on
+// semantic contexts).
+func (c PFXConfig) setKey() uint64 {
+	k := uint64(uint32(c.state))<<32 | uint64(uint32(c.alt))
+	if PFXHasPreds {
+		k |= uint64(uint32(c.sem)) << 12
+	}
+	return k
+}
+
+// PFXSems interns the semantic contexts configurations carry in a grammar
+// with semantic predicates: a context is the conjunction of predicates
+// (ANTLR's AND, which keeps each operand once), held as their numbers in
+// ascending order. Context 0 is ANTLR's NONE and context k+1 predicate k
+// alone. Prediction only ever conjoins predicates (ANTLR disjoins contexts
+// when it decides, which PFXPredAlt keeps as a list), and the contexts a
+// grammar's closures make are few, so the table only grows; it is shared by
+// every parse and guarded by mu.
+var PFXSems struct {
+	mu   sync.Mutex
+	ands [][]int32
+	ids  map[string]int32
+}
+
+// PFXMaxSems bounds the number of semantic contexts: a configuration set's
+// key has 20 bits for one (see setKey).
+const PFXMaxSems = 1 << 20
+
+func init() {
+	if !PFXHasPreds {
+		return
+	}
+	PFXSems.ands = [][]int32{nil}
+	PFXSems.ids = map[string]int32{}
+	for k := range PFXPredText {
+		and := []int32{int32(k)}
+		PFXSems.ands = append(PFXSems.ands, and)
+		PFXSems.ids[PFXSemKey(and)] = int32(k + 1)
+	}
+}
+
+// PFXSemKey is the key of a conjunction of predicates in PFXSems.ids.
+func PFXSemKey(and []int32) string {
+	b := make([]byte, 0, 4*len(and))
+	for _, k := range and {
+		b = binary.LittleEndian.AppendUint32(b, uint32(k))
+	}
+	return string(b)
+}
+
+// PFXAnd is ANTLR's SemanticContextandContext: the conjunction of semantic
+// contexts a and b.
+func PFXAnd(a, b int32) int32 {
+	if a == 0 || a == b {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	PFXSems.mu.Lock()
+	defer PFXSems.mu.Unlock()
+	x, y := PFXSems.ands[a], PFXSems.ands[b]
+	and := make([]int32, 0, len(x)+len(y))
+	i, j := 0, 0
+	for i < len(x) || j < len(y) {
+		switch {
+		case j == len(y) || i < len(x) && x[i] < y[j]:
+			and = append(and, x[i])
+			i++
+		case i == len(x) || y[j] < x[i]:
+			and = append(and, y[j])
+			j++
+		default:
+			and = append(and, x[i])
+			i++
+			j++
+		}
+	}
+	key := PFXSemKey(and)
+	if id, ok := PFXSems.ids[key]; ok {
+		return id
+	}
+	id := int32(len(PFXSems.ands))
+	if id >= PFXMaxSems {
+		panic("galop: too many semantic contexts")
+	}
+	PFXSems.ands = append(PFXSems.ands, and)
+	PFXSems.ids[key] = id
+	return id
+}
+
+// PFXSemPreds is the predicates of semantic context sem, which all hold
+// where it does; none for 0.
+func PFXSemPreds(sem int32) []int32 {
+	if sem == 0 {
+		return nil
+	}
+	PFXSems.mu.Lock()
+	defer PFXSems.mu.Unlock()
+	return PFXSems.ands[sem]
+}
+
+// PFXPredAlt is an alternative a DFA state that ends a prediction may take
+// in a grammar with semantic predicates, and when (ANTLR's PredPrediction):
+// where one of ors holds, a conjunction of predicates each; ors is nil where
+// the alternative needs none (ANTLR's NONE).
+type PFXPredAlt struct {
+	alt int32
+	ors [][]int32
+}
+
+// PFXPredAlts is ANTLR's predicateDFAState for a state that ends a
+// prediction with configurations list, all of whose alternatives are in
+// play (its unique alternative, or its conflicting ones): each
+// alternative's disjunction of its configurations' semantic contexts
+// (getPredsForAmbigAlts), in the order of the alternatives
+// (getPredicatePredictions). nil when no configuration has a semantic
+// context or no alternative needs one: the state then predicts as it would
+// without predicates.
+func PFXPredAlts(list []PFXConfig) []PFXPredAlt {
+	predicated := false
+	for _, c := range list {
+		if c.sem != 0 {
+			predicated = true
+			break
+		}
+	}
+	if !predicated {
+		return nil
+	}
+	var alts []int32
+	for _, c := range list {
+		if !slices.Contains(alts, c.alt) {
+			alts = append(alts, c.alt)
+		}
+	}
+	slices.Sort(alts)
+	out := make([]PFXPredAlt, len(alts))
+	needs := false
+	for i, a := range alts {
+		out[i].alt = a
+		var sems []int32
+		none := false
+		for _, c := range list {
+			if c.alt != a {
+				continue
+			}
+			if c.sem == 0 {
+				none = true
+				break
+			}
+			if !slices.Contains(sems, c.sem) {
+				sems = append(sems, c.sem)
+			}
+		}
+		if none {
+			continue
+		}
+		needs = true
+		for _, s := range sems {
+			out[i].ors = append(out[i].ors, PFXSemPreds(s))
+		}
+	}
+	if !needs {
+		return nil
+	}
+	return out
 }
 
 // PFXMap maps uint64 keys to int32 values: open addressing, cleared in O(1)
@@ -509,8 +681,7 @@ type PFXConfigSet struct {
 }
 
 func (s *PFXConfigSet) add(c PFXConfig, cp *PFXCtxPool) {
-	k := uint64(uint32(c.state))<<32 | uint64(uint32(c.alt))
-	if i, isNew := s.at.put(k, int32(len(s.list))); !isNew {
+	if i, isNew := s.at.put(c.setKey(), int32(len(s.list))); !isNew {
 		s.list[i].ctx = cp.merge(s.list[i].ctx, c.ctx)
 		return
 	}
@@ -552,6 +723,55 @@ type PFXPredictor struct {
 	suppress   bool
 	suppressed PFXMap
 	alt1       PFXMap
+	// In a grammar with semantic predicates, busySem is the closure's busy
+	// set (see visit), and parser evaluates predicates in full-context
+	// prediction (see predicate); without a parser, as when the full-context
+	// cache computes a start state, met says a predicate was collected.
+	busySem map[PFXBusySem]struct{}
+	parser  *PARSER
+	met     bool
+}
+
+// PFXBusySem is a key of the busy set in a grammar with semantic
+// predicates: what a configuration reaches depends on its semantic context
+// too, and on whether the closure collects predicates on its path (see
+// pastAction).
+type PFXBusySem struct {
+	key     uint64
+	sem     int32
+	collect bool
+}
+
+// visit adds c, met at depth, to the closure's busy set (with loop, as
+// loopEntry's) and reports whether it was new. A configuration with a
+// semantic context, or met while predicates are collected, is kept in
+// busySem; the rest, most of them, in busy.
+func (pr *PFXPredictor) visit(c PFXConfig, depth int32, loop bool) bool {
+	key := pr.busyKey(c, depth)
+	if loop {
+		key |= 1 << 62
+	}
+	if PFXHasPreds && (c.sem != 0 || pr.collect) {
+		k := PFXBusySem{key, c.sem, pr.collect}
+		if _, seen := pr.busySem[k]; seen {
+			return false
+		}
+		pr.busySem[k] = struct{}{}
+		return true
+	}
+	_, isNew := pr.busy.put(key, 0)
+	return isNew
+}
+
+// resetBusy empties the closure's busy set.
+func (pr *PFXPredictor) resetBusy() {
+	pr.busy.reset()
+	if PFXHasPreds {
+		if pr.busySem == nil {
+			pr.busySem = map[PFXBusySem]struct{}{}
+		}
+		clear(pr.busySem)
+	}
 }
 
 // busyKey is c's key, met at depth, in the closure's busy set. ANTLR's
@@ -578,7 +798,7 @@ func (pr *PFXPredictor) busyKey(c PFXConfig, depth int32) uint64 {
 func (pr *PFXPredictor) added(out *PFXConfigSet, c PFXConfig) {
 	out.add(c, &pr.pool)
 	if pr.suppress {
-		pr.suppressed.put(uint64(uint32(c.state))<<32|uint64(uint32(c.alt)), 0)
+		pr.suppressed.put(c.setKey(), 0)
 	}
 }
 
@@ -619,13 +839,19 @@ func PFXInSet(set []int32, t int32) bool {
 // cover, so that case walks the ATN.
 //
 // depth is ANTLR's closure depth: rules entered since the decision, less
-// rules left (it stays negative once the decision's rule is left). While a
+// rules left past their end with no caller known (it stays negative once the
+// decision's rule is left that way). Returning to a caller the context holds
+// leaves it as it is, as in the Go runtime's closureCheckingStopState, which
+// pushes the return states on a stack at the same depth. While a
 // start state is computed (pr.collect), a precedence predicate met at depth 0,
 // in the decision's own rule invocation, passes when its level is at least
 // pr.prec, the precedence that invocation was called with, and the path
 // stops otherwise; anywhere else it is epsilon, as in ANTLR's prediction.
+// Semantic predicates are collected only while a start state is computed
+// too (see predicate), and past an action on its path, the closure collects
+// no predicate of either kind (see pastAction).
 func (pr *PFXPredictor) closure(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool, depth int32) {
-	if _, isNew := pr.busy.put(pr.busyKey(c, depth), 0); !isNew {
+	if !pr.visit(c, depth, false) {
 		return
 	}
 	if PFXStateIsStop[c.state] {
@@ -641,34 +867,70 @@ func (pr *PFXPredictor) closure(c PFXConfig, out *PFXConfigSet, eofAsEpsilon boo
 		s := PFXClosState[i]
 		switch PFXClosKind[i] {
 		case 0:
-			pr.added(out, PFXConfig{s, c.alt, c.ctx})
+			pr.added(out, PFXConfig{s, c.alt, c.ctx, c.sem})
 		case 1:
-			pr.closure(PFXConfig{s, c.alt, cp.singleton(c.ctx, PFXClosArg[i])}, out, false, PFXDeeper(depth))
+			pr.closure(PFXConfig{s, c.alt, cp.singleton(c.ctx, PFXClosArg[i]), c.sem}, out, false, PFXDeeper(depth))
 		case 3:
 			if !pr.passes(PFXClosArg[i], depth) {
 				continue
 			}
-			pr.closure(PFXConfig{s, c.alt, c.ctx}, out, false, depth)
+			pr.closure(PFXConfig{s, c.alt, c.ctx, c.sem}, out, false, depth)
 		case 4:
-			pr.loopEntry(PFXConfig{s, c.alt, c.ctx}, out, depth)
+			pr.loopEntry(PFXConfig{s, c.alt, c.ctx, c.sem}, out, depth)
+		case 5:
+			pr.predicate(PFXConfig{s, c.alt, c.ctx, c.sem}, PFXClosArg[i], out, false, depth)
+		case 6:
+			pr.pastAction(PFXConfig{s, c.alt, c.ctx, c.sem}, out, false, depth)
 		default:
-			pr.closure(PFXConfig{s, c.alt, c.ctx}, out, false, depth)
+			pr.closure(PFXConfig{s, c.alt, c.ctx, c.sem}, out, false, depth)
 		}
 	}
+}
+
+// predicate continues the closure with c, just past semantic predicate k
+// (ANTLR's predTransition). While a start state is computed, a predicate
+// that does not refer to attributes, or one met at depth 0 (in the
+// decision's own rule invocation, whose context it reads), is collected:
+// full-context prediction evaluates it at once, with the input at the
+// decision's first token, and stops the path where it fails; SLL
+// prediction conjoins it to c's semantic context, to be evaluated where the
+// prediction ends (see PFXPredAlts). Elsewhere it is epsilon.
+func (pr *PFXPredictor) predicate(c PFXConfig, k int32, out *PFXConfigSet, eofAsEpsilon bool, depth int32) {
+	if pr.collect && (!PFXPredCtxDep[k] || depth == 0) {
+		if pr.full {
+			if pr.parser == nil {
+				pr.met = true
+			} else if !pr.parser.sempred(k) {
+				return
+			}
+		} else {
+			c.sem = PFXAnd(c.sem, k+1)
+		}
+	}
+	pr.closure(c, out, eofAsEpsilon, depth)
+}
+
+// pastAction continues the closure with c, just past an action: ANTLR's
+// closure collects no predicate past one (continueCollecting).
+func (pr *PFXPredictor) pastAction(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool, depth int32) {
+	collect := pr.collect
+	pr.collect = false
+	pr.closure(c, out, eofAsEpsilon, depth)
+	pr.collect = collect
 }
 
 // loopEntry continues c, at the loop entry of a left-recursive rule, into
 // the loop and out of it, but not into the loop where canDrop says the
 // invocation returned to goes on in it the same way.
 func (pr *PFXPredictor) loopEntry(c PFXConfig, out *PFXConfigSet, depth int32) {
-	if _, isNew := pr.busy.put(pr.busyKey(c, depth)|1<<62, 0); !isNew {
+	if !pr.visit(c, depth, true) {
 		return
 	}
 	for i := PFXTransStart[c.state]; i < PFXTransStart[c.state+1]; i++ {
 		if i == PFXTransStart[c.state] && pr.canDrop(c) {
 			continue
 		}
-		pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx}, out, false, depth)
+		pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, out, false, depth)
 	}
 }
 
@@ -724,16 +986,20 @@ func (pr *PFXPredictor) walk(c PFXConfig, out *PFXConfigSet, depth int32) {
 		}
 		switch PFXTransKind[i] {
 		case PFXKindEpsilon:
-			pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx}, out, true, depth)
+			// An action among these is epsilon too: walk runs after EOF,
+			// where no closure collects predicates.
+			pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, out, true, depth)
 		case PFXKindPrec:
 			if pr.passes(PFXTransArg[i], depth) {
-				pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx}, out, true, depth)
+				pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, out, true, depth)
 			}
+		case PFXKindPred:
+			pr.predicate(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, PFXTransArg[i], out, true, depth)
 		case PFXKindRule:
-			pr.closure(PFXConfig{PFXTransTarget[i], c.alt, cp.singleton(c.ctx, PFXTransArg[i])}, out, true, PFXDeeper(depth))
+			pr.closure(PFXConfig{PFXTransTarget[i], c.alt, cp.singleton(c.ctx, PFXTransArg[i]), c.sem}, out, true, PFXDeeper(depth))
 		default:
 			if PFXMatches(i, -1) {
-				pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx}, out, true, depth)
+				pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, out, true, depth)
 			}
 		}
 	}
@@ -750,13 +1016,13 @@ func (pr *PFXPredictor) ruleEnd(c PFXConfig, out *PFXConfigSet, eofAsEpsilon boo
 				ret, parent := cp.rets[cp.start[c.ctx]+i], cp.parents[cp.start[c.ctx]+i]
 				if ret == PFXEmptyReturn {
 					if pr.full {
-						out.add(PFXConfig{c.state, c.alt, 0}, cp)
+						out.add(PFXConfig{c.state, c.alt, 0, c.sem}, cp)
 					} else {
 						pr.follow(c, out, eofAsEpsilon, depth-1)
 					}
 					continue
 				}
-				pr.closure(PFXConfig{ret, c.alt, parent}, out, eofAsEpsilon, depth-1)
+				pr.closure(PFXConfig{ret, c.alt, parent, c.sem}, out, eofAsEpsilon, depth)
 			}
 			return
 		}
@@ -783,11 +1049,11 @@ func (pr *PFXPredictor) follow(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool
 			// Past an outermost call of the decision's rule, the precedence
 			// filter spares what the closure reaches.
 			pr.suppress = true
-			pr.closure(PFXConfig{PFXFollowState[i], c.alt, c.ctx}, out, eofAsEpsilon, depth)
+			pr.closure(PFXConfig{PFXFollowState[i], c.alt, c.ctx, c.sem}, out, eofAsEpsilon, depth)
 			pr.suppress = false
 			continue
 		}
-		pr.closure(PFXConfig{PFXFollowState[i], c.alt, c.ctx}, out, eofAsEpsilon, depth)
+		pr.closure(PFXConfig{PFXFollowState[i], c.alt, c.ctx, c.sem}, out, eofAsEpsilon, depth)
 	}
 }
 
@@ -825,11 +1091,11 @@ func (pr *PFXPredictor) reach(closure *PFXConfigSet, t int32, group bool, interm
 				continue
 			}
 			if !group {
-				intermediate.add(PFXConfig{PFXTransTarget[i], c.alt, c.ctx}, cp)
+				intermediate.add(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, cp)
 				continue
 			}
 			for j := PFXAfterStart[i]; j < PFXAfterStart[i+1]; j++ {
-				intermediate.add(PFXConfig{PFXAfterState[j], c.alt, c.ctx}, cp)
+				intermediate.add(PFXConfig{PFXAfterState[j], c.alt, c.ctx, c.sem}, cp)
 			}
 		}
 	}
@@ -839,7 +1105,7 @@ func (pr *PFXPredictor) reach(closure *PFXConfigSet, t int32, group bool, interm
 		}
 	}
 	out.reset()
-	pr.busy.reset()
+	pr.resetBusy()
 	for _, c := range intermediate.list {
 		pr.closure(c, out, t == -1, 0)
 	}
@@ -855,7 +1121,7 @@ func (pr *PFXPredictor) reach(closure *PFXConfigSet, t int32, group bool, interm
 		out.list = out.list[:n]
 		out.at.reset()
 		for i, c := range out.list {
-			out.at.put(uint64(uint32(c.state))<<32|uint64(uint32(c.alt)), int32(i))
+			out.at.put(c.setKey(), int32(i))
 		}
 	}
 	if len(pr.skipped) > 0 {
@@ -894,7 +1160,11 @@ func (pr *PFXPredictor) subsets(list []PFXConfig) (single int32, stateWithOneAlt
 		if isNew {
 			pr.groupMin = append(pr.groupMin, c.alt)
 		} else {
-			pr.multi = true
+			// With semantic contexts, configurations of one group may
+			// share an alternative.
+			if c.alt != pr.groupMin[g] {
+				pr.multi = true
+			}
 			pr.groupMin[g] = min(pr.groupMin[g], c.alt)
 		}
 		s, isNew := pr.states.put(uint64(uint32(c.state)), int32(len(pr.stateAlt)))
@@ -949,6 +1219,9 @@ type PFXDFAState struct {
 	// one is past 63.
 	alts  uint64
 	edges []atomic.Pointer[PFXDFAState]
+	// preds, in a state that ends a prediction, are the alternatives
+	// semantic predicates decide between (see PFXPredAlts), or nil.
+	preds []PFXPredAlt
 }
 
 // PFXDFAGen is one generation of the SLL DFA cache: every decision's start
@@ -1019,6 +1292,11 @@ var (
 // PFXDFAError marks an edge on which no alternative is viable.
 var PFXDFAError = &PFXDFAState{}
 
+// PFXFullUncached is the full-context cache's start state for a key whose
+// start state collects a semantic predicate: what it holds depends on what
+// the predicate evaluates to, so that prediction is never cached.
+var PFXFullUncached = &PFXDFAState{}
+
 // PFXNewDFAGen returns an empty generation of the SLL DFA cache.
 func PFXNewDFAGen() *PFXDFAGen {
 	g := &PFXDFAGen{starts: make([]atomic.Pointer[PFXDFAState], len(PFXDecisionState)), precStarts: make([]atomic.Pointer[PFXDFAState], len(PFXDecisionState)*(PFXMaxPrec+1)), states: map[string]*PFXDFAState{}}
@@ -1071,6 +1349,9 @@ func PFXSortConfigs(s []PFXConfig) {
 		if a.state != b.state {
 			return int(a.state - b.state)
 		}
+		if PFXHasPreds && a.alt == b.alt {
+			return int(a.sem - b.sem)
+		}
 		return int(a.alt - b.alt)
 	})
 }
@@ -1091,6 +1372,9 @@ func PFXInternState(states map[string]*PFXDFAState, pr *PFXPredictor, key *[]byt
 		k = binary.LittleEndian.AppendUint32(k, uint32(c.state))
 		k = binary.LittleEndian.AppendUint32(k, uint32(c.alt))
 		k = binary.LittleEndian.AppendUint32(k, uint32(c.ctx))
+		if PFXHasPreds {
+			k = binary.LittleEndian.AppendUint32(k, uint32(c.sem))
+		}
 	}
 	*key = k
 	if st, ok := states[string(k)]; ok {
@@ -1106,7 +1390,7 @@ func PFXInternState(states map[string]*PFXDFAState, pr *PFXPredictor, key *[]byt
 func (pr *PFXPredictor) startSLL(d int, cur *PFXConfigSet) {
 	pr.full = false
 	cur.reset()
-	pr.busy.reset()
+	pr.resetBusy()
 	s := PFXDecisionState[d]
 	pr.collect = true
 	pr.filter, pr.rule = PFXDecisionLoopEntry[d], PFXStateRule[s]
@@ -1114,7 +1398,7 @@ func (pr *PFXPredictor) startSLL(d int, cur *PFXConfigSet) {
 		pr.suppressed.reset()
 	}
 	for i := PFXTransStart[s]; i < PFXTransStart[s+1]; i++ {
-		pr.closure(PFXConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0}, cur, false, 0)
+		pr.closure(PFXConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0, 0}, cur, false, 0)
 	}
 	pr.collect = false
 	if pr.filter {
@@ -1128,18 +1412,20 @@ func (pr *PFXPredictor) startSLL(d int, cur *PFXConfigSet) {
 // dropped where one that goes on in it (alternative 1) is at the same state
 // with the same context, since leaving goes on in an enclosing invocation the
 // same way, unless it got there past an outermost call of the rule. The
-// precedence predicates of alternative 1 were evaluated by the closure.
+// precedence predicates of alternative 1 were evaluated by the closure. Of
+// several configurations of alternative 1 at a state (with different
+// semantic contexts), ANTLR's map keeps the last one's context.
 func (pr *PFXPredictor) precedenceFilter(cur *PFXConfigSet) {
 	pr.alt1.reset()
 	for _, c := range cur.list {
 		if c.alt == 1 {
-			pr.alt1.put(uint64(uint32(c.state)), c.ctx)
+			pr.alt1.set(uint64(uint32(c.state)), c.ctx)
 		}
 	}
 	n := 0
 	for _, c := range cur.list {
 		if c.alt != 1 {
-			_, spared := pr.suppressed.get(uint64(uint32(c.state))<<32 | uint64(uint32(c.alt)))
+			_, spared := pr.suppressed.get(c.setKey())
 			if ctx, ok := pr.alt1.get(uint64(uint32(c.state))); ok && ctx == c.ctx && !spared {
 				continue
 			}
@@ -1150,7 +1436,7 @@ func (pr *PFXPredictor) precedenceFilter(cur *PFXConfigSet) {
 	cur.list = cur.list[:n]
 	cur.at.reset()
 	for i, c := range cur.list {
-		cur.at.put(uint64(uint32(c.state))<<32|uint64(uint32(c.alt)), int32(i))
+		cur.at.put(c.setKey(), int32(i))
 	}
 }
 
@@ -1161,13 +1447,14 @@ func (pr *PFXPredictor) precedenceFilter(cur *PFXConfigSet) {
 // configurations in next.
 func (pr *PFXPredictor) stepSLL(cur *PFXConfigSet, t int32, group bool, intermediate, next *PFXConfigSet) *PFXDFAState {
 	if alt := pr.reach(cur, t, group, intermediate, next); alt != 0 {
-		return &PFXDFAState{alt: alt}
+		// ANTLR's state is then the configurations t reaches, unclosed.
+		return PFXEnding(&PFXDFAState{alt: alt}, intermediate.list)
 	}
 	if len(next.list) == 0 {
 		return PFXDFAError
 	}
 	if alt := PFXUniqueAlt(next.list); alt != 0 {
-		return &PFXDFAState{alt: alt}
+		return PFXEnding(&PFXDFAState{alt: alt}, next.list)
 	}
 	if !pr.conflict(next.list) {
 		return nil
@@ -1187,7 +1474,16 @@ func (pr *PFXPredictor) stepSLL(cur *PFXConfigSet, t int32, group bool, intermed
 	if wide {
 		alts = 0
 	}
-	return &PFXDFAState{conflict: low, alts: alts}
+	return PFXEnding(&PFXDFAState{conflict: low, alts: alts}, next.list)
+}
+
+// PFXEnding gives st, a state with configurations list that ends a
+// prediction, the semantic predicates that decide it (see PFXPredAlts).
+func PFXEnding(st *PFXDFAState, list []PFXConfig) *PFXDFAState {
+	if PFXHasPreds {
+		st.preds = PFXPredAlts(list)
+	}
+	return st
 }
 
 // start returns decision d's start state in g, computing it once; nil when
@@ -1336,17 +1632,70 @@ func (p *PARSER) adaptivePredict(d int) int {
 
 // settleSLL ends a prediction of decision d at st when st ends it: with a
 // syntax error (or ANTLR's fallback; see deadEnd), an alternative or a
-// conflict.
+// conflict. Where semantic predicates decide st, they are evaluated first,
+// as ANTLR's execATN does: an alternative needs one to hold, and fails the
+// prediction at its first token otherwise; a conflict that they settle on
+// one alternative needs no full-context prediction (outside LL mode, the
+// lowest of those that hold is the answer).
 func (p *PARSER) settleSLL(d int, st *PFXDFAState) (int, bool) {
 	switch {
 	case st == PFXDFAError:
 		return p.deadEnd(d), true
+	case PFXHasPreds && st.preds != nil:
+		n, low := p.evalPreds(st.preds)
+		switch {
+		case st.conflict > 0 && n != 1 && p.ll:
+			return p.onConflict(d, int(st.conflict), st.alts), true
+		case n == 0:
+			p.llBad = true
+			p.noViableAlt(d)
+		}
+		return low, true
 	case st.alt > 0:
 		return int(st.alt), true
 	case st.conflict > 0:
 		return p.onConflict(d, int(st.conflict), st.alts), true
 	}
 	return 0, false
+}
+
+// evalPreds evaluates the predicates of every alternative of preds, in
+// order (ANTLR's evalSemanticContext with complete set), and returns how
+// many alternatives they let through and the lowest of those.
+func (p *PARSER) evalPreds(preds []PFXPredAlt) (n int, low int) {
+	for _, pa := range preds {
+		if p.holds(pa.ors) {
+			n++
+			if low == 0 {
+				low = int(pa.alt)
+			}
+		}
+	}
+	return n, low
+}
+
+// holds reports whether one of ors, conjunctions of predicates, holds;
+// with ors nil, nothing needs to.
+func (p *PARSER) holds(ors [][]int32) bool {
+	if ors == nil {
+		return true
+	}
+	for _, and := range ors {
+		if p.allHold(and) {
+			return true
+		}
+	}
+	return false
+}
+
+// allHold reports whether every predicate of and holds.
+func (p *PARSER) allHold(and []int32) bool {
+	for _, k := range and {
+		if !p.sempred(k) {
+			return false
+		}
+	}
+	return true
 }
 
 // predictSLLUncached predicts decision d as adaptivePredict does, with the

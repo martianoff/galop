@@ -484,11 +484,11 @@ func TestNativePackageNeedsTheANTLRFlavorAndAPackage(t T) T {
 
 func TestConverterRejectsPredicates(t T) T {
     // The aligner runs no semantic predicates, so it could pick an
-    // alternative a predicate rules out; the Go target rejects grammars with
-    // predicates, so no converter is written for one.
+    // alternative a predicate rules out: no converter is written for a
+    // grammar with predicates.
     val src = "grammar P;\nr : ({true}? x=ID)+ EOF ;\nID : [a-z]+ ;\nWS : ' ' -> skip ;\n"
     Eq(t, generate(src, converterDefines).Map((files) => files.Map(_.Name)),
-        Left[Array[string], Array[string]](ArrayOf("Go target: semantic predicates are not supported yet")))
+        Left[Array[string], Array[string]](ArrayOf("Go target: nativePackage: the converter to the native tree does not evaluate semantic predicates, which this grammar has")))
 }
 
 func TestNativePackageIsTrimmed(t T) T {
@@ -560,7 +560,7 @@ func TestLeftRecursivePredictionTables(t T) T {
     // Neither decision is an LL(1) switch in ANTLR's generated code.
     val t3 = IsTrue(t2, strings.Count(table(code, "DecisionLL1"), "false") >= 2)
     val t4 = IsTrue(t3, strings.Contains(code, "func (p *AGalopParser) predictAt(d int, prec int32) int"))
-    IsTrue(t4, strings.Contains(code, "failed predicate: {p.Precpred(p.GetParserRuleContext(), "))
+    IsTrue(t4, strings.Contains(code, "pred := \"p.Precpred(p.GetParserRuleContext(), \" + AGalopItoa(level) + \")\""))
 }
 
 func TestPredictAtOnlyWithLeftRecursion(t T) T =
@@ -710,7 +710,7 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
     Case[CheckCase, Array[string]](
         Name = "parser predicate and lexer action",
         Input = CheckCase("grammar P;\ns : {p}? A EOF ;\nA : 'a' {n++;} ;\n"),
-        Expected = ArrayOf("Go target: semantic predicates are not supported yet", "rule A: embedded actions in lexer rules are not supported"),
+        Expected = ArrayOf("rule A: embedded actions in lexer rules are not supported"),
     ),
     Case[CheckCase, Array[string]](
         Name = "unknown lexer command",
@@ -763,7 +763,9 @@ func TestANTLRFlavorRunsCode(t T) T {
         "func (p *AGalopParser) S(depth int) ISContext {",
         "func (p *AGalopParser) ParseS(depth int) (ISContext, error) {",
         "return NewSContext(p.AParser, parent, invoking, depth)",
-        "return NewEContext(p.AParser, parent, invoking, localctx.(*SContext).depth+1)",
+        // Code sees p as ANTLR's code does: the ANTLR parser.
+        "p := p.AParser\n\t\t\treturn NewEContext(p, parent, invoking, localctx.(*SContext).depth+1)",
+        "func (g *AGalopParser) runAction(a int32, localctx antlr.ParserRuleContext) {\n\tp := g.AParser",
         "localctx.(*SContext).SetN(localctx.(*SContext).GetX().GetV() + (func() int {",
         "i, _ := strconv.Atoi(localctx.(*SContext).Get_ID().GetText())",
         "k := localctx.(*SContext).depth",
@@ -786,4 +788,62 @@ after : 'a' ;
     val defs = ArrayOf("runAction(", "runInit(", "runAfter(", "setImplicit(")
     val t1 = defs.FoldLeft(t, (acc, d) => Eq(acc, strings.Count(code, s"func (p *AGalopParser) $d"), 1))
     Eq(t1, strings.Count(code, "func (p *AGalopParser) ruleInit("), 1)
+}
+
+val predGrammar = `grammar A;
+s : (t | {big()}? X X)* EOF ;
+t : {ok()}? X | X Y | Y {small()}?<fail='too small'> ;
+X : 'x' ;
+Y : 'y' ;
+`
+
+func TestPredicateTables(t T) T {
+    // Prediction evaluates the predicates by number, through sempred; the
+    // closure lists each as an item of its own.
+    val code = parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]()))
+    val t1 = IsTrue(t, strings.Contains(code, "const AGalopHasPreds = true"))
+    val t2 = Eq(t1, strings.Join(strings.Fields(table(code, "PredText")), " "), "string{ \"big()\", \"ok()\", \"small()\",")
+    val t3 = IsTrue(t2, strings.Contains(table(code, "ClosKind"), "5"))
+    val t4 = IsTrue(t3, strings.Contains(code, "func (p *AGalopParser) sempred(k int32) bool {\n\tswitch k {\n\tcase 0:\n\t\treturn big()"))
+    // The fail option's message, and the native rules' check.
+    val t5 = IsTrue(t4, strings.Contains(code, "\tcase 2:\n\t\treturn \"too small\""))
+    val t6 = IsTrue(t5, strings.Contains(code, "if ok, fail := p.checkPredicate(2); !ok {"))
+    // A replay's fallbacks depend on the predicates too: they are not cached.
+    IsTrue(t6, strings.Contains(code, "if AGalopHasPreds || len(types) > AGalopFallbackMaxTokens {"))
+}
+
+func TestGrammarWithoutPredicatesHasNoPredicateItems(t T) T {
+    val code = parserOf(generate(exprGrammar, EmptyArray[g4.OptionEntry]()))
+    val t1 = IsTrue(t, strings.Contains(code, "GalopHasPreds = false"))
+    IsFalse(t1, strings.Contains(table(code, "ClosKind"), "5") || strings.Contains(table(code, "ClosKind"), "6"))
+}
+
+func TestANTLRFlavorEvaluatesPredicates(t T) T {
+    // Where the walk meets a predicate it runs ANTLR's translation; prediction
+    // calls ANTLR's Sempred with ANTLR's numbers, read from its ATN.
+    val code = parserOf(generate(predGrammar, antlrDefines))
+    val wants = ArrayOf(
+        "func (g *AGalopParser) runPredicate(k int32, localctx antlr.ParserRuleContext) bool {\n\tp := g.AParser",
+        "\tcase 1:\n\t\treturn ok()",
+        "return p.AParser.Sempred(localctx, n.rule, n.pred)",
+        "\t\"reflect\"\n",
+        "\tcase 2:\n\t\treturn \"too small\"",
+    )
+    wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+}
+
+func TestNativeFlavorRejectsActionsWithPredicates(t T) T {
+    // Its recovering walk runs no action, and a predicate may read what one
+    // sets.
+    val src = "grammar A;\ns : {ok()}? X {n++} EOF ;\nX : 'x' ;\n"
+    Eq(t, generate(src, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)), Left[Array[string], Array[string]](ArrayOf(
+        "Go target: the native flavor does not support actions in a grammar with semantic predicates yet (rules s); flavor=antlr does",
+    )))
+}
+
+func TestNativeFlavorRejectsPredicatesOnAttributes(t T) T {
+    val src = "grammar A;\ns : x=X {$x.text == \"x\"}? EOF ;\nX : 'x' ;\n"
+    Eq(t, generate(src, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)), Left[Array[string], Array[string]](ArrayOf(
+        "Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules s); flavor=antlr does",
+    )))
 }

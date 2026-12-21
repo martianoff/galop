@@ -131,15 +131,33 @@ func leftLabel(e g4.Element) Option[LabelRef] = e match {
 
 // recRule compiles rewritten rule index: the primary block, then a star loop
 // over the op alternatives whose entry is a precedence decision. ANTLR's
-// rewrite starts the primary block with an empty action, which only keeps
-// ANTLR from reducing the block to a set; galop never reduces this block,
-// and leaves the action out (but not the state ANTLR keeps of it).
+// rewrite starts the first primary alternative with an empty action, which
+// keeps ANTLR from reducing the block to a set; galop never reduces this
+// block. The action runs nothing, but prediction collects no predicate past
+// it: in a grammar with semantic predicates it is kept, as an action with
+// no code site; otherwise it is left out (but not the state ANTLR keeps of
+// it).
 func (b Ptr[builder]) recRule(index int, r g4.Rule, rw Rewrite) RuleIR {
     val start = b.ruleStart.Get(index)
     val stop = b.ruleStop.Get(index)
+    val keepAction = b.rules.Exists((g) => g.Nodes().Exists((n) => n match {
+        case g4.Predicate(_) => true
+        case _ => false
+    }))
     // The action's right state ANTLR drops, as another element follows it.
+    // ANTLR's code sets no state at an action.
     b.take(1)
-    val primary = b.recBlock(index, rw.Primary.Map((a) => b.recAlt(index, a, false, rw.Primary.Size() > 1)), s"${r.Name} : ${recText(rw.Primary)}")
+    val action = if (keepAction) Some(b.state(index, BasicState())) else None[int]()
+    val alts = rw.Primary.Map((a) => b.recAlt(index, a, false, rw.Primary.Size() > 1))
+    val first = action match {
+        case Some(s) => {
+            val head = alts.Head()
+            b.edge(s, Action(head.Frag.Entry, index, ""))
+            alts.Updated(0, Piece(Frag(s, head.Frag.Exit), head.Steps))
+        }
+        case None() => alts
+    }
+    val primary = b.recBlock(index, first, s"${r.Name} : ${recText(rw.Primary)}")
     val loop = b.recLoop(index, rw.Ops, s"(${recText(rw.Ops)})")
     b.eps(start, primary.Frag.Entry)
     b.eps(primary.Frag.Exit, loop.Frag.Entry)

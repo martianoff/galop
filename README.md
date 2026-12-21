@@ -366,8 +366,8 @@ galop options:
   (a warning, as in ANTLR) tokens used but never defined. It also reports
   what code generation for the chosen target (`-Dlanguage`, Go by default)
   and flavor would reject before analyzing the grammar, as error 505 with
-  generation's message: lexer actions and predicates, semantic predicates
-  in the Go target, code in parser rules a target or flavor does not run
+  generation's message: lexer actions and predicates, code in parser rules
+  (predicates included) a target or flavor does not run
   (see [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
   without the `tokenVocab` option its native parser needs. A grammar
   `-check` accepts can still fail to generate only where generating itself
@@ -649,8 +649,8 @@ alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
 (where they change how ANTLR's rewrite reads it), embedded actions and
 predicates in lexer rules,
-in the Go target, semantic predicates in parser rules and arguments of a
-left-recursive rule, and the target code listed below.
+in the Go target, arguments of a left-recursive rule, and the target code
+listed below.
 
 ### Code in parser rules
 
@@ -668,12 +668,32 @@ Go target on a grammar with each kind of reference
 time going to the grammar's own code. The `Parse<Rule>` method stops at the
 first syntax error, once the code before it has run.
 
+Semantic predicates (`{...}?`, with `<fail=...>`) decide alternatives
+where ANTLR's prediction evaluates them: at the decision, at the input
+position where it starts, in SLL and full-context prediction alike, with
+ANTLR's rules for which predicates prediction sees (none past an action, and
+one that reads `$` attributes only in the decision's own rule invocation). A
+predicate the parse then fails reports ANTLR's `rule r failed predicate:
+{...}?` or the fail option's message. In the `antlr` flavor the predicates
+are ANTLR's translation of the code, and prediction calls ANTLR's own
+`Sempred`; this is checked against ANTLR's Go target on
+`differential/preds`, a grammar whose predicates read members, the next
+tokens, attributes and state that actions change. The `native` flavor runs
+a predicate's text as Go in the generated package, with `p` the native
+parser, and checks the same on a grammar whose predicates read package
+state. It rejects actions in a grammar with predicates, since its error
+recovery runs no action and a predicate may read what one sets; and it
+evaluates a predicate again when it parses input with a syntax error a
+second time, so its predicates should have no side effects. A grammar with
+predicates gets no converter (`nativePackage`), which picks alternatives
+without evaluating them.
+
 Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
 |---|---|---|---|
-| Go, `antlr` flavor | yes | yes | not yet |
-| Go, `native` flavor | yes, run in the generated rule functions | not yet | not yet |
+| Go, `antlr` flavor | yes | yes | yes |
+| Go, `native` flavor | yes, run in the generated rule functions; not with predicates | not yet | yes, plain Go without `$` references |
 | Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
 | Python and TypeScript, native | not yet | not yet | not yet |
 

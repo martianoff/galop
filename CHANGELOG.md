@@ -15,6 +15,24 @@ lists every merged pull request.
   checked against ANTLR's Java runtime on the test grammars and the GALA
   corpus, and the Java performance gate measures it. Error recovery and the
   `antlr` flavor follow (see [design](docs/DESIGN.md#the-java-target)).
+- **Added:** semantic predicates in parser rules (`{...}?`, with
+  `<fail='msg'>` or `<fail={code}>`) in the Go target. Prediction evaluates
+  them where ANTLR 4.13's does: at the decision, at the position where it
+  starts, in SLL and full-context prediction, collecting none past an
+  action, and one that reads `$` attributes only in the decision's own rule
+  invocation; a predicate the parse fails reports ANTLR's `rule r failed
+  predicate: {...}?` or the fail option's message. The antlr flavor runs
+  ANTLR's translation of the code and calls ANTLR's own `Sempred` in
+  prediction; `differential/preds` checks it against ANTLR's Go target on
+  a grammar whose predicates read members, the next tokens, attributes and
+  state that actions change. The native flavor runs a predicate's text as
+  Go, rejects actions in a grammar with predicates (its error recovery runs
+  no action), and is checked on a grammar of side-effect-free predicates.
+  A grammar with predicates gets no converter (`nativePackage`), which
+  would pick alternatives without them. Synnax's Arc grammar, whose
+  predicates read the token stream, now generates; its parser matches
+  ANTLR's on the project's test inputs and mutants of them (see
+  [design](docs/DESIGN.md#semantic-predicates)).
 - **Added:** a Java target, first stage: `-Dlanguage=Java` writes
   `<Grammar>Lexer.java`, a native lexer class with no dependency whose
   `lex(src)` gives the tokens and token recognition errors ANTLR 4.13's Java

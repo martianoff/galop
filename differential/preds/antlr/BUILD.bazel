@@ -1,0 +1,72 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+# ANTLR 4.13.1's parser for Preds.g4, and galop's antlr flavor next to it,
+# both generated at build time (see //differential/antlrgala); and ANTLR's
+# parser for Gate.g4, which the native flavor is checked against.
+genrule(
+    name = "antlr_go",
+    srcs = ["//differential/preds:Preds.g4"],
+    outs = [
+        "preds_base_listener.go",
+        "preds_lexer.go",
+        "preds_listener.go",
+        "preds_parser.go",
+    ],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package antlr \
+            -Xexact-output-dir -o "$$out" $(location //differential/preds:Preds.g4)
+        cp "$$out"/*.go $(RULEDIR)/
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "antlr_gate_go",
+    srcs = ["//differential/preds:Gate.g4"],
+    outs = [
+        "gate_base_listener.go",
+        "gate_lexer.go",
+        "gate_listener.go",
+        "gate_parser.go",
+    ],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/antlr_gate_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package antlr \
+            -Xexact-output-dir -o "$$out" $(location //differential/preds:Gate.g4)
+        cp "$$out"/*.go $(RULEDIR)/
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "galop_go",
+    srcs = [
+        "//cmd/galop",
+        "//differential/preds:Preds.g4",
+    ],
+    outs = [
+        "preds_galop_lexer.go",
+        "preds_galop_parser.go",
+    ],
+    cmd = "$(location //cmd/galop) -Dlanguage=Go -Dflavor=antlr -package antlr -Xexact-output-dir -o $(RULEDIR) $(location //differential/preds:Preds.g4)",
+)
+
+go_library(
+    name = "antlr",
+    srcs = [
+        "gate_state.go",
+        ":antlr_gate_go",
+        ":antlr_go",
+        ":galop_go",
+    ],
+    importpath = "github.com/martianoff/galop/differential/preds/antlr",
+    visibility = ["//differential/preds:__pkg__"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)

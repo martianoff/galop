@@ -63,7 +63,7 @@ func (t goTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[
 func (t goTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = flavorOf(opts, g) match {
     case Some(f) => nativePackageProblem(opts, f) match {
         case Some(problem) => ArrayOf(problem)
-        case None() => parserProblems(g, c, f).AppendAll(lexgen.Problems(c, g.Channels, opts))
+        case None() => parserProblems(g, c, f, converterImport(opts, f).IsDefined()).AppendAll(lexgen.Problems(c, g.Channels, opts))
     }
     case None() => ArrayOf(unknownFlavor(opts))
 }
@@ -207,7 +207,7 @@ func generateFlavor(in codegen.Input, opts codegen.Options, version string, f Fl
 // flavorParserFile generates a flavor's parser, if the grammar has parser rules.
 func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f Flavor) Either[Array[string], Array[codegen.OutputFile]] {
     val compiled = in.Compiled
-    val problems = parserProblems(in.Grammar, compiled, f)
+    val problems = parserProblems(in.Grammar, compiled, f, converterImport(opts, f).IsDefined())
     if problems.NonEmpty() {
         return Left(problems)
     }
@@ -245,6 +245,7 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
                     case ANTLRFlavor() if HasCode(in.Grammar, compiled) => Some(codeInfo(in.Grammar))
                     case _ => None[codeInfo]()
                 },
+                preds = predicateInfo(in.Grammar, parser),
             )
             val pkg = lexgen.PackageOf(opts)
             val file = grammar + ".g4"
@@ -263,18 +264,28 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
 }
 
 // parserProblems is why flavor f's parser of grammar g, compiled to c,
-// cannot be generated, before any analysis: semantic predicates, a rule
-// with more labels than a node can number, or rules whose entry points
+// cannot be generated, before any analysis: code the native flavor does not
+// run (attributes, and actions in a grammar with semantic predicates: its
+// recovering walk runs no action, and a predicate may read what one sets),
+// semantic predicates in a grammar that gets a converter (with
+// converter set: the converter's aligner evaluates no predicate, so it could
+// take an alternative one rules out), arguments of a left-recursive rule, a
+// rule with more labels than a node can number, or rules whose entry points
 // would have the same name. Only the first kind found is reported.
-func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor) Array[string] {
-    if c.Rules.Exists((r) => r.Alts.Exists((a) => atn.HasStep(a.Steps, isPredicate))) {
-        return ArrayOf("Go target: semantic predicates are not supported yet")
+func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor, converter bool) Array[string] {
+    if converter && c.Parser.Exists(_.Codes.Exists(_.Predicate)) {
+        return ArrayOf("Go target: nativePackage: the converter to the native tree does not evaluate semantic predicates, which this grammar has")
     }
     val parserRules = g.Rules.Filter((r) => !r.IsLexer())
     val attributed = parserRules.Filter((r) => r.Args().IsDefined() || r.Returns().IsDefined() || r.Locals().IsDefined() || r.Actions().NonEmpty() ||
         r.HasCode() && g4.CodeNodes(r).Exists((n) => g4.UsesAttributes(n.Text)))
     if f != ANTLRFlavor() && attributed.NonEmpty() {
         return ArrayOf(s"Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules ${attributed.Map(_.Name).MkString(", ")}); flavor=antlr does")
+    }
+    val codes = c.Parser.Map(_.Codes).GetOrElse(EmptyArray[atn.CodeSite]())
+    if (f != ANTLRFlavor() && codes.Exists(_.Predicate) && codes.Exists((s) => !s.Predicate)) {
+        val acting = codes.Collect({ case s if !s.Predicate => c.Rules.Get(s.Rule).Name }).Distinct()
+        return ArrayOf(s"Go target: the native flavor does not support actions in a grammar with semantic predicates yet (rules ${acting.MkString(", ")}); flavor=antlr does")
     }
     val recursiveArgs = parserRules.Filter((r) => r.Args().IsDefined() && atn.StartsWithItself(r))
     if recursiveArgs.NonEmpty() {
@@ -293,11 +304,6 @@ func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor) Array[string] {
         case NativeFlavor(_) => ArrayOf("Parse" + names.RuleMethod(r), "Parse" + names.RuleMethod(r) + "WithRecovery")
         case ANTLRFlavor() => ArrayOf(names.RuleMethod(r), "Parse" + names.RuleMethod(r))
     })
-}
-
-func isPredicate(s atn.Step) bool = s match {
-    case atn.CheckPredicate(_, _) => true
-    case _ => false
 }
 
 // maxRuleLabels is how many labels a rule may have: a node's Label is a byte.

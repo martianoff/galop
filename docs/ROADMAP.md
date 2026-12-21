@@ -243,10 +243,11 @@ languages: a project needs all of its grammar supported too. Lexer modes,
 (grammar-wide or on a rule) and Unicode property escapes (`\p{...}`) are done; the
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
-`@init`, `@after` and attribute references) runs in the Go target's antlr flavor as
-ANTLR runs it. What blocks the most now: embedded actions and predicates in lexer
-rules, parser predicates in the Go target, and the same code in the Go native flavor
-and in the Python and TypeScript modules.
+`@init`, `@after` and attribute references) and semantic predicates run in the Go
+target's antlr flavor as ANTLR runs them; the Go native flavor runs predicates in
+grammars without actions. What blocks the most now: embedded actions and predicates
+in lexer rules, and parser code in the Go native flavor and in the Python and
+TypeScript modules.
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with
