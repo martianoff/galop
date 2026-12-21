@@ -40,10 +40,9 @@ func TestFileNames(t T) T = RunCases(t, (sub, src, want) => Eq(sub, generate(src
     Case[string, Array[string]](Name = "parser without tokenVocab", Input = "parser grammar P;\ns : A EOF ;\n", Expected = EmptyArray[string]()),
 )
 
-// TestFlavors checks that the target writes only the native flavor, which is
-// its default.
+// TestFlavors checks the target's flavors, native the default.
 func TestFlavors(t T) T {
-    val t1 = Eq(t, Target().Flavors(), ArrayOf("native"))
+    val t1 = Eq(t, Target().Flavors(), ArrayOf("native", "antlr"))
     Eq(t1, Target().Language(), "TypeScript")
 }
 
@@ -138,11 +137,13 @@ func TestParserErrors(t T) T {
     IsTrue(t4, strings.Contains(code, "const _MISSING_NAME: readonly string[] = [\n  \"null\", \"'='\", \"';'\", \"undefined\", \"undefined\",\n];\n"))
 }
 
-// TestParserQuotedLiteral checks that a literal holding double quotes is
-// named with its quotes escaped, so the module stays valid TypeScript.
+// TestParserQuotedLiteral checks that a literal holding double quotes or a
+// backslash escape is named as ANTLR's TypeScript target names it, with its
+// quotes and backslashes escaped: the module stays valid TypeScript, and the
+// name reads `'\t'` as written in the grammar, not with a tab.
 func TestParserQuotedLiteral(t T) T {
-    val code = fileOf("grammar Q;\ns : KEY ':' NUM EOF ;\nKEY : '\"Comment\"' ;\nNUM : [0-9]+ ;\n", "q_parser.ts")
-    IsTrue(t, strings.Contains(code, "const _DISPLAY: readonly string[] = [\n  \"<INVALID>\", \"':'\", \"'\\\"Comment\\\"'\", \"NUM\",\n];\n"))
+    val code = fileOf("grammar Q;\ns : KEY ':' NUM '\\t' EOF ;\nKEY : '\"Comment\"' ;\nNUM : [0-9]+ ;\n", "q_parser.ts")
+    IsTrue(t, strings.Contains(code, "const _DISPLAY: readonly string[] = [\n  \"<INVALID>\", \"':'\", \"'\\\\t'\", \"'\\\"Comment\\\"'\", \"NUM\",\n];\n"))
 }
 
 // TestParserItems checks the SLL first pass of an entry rule that ends with
@@ -326,3 +327,72 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
         Expected = ArrayOf("TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
     ),
 )
+
+// antlrOptions pick the antlr flavor.
+val antlrOptions = codegen.Options(Defines = ArrayOf(g4.OptionEntry("flavor", "antlr")))
+
+// TestAntlrFileNames checks the antlr flavor's modules: a lexer class for a
+// grammar with lexer rules and a parser class for one with parser rules,
+// named after the base name as the Python target's antlr flavor names them.
+func TestAntlrFileNames(t T) T = RunCases(t, (sub, src, want) => {
+    val (g, c) = grammartest.Compile(src)
+    Eq(sub, Target().FileNames(g, c, antlrOptions), want)
+},
+    Case[string, Array[string]](Name = "combined", Input = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = ArrayOf("ExprGalopLexer.ts", "ExprGalopParser.ts")),
+    Case[string, Array[string]](Name = "lexer", Input = "lexer grammar CalcLexer;\nINT : [0-9]+ ;\n", Expected = ArrayOf("CalcGalopLexer.ts")),
+    Case[string, Array[string]](Name = "parser with tokenVocab", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = ArrayOf("ExprGalopParser.ts")),
+    Case[string, Array[string]](Name = "parser without tokenVocab", Input = "parser grammar P;\ns : A EOF ;\n", Expected = ArrayOf("PGalopParser.ts")),
+)
+
+// antlrFile is the content of the antlr flavor's module named name for src.
+func antlrFile(src string, name string) string = filesOf(src, antlrOptions).Find(_.Name == name).Map(_.Content).GetOrElse("")
+
+// TestAntlrParser checks the antlr flavor's parser module: it re-exports
+// ANTLR's parser module and default-exports a subclass of ANTLR's parser
+// with a method per rule (a left-recursive rule's takes the precedence, a
+// rule named like a reserved word is escaped as ANTLR's TypeScript target
+// escapes it), and has the tables the build reads: each rule's context
+// classes, its labels (ANTLR's field names), and whether it is
+// left-recursive.
+func TestAntlrParser(t T) T {
+    val src = "grammar E;\ndelete : xs+=e (',' xs+=e)* EOF ;\ne : e op=('*'|'/') e # Mul | ID # Id ;\nID : [a-z]+ ;\n"
+    val code = antlrFile(src, "EGalopParser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "import _ANTLRParser, * as _A from \"./EParser.js\";\nexport * from \"./EParser.js\";\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "export default class EGalopParser extends _ANTLRParser {\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "  delete_(): _A.DeleteContext {\n    return _galopParse(this, 0) as _A.DeleteContext;\n  }\n"))
+    val t4 = IsTrue(t3, strings.Contains(code, "  e(_p?: number): _A.EContext {\n    return _galopParse(this, 1) as _A.EContext;\n  }\n"))
+    val t5 = IsTrue(t4, strings.Contains(code, "const _CONTEXTS: readonly (readonly _ContextClass[])[] = [\n  [_A.DeleteContext],\n  [_A.EContext, _A.MulContext, _A.IdContext],\n];\n"))
+    val t6 = IsTrue(t5, strings.Contains(code, "const _LABELS: readonly (readonly [string, boolean, boolean][])[] = [\n  [[\"_xs\", true, true]],\n  [[\"_op\", false, false]],\n];\n"))
+    IsTrue(t6, strings.Contains(code, "const _RECURSIVE = new Int32Array([\n  0, 1,\n]);\n"))
+}
+
+// TestAntlrFlavorExportsOnlyItsClass checks that the antlr flavor's parser
+// module exports ANTLR's parser module's names and its class, not the native
+// parser's.
+func TestAntlrFlavorExportsOnlyItsClass(t T) T {
+    val code = antlrFile(labeled, "CalcGalopParser.ts")
+    val exports = ArrayFromSlice(regexp.MustCompile(`(?m)^export .*$`).FindAllString(code, -1))
+    Eq(t, exports, ArrayOf("export * from \"./CalcParser.js\";", "export default class CalcGalopParser extends _ANTLRParser {"))
+}
+
+// TestAntlrParserNotSupported checks that the antlr flavor's parser for a
+// grammar with actions is ANTLR's parser, unchanged, and says so.
+func TestAntlrParserNotSupported(t T) T {
+    val code = antlrFile("grammar E;\ne : ID {print(1)} ;\nID : [a-z]+ ;\n", "EGalopParser.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "// galop cannot parse the E grammar itself, so EGalopParser is\n// EParser, unchanged:\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "export default class EGalopParser extends _ANTLRParser {}\n"))
+    IsTrue(t2, !strings.Contains(code, "_galopParse"))
+}
+
+// TestAntlrLexer checks the antlr flavor's lexer module: a subclass of the
+// runtime's Lexer with ANTLR's constants and static name lists, as ANTLR's
+// TypeScript target writes them (literal names escaped, trailing nulls
+// left out; no constant for the default mode).
+func TestAntlrLexer(t T) T {
+    val code = antlrFile("lexer grammar L;\nA : 'a' ;\nNL : '\\n' -> channel(HIDDEN) ;\nB : 'b' -> mode(M) ;\nmode M;\nC : 'c' ;\n", "LGalopLexer.ts")
+    val t1 = IsTrue(t, strings.Contains(code, "export default class LGalopLexer extends Lexer {\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "  public static readonly A = 1;\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "  public static readonly EOF = Token.EOF;\n  public static readonly M = 1;\n"))
+    val t4 = IsTrue(t3, strings.Contains(code, "\"'a'\", \"'\\\\n'\", \"'b'\", \"'c'\""))
+    IsTrue(t4, !strings.Contains(code, "DEFAULT_MODE = "))
+}

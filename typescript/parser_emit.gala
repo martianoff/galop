@@ -26,7 +26,9 @@ import (
 // parse<Rule>WithRecovery recovers as ANTLR does (recoveryTemplate).
 
 // penv is what emitting one grammar's parser needs; listener and visitor
-// add the typed API's listener and visitor (see typedAPI).
+// add the typed API's listener and visitor (see typedAPI); antlr says the
+// parser is the antlr flavor's (see antlrParser), which records the state of
+// each rule call in ANTLR's numbers.
 struct penv(
     grammar string,
     lexerModule string,
@@ -37,6 +39,7 @@ struct penv(
     analysis analysis.Analysis,
     listener bool = false,
     visitor bool = false,
+    antlr bool = false,
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -80,7 +83,9 @@ func nativeParser(e penv) string = fill(
 ) + parserBody(e)
 
 // parserBody is the parser module after its header, which imports the
-// lexer's EOF, Tokens and lex and re-exports the lexer module.
+// lexer's EOF, Tokens and lex and re-exports the lexer module. The antlr
+// flavor's module has it too (see antlrParser), with neither the typed API
+// nor the entry functions.
 func parserBody(e penv) string {
     val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
@@ -101,11 +106,36 @@ func parserBody(e penv) string {
     ).MkString("\n") + "\n];\n" +
         lexgen.TsInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.Repairs(r.Index)) 1 else 0), "says whether a parse of each rule may run an SLL first pass (see\n// _Predictor).") +
         (if (items) itemsSwitch else "")
-    ruleConsts + "\n\n" + ruleNames + treeTemplate + typedAPI(e) + setsTemplate +
+    val nodes = if (e.antlr) plainNodes else typedAPI(e)
+    val parse = if (e.antlr) firstPassTemplate else parseTemplate + firstPassTemplate + entries
+    ruleConsts + "\n\n" + ruleNames + treeTemplate + nodes + setsTemplate +
         atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + setCode + "\n\n" + automatonTables(e.plans) +
-        predictTemplate + errorsTemplate + parserTemplate + rulesCode + "\n" + decisionsCode + "}\n\n" + ruleFuncs + "\n" +
-        recoveryTemplate + parseTemplate + entries
+        predictTemplate + errorsCode(e) + parserCode(e) + rulesCode + "\n" + decisionsCode + "}\n\n" + ruleFuncs + "\n" +
+        recoveryTemplate + parse
 }
+
+// plainNodes is how a node gets its class in a module without the typed API
+// (the antlr flavor's), where every node is a Node.
+val plainNodes = "\n// _node is node i of tree.\nfunction _node(tree: Tree, i: number): Node {\n  return new Node(tree, i);\n}\n"
+
+// recordCall records, in the antlr flavor, the state of the rule call at
+// galop's state from in ANTLR's ATN as the invoking state of child's context.
+func recordCall(e penv, from int, ind string) Array[string] =
+    if (e.antlr) ArrayOf(s"${ind}this.calls[child] = ${e.parser.ANTLRStates.Get(from)};") else EmptyArray[string]()
+
+// errorsCode is errorsTemplate; in the antlr flavor its replay also keeps
+// calls, the states of the rule calls being parsed (galop's numbers), for
+// the contexts of BailErrorStrategy's exception.
+func errorsCode(e penv) string =
+    if (e.antlr) fill(errorsTemplate, "@CALLFIELD@", "\n  calls: number[] = [];", "@CALLPUSH@", "\n        this.calls.push(s);",
+        "@CALLPOP@", "\n        this.calls.pop();")
+    else fill(errorsTemplate, "@CALLFIELD@", "", "@CALLPUSH@", "", "@CALLPOP@", "")
+
+// parserCode is parserTemplate, with the antlr flavor's calls: the state, in
+// ANTLR's numbers, of the rule call that made each node.
+func parserCode(e penv) string =
+    if (e.antlr) fill(parserTemplate, "@CALLFIELD@", "\n  calls: number[] = [];")
+    else fill(parserTemplate, "@CALLFIELD@", "")
 
 // stepSets are the token sets steps match with MatchSet.
 func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) => s match {
@@ -179,7 +209,7 @@ func itemsIn(e penv, r atn.RuleIR) bool = e.analysis.Repair.ScopesItems(r.Index)
 // that the entry's are as they were when it fails. When it fails, _retryItem
 // parses it again. child + 1 is the tree's node count where the item starts
 // (see the Python target's itemStep).
-func itemStep(rule int, follow int, ind string) Array[string] = ArrayOf(
+func itemStep(e penv, rule int, follow int, from int, ind string) Array[string] = ArrayOf(
     s"${ind}this.stack.push($follow);",
     s"$ind{",
     s"$ind  const at = this.pos;",
@@ -200,7 +230,7 @@ func itemStep(rule int, follow int, ind string) Array[string] = ArrayOf(
     s"$ind}",
     s"${ind}this.stack.pop();",
     s"${ind}this._add(child);",
-)
+).AppendAll(recordCall(e, from, ind))
 
 // itemsSwitch is the module's switch for items: a test turns it off to
 // compare with the parse without them.
@@ -264,15 +294,15 @@ func steps(e penv, ss Array[atn.Step], sc scope, ind string) Array[string] = ss.
 func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
     case atn.MatchToken(t, label) => tokenStep(s"this._match(${e.tokenRef(t)})", label, sc.Labels, ind)
     case atn.MatchSet(set, label, _) => tokenStep(s"this._matchIn(${sc.SetName(set)})", label, sc.Labels, ind)
-    case atn.CallRule(rule, follow, _, _, _) if sc.ItemCall => itemStep(rule, follow, ind)
-    case atn.CallRule(rule, follow, label, precedence, _) => {
+    case atn.CallRule(rule, follow, _, _, from) if sc.ItemCall => itemStep(e, rule, follow, from, ind)
+    case atn.CallRule(rule, follow, label, precedence, from) => {
         val call = if (e.recursive(rule)) s"this._r$rule($precedence)" else s"this._r$rule()"
         // Full-context prediction reads the call stack.
         val store = label match {
             case Some(l) => ArrayOf(s"${ind}this._add(child);", s"${ind}this.nodeLabel[child] = ${sc.Labels.IndexOf(l.Name) + 1};")
             case None() => ArrayOf(s"${ind}this._add(child);")
         }
-        ArrayOf(s"${ind}this.stack.push($follow);", s"${ind}child = $call;", s"${ind}this.stack.pop();").AppendAll(store)
+        ArrayOf(s"${ind}this.stack.push($follow);", s"${ind}child = $call;", s"${ind}this.stack.pop();").AppendAll(store).AppendAll(recordCall(e, from, ind))
     }
     case atn.Choose(d, alts, exitAlt) => {
         val branches = alts.ZipWithIndex().Map((ai) => (atn.AltNumber(exitAlt, ai.V2), steps(e, ai.V1, sc, ind + "  ")))
@@ -464,11 +494,6 @@ func isAutomaton(l analysis.Lookahead) bool = l match {
 // placeholder and value.
 func fill(template string, pairs ...string) string = strings.NewReplacer(pairs...).Replace(template)
 
-// tsLiteral is literal name l as a JavaScript string, the way ANTLR's
-// TypeScript code generator writes it: between double quotes, with its
-// double quotes escaped and its other escapes left for JavaScript to read.
-func tsLiteral(l string) string = "\"" + strings.ReplaceAll(l, "\"", "\\\"") + "\""
-
 // tsStrings renders a module-level array of string expressions, eight to a line.
 func tsStrings(name string, values Array[string]) string =
     s"const $name: readonly string[] = [\n" + values.Grouped(8).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n];\n"
@@ -485,7 +510,7 @@ func tsStrings(name string, values Array[string]) string =
 func errorTables(e penv) string {
     val a = e.parser
     val m = analysis.ErrorTables(a, e.analysis, e.rules)
-    val display = ArrayTabulate(e.vocab.MaxType() + 1, (t) => if (t == 0) "\"<INVALID>\"" else e.vocab.LiteralName(t).Map(tsLiteral).GetOrElse(strconv.Quote(e.vocab.Name(t))))
+    val display = ArrayTabulate(e.vocab.MaxType() + 1, (t) => if (t == 0) "\"<INVALID>\"" else e.vocab.LiteralName(t).Map(lexgen.TsLiteral).GetOrElse(strconv.Quote(e.vocab.Name(t))))
     ArrayOf(
         "",
         "// How ANTLR's generated parser decides and syncs, and the token sets its error",
@@ -527,7 +552,7 @@ func recoveryTables(e penv) string {
     })
     val lastLiteral = ArrayTabulate(e.vocab.MaxType() + 1, (t) => t).FindLast((t) => t > 0 && e.vocab.LiteralName(t).IsDefined()).GetOrElse(0)
     val missing = ArrayTabulate(e.vocab.MaxType() + 1, (t) =>
-        if (t <= lastLiteral && t > 0) e.vocab.LiteralName(t).Map(tsLiteral).GetOrElse("\"null\"")
+        if (t <= lastLiteral && t > 0) e.vocab.LiteralName(t).Map(lexgen.TsLiteral).GetOrElse("\"null\"")
         else if (t == 0) "\"null\""
         else "\"undefined\"")
     ArrayOf(

@@ -1,7 +1,7 @@
 // lexer_test.mjs checks galop's native TypeScript lexer against ANTLR's.
 //
 // Usage: node lexer_test.mjs <ANTLR lexer dir> <galop lexer dir> <ANTLR
-// lexer module> <galop lexer module> <inputs>
+// lexer module> <galop lexer module> <inputs> [<galop antlr-flavor module>]
 //
 // The ANTLR module (a lexer grammar's is its own name, `Modes`) default-exports
 // ANTLR's lexer class; the galop module has lex(). The inputs are a file of
@@ -14,6 +14,13 @@
 // lexer that pops more modes than it pushed must fail on both. The token
 // constants of ANTLR's lexer must be the galop module's too.
 //
+// With an antlr-flavor module (in the galop dir), its lexer, which extends
+// the runtime's Lexer as ANTLR's does, must give what ANTLR's lexer gives
+// too: the same tokens (start and stop too) and errors, read directly and
+// through a CaseChangingStream (which upper- or lower-cases what LA returns,
+// ANTLR's documented way to lex case insensitively); and the same constants
+// and static name lists.
+//
 // It exits 1 on any mismatch.
 
 import { readFileSync } from "node:fs";
@@ -21,10 +28,12 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CharStreams, ErrorListener } from "antlr4";
 
-const [antlrDir, galopDir, antlrModule, galopModule, inputsPath] = process.argv.slice(2);
+const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, flavorModule] = process.argv.slice(2);
 
 const Lexer = (await import(pathToFileURL(join(antlrDir, antlrModule + ".js")).href)).default;
 const native = await import(pathToFileURL(join(galopDir, galopModule + ".js")).href);
+const FlavorLexer = flavorModule === undefined ? null :
+  (await import(pathToFileURL(join(galopDir, flavorModule + ".js")).href)).default;
 
 // antlrTokens are ANTLR's lexer's tokens of text, through EOF, as [type,
 // channel, text, line, column], its errors, and for each error how many
@@ -129,8 +138,79 @@ function mutants(inputs, rnd) {
   return out;
 }
 
+// caseChanging is ANTLR's CaseChangingStream (doc/resources in ANTLR's
+// repository) over stream: LA returns each character upper- or lower-cased,
+// everything else is the stream's. A character whose other case is longer
+// is left as it is.
+function caseChanging(stream, upper) {
+  return new Proxy(stream, {
+    get(target, prop) {
+      if (prop === "LA") {
+        return (i) => {
+          const c = target.LA(i);
+          if (c <= 0) {
+            return c;
+          }
+          const s = String.fromCodePoint(c);
+          const t = upper ? s.toUpperCase() : s.toLowerCase();
+          return [...t].length === 1 ? t.codePointAt(0) : c;
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target);
+    },
+  });
+}
+
+// lexWith is the tokens of cls's lexer for text, read through a
+// CaseChangingStream when upper is true or false: [type, channel, start,
+// stop, text, line, column], with the errors among them; or the error it
+// throws.
+function lexWith(cls, text, upper) {
+  const input = CharStreams.fromString(text);
+  const lexer = new cls(upper === undefined ? input : caseChanging(input, upper));
+  lexer.removeErrorListeners();
+  const out = [];
+  const listener = new ErrorListener();
+  listener.syntaxError = (recognizer, symbol, line, column, msg) => out.push(["error", line, column, msg]);
+  lexer.addErrorListener(listener);
+  try {
+    for (;;) {
+      const t = lexer.nextToken();
+      out.push([t.type, t.channel, t.start, t.stop, t.text, t.line, t.column, t.tokenIndex]);
+      if (t.type === -1) {
+        return out;
+      }
+    }
+  } catch (e) {
+    return { thrown: true };
+  }
+}
+
 const show = (x) => JSON.stringify(x);
 const problems = [];
+
+if (FlavorLexer !== null) {
+  // The static fields but the ATN's (_serializedATN, DecisionsToDFA), which
+  // galop's lexer has none of.
+  for (const [k, v] of Object.entries(Lexer)) {
+    if (k.startsWith("_") || k === "DecisionsToDFA") {
+      continue;
+    }
+    if (show(FlavorLexer[k]) !== show(v)) {
+      problems.push("antlr flavor: " + k + ": ANTLR " + show(v) + ", galop " + show(FlavorLexer[k]));
+    }
+  }
+  const [a, g] = [new Lexer(CharStreams.fromString("")), new FlavorLexer(CharStreams.fromString(""))];
+  for (const k of ["channelNames", "literalNames", "symbolicNames", "modeNames", "ruleNames", "grammarFileName"]) {
+    if (show(a[k]) !== show(g[k])) {
+      problems.push("antlr flavor: " + k + ": ANTLR " + show(a[k]) + ", galop " + show(g[k]));
+    }
+  }
+}
 
 for (const [k, v] of Object.entries(Lexer)) {
   if (typeof v !== "number" || k.startsWith("_") || k === k.toLowerCase()) {
@@ -165,6 +245,21 @@ for (const [name, text] of inputs) {
     mismatches++;
     if (mismatches <= 5) {
       problems.push(name + " " + show(text.slice(0, 80)) + ":\n  ANTLR " + show(want).slice(0, 600) + "\n  galop " + show(got).slice(0, 600));
+    }
+  }
+  if (FlavorLexer === null) {
+    continue;
+  }
+  for (const upper of [undefined, true, false]) {
+    const w = lexWith(Lexer, text, upper);
+    const g = lexWith(FlavorLexer, text, upper);
+    if (show(w) !== show(g)) {
+      mismatches++;
+      if (mismatches <= 5) {
+        problems.push(name + " " + show(text.slice(0, 80)) + ": antlr flavor" + (upper === undefined ? "" : upper ? ", upper case" : ", lower case") +
+          ":\n  ANTLR " + show(w).slice(0, 600) + "\n  galop " + show(g).slice(0, 600));
+      }
+      break;
     }
   }
 }

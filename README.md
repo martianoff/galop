@@ -24,9 +24,9 @@ report a syntax error.**
 > trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
 > the whole GALA source
 > corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
-> the test grammars, in two flavors (TypeScript: the native one so far):
+> the test grammars, in two flavors:
 > its own compact tree (the default in Go, 11× to 290× faster than ANTLR) or
-> ANTLR's tree types (3× to 54×). Other grammars work as far as their features
+> ANTLR's tree types (3× to 54× in Go). Other grammars work as far as their features
 > are supported (see below); see the [roadmap](docs/ROADMAP.md).
 
 In Go, the time to lex and parse a whole corpus, against ANTLR driven the way the GALA
@@ -113,16 +113,26 @@ expressions from SigNoz's tests, alone and joined with `OR` into larger
 queries; CEL sentences from galop-sample; the GALA corpus; each keeping what
 every engine parses without an error. Speed-ups are against the fastest ANTLR
 column. From `bazel run -c opt //differential/typescript:bench`, Node.js
-22.23, same machine, best of five warm passes:
+22.23, same machine (busier than for the tables above), best of five warm
+passes:
 
-| Lex and parse, warm | `antlr4` 4.13.2, LL (default) | `antlr4`, SLL then LL | antlr4ng 3.1.0, LL (default) | antlr4ng, SLL then LL | galop, `native` |
-|---|---:|---:|---:|---:|---:|
-| SigNoz filter expressions (845 inputs, 31 KB) | 93 ms | 2.5 ms | 54 ms | 3.3 ms | 1.7 ms (1.5×) |
-| SigNoz, 1 KB queries (100 inputs, 103 KB) | 242 ms | 6.9 ms | 155 ms | 8.7 ms | 2.5 ms (2.8×) |
-| SigNoz, 10 KB queries (10 inputs, 100 KB) | 247 ms | 6.6 ms | 159 ms | 8.4 ms | 2.3 ms (2.9×) |
-| SigNoz, one 100 KB query | 249 ms | 7.3 ms | 161 ms | 11 ms | 4.1 ms (1.8×) |
-| CEL expressions (300 inputs, 141 KB) | 41 ms | 30 ms | 55 ms | 43 ms | 9.3 ms (3.3×) |
-| GALA compiler corpus (721 inputs, 1.8 MB) | 21.0 s | 909 ms | 15.7 s | 826 ms | 125 ms (6.6×) |
+| Lex and parse, warm | `antlr4` 4.13.2, LL (default) | `antlr4`, SLL then LL | antlr4ng 3.1.0, LL (default) | antlr4ng, SLL then LL | galop, `native` | galop, `antlr` flavor |
+|---|---:|---:|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 167 ms | 4.7 ms | 99 ms | 6.7 ms | 2.6 ms (1.8×) | 7.8 ms (0.6×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 451 ms | 14 ms | 315 ms | 17 ms | 4.4 ms (3.2×) | 11 ms (1.2×) |
+| SigNoz, 10 KB queries (10 inputs, 100 KB) | 489 ms | 15 ms | 372 ms | 19 ms | 5.2 ms (3.0×) | 12 ms (1.3×) |
+| SigNoz, one 100 KB query | 564 ms | 15 ms | 348 ms | 22 ms | 6.1 ms (2.4×) | 17 ms (0.9×) |
+| CEL expressions (300 inputs, 141 KB) | 83 ms | 59 ms | 115 ms | 89 ms | 17 ms (3.5×) | 67 ms (0.9×) |
+| GALA compiler corpus (721 inputs, 1.8 MB) | 47.3 s | 1.62 s | 30.1 s | 1.56 s | 224 ms (6.9×) | 577 ms (2.8×) |
+
+The `antlr` flavor's speed-ups are against `antlr4`, SLL then LL: it runs
+on that runtime. It parses with galop and then builds ANTLR's contexts with
+the runtime's own classes, which costs about what ANTLR's SLL parse of a
+short expression costs: it is faster than ANTLR at its best on the GALA
+corpus, about as fast on SigNoz's queries and CEL, and slower on SigNoz's
+short expressions. Against ANTLR as it runs by default (LL), the flavor is
+20× to 80× faster on SigNoz's inputs and the GALA corpus (ANTLR's LL parse
+of CEL is nearly as fast as its SLL one).
 
 ANTLR's TypeScript parsers run in LL mode unless the program switches them to
 SLL, as SigNoz's front end does not: against that default, galop is 55× to
@@ -327,9 +337,15 @@ galop options:
   tree and every error it reports (`mergeErrors` adds the lexer's). The tree
   has a class per rule and labeled alternative with ANTLR's getters, a
   listener and, with `-visitor`, a visitor ([below](#flavors)). Both pass
-  `tsc --strict`. It does not read grammars with actions or predicates, and
-  has no `antlr` flavor yet (see
-  [design](docs/DESIGN.md#the-typescript-target)).
+  `tsc --strict`. It does not read grammars with actions or predicates (see
+  [design](docs/DESIGN.md#the-typescript-target)). `-Dflavor=antlr` writes
+  `<grammar>GalopLexer.ts`, a subclass of the `antlr4` runtime's `Lexer`
+  that stands in for ANTLR's generated lexer, and `<grammar>GalopParser.ts`,
+  which re-exports the parser module ANTLR's TypeScript target generates and
+  default-exports a subclass of its parser: its rule methods return ANTLR's
+  contexts, and listeners, visitors and error listeners see what they see
+  with ANTLR's parser, error recovery and `BailErrorStrategy` included (see
+  [design](docs/DESIGN.md#the-typescript-antlr-flavor) for what differs).
 - **Java.** `-Dlanguage=Java` writes the native flavor:
   `<Grammar>Lexer.java`, a class with no dependency (in the package
   `-package` names) whose `lex(src)` returns the tokens ANTLR's Java lexer
@@ -406,7 +422,18 @@ sets the limit, `GOMEMLIMIT=off` turns it off (see
 
 ### Flavors
 
-The Go target writes one of two kinds of parser, picked with `-Dflavor`:
+Each target writes one of two kinds of lexer and parser, picked with
+`-Dflavor`, for `Expr.g4`:
+
+| Target | `native` | `antlr` |
+|---|---|---|
+| Go (`-Dlanguage=Go`, `native` by default) | `expr_lexer.go`, `expr_parser.go` | `expr_galop_lexer.go`, `expr_galop_parser.go`, with ANTLR's Go parser |
+| Python (`-Dlanguage=Python3`, `antlr` by default) | `expr_lexer.py`, `expr_parser.py` | `ExprGalopLexer.py`, `ExprGalopParser.py`, with ANTLR's Python parser |
+| TypeScript (`-Dlanguage=TypeScript`, `native` by default) | `expr_lexer.ts`, `expr_parser.ts` | `ExprGalopLexer.ts`, `ExprGalopParser.ts`, with ANTLR's TypeScript parser |
+
+The `native` flavor has no dependency and builds galop's own tree, with
+ANTLR's getters; the `antlr` flavor runs on ANTLR's runtime and builds
+ANTLR's own contexts, for programs written against them. In Go:
 
 | | `native` (default) | `antlr` |
 |---|---|---|
@@ -445,6 +472,23 @@ ANTLR's: an error strategy, parse listeners or a prediction mode set on the
 embedded parser are not used. ATN state numbers (an error listener's
 `GetState()`, a context's invoking state, an exception's offending state) are
 ANTLR's.
+
+In TypeScript and Python the `antlr` flavor's parser is a subclass of ANTLR's
+generated parser, so a program changes only the classes it makes; the
+contexts, listener and visitor stay ANTLR's (TypeScript: generate ANTLR's
+modules as before, next to galop's):
+
+```ts
+import { CharStreams, CommonTokenStream } from "antlr4";
+import ExprGalopLexer from "./ExprGalopLexer.js";                  // was ExprLexer
+import ExprGalopParser, { ProgContext } from "./ExprGalopParser.js"; // was ExprParser; re-exports its module
+
+const parser = new ExprGalopParser(new CommonTokenStream(new ExprGalopLexer(CharStreams.fromString(src))));
+parser.removeErrorListeners();
+parser.addErrorListener(myListener);   // called as ANTLR calls it
+const prog: ProgContext = parser.prog(); // ANTLR's context, error-recovered on bad input
+prog.accept(new MyVisitor());            // a visitor of ANTLR's ExprVisitor
+```
 
 With the `native` flavor, for `Expr.g4` in package `parser`:
 

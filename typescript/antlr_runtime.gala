@@ -1,0 +1,997 @@
+package typescript
+
+// antlrRuntimeTemplate is the antlr flavor's parser runtime, the Python
+// target's (python/antlr_runtime.gala) in TypeScript: the parse runs as the
+// native parser's does, on the default-channel tokens of ANTLR's token
+// stream, and then builds ANTLR's contexts. Where something can observe how
+// (a syntax or lexer error, a parse listener, a parser class that overrides
+// a tree-building method) it replays the tree through the parser's own
+// tree-building methods (enterRule, enterOuterAlt, exitRule and the
+// left-recursion ones), which build ANTLR's contexts, tell its parse
+// listeners, and leave the parser and its token stream as ANTLR's parse
+// leaves them; errors go to the parser's error listeners at the point of the
+// replay where ANTLR's parse reports them, and the lexer's, which filling
+// the token stream records instead of reporting, to the lexer's, where
+// ANTLR's stream would read the token after them. Otherwise it sets the
+// contexts' fields directly (see DESIGN.md, "The TypeScript parser, antlr
+// flavor").
+//
+// ANTLR's JavaScript runtime declares few of the fields and methods this
+// code uses (its .d.ts files cover the public API only): the parser, its
+// stream and its contexts are handled as _Any.
+val antlrRuntimeTemplate = `
+
+type _Any = any;
+
+// _ContextClass is one of ANTLR's context classes: a rule's (made from the
+// parser, its parent and invoking state) or a labeled alternative's (made
+// from the parser and the rule's context it copies).
+type _ContextClass = new (parser: _Any, parent: _Any, invokingState?: number) => ParserRuleContext;
+
+// _LexerCall is a lexer error filling the stream recorded: the arguments the
+// lexer gave its error listeners.
+type _LexerCall = _Any[];
+
+// _Hidden is an off-channel token between default-channel tokens: its text's
+// span in Tokens.src, and the index of the default-channel token after it.
+interface _Hidden {
+  readonly start: number;
+  readonly end: number;
+  readonly next: number;
+}
+
+/**
+ * Tokens is what the native parse reads of an ANTLR token stream, as the
+ * native lexer's Tokens has it: the default-channel tokens from the stream's
+ * position to EOF (antlr holds ANTLR's) and the lexer's errors, recorded
+ * while the stream filled, each with the index of the first default-channel
+ * token after it (errorAt). What only error messages read is worked out when
+ * first read (see _messages): src, the tokens' text joined, as ANTLR's
+ * BufferedTokenStream.getText reads it, each token's span in it, its line and
+ * column, and the off-channel tokens between them (hidden).
+ */
+class Tokens {
+  readonly tokens: readonly _Any[];
+  readonly types: number[];
+  readonly antlr: readonly _Any[];
+  readonly channel: number;
+  readonly errors: _LexerCall[] = [];
+  readonly errorAt: number[] = [];
+  private _src = "";
+  private _starts: number[] | null = null;
+  private _ends: number[] = [];
+  private _lines: number[] = [];
+  private _columns: number[] = [];
+  private _hidden: _Hidden[] = [];
+
+  constructor(tokens: readonly _Any[], antlr: readonly _Any[], channel: number) {
+    // tokens are all of the stream's tokens from its position, to EOF.
+    this.tokens = tokens;
+    this.antlr = antlr;
+    this.channel = channel;
+    const types = new Array<number>(antlr.length);
+    for (let i = 0; i < antlr.length; i++) {
+      types[i] = antlr[i].type;
+    }
+    this.types = types;
+  }
+
+  get src(): string {
+    this._messages();
+    return this._src;
+  }
+
+  get starts(): number[] {
+    return this._messages();
+  }
+
+  get ends(): number[] {
+    this._messages();
+    return this._ends;
+  }
+
+  get lines(): number[] {
+    this._messages();
+    return this._lines;
+  }
+
+  get columns(): number[] {
+    this._messages();
+    return this._columns;
+  }
+
+  get hidden(): _Hidden[] {
+    this._messages();
+    return this._hidden;
+  }
+
+  private _messages(): number[] {
+    if (this._starts !== null) {
+      return this._starts;
+    }
+    const texts: string[] = [];
+    const starts: number[] = [];
+    let pos = 0;
+    for (const t of this.tokens) {
+      // ANTLR's EOF token holds the text of a "more" token that ran into the
+      // end of the input, and is "<EOF>" otherwise.
+      const text: string = t.type !== EOF || t.start <= t.stop ? t.text : "";
+      if (t.channel === this.channel || t.type === EOF) {
+        starts.push(pos);
+        this._ends.push(pos + text.length);
+        this._lines.push(t.line);
+        this._columns.push(t.column);
+      } else {
+        this._hidden.push({ start: pos, end: pos + text.length, next: starts.length });
+      }
+      texts.push(text);
+      pos += text.length;
+    }
+    this._src = texts.join("");
+    this._starts = starts;
+    return starts;
+  }
+
+  text(i: number): string {
+    const starts = this._messages();
+    if (this.types[i] === EOF && starts[i] === this._ends[i]) {
+      return "<EOF>";
+    }
+    return this._src.slice(starts[i], this._ends[i]);
+  }
+
+  // hiddenBefore lists the off-channel tokens between token i-1 and token i.
+  hiddenBefore(i: number): _Hidden[] {
+    const hidden = this.hidden;
+    let lo = 0;
+    let hi = hidden.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (hidden[mid].next < i) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let end = lo;
+    while (end < hidden.length && hidden[end].next === i) {
+      end++;
+    }
+    return hidden.slice(lo, end);
+  }
+}
+
+// _streamTokens fills stream and returns its Tokens from its position.
+function _streamTokens(stream: _Any): Tokens {
+  stream.LT(1);
+  const first: number = stream.index;
+  const source = stream.tokenSource;
+  // The lexer's errors are recorded while the stream fills, each with how
+  // many tokens the stream held then, and reported later.
+  const calls: [number, _LexerCall][] = [];
+  const recorder = {
+    syntaxError(...args: _Any[]): void {
+      calls.push([stream.tokens.length, args]);
+    },
+    reportAmbiguity(): void {},
+    reportAttemptingFullContext(): void {},
+    reportContextSensitivity(): void {},
+  };
+  const listeners = source !== null && source !== undefined ? source._listeners : undefined;
+  if (listeners !== undefined) {
+    source._listeners = [recorder];
+  }
+  try {
+    stream.fill();
+  } finally {
+    if (listeners !== undefined) {
+      source._listeners = listeners;
+    }
+  }
+  const channel: number = stream.channel === undefined ? Token.DEFAULT_CHANNEL : stream.channel;
+  // fill reads to EOF, the last token.
+  const tokens: _Any[] = stream.tokens.slice(first);
+  let antlr = tokens;
+  if (!tokens.every((t) => t.channel === channel)) {
+    antlr = tokens.filter((t) => t.channel === channel || t.type === EOF);
+  }
+  const ts = new Tokens(tokens, antlr, channel);
+  // The lexer reported an error made while the stream held n tokens when the
+  // stream read token n.
+  let k = 0;
+  for (const [n, call] of calls) {
+    while (k < antlr.length - 1 && antlr[k].tokenIndex < n) {
+      k++;
+    }
+    ts.errors.push(call);
+    ts.errorAt.push(k);
+  }
+  return ts;
+}
+
+// _TREE_METHODS are the Parser methods that build the tree; a parser class
+// that overrides one is replayed through them. The listener triggers are not
+// among them: ANTLR calls them only with parse listeners, which are replayed
+// anyway.
+const _TREE_METHODS = [
+  "enterRule", "exitRule", "enterOuterAlt", "enterRecursionRule", "pushNewRecursionContext",
+  "unrollRecursionContexts", "consume", "addContextToParseTree", "match", "matchWildcard",
+];
+
+// _Tables is what the build needs of a parser class, looked up once: each
+// rule's start state in ANTLR's ATN, and whether the class builds contexts
+// with the runtime's own methods, so that _Direct may build them without
+// calling them.
+interface _Tables {
+  readonly start: readonly number[];
+  readonly direct: boolean;
+}
+
+const _TABLES = new WeakMap<object, _Tables>();
+
+// _tables are the _Tables of parser's class.
+function _tables(parser: _Any): _Tables {
+  const cls = parser.constructor;
+  let tables = _TABLES.get(cls);
+  if (tables === undefined) {
+    const atn = parser._interp.atn;
+    const proto = Parser.prototype as _Any;
+    tables = {
+      start: _CONTEXTS.map((_, r) => atn.ruleToStartState[r].stateNumber as number),
+      direct: _TREE_METHODS.every((m) => parser[m] === proto[m]),
+    };
+    _TABLES.set(cls, tables);
+  }
+  return tables;
+}
+
+// _labelsByNode groups a tree's token labels by node: [token, label] pairs.
+function _labelsByNode(tree: Tree): Map<number, [number, number][]> {
+  const labels = new Map<number, [number, number][]>();
+  for (const [node, tok, label] of tree.tokenLabels) {
+    let list = labels.get(node);
+    if (list === undefined) {
+      list = [];
+      labels.set(node, list);
+    }
+    list.push([tok, label]);
+  }
+  return labels;
+}
+
+// _setLabel stores value under label number of rule in ctx, as ANTLR's
+// generated code does: a negative number is the current token, before a set
+// match that threw.
+function _setLabel(p: _Any, ctx: _Any, rule: number, number: number, value: _Any): void {
+  if (number < 0) {
+    const [name, isList] = _LABELS[rule][-number - 1];
+    if (!isList) {
+      ctx[name] = value;
+    }
+    return;
+  }
+  const [name, isList, temps] = _LABELS[rule][number - 1];
+  if (!isList) {
+    ctx[name] = value;
+    return;
+  }
+  if (temps) {
+    const temp = _tempField(p, ctx, number, value);
+    if (temp !== null) {
+      ctx[temp] = value;
+    }
+  }
+  ctx[name].push(value);
+}
+
+// _TEMPS caches _tempField's answers by context class, then by label and
+// value kind.
+const _TEMPS = new Map<unknown, Map<number, string | null>>();
+
+// _tempField is the field ANTLR's generated code stores value, of list label
+// number, in first: the rule's or the token's name, or s<type> for a
+// literal, where ctx's class declares it; null where it declares none.
+function _tempField(p: _Any, ctx: _Any, number: number, value: _Any): string | null {
+  const isCtx = value instanceof ParserRuleContext;
+  const key = (isCtx ? (value as _Any).ruleIndex : -2 - value.type) * 4096 + number;
+  let byClass = _TEMPS.get(ctx.constructor);
+  if (byClass === undefined) {
+    byClass = new Map();
+    _TEMPS.set(ctx.constructor, byClass);
+  }
+  let field = byClass.get(key);
+  if (field === undefined) {
+    if (isCtx) {
+      field = "_" + p.ruleNames[(value as _Any).ruleIndex];
+    } else {
+      let temp = "_s" + value.type;
+      const symbolic = p.symbolicNames;
+      if (!(temp in ctx) && value.type >= 0 && value.type < symbolic.length && symbolic[value.type] !== null) {
+        temp = "_" + symbolic[value.type];
+      }
+      field = temp in ctx ? temp : null;
+    }
+    byClass.set(key, field);
+  }
+  return field;
+}
+
+// _chain is a left-recursive node's chain of nodes, the first the primary
+// alternative's, each the first child of the next, node last.
+function _chain(tree: Tree, node: number, rule: number): number[] {
+  const chain = [node];
+  for (;;) {
+    const last = chain[chain.length - 1];
+    const first = tree.kidStart[last];
+    if (first < tree.kidStart[last + 1]) {
+      const k = tree.kidList[first];
+      if (k >= 0 && tree.rule[k] === rule) {
+        chain.push(k);
+        continue;
+      }
+    }
+    break;
+  }
+  return chain.reverse();
+}
+
+// _Direct builds ANTLR's contexts for a native tree without syntax errors,
+// for a parser without parse listeners: the contexts and their fields are
+// what _Build leaves, without calling the parser's methods for each node and
+// token. calls holds each node a rule call made's invoking state; state is
+// the parser's state after the outermost rule, if it is left-recursive.
+class _Direct {
+  readonly p: _Any;
+  readonly tables: _Tables;
+  readonly tree: Tree;
+  readonly calls: readonly number[];
+  readonly antlr: readonly _Any[];
+  readonly labels: Map<number, [number, number][]>;
+  // before is the token before the parse's first, the stop token of a node
+  // that ends before it.
+  readonly before: _Any;
+  state: number;
+
+  constructor(parser: _Any, tables: _Tables, tree: Tree, calls: readonly number[]) {
+    this.p = parser;
+    this.tables = tables;
+    this.tree = tree;
+    this.calls = calls;
+    this.antlr = tree.tokens.antlr;
+    this.labels = _labelsByNode(tree);
+    this.before = parser._input.LT(-1);
+    this.state = parser.state;
+  }
+
+  stop(node: number): _Any {
+    const i = this.tree.stop[node];
+    return i >= 0 ? this.antlr[i] : this.before;
+  }
+
+  // context is a rule's context, or its labeled alternative's, as ANTLR
+  // makes it.
+  context(rule: number, alt: number, parent: _Any, invoking: number, start: _Any): _Any {
+    const classes = _CONTEXTS[rule];
+    if (alt === 0) {
+      const ctx: _Any = new classes[0](this.p, parent, invoking);
+      ctx.start = start;
+      return ctx;
+    }
+    // What a labeled alternative's context copies from the rule's (copyFrom).
+    return new classes[alt](this.p, { parentCtx: parent, invokingState: invoking, start: start, stop: null, children: null });
+  }
+
+  kids(node: number, ctx: _Any, first: number): void {
+    const tree = this.tree;
+    const rule = tree.rule[node];
+    const labs = this.labels.get(node);
+    const list = tree.kidList;
+    for (let j = tree.kidStart[node] + first; j < tree.kidStart[node + 1]; j++) {
+      const k = list[j];
+      if (k >= 0) {
+        const child = this.build(k, ctx, this.calls[k]);
+        if (tree.nodeLabel[k] !== 0) {
+          _setLabel(this.p, ctx, rule, tree.nodeLabel[k], child);
+        }
+        continue;
+      }
+      const tok = this.antlr[-1 - k];
+      ctx.addTokenNode(tok);
+      if (labs !== undefined) {
+        for (const [t, lab] of labs) {
+          if (t === -1 - k) {
+            _setLabel(this.p, ctx, rule, lab, tok);
+          }
+        }
+      }
+    }
+  }
+
+  build(node: number, parent: _Any, invoking: number): _Any {
+    const tree = this.tree;
+    const rule = tree.rule[node];
+    if (_RECURSIVE[rule] !== 0) {
+      return this.buildRecursive(node, rule, parent, invoking);
+    }
+    const ctx = this.context(rule, tree.alt[node], parent, invoking, this.antlr[tree.start[node]]);
+    if (parent !== null) {
+      parent.addChild(ctx);
+    }
+    this.kids(node, ctx, 0);
+    ctx.stop = this.stop(node);
+    return ctx;
+  }
+
+  buildRecursive(node: number, rule: number, parent: _Any, parentState: number): _Any {
+    const tree = this.tree;
+    const chain = _chain(tree, node, rule);
+    const start = this.tables.start[rule];
+    const primary = chain[0];
+    let ctx = this.context(rule, tree.alt[primary], parent, parentState, this.antlr[tree.start[primary]]);
+    this.kids(primary, ctx, 0);
+    ctx.stop = this.stop(primary);
+    for (let i = 1; i < chain.length; i++) {
+      const n = chain[i];
+      const prev = ctx;
+      ctx = this.context(rule, tree.alt[n], parent, parentState, null);
+      const left = tree.nodeLabel[chain[i - 1]];
+      if (left !== 0) {
+        _setLabel(this.p, ctx, rule, left, prev);
+      }
+      // pushNewRecursionContext
+      prev.parentCtx = ctx;
+      prev.invokingState = start;
+      prev.stop = this.stop(chain[i - 1]);
+      ctx.start = prev.start;
+      ctx.addChild(prev);
+      this.kids(n, ctx, 1);
+    }
+    // unrollRecursionContexts
+    ctx.stop = this.stop(chain[chain.length - 1]);
+    ctx.parentCtx = parent;
+    if (parent !== null) {
+      parent.addChild(ctx);
+    }
+    // The generated code's last state: the loop's, at its last decision (its
+    // entry, or its loop back after an iteration).
+    this.state = _LOOP_STATES[rule]![chain.length > 1 ? 1 : 0];
+    return ctx;
+  }
+}
+
+// _Event is an error to report as the build reaches it: a syntax error (with
+// the parser's state then, in ANTLR's numbers), a lexer error, or (null) the
+// start of a left-recursive rule's loop iteration that an error ended before
+// it made a context.
+type _Event = { err: ParseError; state: number } | { call: _LexerCall } | null;
+
+// _Build builds ANTLR's contexts for a native tree with the parser's own
+// tree-building methods. events are the errors to report, in order, as
+// [node, kids, how, event]: while node has kids children (how 0), or as
+// consuming child kids moves the token stream on (how 1). calls holds each
+// node a rule call made's invoking state; excStates are the parser's states
+// at the tree's exceptions, in ANTLR's state numbers.
+class _Build {
+  readonly p: _Any;
+  readonly tables: _Tables;
+  readonly tree: Tree;
+  readonly ts: Tokens;
+  readonly events: [number, number, number, _Event][];
+  readonly calls: readonly number[];
+  nextEvent = 0;
+  readonly conjured = new Map<number, _Any>();
+  readonly reported = new Map<string, RecognitionException>();
+  readonly labels: Map<number, [number, number][]>;
+  readonly exceptions = new Map<number, [number, number, number, number][]>();
+  // iterating holds the left-recursive nodes whose loop began an iteration
+  // that an error ended, with their number of children then.
+  readonly iterating = new Map<number, number>();
+
+  constructor(parser: _Any, tables: _Tables, tree: Tree, events: [number, number, number, _Event][], calls: readonly number[],
+    excStates: readonly number[]) {
+    this.p = parser;
+    this.tables = tables;
+    this.tree = tree;
+    this.ts = tree.tokens;
+    this.events = events;
+    this.calls = calls;
+    this.labels = _labelsByNode(tree);
+    tree.exceptions.forEach(([node, at, kind, start], i) => {
+      let list = this.exceptions.get(node);
+      if (list === undefined) {
+        list = [];
+        this.exceptions.set(node, list);
+      }
+      list.push([at, kind, start, excStates[i]]);
+    });
+    for (const [node, kids] of tree.openIterations) {
+      this.iterating.set(node, kids);
+    }
+  }
+
+  // flush reports the errors ANTLR reports at this point of the build.
+  flush(node: number, kids: number, how: number): void {
+    const ev = this.events;
+    let i = this.nextEvent;
+    while (i < ev.length && ev[i][0] === node && ev[i][1] === kids && ev[i][2] === how) {
+      this.report(ev[i][3]);
+      i++;
+    }
+    this.nextEvent = i;
+  }
+
+  // finish reports any errors left.
+  finish(): void {
+    while (this.nextEvent < this.events.length) {
+      this.report(this.events[this.nextEvent++][3]);
+    }
+  }
+
+  report(ev: _Event): void {
+    const p = this.p;
+    if (ev === null) {
+      // A loop iteration of a left-recursive rule begins.
+      p.triggerExitRuleEvent();
+      return;
+    }
+    if ("call" in ev) {
+      const call = ev.call;
+      call[0].getErrorListener().syntaxError(...call);
+      return;
+    }
+    const err = ev.err;
+    let e: RecognitionException | null = null;
+    if (err.kind !== 0) {
+      e = this.exception(err.kind, err.token, err.start, err.msg, ev.state);
+      this.reported.set(err.node + ":" + err.token, e);
+    }
+    p.state = ev.state;
+    p.notifyErrorListeners(err.msg, this.token(err.token), e);
+  }
+
+  // exception is the RecognitionException ANTLR throws for an error of kind
+  // at token at, in ANTLR's state state.
+  exception(kind: number, at: number, start: number, msg: string, state: number): RecognitionException {
+    const p = this.p;
+    p.state = state;
+    const tok = this.token(at);
+    if (kind === NO_VIABLE_ALT) {
+      return new (NoViableAltException as _Any)(p, p._input, start >= 0 ? this.token(start) : tok, tok, null, p._ctx);
+    }
+    const e: _Any = kind === INPUT_MISMATCH ? new InputMismatchException(p) :
+      p.createFailedPredicateException(msg.slice(msg.indexOf("{") + 1, msg.lastIndexOf("}?")));
+    e.offendingToken = tok;
+    return e;
+  }
+
+  // setException sets the exception of node's context, ctx, if an error
+  // ended it.
+  setException(node: number, ctx: _Any): void {
+    const list = this.exceptions.get(node);
+    if (list === undefined) {
+      return;
+    }
+    for (const [at, kind, start, state] of list) {
+      const e = this.reported.get(node + ":" + at);
+      ctx.exception = e !== undefined ? e : this.exception(kind, at, start, "{}?", state);
+    }
+  }
+
+  // token is ANTLR's token i; past the tokens, the one the recovery made up,
+  // made as ANTLR's getMissingSymbol makes it.
+  token(i: number): _Any {
+    const ts = this.ts;
+    if (i < ts.types.length) {
+      return ts.antlr[i];
+    }
+    let t = this.conjured.get(i);
+    if (t === undefined) {
+      const [typ, text, line, column] = this.tree.conjured[i - ts.types.length];
+      const p = this.p;
+      let cur = p.getCurrentToken();
+      const back = p._input.LT(-1);
+      if (cur.type === EOF && back !== null) {
+        cur = back;
+      }
+      t = p.getTokenFactory().create(cur.source, typ, text, Token.DEFAULT_CHANNEL, -1, -1, line, column);
+      this.conjured.set(i, t);
+    }
+    return t;
+  }
+
+  // kids adds node's children from first to the parser's context; the caller
+  // then reports the errors after them (end). loop is where the loop of a
+  // left-recursive rule begins among a primary node's children, whose stop
+  // token the generated code sets then.
+  kids(node: number, first: number, loop: number = -1): void {
+    const tree = this.tree;
+    const p = this.p;
+    const errs = tree.errorKids;
+    const labs = this.labels.get(node);
+    const base = tree.kidStart[node];
+    const count = tree.kidStart[node + 1] - base;
+    const rule = tree.rule[node];
+    const n = this.ts.types.length;
+    for (let j = first; j < count; j++) {
+      if (j === loop) {
+        p._ctx.stop = p._input.LT(-1);
+      }
+      this.flush(node, j, 0);
+      const k = tree.kidList[base + j];
+      if (k >= 0) {
+        // The generated code sets the call's state before the call.
+        p.state = this.calls[k];
+        const child = this.build(k);
+        if (tree.nodeLabel[k] !== 0) {
+          _setLabel(p, p._ctx, rule, tree.nodeLabel[k], child);
+        }
+        continue;
+      }
+      const i = -1 - k;
+      if (i < n) {
+        // Parser.consume: the stream moves on, reading the next token,
+        // before the node is added and the listeners hear of it.
+        const o = p.getCurrentToken();
+        if (o.type !== EOF) {
+          p._input.consume();
+          this.flush(node, j, 1);
+        }
+        const listeners: _Any[] | null = p._parseListeners;
+        const listening = listeners !== null && listeners !== undefined && listeners.length > 0;
+        if (p.buildParseTrees || listening) {
+          if (errs.size > 0 && errs.has(node + ":" + j)) {
+            const tn = p._ctx.addErrorNode(o);
+            if (listening) {
+              for (const l of listeners!) {
+                l.visitErrorNode(tn);
+              }
+            }
+          } else {
+            const tn = p._ctx.addTokenNode(o);
+            if (listening) {
+              for (const l of listeners!) {
+                l.visitTerminal(tn);
+              }
+            }
+          }
+        }
+      } else if (p.buildParseTrees) {
+        // Parser.match adds the token single-token insertion made up.
+        p._ctx.addErrorNode(this.token(i));
+      }
+      if (labs !== undefined) {
+        for (const [tok, lab] of labs) {
+          if (tok === i) {
+            _setLabel(p, p._ctx, rule, lab, this.token(i));
+          }
+        }
+      }
+    }
+    if (loop === count) {
+      p._ctx.stop = p._input.LT(-1);
+    }
+    if (labs !== undefined) {
+      // Labels of tokens that are not children: the token a set match made
+      // up, or the current token when it threw.
+      for (const [tok, lab] of labs) {
+        let child = false;
+        for (let j = 0; j < count && !child; j++) {
+          child = tree.kidList[base + j] === -1 - tok;
+        }
+        if (!child) {
+          _setLabel(p, p._ctx, rule, lab, this.token(tok));
+        }
+      }
+    }
+  }
+
+  // end reports the errors after node's children.
+  end(node: number): void {
+    this.flush(node, this.tree.kidStart[node + 1] - this.tree.kidStart[node], 0);
+  }
+
+  // build builds node's context as ANTLR's rule method does, and returns it.
+  build(node: number): _Any {
+    const tree = this.tree;
+    const rule = tree.rule[node];
+    if (_RECURSIVE[rule] !== 0) {
+      return this.buildRecursive(node, rule);
+    }
+    const p = this.p;
+    const classes = _CONTEXTS[rule];
+    let ctx: _Any = new classes[0](p, p._ctx, p.state);
+    p.enterRule(ctx, this.tables.start[rule], rule);
+    const alt = tree.alt[node];
+    if (alt !== 0) {
+      ctx = new classes[alt](p, ctx);
+      p.enterOuterAlt(ctx, alt);
+    } else if (classes.length === 1) {
+      p.enterOuterAlt(ctx, 1);
+    }
+    this.kids(node, 0);
+    this.end(node);
+    this.setException(node, ctx);
+    p.exitRule();
+    return ctx;
+  }
+
+  // buildRecursive is build for a left-recursive rule: node is the last of a
+  // chain of contexts, each the first child of the next.
+  buildRecursive(node: number, rule: number): _Any {
+    const tree = this.tree;
+    const p = this.p;
+    const chain = _chain(tree, node, rule);
+    const parent = p._ctx;
+    const parentState: number = p.state;
+    const classes = _CONTEXTS[rule];
+    const start = this.tables.start[rule];
+    let ctx: _Any = new classes[0](p, parent, parentState);
+    p.enterRecursionRule(ctx, start, rule, 0);
+    p.enterOuterAlt(ctx, 1);
+    const primary = chain[0];
+    if (tree.alt[primary] !== 0) {
+      ctx = new classes[tree.alt[primary]](p, ctx);
+      p._ctx = ctx;
+    }
+    // The generated code sets the stop token as the loop begins: after the
+    // primary alternative, unless it threw.
+    let loop = -1;
+    const iterating = this.iterating.get(primary);
+    if (iterating !== undefined) {
+      loop = iterating;
+    } else if (!this.exceptions.has(primary)) {
+      loop = tree.kidStart[primary + 1] - tree.kidStart[primary];
+    }
+    this.kids(primary, 0, loop);
+    this.end(primary);
+    this.setException(primary, ctx);
+    for (let i = 1; i < chain.length; i++) {
+      const n = chain[i];
+      p.triggerExitRuleEvent();
+      const prev = ctx;
+      ctx = new classes[0](p, parent, parentState);
+      if (tree.alt[n] !== 0) {
+        ctx = new classes[tree.alt[n]](p, ctx);
+      }
+      const left = tree.nodeLabel[chain[i - 1]];
+      if (left !== 0) {
+        _setLabel(p, ctx, rule, left, prev);
+      }
+      p.pushNewRecursionContext(ctx, start, rule);
+      this.kids(n, 1);
+      this.end(n);
+      this.setException(n, ctx);
+    }
+    // The generated code's last state: the loop's, at its last decision,
+    // unless an error ended the rule.
+    const last = chain[chain.length - 1];
+    if (!this.exceptions.has(last)) {
+      p.state = _LOOP_STATES[rule]![last !== primary ? 1 : 0];
+    }
+    p.unrollRecursionContexts(parent);
+    return ctx;
+  }
+}
+
+// _antlrState is the number of galop's state s in ANTLR's ATN (see
+// ANTLRStates in galop's atn/atn.gala); -1 for none.
+function _antlrState(s: number): number {
+  return s >= 0 ? _ANTLR_STATE[s] : -1;
+}
+
+// _Walk is the recovering walk, recording what it does in ANTLR's state
+// numbers: each node a rule call made, with its context's invoking state
+// (calls); the parser's state at each error it reports (errStates) and at
+// each error that ends a rule (excStates, as Tree.exceptions).
+class _Walk extends _Recovery {
+  calls: number[] = [];
+  errStates: number[] = [];
+  excStates: number[] = [];
+
+  _finishFrame(f: _Frame): number {
+    const node = super._finishFrame(f);
+    this.calls[node] = _antlrState(f.invoking);
+    return node;
+  }
+
+  _reportErr(err: _Report): void {
+    const n = this.errs.length;
+    super._reportErr(err);
+    if (this.errs.length > n) {
+      this.errStates.push(_antlrState(this.state));
+    }
+  }
+
+  _errorExit(err: _Report): void {
+    this.excStates.push(_antlrState(this.state));
+    super._errorExit(err);
+  }
+}
+
+// _BailReplay is the first-error replay under BailErrorStrategy, whose sync
+// does nothing and whose recoverInline throws at once; peek is how far it
+// read. state is the parser's state as the generated code sets it, and pred
+// the state an alternative the last decision took starts at: a precedence
+// predicate's in an op alternative of a left-recursive rule (galop's
+// numbers).
+class _BailReplay extends _Replay {
+  state = -1;
+  pred = -1;
+
+  _la(i: number): number {
+    const j = this.pos + i - 1;
+    if (j > this.peek) {
+      this.peek = j;
+    }
+    const types = this.types;
+    return j < types.length ? types[j] : types[types.length - 1];
+  }
+
+  _sync(s: number, _blockStart: boolean): void {
+    this.state = s;
+  }
+
+  _decide(d: number, s: number, fromBack: boolean): number {
+    // A star loop's next iteration decides at its loop back's state.
+    if (!(_DEC_KIND[d] === 2 && fromBack)) {
+      this.state = s;
+    }
+    const alt = super._decide(d, s, fromBack);
+    this.pred = _TRANS[3 * (_TRANS_START[s] + alt - 1) + 1];
+    return alt;
+  }
+
+  _recoverInline(s: number, _nxt: number, _add: boolean = false): number {
+    this.state = s;
+    throw new _Report(this.pos, "mismatched input");
+  }
+}
+
+// _bail is BailErrorStrategy: ANTLR's first syntax error ends the parse with
+// the strategy's ParseCancellationException. A failed prediction or
+// precedence predicate throws in a rule, whose generated code reports it
+// before the strategy's recover cancels; a failed match cancels unreported,
+// in the strategy's recoverInline. The lexer's errors are reported up to the
+// token the parse read, or all of them when the report's message filled the
+// token stream. It returns what the strategy throws.
+function _bail(parser: _Any, ts: Tokens, rule: number): unknown {
+  const r = new _BailReplay(ts);
+  let err: _Report;
+  try {
+    r.run(_RULE_START[rule]);
+    // No error where the native parse failed: a bug; report the first error.
+    const pe = _syntaxError(ts, rule);
+    err = new _Report(Math.max(pe.token, 0), pe.msg, false, pe.start);
+  } catch (e) {
+    if (!(e instanceof _Report)) {
+      throw e;
+    }
+    err = e;
+  }
+  const kind = _exceptionKind(err.msg);
+  const read = kind !== INPUT_MISMATCH && err.fills ? ts.types.length - 1 : Math.min(Math.max(r.pos, r.peek), ts.types.length - 1);
+  ts.errors.forEach((call, i) => {
+    if (ts.errorAt[i] <= read) {
+      call[0].getErrorListener().syntaxError(...call);
+    }
+  });
+  const tok = ts.antlr[err.at];
+  // The contexts of the rules being parsed, as ANTLR's code has entered
+  // them, for the exception and the listeners: their classes, parents and
+  // invoking states.
+  const outer = parser._ctx;
+  const outerState: number = parser.state;
+  let ctx: _Any = new _CONTEXTS[rule][0](parser, outer, outerState);
+  const frames: [number, number][] = [[rule, ctx.invokingState]];
+  for (const c of r.calls) {
+    const callee = _S_RULE[_TRANS[3 * _TRANS_START[c] + 1]];
+    ctx = new _CONTEXTS[callee][0](parser, ctx, _antlrState(c));
+    frames.push([callee, ctx.invokingState]);
+  }
+  parser._ctx = ctx;
+  parser.state = _antlrState(kind === FAILED_PREDICATE ? r.pred : r.state);
+  // The stream is where ANTLR's parse left it: a failed prediction back at
+  // the decision's first token, otherwise at the token that failed.
+  parser._input.seek(ts.antlr[kind === NO_VIABLE_ALT && err.start >= 0 ? err.start : err.at].tokenIndex);
+  let cancel: unknown = null;
+  try {
+    if (kind === INPUT_MISMATCH) {
+      // The failed match: the strategy's recoverInline makes the exception.
+      parser._errHandler.recoverInline(parser);
+    } else {
+      let e: _Any;
+      if (kind === NO_VIABLE_ALT) {
+        e = new (NoViableAltException as _Any)(parser, parser._input, err.start >= 0 ? ts.antlr[err.start] : tok, tok, null, parser._ctx);
+      } else {
+        e = parser.createFailedPredicateException(err.msg.slice(err.msg.indexOf("{") + 1, err.msg.lastIndexOf("}?")));
+        e.offendingToken = tok;
+      }
+      parser.notifyErrorListeners(err.msg, tok, e);
+      parser._errHandler.recover(parser, e);
+    }
+  } catch (x) {
+    cancel = x;
+  }
+  // The rules end as the exception leaves them: exitRule sets the state to
+  // the context's invoking state, a left-recursive rule's unrolling does not.
+  for (let i = frames.length - 1; i >= 0; i--) {
+    if (_RECURSIVE[frames[i][0]] === 0) {
+      parser.state = frames[i][1];
+    }
+  }
+  parser._ctx = outer;
+  return cancel;
+}
+
+// _galopParse parses parser's token stream as rule and returns rule's
+// context, as ANTLR's rule method does.
+function _galopParse(parser: _Any, rule: number): ParserRuleContext {
+  const ts = _streamTokens(parser._input);
+  let np: _Parser | null = null;
+  try {
+    np = _firstPass(ts, rule);
+  } catch (e) {
+    if (e !== _STOP) {
+      throw e;
+    }
+  }
+  if (np === null && parser._errHandler instanceof BailErrorStrategy) {
+    throw _bail(parser, ts, rule);
+  }
+  const tables = _tables(parser);
+  if (np !== null && ts.errors.length === 0 && tables.direct && parser._parseListeners === null && parser.buildParseTrees) {
+    const d = new _Direct(parser, tables, np._tree(), np.calls);
+    const ctx = d.build(np.root, parser._ctx, parser.state);
+    parser.state = _RECURSIVE[rule] !== 0 ? d.state : ctx.invokingState;
+    // The stream is past the tokens the parse consumed, as consume leaves it.
+    parser._input.seek(ts.antlr[np.pos].tokenIndex);
+    return ctx;
+  }
+  const events: [number, number, number, _Event][] = [];
+  let tree: Tree;
+  let root: number;
+  let calls: readonly number[];
+  let excStates: readonly number[] = [];
+  if (np !== null && ts.errors.length === 0) {
+    tree = np._tree();
+    root = np.root;
+    calls = np.calls;
+  } else {
+    // The recovering walk, also for a valid parse with lexer errors: it finds
+    // where ANTLR reads the token after each.
+    const r = new _Walk(ts);
+    root = r.recover(rule);
+    tree = r.tree();
+    calls = r.calls;
+    excStates = r.excStates;
+    const points = tree.lexerPoints;
+    // Where each error and lexer error is in events, to place iterations.
+    const atError = [-1];
+    const atLexed = [-1];
+    const lexed = (): void => {
+      const i = atLexed.length - 1;
+      events.push([points[i][0], points[i][1], points[i][2], { call: ts.errors[i] }]);
+      atLexed.push(events.length - 1);
+    };
+    r.errors().forEach((e, i) => {
+      while (atLexed.length <= e.lexed) {
+        lexed();
+      }
+      events.push([e.node, e.kids, 0, { err: e, state: r.errStates[i] }]);
+      atError.push(events.length - 1);
+    });
+    while (atLexed.length <= points.length) {
+      lexed();
+    }
+    for (let i = tree.openIterations.length - 1; i >= 0; i--) {
+      const [node, kids, errs, lexedBefore] = tree.openIterations[i];
+      events.splice(Math.max(atError[errs], atLexed[lexedBefore]) + 1, 0, [node, kids, 0, null]);
+    }
+  }
+  const b = new _Build(parser, tables, tree, events, calls, excStates);
+  b.flush(-1, 0, 0);
+  const ctx = b.build(root);
+  b.finish();
+  return ctx;
+}
+`

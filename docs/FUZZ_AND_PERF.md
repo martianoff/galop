@@ -530,8 +530,8 @@ median of CI runs (see [Updating the baseline](#updating-the-baseline)).
 
 ## The TypeScript gate
 
-`bazel run //differential/typescript:perfgate` measures galop's native
-TypeScript parsers against ANTLR's TypeScript target at its fastest: on each of
+`bazel run //differential/typescript:perfgate` measures galop's TypeScript
+parsers, native and [antlr flavor](DESIGN.md#the-typescript-antlr-flavor), against ANTLR's TypeScript target at its fastest: on each of
 its two runtimes, the `antlr4` package (4.13.2) and antlr4ng (3.1.0), in two
 stages, SLL prediction with `BailErrorStrategy` and LL again where that fails.
 Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
@@ -557,10 +557,15 @@ with the [rules](#the-baselines-rules) the other gates use.
 
 - **Ratios, within 40%:** `<input>/w1/warm/native-vs-fastest`, galop's warm time
   over the faster ANTLR runtime's in the same round (the median over five rounds
-  of each round's ratio, each sample at least 50 ms). An input with a ratio
-  worse than its baseline is timed again, and judged on the better of the two.
-- **Counters, within 20%:** `native/<input>/bytes-per-pass`, the bytes galop's
-  parser allocates on the JavaScript heap in one warm pass (lexing included),
+  of each round's ratio, each sample at least 50 ms); and
+  `<input>/w1/warm/antlrflavor-vs-antlr4`, the antlr flavor's lexer and parser
+  classes, called as ANTLR's are, over ANTLR's on the `antlr4` runtime the
+  flavor runs on (on signoz-errors, with ANTLR's default error strategy). An
+  input with a ratio worse than its baseline is timed again, and judged on the
+  better of the two.
+- **Counters, within 20%:** `native/<input>/bytes-per-pass` and
+  `antlrflavor/<input>/bytes-per-pass`, the bytes galop's native parser or
+  antlr flavor allocates on the JavaScript heap in one warm pass (lexing included),
   the median of seven passes. V8 does not count allocations, so the gate adds up
   how much the heap grew between garbage collections (`v8.GCProfiler`); the
   median is stable to well under 1% from run to run, and does not depend on the

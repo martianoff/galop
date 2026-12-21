@@ -1,7 +1,8 @@
 // The engines and inputs bench.mjs and perfgate.mjs share: ANTLR's
 // TypeScript parsers on its two runtimes, the antlr4 npm package and
-// antlr4ng, and galop's native parser, each a function that lexes and parses
-// one input and returns its count of syntax errors.
+// antlr4ng, galop's native parser, and galop's antlr flavor (on the antlr4
+// runtime), each a function that lexes and parses one input and returns its
+// count of syntax errors.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -123,17 +124,20 @@ const CounterNg = counting(ng.BaseErrorListener);
 /**
  * engines loads a workload's compiled parsers and returns its engines, as
  * [name, run] pairs: ANTLR's on each runtime as it runs by default (LL) and
- * in two stages (SLL with BailErrorStrategy, then LL where that fails), and
- * galop's native parser, last.
+ * in two stages (SLL with BailErrorStrategy, then LL where that fails); then
+ * galop's native parser and its antlr flavor (with ANTLR's lexer and parser
+ * API, as a project that uses ANTLR's parser calls it), whose names start
+ * with "galop".
  */
-export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
-  const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir);
+export async function engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) {
+  const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
   return [
     ["antlr4 4.13.2, LL (default)", e.ll4],
     ["antlr4, SLL then LL", e.twoStage4],
     ["antlr4ng 3.1.0, LL (default)", e.llNg],
     ["antlr4ng, SLL then LL", e.twoStageNg],
     ["galop, native", e.runGalop],
+    ["galop, antlr flavor", e.flavor],
   ];
 }
 
@@ -141,19 +145,20 @@ export async function engines(grammar, base, start, antlrDir, ngDir, galopDir) {
  * recoveringEngines is the engines for input with syntax errors, which
  * report them all and build the tree error recovery makes: ANTLR's on each
  * runtime at its fastest there, SLL prediction with its default error
- * strategy, and galop's native parse<Start>WithRecovery with the lexer's
- * errors merged in, last.
+ * strategy; galop's native parse<Start>WithRecovery with the lexer's errors
+ * merged in, and its antlr flavor with ANTLR's default error strategy.
  */
-export async function recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir) {
-  const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir);
+export async function recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) {
+  const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
   return [
     ["antlr4 4.13.2, SLL", e.sll4],
     ["antlr4ng 3.1.0, SLL", e.sllNg],
     ["galop, native, recovering", e.recoverGalop],
+    ["galop, antlr flavor", e.flavor],
   ];
 }
 
-async function runs(grammar, base, start, antlrDir, ngDir, galopDir) {
+async function runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) {
   const Lexer4 = (await load(antlrDir, grammar + "Lexer")).default;
   const Parser4 = (await load(antlrDir, grammar + "Parser")).default;
   const LexerNg = (await load(ngDir, grammar + "Lexer"))[grammar + "Lexer"];
@@ -161,6 +166,8 @@ async function runs(grammar, base, start, antlrDir, ngDir, galopDir) {
   const native = await load(galopDir, base + "_lexer");
   const parser = await load(galopDir, base + "_parser");
   const parse = parser["parse" + start[0].toUpperCase() + start.slice(1)];
+  const FlavorLexer = (await load(flavorDir, base + "GalopLexer")).default;
+  const FlavorParser = (await load(flavorDir, base + "GalopParser")).default;
   const rule = (p) => (typeof p[start] === "function" ? p[start]() : p[start + "_"]());
 
   // Each engine returns its count of syntax errors. In two stages, the
@@ -234,6 +241,19 @@ async function runs(grammar, base, start, antlrDir, ngDir, galopDir) {
       throw e;
     }
   };
+  // The antlr flavor as a project calls ANTLR's parser, which reports every
+  // error and builds the tree ANTLR's error recovery makes.
+  const flavor = (text) => {
+    const c = new Counter4();
+    const lexer = new FlavorLexer(antlr4.CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    lexer.addErrorListener(c);
+    const p = new FlavorParser(new antlr4.CommonTokenStream(lexer));
+    p.removeErrorListeners();
+    p.addErrorListener(c);
+    rule(p);
+    return c.n;
+  };
   const parseWithRecovery = parser["parse" + start[0].toUpperCase() + start.slice(1) + "WithRecovery"];
   const recoverGalop = (text) => {
     const ts = native.lex(text);
@@ -249,5 +269,6 @@ async function runs(grammar, base, start, antlrDir, ngDir, galopDir) {
     twoStageNg,
     runGalop,
     recoverGalop,
+    flavor,
   };
 }
