@@ -85,8 +85,12 @@ func (r *PFXRecovery) enter(rule, invoking int32) {
 	var parent antlr.ParserRuleContext
 	if len(r.ctxs) > 0 {
 		parent = r.top()
+		if PFXHasCode {
+			// The call's arguments are evaluated in the caller, at the call.
+			r.syncParser()
+		}
 	}
-	ctx := p.newContext(rule, parent, int(PFXANTLRStateOf(invoking)))
+	ctx := p.newContext(rule, parent, int(PFXANTLRStateOf(invoking)), invoking)
 	ctx.SetStart(p.toks[p.pos])
 	// A left-recursive rule's context joins its parent when the rule ends
 	// (EnterRecursionRule, UnrollRecursionContexts).
@@ -95,6 +99,13 @@ func (r *PFXRecovery) enter(rule, invoking int32) {
 	}
 	r.ctxs = append(r.ctxs, ctx)
 	r.calls = append(r.calls, invoking)
+	if PFXHasCode {
+		// EnterRule sets the rule's start state; its init action runs next.
+		p.SetState(int(PFXANTLRStateOf(PFXRuleStartState[rule])))
+		p.SetParserRuleContext(ctx)
+		p.input.Seek(p.toks[p.pos].GetTokenIndex())
+		p.ruleInit(rule, ctx)
+	}
 	if alt := PFXRuleAlt[rule]; alt != 0 {
 		r.enterOuterAlt(alt)
 	}
@@ -113,7 +124,7 @@ func (r *PFXRecovery) recursionStart(alt uint8, left uint16) {
 	prev := r.ctxs[n]
 	rule := int32(prev.GetRuleIndex())
 	parent, _ := prev.GetParent().(antlr.ParserRuleContext)
-	ctx := p.newContext(rule, parent, prev.GetInvokingState())
+	ctx := p.newContext(rule, parent, prev.GetInvokingState(), -2)
 	if alt != 0 {
 		ctx = p.newAltContext(rule, alt, ctx)
 	}
@@ -169,6 +180,11 @@ func (r *PFXRecovery) exit() (int32, int32) {
 	if l := PFXStateLabel[invoking]; l != 0 {
 		p.setLabel(r.top(), l, nil, ctx)
 	}
+	if PFXHasCode {
+		if l := PFXStateImplicit[invoking]; l != 0 {
+			p.setImplicit(r.top(), l, nil, ctx)
+		}
+	}
 	r.state = invoking
 	follow := p.stack[len(p.stack)-1]
 	p.stack = p.stack[:len(p.stack)-1]
@@ -181,6 +197,26 @@ func (r *PFXRecovery) label(s int32, tok int32) {
 	if l := PFXStateLabel[s]; l != 0 {
 		r.e.p.setLabel(r.top(), l, r.token(tok), nil)
 	}
+	if PFXHasCode {
+		if l := PFXStateImplicit[s]; l != 0 {
+			r.e.p.setImplicit(r.top(), l, r.token(tok), nil)
+		}
+	}
+}
+
+// action runs action a (see PFXStateAction) in the context of the rule being
+// parsed, with the embedded parser's state, context and current token
+// ANTLR's at this point.
+func (r *PFXRecovery) action(a int32) {
+	r.syncParser()
+	r.e.p.runAction(a, r.top())
+}
+
+// after runs the after action of the rule being parsed, as it ends without
+// an error pending.
+func (r *PFXRecovery) after() {
+	r.syncParser()
+	r.e.p.ruleAfter(int32(r.top().GetRuleIndex()), r.top())
 }
 
 // token is the token ref refers to: one of the parser's, one single-token
@@ -281,6 +317,10 @@ func (r *PFXRecovery) notify(err *PFXEmuError, exc antlr.RecognitionException) {
 	if r.recovering {
 		return
 	}
+	if r.e.p.stopFirst {
+		// codeParse stops at the first error, as ParseX does.
+		panic(&PFXSyntaxError{r.e.p.toks[err.at], err.msg})
+	}
 	r.recovering = true
 	r.errors++
 	r.syncParser()
@@ -378,7 +418,7 @@ func PFXANTLRStateOf(s int32) int32 {
 func antlrRecoveryCode(e env) string =
     recoveryTables(e, false) + antlrStateTable(e) + fill(antlrRecoverySource + recoveryWalkSource,
         "@EOF@", "antlr.TokenEOF", "@LABELMAX@", s"$maxRuleLabels", "PARSER", e.parserType, "PFX", e.pfx,
-        "ANTLRP", e.names.ParserType()) + "\n" + contextMakers(e) + "\n" + labelSetter(e)
+        "ANTLRP", e.names.ParserType()) + "\n" + contextMakers(e) + "\n" + labelSetter(e) + "\n" + codeParts(e)
 
 // antlrStateTable is PFXANTLRState: by galop's state, the number of the
 // state of ANTLR's ATN the generated code of ANTLR's parser has set there
@@ -392,15 +432,21 @@ func antlrStateTable(e env) string =
 // alternative's from it.
 func contextMakers(e env) string {
     val p = e.names.ParserType()
-    val rules = e.rules.Map((r) => s"\tcase ${r.Index}:\n\t\treturn New${e.names.Context(r.Name)}(p.$p, parent, invoking)")
+    // A rule with arguments gets them from its call (see contextArgs), or
+    // for the entry rule from the entry method.
+    val rules = e.rules.Map((r) =>
+        if (e.hasCode() && e.grammarRule(r.Index).Args.IsDefined())
+            s"\tcase ${r.Index}:\n\t\tswitch call {\n${contextArgs(e, r.Index).MkString("\n")}\n\t\t}\n\t\treturn p.entry(parent, invoking)"
+        else s"\tcase ${r.Index}:\n\t\treturn New${e.names.Context(r.Name)}(p.$p, parent, invoking)")
     val alts = e.rules.FlatMap((r) => codegen.AltLabels(r).ZipWithIndex().Map((li) =>
         s"\tcase ${r.Index << 8 | (li.V2 + 1)}:\n\t\treturn New${e.names.Context(li.V1)}(p.$p, ctx)"
     ))
     val altSwitch = if (alts.IsEmpty()) "" else s"\tswitch rule<<8 | int32(alt) {\n${alts.MkString("\n")}\n\t}\n"
     ArrayOf(
         "// newContext makes the context of rule (its index), as ANTLR's generated",
-        "// rule function does.",
-        s"func (p *${e.parserType}) newContext(rule int32, parent antlr.ParserRuleContext, invoking int) antlr.ParserRuleContext {",
+        "// rule function does, for a call from state call (galop's number; -1 for",
+        "// the entry rule, -2 for a left-recursive rule's next iteration).",
+        s"func (p *${e.parserType}) newContext(rule int32, parent antlr.ParserRuleContext, invoking int, call int32) antlr.ParserRuleContext {",
         "\tswitch rule {",
         rules.MkString("\n"),
         "\t}",

@@ -25,6 +25,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `mutate/` | The token-level mutants the tests and the fuzz runs use |
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
+| `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: the antlr flavor against ANTLR's Go parser (below) |
 | `more/` | A split test grammar (`MoreLexer.g4`, `MoreParser.g4`) whose lexer can end the input inside a `more` token, when ANTLR's EOF token holds that token's text: both Go flavors against ANTLR's Go parser here, and the Python and TypeScript targets in `python/` and `typescript/` |
 | `caseless/` | `Caseless.g4`, a grammar written for a stream whose `LA` changes the input's case (ANTLR's `CaseChangingStream`): the antlr flavor's lexer and parser against ANTLR's Go ones, read through such streams; `//differential/python:caseless_test` does the same for the Python lexers |
 | `caseinsensitive/` | Lexer grammars with the `caseInsensitive` option: a test grammar (`CaseInsensitive.g4`) and the corpus's `SQLiteLexer.g4`, with inputs in mixed case (`caseinsensitive_inputs.txt`, `sqlite_inputs.txt`): both Go flavors against ANTLR's Go lexer here, and the Python and TypeScript lexers on the same inputs in `python/` and `typescript/` |
@@ -138,6 +139,11 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
 - `//differential/errors:errors_test` checks both flavors' syntax errors against
   ANTLR's on mutations of programs in [`errors/Errors.g4`](errors/Errors.g4), a
   grammar galop decides without runtime prediction.
+- `//differential/attrs:attrs_test` checks that the antlr flavor runs the code
+  of [`attrs/Attrs.g4`](attrs/Attrs.g4) as ANTLR's Go parser does: what each
+  action sees, in order, the tree, the start rule's return value and the
+  syntax errors, on valid programs and on mutants, and what `ParseProg` runs
+  before its first error. `BenchmarkANTLR` and `BenchmarkGalop` time both.
 - `//differential/convert` checks, for the test grammars and for Milvus's, CEL's,
   SigNoz's and Grule's grammars (left-recursive rules), that ANTLR's tree converted to the native tree is native
   parsing's tree, and that native error recovery reports ANTLR's errors; see

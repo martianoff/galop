@@ -17,6 +17,26 @@ lists every merged pull request.
   range its error 182 (see [design](docs/DESIGN.md#unicode-property-escapes)).
   Grammars this blocked include openqasm's, Malloy's and the Cypher and SQL
   grammars of bkn-foundry.
+- **Added:** code in parser rules as ANTLR 4.13 generates it: rule arguments
+  (`r[int x]`, called as `r[$x + 1]`), return values, locals, the `@init` and
+  `@after` rule actions, and attribute references in actions (`$x`,
+  `$v = e;`, `$ctx`, `$text`, `$start`, `$stop`, `$ID.text`, `$ID.int`,
+  `$e.v`, `$label`, `$list`, `$r::x`). galop reads them, prints them with
+  `-format`, and reports ANTLR's errors for references that resolve to
+  nothing (57, 63-67, 135) and for calls with missing or unexpected
+  arguments (79, 80). The Go target's antlr flavor runs the code as ANTLR's
+  generated parser does, once and in ANTLR's order, on valid input and
+  through error recovery: its rule methods take the rule's arguments, and
+  the code sees ANTLR's contexts and the `@members`. Such a grammar is
+  parsed by the recovering walk alone, in LL mode, about 15% slower than
+  ANTLR on a grammar whose actions format strings (see
+  [design](docs/DESIGN.md#code-in-parser-rules)); `differential/attrs` checks
+  it against ANTLR's Go target. Embedded actions in that flavor used to run
+  in the first pass and again in an LL rerun, and not at all in error
+  recovery; they now run once. The native Go flavor, Python and TypeScript
+  reject the new constructs with a message naming the rules (the Python
+  antlr flavor uses ANTLR's own parser for them), and the Go target still
+  rejects predicates and arguments of a left-recursive rule.
 
 ## 0.16.0
 

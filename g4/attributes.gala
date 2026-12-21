@@ -1,0 +1,509 @@
+package g4
+
+import (
+    "strings"
+    "unicode/utf8"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+
+    "github.com/martianoff/galop/diag"
+)
+
+// AttrDecl is one attribute a parser rule declares (an argument, a return
+// value or a local), as ANTLR's ScopeParser reads it: `int x`, `x: int` or
+// `int x = 3`. Type is empty where none is written; Init is the text after
+// `=`, if any.
+struct AttrDecl(Name string, Type string, Init Option[string])
+
+// ParseAttrDecls reads a `[...]` of attribute declarations, split at the
+// commas outside brackets, parentheses, braces, quotes and `<...>`, as
+// ANTLR's ScopeParser splits them.
+func ParseAttrDecls(text string) Array[AttrDecl] =
+    splitDecls(text).Filter((d) => strings.TrimSpace(d) != "").Map(parseAttrDecl)
+
+// RuleAttrs are the attributes r declares: arguments, return values and
+// locals, in that order.
+func RuleAttrs(r Rule) Array[Tuple[AttrKind, AttrDecl]] =
+    r.Args.Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](ArgAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]())
+        .AppendAll(r.Returns.Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](RetAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]()))
+        .AppendAll(r.Locals.Map((a) => ParseAttrDecls(a.Text).Map((d) => Tuple[AttrKind, AttrDecl](LocalAttrKind(), d))).GetOrElse(EmptyArray[Tuple[AttrKind, AttrDecl]]()))
+
+// AttrKind says where a rule attribute is declared.
+sealed type AttrKind {
+    case ArgAttrKind()
+    case RetAttrKind()
+    case LocalAttrKind()
+}
+
+// parseAttrDecl reads one declaration as ANTLR's parseAttributeDef does: an
+// initializer after the first '='; a name before a ':' (`x: T`, once "::"
+// is taken out) or else the last name (`T x`).
+func parseAttrDecl(decl string) AttrDecl {
+    val d = strings.TrimSpace(decl)
+    val eq = strings.Index(d, "=")
+    val (declarator, init) = if (eq > 0) (sub(d, 0, eq), Some(strings.TrimSpace(subFrom(d, eq + 1)))) else (d, None[string]())
+    if strings.Contains(strings.ReplaceAll(d, "::", ""), ":") {
+        val colon = strings.Index(declarator, ":")
+        val namePart = if (colon < 0) declarator else sub(declarator, 0, colon)
+        val bytes = ToBytes(namePart)
+        var start = 0
+        for start < bytes.Size() && !isIdentPart(bytes[start]) {
+            start = start + 1
+        }
+        var stop = start
+        for stop < bytes.Size() && isIdentPart(bytes[stop]) {
+            stop = stop + 1
+        }
+        val tpe = if (colon < 0) "" else strings.TrimSpace(subFrom(declarator, colon + 1))
+        return AttrDecl(sub(namePart, start, stop), tpe, init)
+    }
+    val bytes = ToBytes(declarator)
+    var end = bytes.Size()
+    for end > 0 && !isIdentPart(bytes[end - 1]) {
+        end = end - 1
+    }
+    var start = end
+    for start > 0 && isIdentPart(bytes[start - 1]) {
+        start = start - 1
+    }
+    AttrDecl(sub(declarator, start, end), strings.TrimSpace(sub(declarator, 0, start) + subFrom(declarator, end)), init)
+}
+
+// splitDecls splits text at top-level commas, as ScopeParser.splitDecls.
+func splitDecls(text string) Array[string] {
+    val b = ToBytes(text)
+    var out = EmptyArray[string]()
+    var depth = 0
+    var last = 0
+    var i = 0
+    for i < b.Size() {
+        val c = b[i]
+        if c == '\'' || c == '"' {
+            i = i + 1
+            for i < b.Size() && b[i] != c {
+                if b[i] == '\\' && i + 1 < b.Size() {
+                    i = i + 1
+                }
+                i = i + 1
+            }
+        } else if c == '(' || c == '[' || c == '{' || c == '<' && strings.Contains(subFrom(text, i + 1), ">") {
+            depth = depth + 1
+        } else if (c == ')' || c == ']' || c == '}' || c == '>') && depth > 0 {
+            depth = depth - 1
+        } else if c == ',' && depth == 0 {
+            out = out.Append(sub(text, last, i))
+            last = i + 1
+        }
+        i = i + 1
+    }
+    out.Append(subFrom(text, last))
+}
+
+// LabelKind is the kind of an element label, as ANTLR's LabelType.
+sealed type LabelKind {
+    case TokenLabel()
+    case RuleLabel(Rule string)
+    case TokenListLabel()
+    case RuleListLabel(Rule string)
+}
+
+// LabelDef is a label defined in a rule.
+struct LabelDef(Name string, Kind LabelKind)
+
+// AltScope is what one outer alternative of a rule defines for code inside
+// it to refer to: its token and rule references and its labels (ANTLR's
+// Alternative). Rule-wide code (@init, @after) sees every alternative's
+// labels and no references.
+struct AltScope(TokenRefs Array[string], RuleRefs Array[string], Labels Array[LabelDef])
+
+// ScopeOfAlt is the AltScope of outer alternative a.
+func ScopeOfAlt(a Alt) AltScope {
+    val nodes = a.Elements.FlatMap(ElementNodes)
+    AltScope(
+        nodes.Collect({ case TokenRef(n) => n }).Distinct(),
+        nodes.Collect({ case RuleRef(n) => n }).Distinct(),
+        nodes.Collect({ case Labeled(l, app, inner) => LabelDef(l, labelKind(app, inner)) }),
+    )
+}
+
+// RuleScope is the AltScope of rule-wide code in r: every label, no references.
+func RuleScope(r Rule) AltScope =
+    AltScope(EmptyArray[string](), EmptyArray[string](), r.Alts.FlatMap((a) => ScopeOfAlt(a).Labels))
+
+func labelKind(app bool, inner Element) LabelKind = (inner, app) match {
+    case (RuleRef(n), false) => RuleLabel(n)
+    case (RuleRef(n), true) => RuleListLabel(n)
+    case (_, false) => TokenLabel()
+    case _ => TokenListLabel()
+}
+
+// TokenProperties are the attributes of a token: `$ID.text` and the rest.
+val TokenProperties = ArrayOf("text", "type", "line", "index", "pos", "channel", "int")
+
+// RuleProperties are the predefined attributes of a rule invocation.
+val RuleProperties = ArrayOf("parser", "text", "start", "stop", "ctx")
+
+// CodeChunk is a piece of embedded code with its attribute references
+// resolved as ANTLR 4.13.1's ActionTranslator resolves them; each target
+// renders the kinds as its ANTLR templates do (ArgRef, RetValueRef, ...).
+sealed type CodeChunk {
+    case CodeText(Text string)
+    // ArgRef, RetRef and LocalRef are an attribute of the rule the code is in.
+    case ArgRef(Name string)
+    case RetRef(Name string)
+    case LocalRef(Name string)
+    // ThisRuleProp is `$text`, `$start`, `$stop`, `$ctx` or `$parser`.
+    case ThisRuleProp(Prop string)
+    // TokenRefChunk is a token label's, or a token reference's (Label is then
+    // ANTLR's implicit label, `_ID`), token.
+    case TokenRefChunk(Label string)
+    // LabelRefChunk is a rule label's context.
+    case LabelRefChunk(Label string)
+    // ListLabelRefChunk is a list label's list.
+    case ListLabelRefChunk(Name string)
+    // QRetRef is `$x.y`: return value Name of the rule x (Label) called.
+    case QRetRef(Label string, Name string)
+    // RuleProp is `$x.text` and the other predefined attributes of the
+    // invocation of a rule x labels or references.
+    case RuleProp(Label string, Prop string)
+    // TokenProp is `$x.text` and the other attributes of a token.
+    case TokenProp(Label string, Prop string)
+    // SetAttrChunk is `$x = rhs;`.
+    case SetAttrChunk(Name string, Rhs Array[CodeChunk])
+    // NonLocalRef is `$r::x`, the attribute of the innermost invocation of
+    // rule r (RuleIndex) being parsed.
+    case NonLocalRef(Rule string, RuleIndex int, Name string)
+    case SetNonLocalChunk(Rule string, RuleIndex int, Name string, Rhs Array[CodeChunk])
+}
+
+// ResolveCode resolves the attribute references of code in rule r of g,
+// with scope the alternative it is in (RuleScope for @init and @after), as
+// ANTLR's ActionTranslator does. References ANTLR reports as errors (see
+// AttributeProblems) give no chunk.
+func ResolveCode(g Grammar, r Rule, scope AltScope, text string) Array[CodeChunk] =
+    SplitAction(text).FlatMap((c) => resolveChunk(g, r, scope, c))
+
+func resolveChunk(g Grammar, r Rule, scope AltScope, c ActionChunk) Array[CodeChunk] = c match {
+    case ChunkText(t) => ArrayOf(CodeText(t))
+    case ChunkAttr(x) => resolveAttr(g, r, scope, x)
+    case ChunkQualified(x, y) =>
+        if (ruleAttr(r, x).IsDefined()) resolveAttr(g, r, scope, x).Append(CodeText("." + y))
+        else optArray(qualified(g, r, scope, x, y))
+    case ChunkSetAttr(x, rhs) => ArrayOf(SetAttrChunk(x, ResolveCode(g, r, scope, rhs)))
+    case ChunkNonLocal(x, y) => ArrayOf(NonLocalRef(x, g.Rules.Filter((q) => !q.IsLexer()).Map(_.Name).IndexOf(x), y))
+    case ChunkSetNonLocal(x, y, rhs) => ArrayOf(SetNonLocalChunk(x, g.Rules.Filter((q) => !q.IsLexer()).Map(_.Name).IndexOf(x), y, ResolveCode(g, r, scope, rhs)))
+}
+
+// ruleAttr resolves `$x` to an attribute of r: an argument, return value,
+// local or predefined property (Rule.resolveToAttribute).
+func ruleAttr(r Rule, x string) Option[CodeChunk] {
+    val attrs = RuleAttrs(r)
+    attrs.Find(_.V2.Name == x).Map((ad) => ad.V1 match {
+        case ArgAttrKind() => ArgRef(x)
+        case RetAttrKind() => RetRef(x)
+        case LocalAttrKind() => LocalRef(x)
+    }).OrElse(When(RuleProperties.Contains(x), ThisRuleProp(x)))
+}
+
+func (s AltScope) label(x string) Option[LabelDef] = s.Labels.Find(_.Name == x)
+
+// resolveAttr is ActionTranslator.attr: an attribute of the rule, and then
+// (ANTLR does not stop there) a token, label, list label or rule reference.
+func resolveAttr(g Grammar, r Rule, scope AltScope, x string) Array[CodeChunk] {
+    val own = optArray(ruleAttr(r, x))
+    val lab = scope.label(x)
+    val rest = lab.Map(_.Kind) match {
+        case Some(TokenLabel()) => ArrayOf(TokenRefChunk(x))
+        case Some(RuleLabel(_)) => ArrayOf(LabelRefChunk(x))
+        case Some(TokenListLabel()) | Some(RuleListLabel(_)) => ArrayOf(ListLabelRefChunk(x))
+        case _ if scope.TokenRefs.Contains(x) => ArrayOf(TokenRefChunk("_" + x))
+        case _ if g.Rules.Exists((q) => q.Name == x && !q.IsLexer()) => ArrayOf(LabelRefChunk("_" + x))
+        case _ => EmptyArray[CodeChunk]()
+    }
+    own.AppendAll(rest)
+}
+
+// qualified is ActionTranslator.qualifiedAttr for an x that is no
+// attribute of the rule: the attribute y of the token or rule invocation x
+// labels or references.
+func qualified(g Grammar, r Rule, scope AltScope, x string, y string) Option[CodeChunk] {
+    val asLabel = scope.label(x)
+    val tokenLabel = (n string) => if (asLabel.IsDefined()) n else "_" + n
+    val ruleTarget = asLabel.Map(_.Kind) match {
+        case Some(RuleLabel(rule)) => Some(rule)
+        case Some(_) => None[string]()
+        case None() => When(scope.RuleRefs.Contains(x), x)
+    }
+    val isToken = asLabel.Map(_.Kind) match {
+        case Some(TokenLabel()) => true
+        case Some(_) => false
+        case None() => scope.TokenRefs.Contains(x)
+    }
+    if isToken {
+        return When(TokenProperties.Contains(y), TokenProp(tokenLabel(x), y))
+    }
+    ruleTarget.FlatMap((name) => g.Rules.Find(_.Name == name)).FlatMap((target) =>
+        if (RuleAttrs(target).Exists((ad) => ad.V1 == RetAttrKind() && ad.V2.Name == y)) Some(QRetRef(tokenLabel(x), y))
+        else When(RuleProperties.Contains(y), RuleProp(tokenLabel(x), y)))
+}
+
+// UsesAttributes says whether text refers to an attribute: ANTLR makes such a
+// predicate context-dependent (UseDefAnalyzer.actionIsContextDependent).
+func UsesAttributes(text string) bool = SplitAction(text).Exists(_.IsAttributeRef())
+
+// ImplicitLabels are the names code in an alternative with scope refers to
+// through a token or rule reference rather than a label (ANTLR's
+// tokenRefsInActions and ruleRefsInActions): ANTLR's generated code stores
+// each such element of the alternative in an implicit label, `_ID` or `_r`.
+func ImplicitLabels(scope AltScope, codes Array[string]) Array[string] =
+    codes.FlatMap((text) => refsIn(SplitAction(text))).Filter((x) =>
+        scope.label(x).IsEmpty() && (scope.TokenRefs.Contains(x) || scope.RuleRefs.Contains(x))).Distinct()
+
+// refsIn are the names `$x`, `$x.y` and `$x = ...` refer to, those of
+// assignments' right sides included.
+func refsIn(chunks Array[ActionChunk]) Array[string] = chunks.FlatMap((c) => c match {
+    case ChunkAttr(x) => ArrayOf(x)
+    case ChunkQualified(x, _) => ArrayOf(x)
+    case ChunkSetAttr(x, rhs) => ArrayOf(x).AppendAll(refsIn(SplitAction(rhs)))
+    case ChunkSetNonLocal(_, _, rhs) => refsIn(SplitAction(rhs))
+    case _ => EmptyArray[string]()
+})
+
+// sub is s from byte from to byte to.
+func sub(s string, from int, to int) string = ToString(Slice(ToBytes(s), from, to))
+
+// subFrom is s from byte from on.
+func subFrom(s string, from int) string = sub(s, from, s.ByteSize())
+
+// optArray is o's value as an array of one, or no values.
+func optArray[A any](o Option[A]) Array[A] = o match {
+    case Some(v) => ArrayOf(v)
+    case None() => EmptyArray[A]()
+}
+
+// CodeScope is where a piece of parser code is, for resolving and checking
+// its attribute references: the rule (None for a grammar-level named
+// action), and the alternative's scope (None for rule-wide code, @init and
+// @after, which ANTLR resolves against the rule).
+struct CodeScope(Rule Option[Rule], Alt Option[AltScope])
+
+// CodeNode is a piece of code in a parser rule's alternative: an action, a
+// predicate or (Args) a call's arguments, with where its text starts, the
+// scope of the outer alternative it is in, and its node's index in the
+// rule's Nodes.
+struct CodeNode(Text string, Start Pos, Scope AltScope, Args bool, Node int)
+
+// CodeNodes are the actions, predicates and call arguments of r's
+// alternatives, in source order. A left-recursive rule's code sees all of
+// its alternatives, as ANTLR resolves it in the rule it rewrites r into.
+func CodeNodes(r Rule) Array[CodeNode] {
+    val located = r.Located()
+    val sizes = r.Alts.Map((a) => a.Elements.FlatMap(ElementNodes).Size())
+    val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
+    val recursive = r.Alts.Exists((a) => a.Elements.HeadOption().Exists((e) => isSelfCall(e, r.Name)))
+    val whole = ScopeOfRecursive(r)
+    r.Alts.ZipWithIndex().FlatMap((ai) => {
+        val scope = if (recursive) whole else ScopeOfAlt(ai.V1)
+        ArrayTabulate(sizes.Get(ai.V2), (k) => starts.Get(ai.V2) + k).FlatMap((n) => {
+            val l = located.Get(n)
+            val code = l.Element match {
+                case Action(body) => ArrayOf(CodeNode(body, bodyStart(l.Pos), scope, false, n))
+                case Predicate(body) => ArrayOf(CodeNode(body, bodyStart(l.Pos), scope, false, n))
+                case _ => EmptyArray[CodeNode]()
+            }
+            code.AppendAll(optArray(r.ArgsOf(n)).Map((a) => CodeNode(a.Text, bodyStart(a.Pos), scope, true, n)))
+        })
+    })
+}
+
+func isSelfCall(e Element, rule string) bool = e match {
+    case RuleRef(n) => n == rule
+    case Labeled(_, _, RuleRef(n)) => n == rule
+    case _ => false
+}
+
+// ScopeOfRecursive is the scope of code in a left-recursive rule r, which
+// ANTLR rewrites into one alternative: every alternative's references and
+// labels, but the leading call of r each binary and suffix alternative
+// drops (its label stays: ANTLR defines it for actions).
+func ScopeOfRecursive(r Rule) AltScope {
+    val scopes = r.Alts.Map((a) => a.Elements.HeadOption() match {
+        case Some(head) if isSelfCall(head, r.Name) => {
+            val rest = ScopeOfAlt(a.Copy(Elements = a.Elements.Drop(1)))
+            head match {
+                case Labeled(l, app, inner) => rest.Copy(Labels = ArrayOf(LabelDef(l, labelKind(app, inner))).AppendAll(rest.Labels))
+                case _ => rest
+            }
+        }
+        case _ => ScopeOfAlt(a)
+    })
+    AltScope(
+        scopes.FlatMap(_.TokenRefs).Distinct(),
+        scopes.FlatMap(_.RuleRefs).Distinct(),
+        scopes.FlatMap(_.Labels),
+    )
+}
+
+// AttributeProblems are ANTLR's errors about the attribute references and
+// rule arguments of g's parser rules and parser actions, as ANTLR's
+// AttributeChecks and SymbolChecks.checkRuleArgs find them: 57, 63 to 67,
+// 79, 80 and 135, each at the name it is about.
+func AttributeProblems(g Grammar) Array[diag.Diagnostic] {
+    if g.Kind == LexerOnly() {
+        return EmptyArray[diag.Diagnostic]()
+    }
+    val named = g.Actions.Filter((a) => a.Scope.GetOrElse("parser") == "parser").FlatMap((a) =>
+        codeProblems(g, CodeScope(None[Rule](), None[AltScope]()), a.Body, bodyStart(a.BodyPos)))
+    val rules = g.Rules.Filter((r) => !r.IsLexer()).FlatMap((r) => {
+        val ruleWide = r.Actions.FlatMap((a) => codeProblems(g, CodeScope(Some(r), None[AltScope]()), a.Body, bodyStart(a.BodyPos)))
+        val inAlts = CodeNodes(r).FlatMap((c) =>
+            if (c.Args) argProblems(g, CodeScope(Some(r), Some(c.Scope)), c.Text, c.Start)
+            else codeProblems(g, CodeScope(Some(r), Some(c.Scope)), c.Text, c.Start))
+        ruleWide.AppendAll(inAlts).AppendAll(ruleArgProblems(g, r))
+    })
+    named.AppendAll(rules)
+}
+
+// argProblems are the errors ANTLR's ActionTranslator reports translating a
+// call's arguments, which AttributeChecks does not check: 63 for a `$x.y`
+// it cannot resolve, with "rule" for the expression. Other references it
+// cannot resolve it drops from the code without a word.
+func argProblems(g Grammar, sc CodeScope, text string, start Pos) Array[diag.Diagnostic] =
+    SplitActionAt(text).Collect({
+        case SplitChunk(ChunkQualified(x, y), at, _, _) if !scopeAttr(sc, x) && !scopeQualified(g, sc, x, y) =>
+            At(diag.UnknownSimpleAttribute.New(x, "rule"), posAt(start, text, at + 1))
+    })
+
+// ruleArgProblems are ANTLR's errors 79 and 80 for r's rule calls.
+func ruleArgProblems(g Grammar, r Rule) Array[diag.Diagnostic] = r.Located().ZipWithIndex().Collect({
+    case (Located(RuleRef(name), pos), n) if g.Rules.Exists((q) => q.Name == name) => {
+        val declares = g.Rules.Find(_.Name == name).Exists(_.Args.IsDefined())
+        val passes = r.ArgsOf(n).IsDefined()
+        if (passes && !declares) Some(At(diag.RuleHasNoArgs.New(name), pos))
+        else if (!passes && declares) Some(At(diag.MissingRuleArgs.New(name), pos))
+        else None[diag.Diagnostic]()
+    }
+}).Collect((d) => d)
+
+// bodyStart is where the text of a code block whose `{` or `[` is at open
+// starts.
+func bodyStart(open Pos) Pos = if (open == NoPos) NoPos else Pos(open.Line, open.Col + 1)
+
+// posAt is the position of byte offset off of text, which starts at start.
+func posAt(start Pos, text string, off int) Pos {
+    if start == NoPos {
+        return NoPos
+    }
+    val before = sub(text, 0, off)
+    val nl = strings.LastIndex(before, "\n")
+    if (nl < 0) Pos(start.Line, start.Col + utf8.RuneCountInString(before))
+    else Pos(start.Line + strings.Count(before, "\n"), utf8.RuneCountInString(subFrom(before, nl + 1)) + 1)
+}
+
+// codeProblems are AttributeChecks' errors for code text at start in sc.
+func codeProblems(g Grammar, sc CodeScope, text string, start Pos) Array[diag.Diagnostic] =
+    SplitActionAt(text).FlatMap((c) => chunkProblems(g, sc, text, start, c))
+
+func chunkProblems(g Grammar, sc CodeScope, text string, start Pos, c SplitChunk) Array[diag.Diagnostic] {
+    val expr = sub(text, c.At, c.End)
+    val xAt = posAt(start, text, c.At + 1)
+    c.Chunk match {
+        case ChunkText(_) => EmptyArray[diag.Diagnostic]()
+        case ChunkAttr(x) => optArray(attrProblem(g, sc, x, expr, xAt))
+        case ChunkQualified(x, y) => {
+            val yAt = posAt(start, text, c.At + 2 + x.ByteSize())
+            if (scopeAttr(sc, x)) optArray(attrProblem(g, sc, x, expr, xAt))
+            else if (scopeQualified(g, sc, x, y)) EmptyArray[diag.Diagnostic]()
+            else isolatedRuleRef(g, sc, x) match {
+                case Some(rref) =>
+                    if (RuleAttrs(rref).Exists((ad) => ad.V1 == ArgAttrKind() && ad.V2.Name == y)) ArrayOf(At(diag.InvalidRuleParameterRef.New(y, rref.Name, expr), yAt))
+                    else ArrayOf(At(diag.UnknownRuleAttribute.New(y, rref.Name, expr), yAt))
+                case None() =>
+                    if (!resolvesToAttributeDict(sc, x)) ArrayOf(At(diag.UnknownSimpleAttribute.New(x, expr), xAt))
+                    else ArrayOf(At(diag.UnknownAttributeInScope.New(y, expr), yAt))
+            }
+        }
+        case ChunkSetAttr(x, rhs) => {
+            val own = if (scopeAttr(sc, x)) EmptyArray[diag.Diagnostic]()
+                else if (resolvesToListLabel(sc, x)) ArrayOf(At(diag.AssignmentToListLabel.New(x), xAt))
+                else ArrayOf(At(diag.UnknownSimpleAttribute.New(x, expr), xAt))
+            own.AppendAll(codeProblems(g, sc, rhs, posAt(start, text, c.RhsAt)))
+        }
+        case ChunkNonLocal(x, y) => nonLocalProblem(g, x, y, expr, xAt, posAt(start, text, c.At + 3 + x.ByteSize()))
+        case ChunkSetNonLocal(x, y, rhs) => nonLocalProblem(g, x, y, expr, xAt, posAt(start, text, c.At + 3 + x.ByteSize()))
+            .AppendAll(codeProblems(g, sc, rhs, posAt(start, text, c.RhsAt)))
+    }
+}
+
+func nonLocalProblem(g Grammar, x string, y string, expr string, xAt Pos, yAt Pos) Array[diag.Diagnostic] =
+    g.Rules.Find((r) => r.Name == x && !r.IsLexer()) match {
+        case None() => ArrayOf(At(diag.UndefinedRuleInNonLocalRef.New(x, y, expr), xAt))
+        case Some(r) =>
+            if (ruleAttr(r, y).IsDefined()) EmptyArray[diag.Diagnostic]()
+            else ArrayOf(At(diag.UnknownRuleAttribute.New(y, x, expr), yAt))
+    }
+
+// attrProblem is AttributeChecks.attr's error for `$x`, if any.
+func attrProblem(g Grammar, sc CodeScope, x string, expr string, at Pos) Option[diag.Diagnostic] =
+    if (scopeAttr(sc, x) || resolvesToToken(sc, x) || resolvesToListLabel(sc, x)) None[diag.Diagnostic]()
+    else if (isolatedRuleRef(g, sc, x).IsDefined()) Some(At(diag.IsolatedRuleRef.New(x, expr), at))
+    else Some(At(diag.UnknownSimpleAttribute.New(x, expr), at))
+
+// scopeAttr is resolveToAttribute(x): an attribute of the code's rule.
+func scopeAttr(sc CodeScope, x string) bool = sc.Rule.Exists((r) => ruleAttr(r, x).IsDefined())
+
+// labels are the labels the code sees: its alternative's, or every label of
+// its rule for rule-wide code.
+func (sc CodeScope) labels() Array[LabelDef] = sc.Alt match {
+    case Some(a) => a.Labels
+    case None() => sc.Rule.Map((r) => RuleScope(r).Labels).GetOrElse(EmptyArray[LabelDef]())
+}
+
+func (sc CodeScope) label(x string) Option[LabelDef] = sc.labels().Find(_.Name == x)
+
+func resolvesToToken(sc CodeScope, x string) bool =
+    sc.Alt.Exists(_.TokenRefs.Contains(x)) || sc.label(x).Exists((l) => l.Kind == TokenLabel())
+
+func resolvesToListLabel(sc CodeScope, x string) bool = sc.label(x).Exists((l) => l.Kind match {
+    case TokenListLabel() => true
+    case RuleListLabel(_) => true
+    case _ => false
+})
+
+func resolvesToAttributeDict(sc CodeScope, x string) bool =
+    resolvesToToken(sc, x) || sc.Alt.Exists(_.RuleRefs.Contains(x)) || sc.label(x).Exists((l) => l.Kind match {
+        case RuleLabel(_) => true
+        case TokenLabel() => true
+        case _ => false
+    })
+
+// isolatedRuleRef is the rule `$x` names: the code's own rule, a rule label's
+// rule, or (in an alternative) a rule the alternative calls.
+func isolatedRuleRef(g Grammar, sc CodeScope, x string) Option[Rule] = sc.Rule match {
+    case None() => None[Rule]()
+    case Some(r) if x == r.Name => Some(r)
+    case Some(_) => sc.label(x).Map(_.Kind) match {
+        case Some(RuleLabel(name)) => g.Rules.Find(_.Name == name)
+        case Some(_) => None[Rule]()
+        case None() => if (sc.Alt.Exists(_.RuleRefs.Contains(x))) g.Rules.Find(_.Name == x) else None[Rule]()
+    }
+}
+
+// scopeQualified is resolveToAttribute(x, y): y is an attribute of the token
+// or rule invocation x refers to.
+func scopeQualified(g Grammar, sc CodeScope, x string, y string) bool {
+    val retvalOrProperty = (name string) => RuleProperties.Contains(y) ||
+        g.Rules.Find(_.Name == name).Exists((q) => RuleAttrs(q).Exists((ad) => ad.V1 == RetAttrKind() && ad.V2.Name == y))
+    if sc.Alt.Exists(_.TokenRefs.Contains(x)) {
+        return TokenProperties.Contains(y)
+    }
+    if sc.Alt.Exists(_.RuleRefs.Contains(x)) {
+        return retvalOrProperty(x)
+    }
+    sc.label(x).Map(_.Kind) match {
+        case Some(RuleLabel(name)) => retvalOrProperty(name)
+        case Some(TokenLabel()) => TokenProperties.Contains(y)
+        case _ => false
+    }
+}

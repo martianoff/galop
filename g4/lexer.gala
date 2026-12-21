@@ -20,6 +20,10 @@ sealed type TokKind {
     case TokString()
     // TokSet is a lexer `[...]` set; the token text is the body without brackets.
     case TokSet()
+    // TokArgAction is a parser rule's `[...]`: its argument, return value or
+    // local declarations, or a rule call's arguments. The token text is the
+    // body without the outer brackets, unchanged.
+    case TokArgAction()
     // TokAction is a `{...}` block; the token text is the body without braces.
     case TokAction()
     // TokPredicate is a `{...}?` predicate; the token text is the body.
@@ -55,6 +59,10 @@ type lexer struct {
     var col int
     // inDecls is set inside an options/tokens/channels block, where `}` is punctuation.
     var inDecls bool
+    // inLexerRule says the last rule or subrule start before a ':' named a
+    // lexer rule, where `[...]` is a set; elsewhere it is an argument action
+    // (ANTLR's isLexerRule).
+    var inLexerRule bool
     var toks Array[Token]
     var err Option[diag.Diagnostic]
 }
@@ -68,6 +76,7 @@ func Lex(src string) Either[diag.Diagnostic, Array[Token]] {
         line: 1,
         col: 1,
         inDecls: false,
+        inLexerRule: false,
         toks: EmptyArray[Token](),
         err: None[diag.Diagnostic](),
     }
@@ -156,13 +165,17 @@ func (l Ptr[lexer]) next() {
         case _ if isIdentStart(c) => l.identifier(line, col)
         case _ if isDigit(c) => l.integer(line, col)
         case '\'' => l.quoted(line, col)
-        case '[' => l.charSet(line, col)
+        case '[' if l.inLexerRule => l.charSet(line, col)
+        case '[' => l.argAction(line, col)
         case '{' if !l.inDecls => l.action(line, col)
         case _ => {
             if c == '}' {
                 l.inDecls = false
             }
             l.punct(line, col)
+            if c == ':' && l.toks.Last().IsPunct(":") {
+                l.ruleStarts()
+            }
         }
     }
 }
@@ -229,6 +242,86 @@ func (l Ptr[lexer]) charSet(line int, col int) {
     l.scanDelimited(']', false) match {
         case Some(body) => l.emit(TokSet(), body, line, col)
         case None() => l.fail(line, col, diag.SyntaxError.New("unterminated character set"))
+    }
+}
+
+// ruleStarts follows ANTLR's lexer at a ':': it looks back for the start of
+// the rule or subrule the ':' belongs to, past rule options and the keywords
+// and argument actions of a rule's prequel, and a rule name says whether
+// `[...]` is a set (a lexer rule) or an argument action from here on; a
+// subrule's `(` leaves that as it was.
+func (l Ptr[lexer]) ruleStarts() {
+    var inOptions = false
+    var i = l.toks.Size() - 2
+    for i >= 0 {
+        val t = l.toks.Get(i)
+        if inOptions {
+            inOptions = !t.IsId("options")
+        } else if t.IsPunct("}") {
+            inOptions = true
+        } else if t.IsPunct("(") {
+            return
+        } else if t.Kind.isTokId() && !prequelKeywords.Contains(t.Text) {
+            l.inLexerRule = IsTokenName(t.Text)
+            return
+        }
+        i = i - 1
+    }
+}
+
+// prequelKeywords are the keywords ANTLR's lexer gives a token type of their
+// own, which a rule's start can come after or between it and its ':'.
+val prequelKeywords = ArrayOf("returns", "locals", "throws", "fragment", "catch", "finally", "mode", "import", "grammar", "lexer", "parser")
+
+// argAction lexes a parser rule's `[...]`, as ANTLR's ARG_ACTION: nested
+// brackets balance, and brackets inside "..." and '...' (with their
+// backslash escapes) do not count.
+func (l Ptr[lexer]) argAction(line int, col int) {
+    l.advance()
+    val start = l.pos
+    var depth = 1
+    for !l.atEnd() && depth > 0 {
+        val c = l.data[l.pos]
+        c match {
+            case '"' | '\'' => {
+                l.advance()
+                l.quotedInAction(c)
+            }
+            case '[' => {
+                depth = depth + 1
+                l.advance()
+            }
+            case ']' => {
+                depth = depth - 1
+                if depth > 0 {
+                    l.advance()
+                }
+            }
+            case _ => l.advance()
+        }
+    }
+    if depth > 0 {
+        l.fail(line, col, diag.SyntaxError.New("unterminated argument action"))
+        return
+    }
+    val body = l.text(start, l.pos)
+    l.advance()
+    l.emit(TokArgAction(), body, line, col)
+}
+
+// quotedInAction skips the rest of a "..." or '...' inside an action, from
+// just after its opening quote: ANTLR's ACTION_STRING_LITERAL, where a
+// backslash escapes the next character, ended by the closing quote or the
+// input's end.
+func (l Ptr[lexer]) quotedInAction(quote byte) {
+    for !l.atEnd() && l.data[l.pos] != quote {
+        if l.data[l.pos] == '\\' && l.pos + 1 < l.data.Size() {
+            l.advance()
+        }
+        l.advance()
+    }
+    if !l.atEnd() {
+        l.advance()
     }
 }
 

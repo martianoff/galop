@@ -1,0 +1,235 @@
+package g4
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+)
+
+// ActionChunk is one piece of an action's text, as ANTLR 4.13.1's
+// ActionSplitter splits it: target-language text, or an attribute reference
+// (`$x`, `$x.y`, `$x::y`) or assignment (`$x = e;`, `$x::y = e;`) that code
+// generation translates.
+sealed type ActionChunk {
+    // ChunkText is text copied as it is, with `\$` read as `$`.
+    case ChunkText(Text string)
+    // ChunkAttr is `$x`.
+    case ChunkAttr(X string)
+    // ChunkQualified is `$x.y`, not followed by `(`.
+    case ChunkQualified(X string, Y string)
+    // ChunkSetAttr is `$x = rhs;`; Rhs is the text between `=` and `;`, and
+    // the `;` is not kept.
+    case ChunkSetAttr(X string, Rhs string)
+    // ChunkNonLocal is `$x::y`.
+    case ChunkNonLocal(X string, Y string)
+    // ChunkSetNonLocal is `$x::y = rhs;`, the `;` not kept.
+    case ChunkSetNonLocal(X string, Y string, Rhs string)
+}
+
+// IsAttributeRef says whether c refers to an attribute: every chunk but text.
+func (c ActionChunk) IsAttributeRef() bool = c match {
+    case ChunkText(_) => false
+    case _ => true
+}
+
+// SplitAction splits an action's text (without its braces) into chunks as
+// ANTLR's ActionSplitter does. That splitter is an ANTLR 3 lexer in filter
+// mode: at each position it tries, in order, a comment, `$x::y = e;`,
+// `$x::y`, `$x.y` (not before `(`), `$x = e;` (e not starting with `=`), `$x`
+// and plain text, and takes the first that matches. Plain text runs up to a
+// `$` that starts a name, so a comment is only one where a chunk starts; a
+// `$` followed by a letter that does not start a name (one outside ASCII) is
+// dropped, as the filter skips a character no rule matches.
+func SplitAction(text string) Array[ActionChunk] = SplitActionAt(text).Map(_.Chunk)
+
+// SplitChunk is a chunk of an action's text with the byte offsets in the
+// text where it starts (its `$`, for a reference) and ends and, for an
+// assignment, where its right side starts (-1 otherwise).
+struct SplitChunk(Chunk ActionChunk, At int, End int, RhsAt int)
+
+// SplitActionAt is SplitAction with the offset of each chunk.
+func SplitActionAt(text string) Array[SplitChunk] {
+    val s = &splitter{data: ToBytes(text), pos: 0, out: EmptyArray[SplitChunk]()}
+    for s.pos < s.data.Size() {
+        s.next()
+    }
+    s.out
+}
+
+type splitter struct {
+    var data []byte
+    var pos int
+    var out Array[SplitChunk]
+}
+
+// add adds a reference chunk from the current position to end, and moves
+// to end.
+func (s Ptr[splitter]) add(c ActionChunk, end int, rhsAt int) {
+    s.out = s.out.Append(SplitChunk(c, s.pos, end, rhsAt))
+    s.pos = end
+}
+
+func (s Ptr[splitter]) at(i int) byte = if (i < s.data.Size()) s.data[i] else 0
+
+func (s Ptr[splitter]) slice(from int, to int) string = ToString(Slice(s.data, from, to))
+
+// emitText adds text that starts at at, joining it to a text chunk just before.
+func (s Ptr[splitter]) emitText(text string, at int) {
+    s.out = s.out.LastOption() match {
+        case Some(SplitChunk(ChunkText(prev), prevAt, _, _)) => s.out.Init().Append(SplitChunk(ChunkText(prev + text), prevAt, s.pos, -1))
+        case _ => s.out.Append(SplitChunk(ChunkText(text), at, s.pos, -1))
+    }
+}
+
+// next reads the chunk at the current position.
+func (s Ptr[splitter]) next() {
+    val c = s.at(s.pos)
+    if c == '/' && s.at(s.pos + 1) == '*' && s.comment() {
+        return
+    }
+    if c == '/' && s.at(s.pos + 1) == '/' && s.lineComment() {
+        return
+    }
+    if c == '$' && s.reference() {
+        return
+    }
+    if !s.plainText() {
+        // No rule matches: the filter skips the character.
+        s.pos = s.pos + 1
+    }
+}
+
+// comment reads `/* ... */`, if it is closed.
+func (s Ptr[splitter]) comment() bool {
+    val close = strings.Index(s.slice(s.pos + 2, s.data.Size()), "*/")
+    if close < 0 {
+        return false
+    }
+    val at = s.pos
+    s.pos = at + 2 + close + 2
+    s.emitText(s.slice(at, s.pos), at)
+    true
+}
+
+// lineComment reads `// ...` up to and with its line break, if it has one.
+func (s Ptr[splitter]) lineComment() bool {
+    val brk = strings.IndexAny(s.slice(s.pos + 2, s.data.Size()), "\r\n")
+    val stop = if (brk < 0) s.data.Size() else s.pos + 2 + brk
+    val i = if (s.at(stop) == '\r') stop + 1 else stop
+    if s.at(i) != '\n' {
+        return false
+    }
+    val at = s.pos
+    s.pos = i + 1
+    s.emitText(s.slice(at, i + 1), at)
+    true
+}
+
+// name is the end of the name starting at i (ActionSplitter's ID), or i when
+// none starts there.
+func (s Ptr[splitter]) name(i int) int {
+    if !isIdentStart(s.at(i)) {
+        return i
+    }
+    var j = i + 1
+    for j < s.data.Size() && isIdentPart(s.data[j]) {
+        j = j + 1
+    }
+    j
+}
+
+// assignment reads `WS? '=' e ';'` from i, e not starting with `=` and
+// holding no `;`: it returns e, where e starts and the position after the `;`.
+func (s Ptr[splitter]) assignment(i int) Option[assigned] {
+    var j = i
+    for j < s.data.Size() && isActionSpace(s.data[j]) {
+        j = j + 1
+    }
+    if s.at(j) != '=' || j + 1 >= s.data.Size() || s.data[j + 1] == '=' {
+        return None[assigned]()
+    }
+    val semi = strings.IndexByte(s.slice(j + 1, s.data.Size()), ';')
+    if semi < 0 {
+        return None[assigned]()
+    }
+    val k = j + 1 + semi
+    Some(assigned(s.slice(j + 1, k), j + 1, k + 1))
+}
+
+// assigned is the right side of an assignment, where it starts, and where
+// the text after its `;` starts.
+struct assigned(Rhs string, At int, After int)
+
+// reference reads an attribute reference at a `$`, trying ActionSplitter's
+// rules in order.
+func (s Ptr[splitter]) reference() bool {
+    val xStart = s.pos + 1
+    val xEnd = s.name(xStart)
+    if xEnd == xStart {
+        return false
+    }
+    val x = s.slice(xStart, xEnd)
+    // $x::y, then $x::y = e;
+    if s.at(xEnd) == ':' && s.at(xEnd + 1) == ':' {
+        val yEnd = s.name(xEnd + 2)
+        if yEnd > xEnd + 2 {
+            val y = s.slice(xEnd + 2, yEnd)
+            s.assignment(yEnd) match {
+                case Some(a) => s.add(ChunkSetNonLocal(x, y, a.Rhs), a.After, a.At)
+                case None() => s.add(ChunkNonLocal(x, y), yEnd, -1)
+            }
+            return true
+        }
+    }
+    // $x.y, unless a '(' follows.
+    if s.at(xEnd) == '.' {
+        val yEnd = s.name(xEnd + 1)
+        if yEnd > xEnd + 1 && s.at(yEnd) != '(' {
+            s.add(ChunkQualified(x, s.slice(xEnd + 1, yEnd)), yEnd, -1)
+            return true
+        }
+    }
+    s.assignment(xEnd) match {
+        case Some(a) => s.add(ChunkSetAttr(x, a.Rhs), a.After, a.At)
+        case None() => s.add(ChunkAttr(x), xEnd, -1)
+    }
+    true
+}
+
+// plainText reads ActionSplitter's TEXT: characters up to a `$` that starts
+// a name, `\$` read as `$`. It reports false when it reads nothing.
+func (s Ptr[splitter]) plainText() bool {
+    val start = s.pos
+    var buf = ""
+    var from = s.pos
+    for s.pos < s.data.Size() {
+        val c = s.data[s.pos]
+        if c == '\\' && s.at(s.pos + 1) == '$' {
+            buf = buf + s.slice(from, s.pos) + "$"
+            s.pos = s.pos + 2
+            from = s.pos
+        } else if c == '\\' && s.pos + 1 < s.data.Size() {
+            s.pos = s.pos + 2
+        } else if c == '$' && startsName(s.at(s.pos + 1)) {
+            break
+        } else if c == '\\' {
+            // A lone '\' at the end matches no alternative of TEXT.
+            break
+        } else {
+            s.pos = s.pos + 1
+        }
+    }
+    buf = buf + s.slice(from, s.pos)
+    if s.pos == start {
+        return false
+    }
+    s.emitText(buf, start)
+    true
+}
+
+// startsName is ActionSplitter's isIDStartChar: '_' or a letter, where a
+// byte outside ASCII counts as one (it starts a letter in most text).
+func startsName(c byte) bool = c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
+
+func isActionSpace(c byte) bool = c == ' ' || c == '\t' || c == '\n' || c == '\r'

@@ -254,6 +254,12 @@ func (r *PFXRecovery) enter(rule, invoking int32) {
 	})
 }
 
+// action and after run a code grammar's code, which the native flavor runs
+// in its rule functions only (see codeTables).
+func (r *PFXRecovery) action(a int32) {}
+
+func (r *PFXRecovery) after() {}
+
 // enterOuterAlt makes the rule being parsed the labeled alternative alt:
 // ANTLR replaces the rule's context with the alternative's, which keeps none
 // of its children.
@@ -634,6 +640,12 @@ func (r *PFXRecovery) parse(rule int) int32 {
 		t := PFXTransTarget[i]
 		switch PFXTransKind[i] {
 		case PFXKindEpsilon:
+			// A code grammar's action runs where ANTLR's generated code runs it.
+			if PFXHasCode {
+				if a := PFXStateAction[s]; a >= 0 {
+					r.action(a)
+				}
+			}
 		case PFXKindRule:
 			r.state = s
 			p.stack = append(p.stack, PFXTransArg[i])
@@ -865,6 +877,9 @@ func (r *PFXRecovery) sync(s int32, blockStart bool) {
 func (r *PFXRecovery) leave() (int32, int32) {
 	if r.e.pending != nil {
 		r.errorExit()
+	} else if PFXHasCode {
+		// A rule's after action runs at its end, unless it goes to its error exit.
+		r.after()
 	}
 	follow, root := r.exit()
 	if PFXMaxPrec > 0 {
@@ -998,7 +1013,7 @@ func recoveryTables(e env, align bool) string {
     ).AppendAll(if (align) ArrayOf(
         s"// ${x}AlignKinds are the automata of the kinds whose children are aligned, by rule << 8 | alt.",
         alignKinds,
-    ) else EmptyArray[string]()).MkString("\n") + "\n"
+    ) else EmptyArray[string]()).MkString("\n") + "\n" + codeTables(e)
 }
 
 // contextCode is PFXStateContext's encoding of step, the context step of an

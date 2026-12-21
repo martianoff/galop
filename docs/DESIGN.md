@@ -1113,6 +1113,93 @@ LL mode). On 200 corpus mutants and 200 editor-style edits, lexing included,
 a broken file takes 0.57 ms on average against 6.6 to 8.0 ms (two runs) for
 ANTLR's LL parse with a warm DFA, with a twentieth of the memory.
 
+### Code in parser rules
+
+ANTLR copies a grammar's code into its generated parser: embedded actions,
+rule arguments, return values and locals (fields of the rule's context),
+`@init` and `@after`, and attribute references (`$e.v`), which its
+`ActionTranslator` rewrites through the target's templates. galop reads and
+checks all of it, and the Go target's antlr flavor runs it.
+
+**Reading.** In a parser rule, `[...]` is an argument list, read with
+nested brackets and quotes as ANTLR's lexer reads `ARG_ACTION`; in a lexer
+rule it stays a set. The rule keeps its arguments, `returns`, `locals`, rule
+actions and each call's arguments as text with their positions, and the
+formatter prints them back. `ParseAttrDecls` reads a declaration list as
+ANTLR's `ScopeParser` does (`int x`, `x: int`, `x = 0`, commas inside
+brackets and quotes), and `SplitActionAt` splits code as ANTLR's
+`ActionSplitter` does: comments and strings are text, `\$` is a `$`, and
+`$x`, `$x.y`, `$x = e;`, `$x::y` and `$x::y = e;` are references (`$x.y(`
+is `$x` then text, as ANTLR reads a method call).
+
+**Resolving.** `ResolveCode` resolves each reference as the
+`ActionTranslator` does, against the rule's attributes and the outer
+alternative's tokens, rule references and labels (a left-recursive rule's
+whole rewrite, which ANTLR makes one alternative): an argument, return
+value or local of the rule, a predefined property (`$text`, `$start`,
+`$stop`, `$ctx`, `$parser`), then a token, label, list label or rule name;
+`$x.y` is a property of a token or rule, or a return value of a rule
+reference. `AttributeProblems` reports ANTLR's errors where `AttributeChecks`
+reports them, at ANTLR's position: in named actions, rule actions, actions and
+predicates (57, 63-67, 135), and for calls of rules with and without
+parameters (79, 80). A call's arguments are not checked by
+`AttributeChecks`; as in ANTLR, an unknown `$x.y` there is error 63 and other
+unknown references are dropped. **Not checked yet:** the conflicts between
+names (69-76, 136-143), for which ANTLR stops before generating; galop
+generates a parser, which may then not compile.
+
+**The network.** Each action and predicate keeps its text on the transition
+that runs it (`CodeSite`: state, rule, outer alternative), and each state
+its outer alternative, which says what the code there resolves against.
+
+**Running it (Go, antlr flavor).** The code is ANTLR's Go code: references
+use the same templates (`ctx(a)` is `localctx.(*XContext)` for the nearest
+labeled alternative's context, a getter for a label, a nil-checking closure
+for a token's property), the contexts are ANTLR's generated types and the
+`@members` are ANTLR's parser's, in the same package. Two orders matter, and
+the walk keeps both:
+
+```mermaid
+sequenceDiagram
+    participant Caller as caller's context
+    participant Walk as recovering walk
+    participant Rule as callee's context
+    Walk->>Caller: evaluate the call's arguments
+    Walk->>Rule: NewXContext(parser, parent, invoking state, args)
+    Walk->>Rule: EnterRule, then @init
+    Walk->>Rule: match tokens, call rules, run actions at their transitions
+    Walk->>Rule: set the stop token, then @after (not on an error exit)
+    Walk->>Caller: ExitRule, labels and implicit labels set
+```
+
+Implicit labels are set as ANTLR's generated code sets them: `_ID` for an
+unlabeled token that code of its outer alternative refers to, and for every
+token with a list label; `_r` for every call of a rule that code refers to.
+Before running code, the walk brings ANTLR's parser up to date: its state,
+current context and token stream position are those ANTLR's parser has
+there, so code that reads `p.GetTokenStream().LT(1)` or
+`p.GetParserRuleContext()` sees what it sees in ANTLR.
+
+The parse of such a grammar is the recovering walk alone, with LL
+prediction (ANTLR's default mode): the first pass's guessing, the repair and
+the LL rerun after an SLL failure would each run code a second time. The
+rule methods take the rule's arguments; `Parse<Rule>` stops at the first
+syntax error, after the code ANTLR runs before reporting it has run. The
+generated parser has no rule functions of its own then. On
+`differential/attrs`, whose actions format strings and read token text,
+that walk takes about 15% longer than ANTLR's generated parser (14.3 ms
+against 12.4 ms for 500 lines). **Not supported yet:** predicates (their
+evaluation in prediction) and arguments of a left-recursive rule (ANTLR
+passes them through each recursion context); the native flavor runs plain
+actions in its rule functions, as before, and rejects the rest; the Python
+antlr flavor falls back to ANTLR's own parser for such grammars, and the
+native Python and TypeScript modules reject them.
+
+`differential/attrs` compares the antlr flavor with ANTLR's Go target on a
+grammar with every kind of reference: what the actions see, in order, the
+tree, the return value and the syntax errors, on valid programs and 2000
+mutants, and what `Parse<Rule>` returns and runs before its error.
+
 ## Lexer (`lexgen`)
 
 Builds a DFA from the lexer ATN by subset construction over ordered configuration
