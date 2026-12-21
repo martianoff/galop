@@ -3,6 +3,21 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Added:** Unicode property escapes in lexer sets, `\p{...}` and
+  `\P{...}`, for every target and flavor: general categories (`\p{Lu}`,
+  `\p{Letter}`), scripts and blocks (`\p{Greek}`, `\p{Script=Latin}`,
+  `\p{InBasic_Latin}`), binary properties (`\p{Emoji}`, `\p{White_Space}`,
+  `\p{ID_Start}`), other enumerated properties as `name=value`, and ANTLR's
+  own sets (`\p{Extended_Pictographic}`, `\p{EmojiPresentation=EmojiDefault}`).
+  The sets and the names they go by are ANTLR 4.13.1's (Unicode 15.0),
+  generated with ANTLR's code from ICU4J 72.1 and checked against ANTLR's own
+  table. An unknown name is ANTLR's error 156, a property at either end of a
+  range its error 182 (see [design](docs/DESIGN.md#unicode-property-escapes)).
+  Grammars this blocked include openqasm's, Malloy's and the Cypher and SQL
+  grammars of bkn-foundry.
+
 ## 0.16.0
 
 - **Fixed:** the antlr flavor (Go and Python) gave galop's own ATN state

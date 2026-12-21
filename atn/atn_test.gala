@@ -68,6 +68,76 @@ func TestDecodeEscapes(t T) T {
     IsTrue(t3, DecodeCharSet(`z-a`).IsLeft())
 }
 
+// TestUnicodePropertyNames checks names as ANTLR 4.13.1 resolves them (each
+// size is what its UnicodeData gives), including the forms it does not
+// accept: a script's long name after `sc=`, a block's name without its
+// underscores.
+func TestUnicodePropertyNames(t T) T = RunCases[string, int](t,
+    (sub, name, want) => Eq(sub, UnicodeProperty(name).Map(_.Size()).GetOrElse(-1), want),
+    Case[string, int](Name = "Lu", Input = "Lu", Expected = 1831),
+    Case[string, int](Name = "Uppercase_Letter", Input = "Uppercase_Letter", Expected = 1831),
+    Case[string, int](Name = "general_category=lu", Input = "general_category=lu", Expected = 1831),
+    Case[string, int](Name = "L", Input = "L", Expected = 136104),
+    Case[string, int](Name = "Letter", Input = "Letter", Expected = 136104),
+    Case[string, int](Name = "Greek", Input = "Greek", Expected = 518),
+    Case[string, int](Name = "Script=Latin", Input = "Script=Latin", Expected = 1481),
+    Case[string, int](Name = "sc=Latn", Input = "sc=Latn", Expected = 1481),
+    Case[string, int](Name = "sc=Latin", Input = "sc=Latin", Expected = -1),
+    Case[string, int](Name = "InBasic_Latin", Input = "InBasic_Latin", Expected = 128),
+    Case[string, int](Name = "InBasic-Latin", Input = "InBasic-Latin", Expected = 128),
+    Case[string, int](Name = "inascii", Input = "inascii", Expected = 128),
+    Case[string, int](Name = "InBasicLatin", Input = "InBasicLatin", Expected = -1),
+    Case[string, int](Name = "White_Space", Input = "White_Space", Expected = 25),
+    Case[string, int](Name = "WHITE-SPACE", Input = "WHITE-SPACE", Expected = 25),
+    Case[string, int](Name = "Emoji", Input = "Emoji", Expected = 1424),
+    Case[string, int](Name = "ID_Start", Input = "ID_Start", Expected = 136345),
+    Case[string, int](Name = "EmojiPresentation=EmojiDefault", Input = "EmojiPresentation=EmojiDefault", Expected = 1205),
+    Case[string, int](Name = "Extended_Pictographic", Input = "Extended_Pictographic", Expected = 2744),
+    Case[string, int](Name = "EP", Input = "EP", Expected = 2744),
+    Case[string, int](Name = "ExtPict", Input = "ExtPict", Expected = 3537),
+    Case[string, int](Name = "Cs", Input = "Cs", Expected = 2048),
+    Case[string, int](Name = "Kelvin sign for k", Input = "\u212Aatakana", Expected = 321),
+    // Java lower-cases a dotted capital I to i and a combining dot.
+    Case[string, int](Name = "dotted capital I", Input = "\u0130nherited", Expected = -1),
+    Case[string, int](Name = "Any", Input = "Any", Expected = -1),
+    Case[string, int](Name = "Foo", Input = "Foo", Expected = -1),
+    Case[string, int](Name = "", Input = "", Expected = -1),
+)
+
+// TestDecodePropertyEscapes checks property escapes in sets: with other
+// characters, negated, and the union of several.
+func TestDecodePropertyEscapes(t T) T = RunCases[string, string](t,
+    (sub, body, want) => Eq(sub, DecodeCharSet(body).Fold((d) => d.Message, _.String()), want),
+    Case[string, string](Name = `\p{InBasic_Latin}`, Input = `\p{InBasic_Latin}`, Expected = "{0..127}"),
+    Case[string, string](Name = `\P{InBasic_Latin}`, Input = `\P{InBasic_Latin}`, Expected = "{128..1114111}"),
+    Case[string, string](Name = `\p{White_Space}`, Input = `\p{White_Space}`, Expected = "{9..13, 32, 133, 160, 5760, 8192..8202, 8232..8233, 8239, 8287, 12288}"),
+    Case[string, string](Name = `x\p{InLatin_1_Supplement}\p{InBasic_Latin}-`, Input = `x\p{InLatin_1_Supplement}\p{InBasic_Latin}-`, Expected = "{0..255}"),
+    Case[string, string](Name = `\p{InLatin_1_Supplement}-`, Input = `\p{InLatin_1_Supplement}-`, Expected = "{45, 128..255}"),
+    Case[string, string](Name = `\p{InMathematical_Alphanumeric_Symbols}`, Input = `\p{InMathematical_Alphanumeric_Symbols}`, Expected = "{119808..120831}"),
+)
+
+// TestPropertyEscapeErrors checks ANTLR 4.13.1's errors for property
+// escapes, message for message.
+func TestPropertyEscapeErrors(t T) T = RunCases[string, string](t,
+    (sub, body, want) => Eq(sub, DecodeCharSet(body).Fold((d) => d.Message, _.String()), want),
+    Case[string, string](Name = `\p{Foo}`, Input = `\p{Foo}`, Expected = `invalid escape sequence \p{Foo}`),
+    Case[string, string](Name = `a\p{Foo}b`, Input = `a\p{Foo}b`, Expected = `invalid escape sequence \p{Foo}`),
+    Case[string, string](Name = `\p`, Input = `\p`, Expected = `invalid escape sequence \p`),
+    Case[string, string](Name = `\p{}`, Input = `\p{}`, Expected = `invalid escape sequence \p{}`),
+    Case[string, string](Name = `\p{L`, Input = `\p{L`, Expected = `invalid escape sequence \p{L`),
+    Case[string, string](Name = `\pL`, Input = `\pL`, Expected = `invalid escape sequence \pL`),
+    Case[string, string](Name = `\pLu`, Input = `\pLu`, Expected = `invalid escape sequence \pLu`),
+    Case[string, string](Name = `\pLuu`, Input = `\pLuu`, Expected = `invalid escape sequence \pL`),
+    Case[string, string](Name = `a\p{L}-z`, Input = `a\p{L}-z`, Expected = `unicode property escapes not allowed in lexer charset range: [a\p{L}-z]`),
+    Case[string, string](Name = `a-\p{L}`, Input = `a-\p{L}`, Expected = `unicode property escapes not allowed in lexer charset range: [a-\p{L}]`),
+    Case[string, string](Name = `a-\p{Foo}`, Input = `a-\p{Foo}`, Expected = `invalid escape sequence \p{Foo}`),
+)
+
+// TestPropertyEscapeInLiteral checks that a literal has no property
+// escapes: ANTLR reports `\p` as an invalid escape there.
+func TestPropertyEscapeInLiteral(t T) T =
+    Eq(t, DecodeLiteral(`\p{L}`).Fold((d) => d.Message, (_) => ""), `invalid escape sequence \p`)
+
 // TestCaseInsensitiveRange checks the caseInsensitive expansion of a range,
 // a character being a range of one, against what ANTLR 4.13.1's
 // RangeBorderCharactersData makes of it: only the bounds are case-mapped.
@@ -98,7 +168,7 @@ func TestCaseInsensitiveRange(t T) T = RunCases[Tuple[int, int], string](t,
 // TestCaseInsensitiveSetExpandsEachRange checks that each range of a set is
 // expanded as written: `[A-Z[-\]]` matches both cases of A-Z, which the
 // merged range A-] (of mixed case) would not.
-func TestCaseInsensitiveSetExpandsEachRange(t T) T = DecodeCharSetRanges(`A-Z[-\]`) match {
+func TestCaseInsensitiveSetExpandsEachRange(t T) T = DecodeCharSetBody(`A-Z[-\]`).Map(_.Ranges) match {
     case Right(ranges) => {
         val t1 = Eq(t, CaseInsensitiveSet(ranges).String(), "{65..93, 97..122}")
         Eq(t1, CaseInsensitiveRange(65, 93).String(), "{65..93}")
@@ -207,7 +277,9 @@ func TestCompileErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "reversed range", Input = "grammar E;\ns : 'q' ;\nA : [z-a] ;\n", Expected = "507 3:5: reversed range z-a in set [z-a]"),
     Case[string, string](Name = "unknown escape", Input = "lexer grammar E;\nA : 'x' '\\q' ;\n", Expected = "156 2:9: invalid escape sequence \\q"),
     Case[string, string](Name = "malformed unicode escape", Input = "lexer grammar E;\nA : [\\u12] ;\n", Expected = "156 2:5: invalid escape sequence \\u12"),
-    Case[string, string](Name = "property escape", Input = "lexer grammar E;\nA : [\\p{L}] ;\n", Expected = "500 2:5: galop does not support unicode property escapes (\\p{...}) yet"),
+    Case[string, string](Name = "unknown property", Input = "lexer grammar E;\nA : [\\p{Foo}] ;\n", Expected = "156 2:5: invalid escape sequence \\p{Foo}"),
+    Case[string, string](Name = "property in a range", Input = "lexer grammar E;\nA : [a-\\p{L}] ;\n", Expected = "182 2:5: unicode property escapes not allowed in lexer charset range: [a-\\p{L}]"),
+    Case[string, string](Name = "property escape in a literal", Input = "lexer grammar E;\nA : '\\p{L}' ;\n", Expected = "156 2:5: invalid escape sequence \\p"),
     Case[string, string](Name = "empty literal", Input = "lexer grammar E;\nA : 'a' | '' ;\n", Expected = "174 2:11: string literals and sets cannot be empty: ''"),
     Case[string, string](Name = "empty set", Input = "lexer grammar E;\nA : [] ;\n", Expected = "174 2:5: string literals and sets cannot be empty: []"),
     Case[string, string](Name = "label on a block", Input = "grammar E;\ns : x=(A B | A) ;\nA : 'a' ;\nB : 'b' ;\n", Expected = "130 2:7: label x assigned to a block which is not a set"),
