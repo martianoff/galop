@@ -290,6 +290,13 @@ lists every merged pull request.
   entry edge that ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` keeps.
   `differential/preds` and `differential/attrs` cover them, with
   full-context predicates that read the next token.
+- **Performance:** the TypeScript `antlr` flavor makes ANTLR's contexts as
+  it parses, with a context maker per rule, where it used to build a native
+  tree and then walk it; its lexer keeps input classes in a plain array and
+  counts lines on the code points it already holds. It is no longer slower
+  than ANTLR's SLL parse on short inputs: on SigNoz's filter expressions it
+  went from 0.6× to 1.05× of `antlr4` with SLL prediction, on CEL from 0.9×
+  to 1.25× (see the [README](README.md) for the numbers).
 - **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
   -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
   listener and visitor ANTLR's TypeScript target generates on the `antlr4`

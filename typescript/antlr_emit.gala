@@ -83,7 +83,8 @@ func antlrParser(e penv, g g4.Grammar) string {
     }).MkString("\n")
     // The native parser's names stay in the module: it exports ANTLR's.
     val body = strings.ReplaceAll("\n" + parserBody(e), "\nexport ", "\n")
-    antlrHeader(g) + body + antlrRuntimeTemplate + antlrTables(e) +
+    val retry = if (e.rules.Exists((r) => itemsIn(e, r))) ctxRetryMethod else ""
+    antlrHeader(g) + body + fill(antlrRuntimeTemplate, "@CTXMETHODS@", ctxFinishers(e) + retry) + labelSetters(e) + antlrTables(e) +
         s"\n/**\n * ${antlrParserClass(g)} is ${antlrRecognizer(g)}, parsing with galop (see the module's comment).\n */\n" +
         s"export default class ${antlrParserClass(g)} extends _ANTLRParser {\n" + methods + "}\n"
 }
@@ -207,4 +208,210 @@ import _ANTLRParser, * as _A from "./@ANTLR@.js";
 export * from "./@ANTLR@.js";
 
 const EOF = -1;
+`
+
+// treeFinishers are _Parser's _fin<rule> methods, which the antlr flavor's
+// rule code finishes its nodes with (see finishCall): each finishes the
+// tree's node.
+func treeFinishers(e penv) string = "\n" + e.rules.Map((r) =>
+    s"  _fin${r.Index}(alt: number, start: number, mark: number, labs: number): number {\n" +
+        s"    return this._finish(${r.Index}, alt, start, mark, labs);\n  }\n").MkString("")
+
+// ctxFinishers are _CtxParser's _fin<rule> methods: each makes the node's
+// context, of the rule's class or its labeled alternative's, with its
+// children's contexts and tokens and its labels, as _Build leaves them.
+// Written for one rule, the context's class is known where its fields are
+// set, which keeps those sites monomorphic.
+func ctxFinishers(e penv) string = e.rules.Map((r) => ctxFinisher(e, r)).MkString("")
+
+// ctxFinisher is rule r's _fin<rule> method of _CtxParser
+// (ctxFinisherTemplate).
+func ctxFinisher(e penv, r atn.RuleIR) string {
+    val n = s"${r.Index}"
+    val ruleClass = "_A." + contextName(r.Name)
+    val alts = codegen.AltLabels(r)
+    val labeled = ruleLabelKinds(r).NonEmpty()
+    // A rule with labeled alternatives makes the context of the alternative
+    // the parse took (alt), or the rule's (0).
+    val create = if (alts.NonEmpty())
+        "    if (alt === 0) {\n" + fill(ctxRuleTemplate, "@IND@", "      ", "@CLASS@", ruleClass) +
+            alts.ZipWithIndex().Map((ai) => s"    } else if (alt === ${ai.V2 + 1}) {\n" + fill(ctxAltTemplate, "@CLASS@", "_A." + contextName(ai.V1))).MkString("") +
+            "    }\n"
+    else fill(ctxRuleTemplate, "@IND@", "    ", "@CLASS@", ruleClass)
+    // fill does not look into what it puts in: each part is filled first.
+    val part = (t string) => fill(t, "@N@", n)
+    val left = if (labeled) part(ctxLeftTemplate) else ""
+    fill(
+        ctxFinisherTemplate,
+        "@CHAIN@", if (e.recursive(r.Index)) part(ctxChainTemplate) else "",
+        "@PUSHED@", if (e.recursive(r.Index)) fill(ctxPushedTemplate, "@LEFT@", left, "@N@", n) else "",
+        "@NODELABEL@", if (labeled) part(ctxNodeLabelTemplate) else "",
+        "@TOKENLABEL@", if (labeled) part(ctxTokenLabelTemplate) else "",
+        "@CREATE@", create,
+        "@RULENAME@", r.Name,
+        "@N@", n,
+    )
+}
+
+// ctxFinisherTemplate is a rule's _fin<rule> method of _CtxParser: @CREATE@
+// makes the context, @CHAIN@ and @PUSHED@ take a left-recursive rule's
+// context before it as its first child, and the label templates set the
+// rule's labels.
+val ctxFinisherTemplate = `
+  _fin@N@(alt: number, start: number, mark: number, labs: number): number {
+    // @RULENAME@
+    const node = this.ctxs.length;
+    const kids = this.kids;
+    const nk = this.nk;
+    const antlr = this.antlr;
+    let first = mark;
+    let prev: _Any = null;
+@CHAIN@    const startToken = prev === null ? antlr[start] : null;
+    let ctx: _Any;
+@CREATE@@PUSHED@    const ls = this.labs;
+    for (let j = first; j < nk; j++) {
+      const k = kids[j];
+      if (k >= 0) {
+        const child = this.ctxs[k];
+        child.parentCtx = ctx;
+        child.invokingState = this.calls[k];
+        ctx.addChild(child);
+@NODELABEL@        continue;
+      }
+      const t = -1 - k;
+      const tok = antlr[t];
+      ctx.addTokenNode(tok);
+@TOKENLABEL@    }
+    const stop = this.pos - 1;
+    ctx.stop = stop >= 0 ? antlr[stop] : this.before;
+    ls.length = labs;
+    this.nk = mark;
+    this.chained = prev !== null;
+    this.ctxs.push(ctx);
+    this.rule.push(@N@);
+    this.nodeLabel.push(0);
+    return node;
+  }
+`
+
+// ctxRuleTemplate makes a rule's context. The classes are cast: their
+// declarations do not take null, which their constructors do.
+val ctxRuleTemplate = `@IND@ctx = new (@CLASS@ as _Any)(this.p, null, -1);
+@IND@ctx.start = startToken;
+`
+
+// ctxAltTemplate makes a labeled alternative's context, from what it copies
+// of the rule's (copyFrom).
+val ctxAltTemplate = `      ctx = new (@CLASS@ as _Any)(this.p, { parentCtx: null, invokingState: -1, start: startToken, stop: null, children: null });
+`
+
+// ctxChainTemplate finds the context before a left-recursive rule's
+// iteration: its first child, of the same rule.
+val ctxChainTemplate = `    if (nk > mark) {
+      const k = kids[mark];
+      if (k >= 0 && this.rule[k] === @N@) {
+        prev = this.ctxs[k];
+        first = mark + 1;
+      }
+    }
+`
+
+// ctxPushedTemplate makes the context before an iteration its first child,
+// as pushNewRecursionContext does.
+val ctxPushedTemplate = `    if (prev !== null) {
+@LEFT@      prev.parentCtx = ctx;
+      prev.invokingState = this.startStates[@N@];
+      ctx.start = prev.start;
+      ctx.addChild(prev);
+    }
+`
+
+// ctxLeftTemplate sets the label of the context before an iteration.
+val ctxLeftTemplate = `      const left = this.nodeLabel[kids[mark]];
+      if (left !== 0) {
+        _set@N@(this.p, ctx, left, prev);
+      }
+`
+
+// ctxNodeLabelTemplate sets a child context's label.
+val ctxNodeLabelTemplate = `        const lab = this.nodeLabel[k];
+        if (lab !== 0) {
+          _set@N@(this.p, ctx, lab, child);
+        }
+`
+
+// ctxTokenLabelTemplate sets a token's labels.
+val ctxTokenLabelTemplate = `      for (let i = labs; i < ls.length; i += 2) {
+        if (ls[i + 1] === t) {
+          _set@N@(this.p, ctx, ls[i], tok);
+        }
+      }
+`
+
+// labelSetters are, for each rule with labels, _set<rule>: _setLabel for
+// that rule's labels, with their fields named, for _CtxParser.
+func labelSetters(e penv) string = e.rules.Collect({ case r if ruleLabelKinds(r).NonEmpty() => {
+    val cases = ruleLabelKinds(r).ZipWithIndex().Map((li) => {
+        val field = strconv.Quote("_" + lexgen.TsAntlrName(li.V1.Name))
+        val number = s"${li.V2 + 1}"
+        val body = if (!li.V1.List) fill(setFieldTemplate, "@FIELD@", field)
+            else if (li.V1.Temps) fill(pushTempTemplate, "@FIELD@", field, "@NUMBER@", number)
+            else fill(pushTemplate, "@FIELD@", field)
+        "    case " + number + ":\n" + body + "      break;\n"
+    }).MkString("")
+    fill(labelSetterTemplate, "@N@", s"${r.Index}", "@RULENAME@", r.Name, "@CASES@", cases)
+}}).MkString("")
+
+// labelSetterTemplate is _set<rule>, with a case per label (@CASES@).
+val labelSetterTemplate = `
+// _set@N@ is _setLabel for rule @RULENAME@: it stores value under label
+// number lab of ctx.
+function _set@N@(p: _Any, ctx: _Any, lab: number, value: _Any): void {
+  switch (lab) {
+@CASES@  }
+}
+`
+
+// setFieldTemplate stores a label's value.
+val setFieldTemplate = `      ctx[@FIELD@] = value;
+`
+
+// pushTemplate adds a value to a list label.
+val pushTemplate = `      ctx[@FIELD@].push(value);
+`
+
+// pushTempTemplate adds a value to a list label after storing it in the
+// field ANTLR's generated code stores it in first (see _tempField).
+val pushTempTemplate = `      {
+        const temp = _tempField(p, ctx, @NUMBER@, value);
+        if (temp !== null) {
+          ctx[temp] = value;
+        }
+      }
+      ctx[@FIELD@].push(value);
+`
+
+// ctxRetryMethod is _CtxParser's _retryItem, for a parser with items (see
+// itemMethod): it drops the nodes the failed item made, which only ctxs,
+// rule and nodeLabel hold.
+val ctxRetryMethod = `
+  _retryItem(rule: (p: _Parser) => number, at: number, nodes: number, top: boolean): number {
+    if (!(this.sll && top && _galopItems.on)) {
+      throw _STOP;
+    }
+    this.ctxs.length = nodes;
+    this.rule.length = nodes;
+    this.nodeLabel.length = nodes;
+    this.stack.length = 1;
+    this.labs.length = 0;
+    this.kids = [];
+    this.nk = 0;
+    this.pos = at;
+    this.sll = false;
+    try {
+      return rule(this);
+    } finally {
+      this.sll = true;
+    }
+  }
 `

@@ -160,7 +160,9 @@ export default class @CLASS@ extends Lexer {
 @NAMES@
   // The input classes of the stream's code points, the stream they were read
   // from, and the code points they were read from (null when read through LA).
-  private _galopClasses: Int32Array = new Int32Array(0);
+  // The classes are a plain array: a typed array costs V8 more to allocate
+  // than a short input takes to lex.
+  private _galopClasses: number[] = [];
   private _galopInput: _Input | null = null;
   private _galopData: number[] | null = null;
 
@@ -232,6 +234,7 @@ val tsNextTokenTemplate = `  /**
       this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
     }
     const classes = this._galopClasses;
+    const data = this._galopData;
     const n = input.size;
     const interp = this._interp as unknown as _Sim;
     // The position is kept in locals and written to the input stream and the
@@ -271,12 +274,23 @@ val tsNextTokenTemplate = `  /**
           }
         }
         // Count lines as ANTLR's lexer does: one after each "\n".
-        for (let i = at; i < end; i++) {
-          if (this._galopCodePoint(input, i) === 10) {
-            line++;
-            column = 0;
-          } else {
-            column++;
+        if (data !== null) {
+          for (let i = at; i < end; i++) {
+            if (data[i] === 10) {
+              line++;
+              column = 0;
+            } else {
+              column++;
+            }
+          }
+        } else {
+          for (let i = at; i < end; i++) {
+            if (this._galopCodePoint(input, i) === 10) {
+              line++;
+              column = 0;
+            } else {
+              column++;
+            }
           }
         }
         if (ttype === 0) {
@@ -351,10 +365,10 @@ val tsLexerTailTemplate = `  // _galopCodePoint is the stream's code point i.
 }
 
 // _cpClasses is the input class of each code point of data, by index.
-function _cpClasses(data: readonly number[]): Int32Array {
-  const out = new Int32Array(data.length);
+function _cpClasses(data: readonly number[]): number[] {
+  const out: number[] = [];
   for (let i = 0; i < data.length; i++) {
-    out[i] = _classOf(data[i]);
+    out.push(_classOf(data[i]));
   }
   return out;
 }
@@ -362,13 +376,13 @@ function _cpClasses(data: readonly number[]): Int32Array {
 // _laClasses is the input class of each code point of input as its LA gives
 // it, which is what ANTLR's lexer matches; the input's position is left
 // where it was.
-function _laClasses(input: _Input): Int32Array {
+function _laClasses(input: _Input): number[] {
   const at = input.index;
-  const out = new Int32Array(input.size);
+  const out: number[] = [];
   for (let i = 0; i < input.size; i++) {
     input.seek(i);
     const c = input.LA(1);
-    out[i] = c < 0 ? 0 : _classOf(c);
+    out.push(c < 0 ? 0 : _classOf(c));
   }
   input.seek(at);
   return out;
