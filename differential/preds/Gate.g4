@@ -12,7 +12,7 @@ gstmt
     | ID ID ';'
     | 'kw' {Closed()}? ID ';'
     | 'kw' ID ID ';'
-    | 'n' INT {Small()}?<fail='too small'> ';'
+    | 'n' INT {Small()}?<fail='too\tsmall \u00e9'> ';'
     | 'e' gexpr ';'
     | 'c' gcc ';'
     | 'd' gcc 'e' ';'

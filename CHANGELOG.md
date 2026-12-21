@@ -16,6 +16,14 @@ lists every merged pull request.
   dataflow language whose predicates decide calls and names, which galop
   must parse no slower than ANTLR's SLL-then-LL route (see
   [design](docs/DESIGN.md#semantic-predicates)).
+- **Fixed:** in the Go target, a `<fail='...'>` message keeps its escapes as
+  text, as ANTLR's Go target writes it (`too\tsmall`, not a tab); a rule
+  that only a call's arguments name (`n[$l.text]`) gets its implicit label,
+  where the antlr flavor's walk left it nil; and an action or predicate at
+  the end of a binary alternative of a left-recursive rule keeps the loop
+  entry edge that ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` keeps.
+  `differential/preds` and `differential/attrs` cover them, with
+  full-context predicates that read the next token.
 - **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
   -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
   listener and visitor ANTLR's TypeScript target generates on the `antlr4`

@@ -3,8 +3,11 @@
 // decision's own rule and in rules it calls, before and after the
 // decision's first token, past an action, reading the rule's attributes or
 // the tokens around them, inside a loop and a left-recursive rule, with and
-// without a fail option, in SLL and in full-context prediction. Actions change what the predicates read as the
-// parse goes, and record what they saw in Trace.
+// without a fail option (a string's escapes kept as text, as ANTLR writes
+// them), in SLL and in full-context prediction (reading the next token, which
+// it reads where the decision starts), with an action ending a binary
+// alternative of a left-recursive rule. Actions change what the predicates
+// read as the parse goes, and record what they saw in Trace.
 grammar Preds;
 
 @parser::members {
@@ -46,7 +49,7 @@ stmt
     | expr ';' { tr("expr %s", $expr.text) }                                     # ExprStmt
     | 'if' expr stmt ('else' stmt)?                                              # If
     | '{' stmt* '}'                                                              # Block
-    | 'n' n=INT {$n.int > 2}?<fail='too small'> ';'                              # Small
+    | 'n' n=INT {$n.int > 2}?<fail='too\tsmall \'n\' \u00e9 \\'> ';'                              # Small
     | 'm' m=INT {$m.int % 2 == 0}?<fail={fmt.Sprintf("odd %s", $m.text)}> ';'    # Even
     | 'w' ({p.la(1) != "stop"}? ID | INT)+ ID? ';'                               # Words
     | 'g' tag[1] tag[0] ';'                                                      # Tags
@@ -57,11 +60,22 @@ stmt
     | 'p' list {Plus}? ID ';'                                                    # PItem
     | 'c' cc ';'                                                                 # COne
     | 'd' cc 'e' ';'                                                             # DTwo
+    | 'c3' cd ';'                                                                # CThree
+    | 'd4' cd 'e' ';'                                                            # DFour
+    | 'c5' ce ';'                                                                # CFive
+    | 'd6' ce 'e' ';'                                                            # DSix
     ;
 
 // cc's decision is an SLL conflict that full-context prediction settles,
 // with the predicate evaluated there.
 cc : {Plus}? ID | ID 'e' ;
+
+// cd's predicate reads the next token: full-context prediction evaluates it
+// with the input where the decision starts.
+cd : {p.la(1) != "e"}? ID | ID 'e' ;
+
+// ce's conflict shows tokens past where it starts.
+ce : {p.la(1) != ";"}? ID ID | ID ID 'e' ;
 
 tag[int k]
     : {$k > 0}? ID
@@ -72,7 +86,7 @@ tag[int k]
 list : ID (',' ID)* ;
 
 expr
-    : expr op=('*' | '/') expr
+    : expr op=('*' | '/') expr { tr("muldiv %s", $op.text) }
     | expr '+' {Plus}? expr
     | {!Keywords[p.la(1)]}? ID
     | INT
