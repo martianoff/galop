@@ -1,0 +1,256 @@
+package targets
+
+import (
+    "errors"
+    "os"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    "martianoff/gala/fs"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/tool"
+)
+
+// The tests here run the command line with the targets galop ships, to
+// check that `-check` reports for a grammar what generating it reports: the
+// same rejections (error 505), the same shortfalls (warning 509), at the same
+// positions, and nothing more.
+
+// runWith runs the command line with the targets galop ships on files.
+func runWith(files tool.Files, args Array[string]) tool.Outcome =
+    tool.Run(args, tool.Toolkit(Targets = All("9.9.9"), Files = files, Version = "9.9.9"))
+
+// dropWrites is files with every write dropped.
+func dropWrites(files tool.Files) tool.Files = tool.Files(
+    Read = files.Read,
+    Write = (path, content) => Success[Void](Void()),
+    Kind = files.Kind,
+)
+
+// oneFile is a file system with only the file at path, holding text, where
+// writes are dropped.
+func oneFile(path string, text string) tool.Files = tool.Files(
+    Read = (p) => if (p == path) Success(text) else Failure[string](errors.New("no such file")),
+    Write = (p, content) => Success[Void](Void()),
+    Kind = (p) => if (p == path) tool.RegularFile() else tool.Missing(),
+)
+
+// configurations are the -D options that pick each target and flavor galop
+// ships.
+func configurations() Array[Array[string]] = All("9.9.9").FlatMap((t) => {
+    val language = "-Dlanguage=" + t.Language()
+    t.Flavors() match {
+        case Array() => ArrayOf(ArrayOf(language))
+        case flavors => flavors.Map((f) => ArrayOf(language, "-Dflavor=" + f))
+    }
+})
+
+// corpus is every grammar of the corpus and of the differential tests.
+func corpus() Array[string] {
+    val root = repositoryRoot(".", 4)
+    return ArrayOf("testdata/grammars/*.g4", "differential/*/*.g4", "differential/*/*/*.g4")
+        .FlatMap((pattern) => fs.Glob(root + "/" + pattern).GetOrElse(EmptyArray[string]()))
+}
+
+// repositoryRoot is dir or the nearest of its parents, up to levels above
+// it, that holds the corpus: Bazel runs the test in this package's
+// directory of its runfiles.
+func repositoryRoot(dir string, levels int) string =
+    if (fs.Exists(dir + "/testdata/grammars") || levels == 0) dir else repositoryRoot(dir + "/..", levels - 1)
+
+// TestCheckAgreesWithGenerationOnTheCorpus checks, for every target and
+// flavor, that `-check` and generation report the same on every grammar of
+// the corpus and of the differential tests, and that `-check` says something
+// about each: "ok" or a diagnostic. Bazel runs it with the grammars as data
+// (`bazel test //targets:targets_test`); `gala test` runs tests in a build
+// workspace without them, so there it is skipped.
+func TestCheckAgreesWithGenerationOnTheCorpus(t T) T {
+    val grammars = corpus()
+    val underBazel = os.Getenv("TEST_SRCDIR") != ""
+    if grammars.IsEmpty() && !underBazel {
+        return t.Skip()
+    }
+    val t1 = EqMsg(t, grammars.Size() >= 40, true, s"grammars found: ${grammars.Size()}")
+    configurations().FoldLeft(t1, (acc, cfg) => {
+        val name = cfg.MkString(" ")
+        val common = cfg.Append("-message-format").Append("gnu")
+        val checked = runWith(dropWrites(tool.OSFiles()), common.Append("-check").AppendAll(grammars))
+        val generated = runWith(dropWrites(tool.OSFiles()), common.Append("-o").Append("agreement-out").AppendAll(grammars))
+        val a1 = EqMsg(acc, checked.Stderr, generated.Stderr, name)
+        val a2 = EqMsg(a1, checked.ExitCode, generated.ExitCode, name)
+        grammars.FoldLeft(a2, (a, path) => EqMsg(a,
+            strings.Contains(checked.Stdout, path + ": ok") || strings.Contains(checked.Stderr, path + ":"), true, name + ": " + path))
+    })
+}
+
+// RejectCase is a grammar file and the options of one run.
+struct RejectCase(Path string, Src string, Options string = "")
+
+// deepLexer is a lexer grammar whose start state calls rules four deep.
+val deepLexer = "lexer grammar Deep;\nA : B ;\nfragment B : C ;\nfragment C : D ;\nfragment D : 'x' ;\n"
+
+// plain is a combined grammar every target accepts.
+val plain = "grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n"
+
+// withCode has an action in a parser rule.
+val withCode = "grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ ;\n"
+
+// apiClash has a labeled alternative named like a rule.
+val apiClash = "grammar G;\ns : mul EOF # Mul ;\nmul : ID ;\nID : [a-z]+ ;\n"
+
+// labels has a rule with more labels than a Go node numbers.
+val labels = "grammar G;\ns : " + ArrayTabulate(256, (i) => s"a$i=ID").MkString(" ") + " EOF ;\nID : [a-z]+ ;\n"
+
+// failed is error 505 at a grammar's name.
+func failed(at string, language string, msg string) string = s"error(505): $at: $language code generation failed: $msg\n"
+
+// incomplete is warning 509 at a grammar's name.
+func incomplete(at string, language string, msg string) string = s"warning(509): $at: $language code generation is incomplete: $msg\n"
+
+// TestCheckReportsWhatGenerationReports checks, for each kind of rejection
+// and shortfall of each target, that `-check` reports it with generation's
+// message, at the grammar's name, and that generation reports the same.
+func TestCheckReportsWhatGenerationReports(t T) T = RunCases[RejectCase, string](t,
+    (sub, in, want) => {
+        val files = oneFile(in.Path, in.Src)
+        val options = if (in.Options == "") EmptyArray[string]() else ArrayOf(strings.Split(in.Options, " ")...)
+        val checked = runWith(files, options.Append("-check").Append(in.Path))
+        val generated = runWith(files, options.Append("-o").Append("out").Append(in.Path))
+        Eq(Eq(sub, checked.Stderr, want), generated.Stderr, want)
+    },
+    Case[RejectCase, string](
+        Name = "Go: nativePackage without the antlr flavor",
+        Input = RejectCase("G.g4", plain, "-DnativePackage=example.com/x"),
+        Expected = failed("G.g4:1:8", "Go", "nativePackage=example.com/x needs flavor=antlr: it adds a converter to the antlr flavor's output"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: rule arguments in the native flavor",
+        Input = RejectCase("G.g4", "grammar G;\ns : e[1] EOF ;\ne[int d] : ID ;\nID : [a-z]+ ;\n"),
+        Expected = failed("G.g4:1:8", "Go", "Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules e); flavor=antlr does"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: actions in a grammar with predicates in the native flavor",
+        Input = RejectCase("G.g4", "grammar G;\ns : {p}? ID {x} EOF ;\nID : [a-z]+ ;\n"),
+        Expected = failed("G.g4:1:8", "Go", "Go target: the native flavor does not support actions in a grammar with semantic predicates yet (rules s); flavor=antlr does"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: a converter for a grammar with predicates",
+        Input = RejectCase("G.g4", "grammar G;\ns : {p}? ID EOF ;\nID : [a-z]+ ;\n", "-Dflavor=antlr -DnativePackage=example.com/x"),
+        Expected = failed("G.g4:1:8", "Go", "Go target: nativePackage: the converter to the native tree does not evaluate semantic predicates, which this grammar has"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: arguments of a left-recursive rule",
+        Input = RejectCase("G.g4", "grammar G;\ns : e[1] EOF ;\ne[int d] : e[$d] '+' ID | ID ;\nID : [a-z]+ ;\n", "-Dflavor=antlr"),
+        Expected = failed("G.g4:1:8", "Go", "Go target: arguments of a left-recursive rule are not supported yet: e"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: too many labels",
+        Input = RejectCase("G.g4", labels),
+        Expected = failed("G.g4:1:8", "Go", "Go target: a rule may have at most 255 labels: s"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: entry names clash",
+        Input = RejectCase("G.g4", "grammar G;\ns : x xWithRecovery EOF ;\nx : ID ;\nxWithRecovery : ID ;\nID : [a-z]+ ;\n"),
+        Expected = failed("G.g4:1:8", "Go", "Go target: rules x and xWithRecovery both get the name ParseXWithRecovery; rename one of them"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: a bad lexerDepth",
+        Input = RejectCase("G.g4", plain, "-DlexerDepth=0"),
+        Expected = failed("G.g4:1:8", "Go", "lexerDepth must be a positive number, not '0'"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go: a lexer start state past the depth",
+        Input = RejectCase("Deep.g4", deepLexer, "-DlexerDepth=2"),
+        Expected = failed("Deep.g4:1:14", "Go", "the lexer's start state needs rule calls deeper than 2"),
+    ),
+    Case[RejectCase, string](
+        Name = "Go antlr: a lexer start state past the depth",
+        Input = RejectCase("Deep.g4", deepLexer, "-Dflavor=antlr -DlexerDepth=1"),
+        Expected = failed("Deep.g4:1:14", "Go", "the lexer's start state needs rule calls deeper than 1"),
+    ),
+    Case[RejectCase, string](
+        Name = "Python3: entry names clash",
+        Input = RejectCase("G.g4", "grammar G;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n", "-Dlanguage=Python3"),
+        Expected = failed("G.g4:1:8", "Python3", "Python3 target: rules x and x_with_recovery both get the name parse_x_with_recovery; rename one of them"),
+    ),
+    Case[RejectCase, string](
+        Name = "Python3 native: typed API names clash",
+        Input = RejectCase("G.g4", apiClash, "-Dlanguage=Python3 -Dflavor=native -no-listener"),
+        Expected = failed("G.g4:1:8", "Python3", "Python3 target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them"),
+    ),
+    Case[RejectCase, string](
+        Name = "Python3 native: a parser grammar without tokenVocab",
+        Input = RejectCase("P.g4", "parser grammar P;\ns : A EOF ;\n", "-Dlanguage=Python3 -Dflavor=native"),
+        Expected = "warning(125): P.g4:2:4: implicit definition of token A in parser\n" +
+            failed("P.g4:1:15", "Python3", "Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
+    ),
+    Case[RejectCase, string](
+        Name = "Python3: a lexer start state past the depth",
+        Input = RejectCase("Deep.g4", deepLexer, "-Dlanguage=Python3 -DlexerDepth=1"),
+        Expected = failed("Deep.g4:1:14", "Python3", "the lexer's start state needs rule calls deeper than 1"),
+    ),
+    Case[RejectCase, string](
+        Name = "Python3 native: code in a parser rule",
+        Input = RejectCase("G.g4", withCode, "-Dlanguage=Python3 -Dflavor=native"),
+        Expected = incomplete("G.g4:1:8", "Python3", "Python3 target: the native parser module raises NotImplementedError when imported: actions, predicates, rule arguments, return values, locals, @init and @after are not supported: s"),
+    ),
+    Case[RejectCase, string](
+        Name = "Python3 antlr: code in a parser rule runs in ANTLR's parser",
+        Input = RejectCase("G.g4", withCode, "-Dlanguage=Python3"),
+        Expected = "",
+    ),
+    Case[RejectCase, string](
+        Name = "TypeScript: typed API names clash",
+        Input = RejectCase("G.g4", apiClash, "-Dlanguage=TypeScript -no-listener"),
+        Expected = failed("G.g4:1:8", "TypeScript", "TypeScript target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them"),
+    ),
+    Case[RejectCase, string](
+        Name = "TypeScript: a parser grammar without tokenVocab",
+        Input = RejectCase("P.g4", "parser grammar P;\ns : A EOF ;\n", "-Dlanguage=TypeScript"),
+        Expected = "warning(125): P.g4:2:4: implicit definition of token A in parser\n" +
+            failed("P.g4:1:15", "TypeScript", "TypeScript target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
+    ),
+    Case[RejectCase, string](
+        Name = "TypeScript: a lexer start state past the depth",
+        Input = RejectCase("Deep.g4", deepLexer, "-Dlanguage=TypeScript -DlexerDepth=1"),
+        Expected = failed("Deep.g4:1:14", "TypeScript", "the lexer's start state needs rule calls deeper than 1"),
+    ),
+    Case[RejectCase, string](
+        Name = "TypeScript antlr: a lexer start state past the depth",
+        Input = RejectCase("Deep.g4", deepLexer, "-Dlanguage=TypeScript -Dflavor=antlr -DlexerDepth=1"),
+        Expected = failed("Deep.g4:1:14", "TypeScript", "the lexer's start state needs rule calls deeper than 1"),
+    ),
+    Case[RejectCase, string](
+        Name = "TypeScript antlr: code in a parser rule runs in ANTLR's parser",
+        Input = RejectCase("G.g4", withCode, "-Dlanguage=TypeScript -Dflavor=antlr"),
+        Expected = "",
+    ),
+    Case[RejectCase, string](
+        Name = "TypeScript: code in a parser rule",
+        Input = RejectCase("G.g4", withCode, "-Dlanguage=TypeScript"),
+        Expected = incomplete("G.g4:1:8", "TypeScript", "TypeScript target: the parser module throws an Error when imported: actions, predicates, rule arguments, return values, locals, @init and @after are not supported: s"),
+    ),
+    Case[RejectCase, string](
+        Name = "Java: a parser grammar without tokenVocab",
+        Input = RejectCase("P.g4", "parser grammar P;\ns : A EOF ;\n", "-Dlanguage=Java"),
+        Expected = "warning(125): P.g4:2:4: implicit definition of token A in parser\n" +
+            failed("P.g4:1:15", "Java", "Java target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
+    ),
+    Case[RejectCase, string](
+        Name = "Java: code in a parser rule",
+        Input = RejectCase("G.g4", withCode, "-Dlanguage=Java"),
+        Expected = failed("G.g4:1:8", "Java", "galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules s) yet"),
+    ),
+    Case[RejectCase, string](
+        Name = "Java: a lexer start state past the depth",
+        Input = RejectCase("Deep.g4", deepLexer, "-Dlanguage=Java -DlexerDepth=1"),
+        Expected = failed("Deep.g4:1:14", "Java", "the lexer's start state needs rule calls deeper than 1"),
+    ),
+    Case[RejectCase, string](
+        Name = "Java: typed API names clash",
+        Input = RejectCase("G.g4", apiClash, "-Dlanguage=Java -no-listener"),
+        Expected = failed("G.g4:1:8", "Java", "Java target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them"),
+    ),
+    Case[RejectCase, string](Name = "Java: a combined grammar", Input = RejectCase("G.g4", plain, "-Dlanguage=Java"), Expected = ""),
+)

@@ -77,9 +77,18 @@ func (t typescriptTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.O
 // Generate writes the lexer of a lexer or combined grammar and the parser of
 // a combined or parser grammar. The native parser reads the native lexer's
 // tokens (a parser grammar's, those of the lexer grammar its tokenVocab
-// option names); the antlr flavor's reads ANTLR's token stream.
+// option names); the antlr flavor's reads ANTLR's token stream. It rejects
+// what Check lists.
 func (t typescriptTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
-    if (antlrFlavor(opts)) generateANTLR(in, opts) else in.Compiled.Lexer match {
+    t.Check(in.Grammar, in.Compiled, opts) match {
+        case Array() => if (antlrFlavor(opts)) generateANTLR(in, opts) else generateNative(in, opts)
+        case problems => Left(problems)
+    }
+
+// generateNative is Generate for the native flavor, for a grammar Check
+// accepts.
+func generateNative(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
+    in.Compiled.Lexer match {
         case Some(_) => {
             val name = lexerFileName(in.Grammar)
             val lexer = lexgen.NativeTypeScriptLexerFile(in, opts, name)
@@ -120,6 +129,20 @@ func (t typescriptTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Optio
             case None() => clashes
         }
     }
+}
+
+// Shortfalls is, in the native flavor, why the parser module of a grammar
+// with code only throws an Error when imported (see nativeParserFile). The
+// antlr flavor's parser of such a grammar is ANTLR's own, which runs the
+// code: nothing is left out there.
+func (t typescriptTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
+    if (!antlrFlavor(opts) && c.Parser.IsDefined()) stubbed(unsupported(g, c.Rules)) else EmptyArray[string]()
+
+// stubbed is Shortfalls' message for a parser module that throws with
+// problems, if any.
+func stubbed(problems Array[string]) Array[string] = problems match {
+    case Array() => EmptyArray[string]()
+    case _ => ArrayOf(s"TypeScript target: the parser module throws an Error when imported: ${problems.MkString("; ")}")
 }
 
 // noVocab is Generate's error for a parser grammar without the tokenVocab

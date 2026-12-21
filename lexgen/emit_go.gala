@@ -47,15 +47,20 @@ func buildDFA(in codegen.Input, opts codegen.Options) Either[Array[string], DFA]
     }
 }
 
-// Problems are the reasons buildDFA gives, for every target, before it
-// builds anything: a bad `lexerDepth` define, and what the lexer ATN uses
-// that galop's lexers do not support (see NewModel). A grammar without lexer
-// rules has none. Targets list them in their Check.
+// Problems are the reasons buildDFA gives, for every target, without
+// building the DFA: a bad `lexerDepth` define, what the lexer ATN uses that
+// galop's lexers do not support (see NewModel), and a start state that needs
+// rule calls deeper than the depth the DFA is built to (see Build). A grammar
+// without lexer rules has none. Targets list them in their Check; what
+// buildDFA can still fail on past these is a galop bug.
 func Problems(c atn.Compiled, channels Array[string], opts codegen.Options) Array[string] = c.Lexer match {
     case None() => EmptyArray[string]()
     case Some(lexer) => lexerDepth(opts) match {
         case Left(msg) => ArrayOf(msg)
-        case Right(_) => NewModel(lexer, channels).Fold((errs) => errs, (_) => EmptyArray[string]())
+        case Right(dfaOpts) => NewModel(lexer, channels).Fold(
+            (errs) => errs,
+            (m) => startProblem(Sim(m, dfaOpts.MaxDepth).starts(), dfaOpts.MaxDepth),
+        )
     }
 }
 

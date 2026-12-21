@@ -5,6 +5,19 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** `-check` printed "ok" for grammars whose generation then
+  failed or came out incomplete. It now reports, for every target and
+  flavor, everything generation rejects, with generation's message and
+  position (error 505): a lexer whose start state needs rule calls deeper
+  than `lexerDepth` was the case it missed. Each target's generation now
+  starts with the check `-check` runs, so the two cannot drift apart. What
+  generation writes but leaves incomplete is a new warning, 509, both after
+  generating and under `-check`: the native Python or TypeScript parser
+  module of a grammar with actions or predicates, which only raises an error
+  when loaded. Under `-Werror` it stops the grammar, as other
+  warnings do. A new test runs `-check` and generation over the corpus and
+  the differential grammars for every target and flavor and compares what
+  they report.
 - **Performance:** a Go parser of a grammar with semantic predicates starts
   with a pass in SLL mode, as one without predicates does, when its entry
   rule ends with EOF and the grammar runs no code but predicates; LL mode
