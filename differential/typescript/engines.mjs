@@ -166,8 +166,8 @@ async function runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) 
   const native = await load(galopDir, base + "_lexer");
   const parser = await load(galopDir, base + "_parser");
   const parse = parser["parse" + start[0].toUpperCase() + start.slice(1)];
-  const FlavorLexer = (await load(flavorDir, base + "GalopLexer")).default;
-  const FlavorParser = (await load(flavorDir, base + "GalopParser")).default;
+  const FlavorLexer = (await load(flavorDir, grammar + "GalopLexer")).default;
+  const FlavorParser = (await load(flavorDir, grammar + "GalopParser")).default;
   const rule = (p) => (typeof p[start] === "function" ? p[start]() : p[start + "_"]());
 
   // Each engine returns its count of syntax errors. In two stages, the
