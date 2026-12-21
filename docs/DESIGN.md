@@ -1123,7 +1123,8 @@ ANTLR copies a grammar's code into its generated parser: embedded actions,
 rule arguments, return values and locals (fields of the rule's context),
 `@init` and `@after`, and attribute references (`$e.v`), which its
 `ActionTranslator` rewrites through the target's templates. galop reads and
-checks all of it, and the Go target's antlr flavor runs it.
+checks all of it, and the Go target's antlr flavor and the native TypeScript
+parser run it.
 
 **Reading.** In a parser rule, `[...]` is an argument list, read with
 nested brackets and quotes as ANTLR's lexer reads `ARG_ACTION`; in a lexer
@@ -1198,12 +1199,86 @@ rule (ANTLR passes them through each recursion context); the native flavor
 runs plain actions in its rule functions, as before, and rejects the rest
 (and actions in a grammar with predicates); the Python
 antlr flavor falls back to ANTLR's own parser for such grammars, and the
-native Python and TypeScript modules reject them.
+native Python modules reject them.
 
 `differential/attrs` compares the antlr flavor with ANTLR's Go target on a
 grammar with every kind of reference: what the actions see, in order, the
 tree, the return value and the syntax errors, on valid programs and 2000
 mutants, and what `Parse<Rule>` returns and runs before its error.
+
+**Running it (TypeScript).** The native TypeScript parser of a code grammar
+is ANTLR's TypeScript target as far as the code can see, on a runtime of
+its own in the module (`typescript/code_runtime.gala`) that mirrors the
+parts of ANTLR's `antlr4` package the code reads:
+
+- The code is ANTLR's TypeScript translation of it (TypeScript.stg):
+  `$x` of an argument, return value or local is `localctx.x`, a label
+  `localctx._x`, `$x.text` of a token `(localctx._x != null ?
+  localctx._x.text : undefined)`, of a rule `this._input.getText(new
+  Interval(...))`, `$x::y` `(this.getInvokingContext(i) as XContext).y`,
+  with `localctx` cast to the alternative's context class in a rule with
+  labeled alternatives. Each action, predicate, fail option, `@init`,
+  `@after` and call's arguments is a case of a method of the parser class
+  (`_galopAction`, `_galopSempred`, ...) that the walk calls where ANTLR's
+  generated code runs it.
+- The parser class is `<Grammar>Parser`, with ANTLR's token and rule
+  constants, `literalNames`, `symbolicNames`, `ruleNames`, the `@members`,
+  and the members of ANTLR's `Parser` code calls: `_input` (also
+  `getTokenStream()`), whose `LT`, `LA`, `get`, `getText` and
+  `getHiddenTokensToLeft/Right` read the tokens as ANTLR's
+  `CommonTokenStream` does (hidden tokens included, filling the stream
+  where ANTLR's would); `_ctx`, `state` (ANTLR's ATN state number),
+  `getCurrentToken`, `notifyErrorListeners`, `precpred`, `getPrecedence`,
+  `getInvokingContext`, `getRuleInvocationStack`, `buildParseTrees` and
+  `syntaxErrorsCount`. A token is ANTLR's `Token`, with its type, channel,
+  start, stop, token index, line, column and text (no
+  `charPositionInLine`, as in ANTLR's runtime, so `$x.pos` is
+  `undefined`).
+- The contexts are classes named and declared as ANTLR's (`ExprContext`
+  and `AddContext extends ExprContext`, with the attributes and labels as
+  fields), built as ANTLR's runtime builds them: `enterRule`,
+  `enterOuterAlt`, `enterRecursionRule`, `pushNewRecursionContext` and
+  `unrollRecursionContexts`, with their start, stop, invoking state, error
+  nodes and exception (`NoViableAltException`, `InputMismatchException`,
+  `FailedPredicateException`). Labels and implicit labels are set as in the
+  Go target, where a call's arguments count as code of its alternative.
+- `notifyErrorListeners` reports a syntax error where the code calls it,
+  at the current token or the one it names; `parse<Rule>` stops there as at
+  any first syntax error.
+
+The walk, prediction and error recovery are those of grammars without code,
+the same template with lines marked for code grammars only (`/*P*/`) or
+for the others (`/*p*/`), so that a grammar without code gets the module it
+got before. A grammar with code has no rule functions, decisions or first
+pass. **Rejected:** the superClass and contextSuperClass options (the
+classes they name extend ANTLR's `Parser` and `ParserRuleContext`), the
+TokenLabelType option, arguments of a left-recursive rule (ANTLR's
+recursion contexts get none), a rule or alternative whose context class
+would be `ParserRuleContext` or `RuleContext`, and an attribute named like
+a member of every context (`depth`, `start`, `children`, ...), which ANTLR
+generates and TypeScript rejects. **Differences from ANTLR:** a set or
+wildcard with a list label (`ops+=('*'|'/')`) is appended directly, so its
+context has no `_tset<n>` field (n is the set's index among the grammar's
+tokens, which code cannot name) nor the `_s<type>` fields ANTLR declares and
+never sets; `$x::y = e` casts to the rule's context class, where ANTLR's
+template writes `yContext` (a cast TypeScript erases, but one that does not
+compile with type checks); the parser has `tokenStream` and
+`getNumberOfSyntaxErrors()` besides ANTLR's names, as antlr4ng's has; and a
+`<fail='...'>` message is the text ANTLR's template writes for it, its
+escapes kept as text (`too\tsmall`), as in ANTLR.
+
+`differential/typescript` compares it with ANTLR's TypeScript target on
+`Code.g4`, a grammar with every kind of reference, actions that record
+what they see, `notifyErrorListeners`, and predicates of every kind (on
+members, the next tokens, attributes and state that actions change, with
+fail options, in SLL, full-context and left-recursive decisions): the
+trace, every context with its class, tokens, invoking state, exception,
+attributes and labels, and every error, on its programs and 3,000 mutants,
+and `parse<Rule>`'s first error with the trace up to it. Quint's grammar,
+whose actions report errors, gives ANTLR's contexts and errors on its 220
+example and test files and 2,000 mutants. On `Code.g4`, whose actions
+format strings, the parse takes about 20% longer than ANTLR's in its
+default mode.
 
 ### Semantic predicates
 
@@ -1221,7 +1296,9 @@ evaluates it (`parser_atn_simulator.go`):
   alternative, so prediction collects no predicate there; galop keeps that
   action, with no code, in grammars with predicates.
 - **Full context** evaluates a collected predicate at once, with the input
-  at the decision's start: a failing path is dropped.
+  at the decision's start: a failing path is dropped. (ANTLR's JavaScript
+  runtime too seeks its input back to the decision's start, from the token
+  where SLL prediction met its conflict.)
 - **SLL** ANDs it into the configuration's semantic context. Where a state
   accepts, or conflicts with LL fallback, the predicates are evaluated
   (`predicateDFAState`): an alternative passes if one of its configurations
@@ -1264,9 +1341,19 @@ syntax error, evaluating predicates again, so they should have no side
 effects. The converter to the native tree (`nativePackage`) aligns ANTLR's
 tree without evaluating predicates, so a grammar with them gets none.
 
+**TypeScript.** The native TypeScript parser evaluates predicates as above,
+where ANTLR's JavaScript runtime does, its prediction calling the parser
+class's `_galopSempred` with the context ANTLR passes (the rule's, for a
+predicate that reads attributes, else none). A path past an action or a
+predicate does not count as one leading straight back to a left-recursive
+rule's loop entry (ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` checks
+fixed shapes that an action breaks), which Quint's grammar, with an action
+ending a binary alternative, showed.
+
 **Differences from ANTLR.** How often a predicate is evaluated can differ:
-ANTLR's closure order and busy set are not galop's, and ANTLR's Go runtime
-evaluates the predicates of a conjunction in the order of a hash set.
+ANTLR's closure order and busy set are not galop's, and ANTLR's Go and
+JavaScript runtimes evaluate the predicates of a conjunction in the order of
+a hash set.
 Predicates with side effects can therefore see different counts; the
 checks below found none in their grammars.
 
@@ -2085,8 +2172,10 @@ flowchart LR
   builds its decisions' DFAs from nothing, and the `ParseError`s
   `parse<Rule>WithRecovery` returns carry no stack trace: together they made
   recovering from an error several times slower than ANTLR's SLL parse.
-- A grammar with an action or a predicate gets a parser module that throws
-  an `Error`, with the reasons, when imported.
+- A grammar with code in its parser rules gets ANTLR's parser and context
+  classes, and its code runs as in ANTLR (see [code in parser
+  rules](#code-in-parser-rules)); one with what that rejects gets a parser
+  module that throws an `Error`, with the reasons, when imported.
 
 It is checked against ANTLR 4.13.1's TypeScript target on the `antlr4` npm
 package (4.13.2) by `//differential/typescript`, with a hermetic Node.js

@@ -233,6 +233,44 @@ def ts_port_test(name, parsers, grammar_name, port, samples):
         deps = ["@rules_python//python/runfiles"],
     )
 
+def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000):
+    """Checks galop's native TypeScript parser of a grammar with code against ANTLR's.
+
+    It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
+    (ts_parsers), and runs code_test.mjs over the programs and mutants of
+    them with the antlr4 runtime as `<name>_test`: the code's trace, the
+    contexts and the errors must be ANTLR's.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the combined grammar's label.
+      grammar_name: the name the grammar declares.
+      start: the entry rule.
+      args: the entry rule's arguments, a JSON array.
+      programs: a file of programs, one a line.
+      mutants: how many mutants of the programs to parse too.
+    """
+    ts_parsers(name, grammar, grammar_name)
+    files, data = _files(name, grammar_name, False)
+    py_test(
+        name = name + "_test",
+        size = "medium",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
+               ["--file", "code_test.mjs=$(rlocationpath :code_test.mjs)", "--",
+                "code_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start, "'" + args + "'",
+                "rloc:$(rlocationpath " + programs + ")", str(mutants)],
+        data = data + [
+            _NODE,
+            ":code_test.mjs",
+            programs,
+            "@npm_antlr4//:files",
+            "@npm_antlr4//:package.json",
+        ],
+        deps = ["@rules_python//python/runfiles"],
+    )
+
 def ts_lexer_test(name, grammar, grammar_name, inputs, defines = []):
     """Checks galop's native TypeScript lexer of a lexer grammar against ANTLR's.
 

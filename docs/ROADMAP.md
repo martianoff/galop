@@ -191,7 +191,7 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 | Go | done | ANTLR's Go runtime |
 | Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
 | Java | ANTLR's reference target, the most used. In stages, each checked against ANTLR's Java runtime: the native lexer (done: ANTLR's tokens and errors, see the README for its speed), the native parser, error recovery, the `antlr` flavor (ANTLR's `ParserRuleContext`s, for code that walks them), then the Go target's prediction speedups where they pay on the JVM | ANTLR's Java runtime |
-| TypeScript / JavaScript | native flavor done: ANTLR's tokens, trees, first error and error recovery, 1.5× to 6.6× ANTLR at its fastest (see the README); the `antlr` flavor (ANTLR's contexts, for code that walks them) is next. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
+| TypeScript / JavaScript | native flavor done: ANTLR's tokens, trees, first error and error recovery, 1.5× to 6.6× ANTLR at its fastest (see the README), and code in parser rules run as ANTLR's TypeScript target runs it, on ANTLR's context classes; the `antlr` flavor (ANTLR's contexts with their typed getters, for code that walks them) is next. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
 | C++ | native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
 | C# | .NET projects | ANTLR's C# runtime |
 
@@ -241,10 +241,11 @@ languages: a project needs all of its grammar supported too. Lexer modes,
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
 `@init`, `@after` and attribute references) and semantic predicates run in the Go
-target's antlr flavor as ANTLR runs them; the Go native flavor runs predicates in
-grammars without actions. What blocks the most now: embedded actions and predicates
-in lexer rules, and parser code in the Go native flavor and in the Python and
-TypeScript modules.
+target's antlr flavor and the native TypeScript parser as ANTLR runs them; the Go
+native flavor runs predicates in grammars without actions. What blocks the most now:
+embedded actions and predicates in lexer rules, parser code in the Go native flavor
+and in the Python modules, and the superClass option (a parser class extending
+ANTLR's runtime).
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with

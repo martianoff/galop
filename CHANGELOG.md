@@ -5,6 +5,21 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** code in parser rules in the native TypeScript parser: embedded
+  actions, semantic predicates (with `<fail=...>`), rule arguments, return
+  values and locals, `@init` and `@after`, every `$` reference, `@header`
+  and `@members`, run as ANTLR 4.13's TypeScript target runs them on its
+  `antlr4` runtime. The code is ANTLR's TypeScript translation of it, in a
+  `<Grammar>Parser` class with ANTLR's constants and the members code calls
+  (`this._input`, `this._ctx`, `this.state`, `getCurrentToken`,
+  `notifyErrorListeners`, `precpred`, `getInvokingContext`, ...), on ANTLR's
+  context classes; predicates are evaluated where ANTLR's JavaScript runtime
+  evaluates them. `differential/typescript/Code.g4` checks it against
+  ANTLR's TypeScript target: what the actions see, the contexts, and every
+  error, on valid programs and 3,000 mutants. The superClass,
+  contextSuperClass and TokenLabelType options, arguments of left-recursive
+  rules and attributes named like a context member (`depth`) are rejected
+  (see [design](docs/DESIGN.md#code-in-parser-rules)).
 - **Added:** semantic predicates in parser rules (`{...}?`, with
   `<fail='msg'>` or `<fail={code}>`) in the Go target. Prediction evaluates
   them where ANTLR 4.13's does: at the decision, at the position where it

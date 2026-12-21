@@ -312,8 +312,11 @@ galop options:
   tree and every error it reports (`mergeErrors` adds the lexer's). The tree
   has a class per rule and labeled alternative with ANTLR's getters, a
   listener and, with `-visitor`, a visitor ([below](#flavors)). Both pass
-  `tsc --strict`. It does not read grammars with actions or predicates, and
-  has no `antlr` flavor yet (see
+  `tsc --strict`. A grammar with code in its parser rules (actions,
+  predicates, rule arguments, return values, locals, `@init`, `@after`)
+  gets ANTLR's `<Grammar>Parser` and context classes too, and runs the
+  code as ANTLR's TypeScript target does ([below](#code-in-parser-rules)).
+  It has no `antlr` flavor yet (see
   [design](docs/DESIGN.md#the-typescript-target)).
 - **Java.** `-Dlanguage=Java` writes the native flavor's lexer so far:
   `<Grammar>Lexer.java`, a class with no dependency (in the package
@@ -670,6 +673,38 @@ second time, so its predicates should have no side effects. A grammar with
 predicates gets no converter (`nativePackage`), which picks alternatives
 without evaluating them.
 
+The native TypeScript parser runs a grammar's code as ANTLR's TypeScript
+target does, on its `antlr4` runtime: the code is ANTLR's TypeScript
+translation of it (`$e.v` is `localctx._e.v`, `$ID.text` is
+`(localctx._ID != null ? localctx._ID.text : undefined)`), in a
+`<Grammar>Parser` class that holds the `@members` and ANTLR's constants,
+with the `@header` at the top of the module; the contexts are classes named
+and declared as ANTLR's (`ExprContext`, `AddContext`), built as ANTLR's
+runtime builds them; and the parser members the code calls are there
+(`this._input` with `LT`, `LA`, `getText` and the hidden tokens,
+`this._ctx`, `this.state`, `getCurrentToken`, `notifyErrorListeners`,
+`precpred`, `getInvokingContext`, ...), with ANTLR's `Token` and `Interval`.
+Predicates are evaluated where ANTLR's JavaScript runtime evaluates them.
+`new ExprParser(tokens).parseProg(args)` runs the code and returns the
+tree's root (`parser.result` is ANTLR's context); a module function
+`parseProg(tokens, args)` does the same with a new parser. It is checked
+against ANTLR's TypeScript target on a grammar with every kind of reference
+and predicate (`differential/typescript/Code.g4`): what the actions see, the
+contexts with their attributes and labels, and every error, on valid
+programs and 3,000 mutants; Quint's grammar, whose actions report errors
+through `notifyErrorListeners`, gives ANTLR's contexts and errors on its 220
+example and test files and 2,000 mutants of them. Such a grammar is parsed
+in LL mode, ANTLR's default, by galop's recovering parse alone. On
+`Code.g4`, whose actions format strings, that takes about 20% longer than
+ANTLR's parser in its default mode (40 ms to 34 ms for 50 KB); on Quint's files it is 9.5× faster than ANTLR's default
+mode, which Quint uses, and about 9× slower than ANTLR in SLL mode (galop's
+parser of Quint's grammar without its code is 6× slower than that too: the
+grammar's decisions are a gap of the TypeScript target's prediction, not
+of the code). The superClass, contextSuperClass and
+TokenLabelType options are rejected, since their classes extend ANTLR's
+runtime, as are arguments of a left-recursive rule (see
+[design](docs/DESIGN.md#code-in-parser-rules)).
+
 Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
@@ -677,7 +712,8 @@ Elsewhere galop rejects the grammar, with a message naming the rules:
 | Go, `antlr` flavor | yes | yes | yes |
 | Go, `native` flavor | yes, run in the generated rule functions; not with predicates | not yet | yes, plain Go without `$` references |
 | Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
-| Python and TypeScript, native | not yet | not yet | not yet |
+| TypeScript, native | yes | yes, but arguments of left-recursive rules | yes |
+| Python, native | not yet | not yet | not yet |
 
 Each module galop generates names which of these it lacks. ANTLR's errors
 for conflicting names (69-76, 136-143) are not reported yet.
