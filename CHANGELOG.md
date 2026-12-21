@@ -5,6 +5,17 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Performance:** a Go parser of a grammar with semantic predicates starts
+  with a pass in SLL mode, as one without predicates does, when its entry
+  rule ends with EOF and the grammar runs no code but predicates; LL mode
+  parses only the input that pass fails on. The pass is exact: it takes
+  ANTLR's LL tree, which ANTLR's own SLL-then-LL route does not promise.
+  The antlr flavor parses Synnax's Arc programs in 7.7 ms instead of 21 ms,
+  against 8.7 ms for ANTLR's SLL-then-LL route and 175 ms for its default
+  LL mode. The performance gate has a new input, `flow`: programs in a
+  dataflow language whose predicates decide calls and names, which galop
+  must parse no slower than ANTLR's SLL-then-LL route (see
+  [design](docs/DESIGN.md#semantic-predicates)).
 - **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
   -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
   listener and visitor ANTLR's TypeScript target generates on the `antlr4`
