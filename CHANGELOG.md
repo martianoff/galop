@@ -5,6 +5,20 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
+  -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
+  listener and visitor ANTLR's TypeScript target generates on the `antlr4`
+  runtime. `<grammar>GalopLexer.ts` stands in for ANTLR's lexer, and
+  `<grammar>GalopParser.ts` re-exports ANTLR's parser module and
+  default-exports a subclass of its parser that parses with galop and builds
+  ANTLR's contexts: parse listeners, visitors and error listeners see what
+  they see with ANTLR's parser, error recovery and `BailErrorStrategy`
+  included (see [design](docs/DESIGN.md#the-typescript-antlr-flavor) for
+  what differs).
+- **Fixed:** the TypeScript parser named a token whose literal holds a
+  backslash escape (`'\t'`, `'\n'`) with the escape read: its error messages
+  held a real tab or newline where ANTLR's show `'\t'` as the grammar writes
+  it.
 - **Added:** the Java target's native parser: for a combined grammar, or a
   parser grammar with `tokenVocab`, `-Dlanguage=Java` also writes
   `<Grammar>Parser.java`, a class with no dependency whose

@@ -1,12 +1,13 @@
-// Times galop's native TypeScript lexer and parser against ANTLR's two
-// JavaScript runtimes: the `antlr4` npm package (ANTLR's own, with the
+// Times galop's TypeScript lexers and parsers, native and antlr flavor,
+// against ANTLR's on its two JavaScript runtimes: the `antlr4` npm package (ANTLR's own, with the
 // TypeScript parser ANTLR 4.13.1's tool generates) and antlr4ng (with the
 // parser antlr4ng-cli generates).
 //
-// Usage: node bench.mjs <workload>... where each workload is eight arguments:
+// Usage: node bench.mjs <workload>... where each workload is nine arguments:
 // <label> <grammar name> <native base> <start rule> <ANTLR dir> <antlr4ng dir>
-// <galop dir> <inputs>. The directories hold the compiled lexers and parsers
-// (see parser_test.mjs). <inputs> is one of
+// <galop dir> <antlr flavor dir> <inputs>. The directories hold the compiled
+// lexers and parsers (see parser_test.mjs and antlr_parser_test.mjs).
+// <inputs> is one of
 //
 //   samples:<file>          the sentences of a galop-sample file
 //   json:<file>             a JSON array of strings
@@ -21,19 +22,21 @@
 // Each engine lexes and parses every input: ANTLR's runtimes as they run by
 // default (LL prediction) and in two stages, their fastest: SLL prediction
 // with ANTLR's BailErrorStrategy, and an LL parse again where that fails, as
-// ANTLR's documentation advises; and galop's native lex and parse<Start>
+// ANTLR's documentation advises; galop's native lex and parse<Start>; and
+// galop's antlr flavor, its lexer and parser classes called as ANTLR's are
 // (see engines.mjs). After one pass to warm up (ANTLR's DFA caches are
 // filled, as in a long-running process), the best of five passes is
-// reported, as a Markdown table, with galop's speed-up against the fastest
-// ANTLR configuration.
+// reported, as a Markdown table, with galop's speed-ups against the fastest
+// ANTLR configuration and, for the antlr flavor, against ANTLR's on the
+// antlr4 runtime it runs on.
 
 import { engines, inputsOf } from "./engines.mjs";
 
 const PASSES = Number(process.env.PASSES || 5);
 
-async function workload(label, grammar, base, start, antlrDir, ngDir, galopDir, spec) {
+async function workload(label, grammar, base, start, antlrDir, ngDir, galopDir, flavorDir, spec) {
   const all = inputsOf(spec);
-  const runs = await engines(grammar, base, start, antlrDir, ngDir, galopDir);
+  const runs = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
   // The warm-up pass, which also keeps the inputs every engine accepts.
   const texts = all.filter((t) => runs.every(([, run]) => run(t) === 0));
   const times = runs.map(([name, run]) => {
@@ -64,18 +67,23 @@ function size(bytes) {
 
 const args = process.argv.slice(2);
 const rows = [];
-for (let i = 0; i + 8 <= args.length; i += 8) {
-  rows.push(await workload(...args.slice(i, i + 8)));
+for (let i = 0; i + 9 <= args.length; i += 9) {
+  rows.push(await workload(...args.slice(i, i + 9)));
 }
 const names = rows[0].times.map(([n]) => n);
 console.log("| Lex and parse, warm | " + names.join(" | ") + " |");
 console.log("|---|" + names.map(() => "---:").join("|") + "|");
 for (const r of rows) {
-  const antlrBest = Math.min(...r.times.slice(0, -1).map(([, t]) => t));
-  const cells = r.times.map(([n, t], k) => (k === r.times.length - 1 ? fmt(t) + " (" + (antlrBest / t).toFixed(1) + "×)" : fmt(t)));
+  const antlr = r.times.filter(([n]) => !n.startsWith("galop"));
+  const antlrBest = Math.min(...antlr.map(([, t]) => t));
+  // The antlr flavor runs on the antlr4 runtime: against ANTLR's there.
+  const antlr4Best = Math.min(...antlr.filter(([n]) => n.startsWith("antlr4,") || n.startsWith("antlr4 ")).map(([, t]) => t));
+  const cells = r.times.map(([n, t]) => n === "galop, antlr flavor" ? fmt(t) + " (" + (antlr4Best / t).toFixed(1) + "×)" :
+    n.startsWith("galop") ? fmt(t) + " (" + (antlrBest / t).toFixed(1) + "×)" : fmt(t));
   console.log("| " + r.label + " (" + r.count + " inputs, " + size(r.bytes) + ") | " + cells.join(" | ") + " |");
   if (r.dropped > 0) {
     console.error(r.label + ": " + r.dropped + " inputs dropped (an engine reported a syntax error)");
   }
 }
-console.log("\nNode " + process.version + "; best of " + PASSES + " warm passes; speed-ups against the fastest ANTLR column.");
+console.log("\nNode " + process.version + "; best of " + PASSES + " warm passes; speed-ups against the fastest ANTLR column, " +
+  "the antlr flavor's against the faster antlr4 column.");

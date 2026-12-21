@@ -1,0 +1,356 @@
+package lexgen
+
+import (
+    "strconv"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+)
+
+// The TypeScript target's `antlr` flavor lexer: a subclass of the antlr4
+// runtime's Lexer that overrides nextToken, so it replaces the lexer ANTLR's
+// TypeScript target generates in front of ANTLR's parser (see the class's
+// comment in tsLexerTemplate). It runs the scanner the native TypeScript
+// lexer runs, from the same tables.
+
+// TsAntlrReserved are the words ANTLR's TypeScript target escapes with a
+// trailing underscore in the names it generates (its TypeScriptTarget's
+// reserved words).
+val TsAntlrReserved = ArrayOf(
+    "any", "as", "boolean", "break", "case", "catch", "class", "continue", "const", "constructor", "debugger",
+    "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from",
+    "function", "get", "if", "implements", "import", "in", "instanceof", "interface", "let", "module", "new",
+    "null", "number", "package", "private", "protected", "public", "require", "return", "set", "static",
+    "string", "super", "switch", "symbol", "throw", "true", "try", "type", "typeof", "var", "void", "while",
+    "with", "yield", "of",
+)
+
+// TsAntlrName is name as ANTLR's TypeScript target writes it: with a trailing
+// underscore when it is one of TsAntlrReserved.
+func TsAntlrName(name string) string = if (TsAntlrReserved.Contains(name)) name + "_" else name
+
+// TsLiteral is literal name l as a JavaScript string, the way ANTLR's
+// TypeScript code generator writes it: quoted, so that the string holds the
+// literal as the grammar writes it (`'\n'` with a backslash and an n).
+func TsLiteral(l string) string = strconv.Quote(l)
+
+// TypeScriptLexerFile generates the antlr flavor's TypeScript lexer of in's
+// grammar as file name, default-exporting class className. The DFA keeps
+// rule-call stacks up to the `lexerDepth` define (default 12), as for Go.
+func TypeScriptLexerFile(in codegen.Input, opts codegen.Options, name string, className string) Either[Array[string], codegen.OutputFile] =
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitTypeScript(d, in.Grammar.Name, className, in.Grammar.Channels, isCombined(in.Grammar))))
+
+// EmitTypeScript renders d as the antlr flavor's lexer module, whose class
+// className declares what the class ANTLR's TypeScript target generates
+// declares: the token types and the modes but the first as static
+// constants, and the channel, literal, symbolic, mode and rule names. As in
+// ANTLR, the lexer of a combined grammar knows only the token types its
+// lexer rules and implicit literals define (see EmitPython).
+func EmitTypeScript(d DFA, grammar string, className string, channels Array[string], combined bool) string {
+    val m = d.Model
+    val all = m.ATN.Vocab
+    val vocab = if (combined) all.Copy(Names = all.Names.ZipWithIndex().Map((ni) =>
+        if (ni.V2 == 0 || all.Implicit.Get(ni.V2) || m.ATN.RuleNames.Contains(ni.V1)) ni.V1 else "")) else all
+    val tokenConsts = ArrayTabulate(vocab.MaxType(), (k) => k + 1)
+        .Collect({ case t if vocab.Names.Get(t) != "" => s"  public static readonly ${TsAntlrName(vocab.Names.Get(t))} = $t;" })
+    // ANTLR declares every mode but the first as a constant, and no channel.
+    val modes = modeNames(m)
+    val modeConsts = modes.ZipWithIndex().Drop(1).Map((mi) => s"  public static readonly ${TsAntlrName(mi.V1)} = ${mi.V2};")
+    val consts = tokenConsts.Append("  public static readonly EOF = Token.EOF;").AppendAll(modeConsts).MkString("\n")
+    val literals = trimNulls(literalNames(vocab).Map((l) => if (l == "") "null" else TsLiteral(l)))
+    val symbols = trimNulls(symbolicNames(vocab).Map((n) => if (n == "") "null" else strconv.Quote(n)))
+    val names = ArrayOf(
+        tsStaticList("channelNames", "string[]", ArrayOf("DEFAULT_TOKEN_CHANNEL", "HIDDEN").AppendAll(channels).Map(strconv.Quote)),
+        tsStaticList("literalNames", "(string | null)[]", literals),
+        tsStaticList("symbolicNames", "(string | null)[]", symbols),
+        tsStaticList("modeNames", "string[]", modes.Map(strconv.Quote)),
+        tsStaticList("ruleNames", "string[]", m.ATN.RuleNames.Map(strconv.Quote)),
+    ).MkString("")
+    fill(
+        tsLexerTemplate,
+        "@CLASS@", className,
+        "@GRAMMAR@", grammar,
+        "@GRAMMARFILE@", grammar + ".g4",
+        "@STATS@", dfaStats(d),
+        "@CONSTS@", consts,
+        "@NAMES@", names,
+    ) + tsTables(d)
+}
+
+// trimNulls drops the trailing nulls of a name list, as ANTLR's lists end at
+// the last type with a name.
+func trimNulls(values Array[string]) Array[string] =
+    values.Take(values.ZipWithIndex().FindLast(_.V1 != "null").Map(_.V2 + 1).GetOrElse(0))
+
+// tsStaticList renders a static array of string expressions, eight to a line.
+func tsStaticList(name string, typ string, values Array[string]) string =
+    s"  public static readonly $name: $typ = [\n" + values.Grouped(8).Map((row) => "    " + row.MkString(", ") + ",").MkString("\n") + "\n  ];\n"
+
+// tsLexerTemplate is the lexer class; the scanner's tables and functions
+// (tsTables) follow it. @CLASS@ is its name.
+val tsLexerTemplate = `// Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
+
+import * as _runtime from "antlr4";
+import { CharStream, Lexer, LexerATNSimulator, RecognitionException, Token } from "antlr4";
+
+// _Input is what the lexer reads of its character stream: the runtime's
+// CharStream keeps the code points in data.
+interface _Input {
+  index: number;
+  size: number;
+  data?: number[];
+  LA(offset: number): number;
+  seek(index: number): void;
+}
+
+// _Sim is the lexer's simulator, which only counts lines and columns.
+interface _Sim {
+  line: number;
+  column: number;
+  startIndex: number;
+}
+
+// _LexerNoViableAlt is the runtime's LexerNoViableAltException, which its
+// package exports in its default export's error namespace only.
+const _LexerNoViableAlt = (_runtime as unknown as {
+  default: { error: { LexerNoViableAltException: new (lexer: Lexer, input: CharStream, startIndex: number, deadEndConfigs: null) => RecognitionException } };
+}).default.error.LexerNoViableAltException;
+
+// _MORE and _SKIP are the runtime's Lexer.MORE and Lexer.SKIP, which its
+// declarations leave out.
+const _MORE: number = (Lexer as unknown as { MORE: number }).MORE;
+const _SKIP: number = (Lexer as unknown as { SKIP: number }).SKIP;
+
+/**
+ * @CLASS@ is the lexer of the @GRAMMAR@ grammar, generated by galop.
+ *
+ * It produces the tokens the lexer ANTLR 4.13's TypeScript target generates
+ * produces for the same input (type, text, channel, start, stop, line and
+ * column, through the EOF token) and reports token recognition errors the
+ * way it does, to the lexer's error listeners. It extends the antlr4
+ * runtime's Lexer, so it stands in for ANTLR's lexer anywhere: in a
+ * CommonTokenStream, in front of ANTLR's parser. As in ANTLR's lexer, the
+ * current line and column live in _interp, a LexerATNSimulator that only
+ * counts: it holds no ATN.
+ *
+ * It reads the runtime's character streams (CharStreams.fromString,
+ * InputStream, FileStream) through their code points, and any other stream,
+ * such as one that overrides LA to match case insensitively, through LA, as
+ * ANTLR's lexer does; token texts come from the stream's getText either way.
+ *
+ * Matching runs a DFA computed when the code was generated (@STATS@).
+ */
+export default class @CLASS@ extends Lexer {
+@CONSTS@
+
+@NAMES@
+  // The input classes of the stream's code points, the stream they were read
+  // from, and the code points they were read from (null when read through LA).
+  private _galopClasses: Int32Array = new Int32Array(0);
+  private _galopInput: _Input | null = null;
+  private _galopData: number[] | null = null;
+
+  constructor(input: CharStream) {
+    super(input);
+    this._interp = new LexerATNSimulator(this, null!, [], null!);
+  }
+
+  public get grammarFileName(): string {
+    return "@GRAMMARFILE@";
+  }
+
+  public get literalNames(): (string | null)[] {
+    return @CLASS@.literalNames;
+  }
+
+  public get symbolicNames(): (string | null)[] {
+    return @CLASS@.symbolicNames;
+  }
+
+  public get ruleNames(): string[] {
+    return @CLASS@.ruleNames;
+  }
+
+  public get channelNames(): string[] {
+    return @CLASS@.channelNames;
+  }
+
+  public get modeNames(): string[] {
+    return @CLASS@.modeNames;
+  }
+
+  /**
+   * nextToken is the next token: the longest match, the earliest rule on a
+   * tie, with skip, more, type and channel commands applied, as ANTLR's
+   * Lexer.nextToken. At the end of the input it returns EOF tokens.
+   */
+  nextToken(): Token {
+    // The runtime's fields this method reads and writes, which its
+    // declarations leave out.
+    const self = this as unknown as {
+      _input: _Input | null;
+      _hitEOF: boolean;
+      _token: Token | null;
+      _text: string | null;
+      _channel: number;
+      _type: number;
+      _mode: number;
+      _tokenStartCharIndex: number;
+      _tokenStartLine: number;
+      _tokenStartColumn: number;
+      notifyListeners(e: RecognitionException): void;
+      recover(e: RecognitionException): void;
+    };
+    const input = self._input;
+    if (input === null) {
+      throw "nextToken requires a non-null input stream.";
+    }
+    // The runtime's own streams are read through their code points; any
+    // other stream through LA (see _laClasses). The stream's kind is looked
+    // at only when the stream changes.
+    if (input !== this._galopInput || (this._galopData !== null && input.data !== this._galopData)) {
+      this._galopInput = input;
+      const direct = Array.isArray(input.data) && input.LA === CharStream.prototype.LA;
+      this._galopData = direct ? input.data! : null;
+      this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
+    }
+    const classes = this._galopClasses;
+    const n = input.size;
+    const interp = this._interp as unknown as _Sim;
+    // The position is kept in locals and written to the input stream and the
+    // simulator before anything else can read it: before a token is emitted
+    // and before an error is reported.
+    let at = input.index;
+    let line = interp.line;
+    let column = interp.column;
+    for (;;) {
+      if (self._hitEOF) {
+        input.seek(at);
+        interp.line = line;
+        interp.column = column;
+        this.emitEOF();
+        return self._token!;
+      }
+      self._token = null;
+      self._text = null;
+      const start = at;
+      const startLine = line;
+      const startColumn = column;
+      let channel = Token.DEFAULT_CHANNEL;
+      let ttype = _MORE;
+      while (ttype === _MORE) {
+        _match(classes, at, n, self._mode);
+        let end = _mEnd;
+        ttype = _mType;
+        const stop = _mStop;
+        if (end < 0) {
+          if (stop >= n && stop === at) {
+            // A "more" token ran into the end of the input: ANTLR emits EOF
+            // from where that token started.
+            ttype = Token.EOF;
+            end = at;
+          } else {
+            end = stop;
+          }
+        }
+        // Count lines as ANTLR's lexer does: one after each "\n".
+        for (let i = at; i < end; i++) {
+          if (this._galopCodePoint(input, i) === 10) {
+            line++;
+            column = 0;
+          } else {
+            column++;
+          }
+        }
+        if (ttype === 0) {
+          // ANTLR's lexer reports the error with the input at the code point
+          // the scan stopped at, then skips that one.
+          input.seek(stop);
+          interp.line = line;
+          interp.column = column;
+          interp.startIndex = at;
+          self._tokenStartCharIndex = start;
+          self._tokenStartLine = startLine;
+          self._tokenStartColumn = startColumn;
+          const e = new _LexerNoViableAlt(this, input as unknown as CharStream, at, null);
+          self.notifyListeners(e);
+          self.recover(e);
+          at = input.index;
+          line = interp.line;
+          column = interp.column;
+          ttype = _SKIP;
+        } else {
+          at = end;
+          if (_mChannel >= 0) {
+            channel = _mChannel;
+          }
+          // The token's mode commands, in order.
+          const ops = _mEnd >= 0 ? _mOps : _MODE_OPS[0];
+          for (let k = 0; k < ops.length; k += 2) {
+            const kind = ops[k];
+            if (kind === 1) {
+              this.setMode(ops[k + 1]);
+            } else if (kind === 2) {
+              this.pushMode(ops[k + 1]);
+            } else {
+              this.popMode();
+            }
+          }
+        }
+        if (at >= n) {
+          self._hitEOF = true;
+        }
+      }
+      if (ttype !== _SKIP) {
+        input.seek(at);
+        interp.line = line;
+        interp.column = column;
+        self._tokenStartCharIndex = start;
+        self._tokenStartLine = startLine;
+        self._tokenStartColumn = startColumn;
+        self._channel = channel;
+        self._type = ttype;
+        return this.emit();
+      }
+    }
+  }
+
+  // _galopCodePoint is the stream's code point i.
+  private _galopCodePoint(input: _Input, i: number): number {
+    const data = this._galopData;
+    if (data !== null) {
+      return data[i];
+    }
+    const at = input.index;
+    input.seek(i);
+    const c = input.LA(1);
+    input.seek(at);
+    return c;
+  }
+}
+
+// _cpClasses is the input class of each code point of data, by index.
+function _cpClasses(data: readonly number[]): Int32Array {
+  const out = new Int32Array(data.length);
+  for (let i = 0; i < data.length; i++) {
+    out[i] = _classOf(data[i]);
+  }
+  return out;
+}
+
+// _laClasses is the input class of each code point of input as its LA gives
+// it, which is what ANTLR's lexer matches; the input's position is left
+// where it was.
+function _laClasses(input: _Input): Int32Array {
+  const at = input.index;
+  const out = new Int32Array(input.size);
+  for (let i = 0; i < input.size; i++) {
+    input.seek(i);
+    const c = input.LA(1);
+    out[i] = c < 0 ? 0 : _classOf(c);
+  }
+  input.seek(at);
+  return out;
+}
+`

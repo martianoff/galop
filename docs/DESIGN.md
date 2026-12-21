@@ -2077,13 +2077,13 @@ parser, the lexer goes on from where the listener left it. Lexing alone
 ### The TypeScript target
 
 `-Dlanguage=TypeScript` (`typescript/`, and `lexgen/native_typescript.gala`
-for the lexer) writes the native flavor only: `<base>_lexer.ts` and, for a
-combined grammar or a parser grammar with `tokenVocab`, `<base>_parser.ts`,
-ES modules with no dependency that pass `tsc --strict`. It is a port of the
-native Python target, module for module, and its tables and runtime follow
-the Python ones; what differs is below. An `antlr` flavor, API-compatible
-with the parsers ANTLR generates for its TypeScript target, is not written
-yet.
+for the lexer) writes the native flavor by default: `<base>_lexer.ts` and,
+for a combined grammar or a parser grammar with `tokenVocab`,
+`<base>_parser.ts`, ES modules with no dependency that pass `tsc --strict`.
+It is a port of the native Python target, module for module, and its tables
+and runtime follow the Python ones; what differs is below. `-Dflavor=antlr`
+writes classes for ANTLR's TypeScript target instead (see [the TypeScript
+antlr flavor](#the-typescript-antlr-flavor)).
 
 ```mermaid
 flowchart LR
@@ -2163,6 +2163,96 @@ reserved word gets a trailing underscore (`Error_`). Rule `x`'s entry
 functions are `parseX` and `parseXWithRecovery`, so rules `x` and
 `xWithRecovery` would declare one function twice: galop reports that as an
 error and writes no parser module (see [Code generation](#code-generation-codegen-golang)).
+
+### The TypeScript antlr flavor
+
+`-Dlanguage=TypeScript -Dflavor=antlr` writes, for code that uses the
+lexer, parser, contexts, listener and visitor ANTLR 4.13's TypeScript target
+generates on the `antlr4` npm runtime, `<base>GalopLexer.ts`
+(`lexgen/emit_typescript.gala`) and `<base>GalopParser.ts`
+(`typescript/antlr_emit.gala`, `typescript/antlr_runtime.gala`). It is the
+Python antlr flavor (see [the Python parser, antlr
+flavor](#the-python-parser-antlr-flavor)) in TypeScript, file for file.
+
+```mermaid
+flowchart LR
+    G[grammar.g4] --> A["ANTLR: ExprParser.ts,<br/>ExprListener.ts, ExprVisitor.ts"]
+    G --> L[galop: ExprGalopLexer.ts]
+    G --> P[galop: ExprGalopParser.ts]
+    A -->|"contexts, parser class"| P
+    L -->|tokens| S[CommonTokenStream] --> P
+    P -->|"ANTLR's contexts"| W["the program's listeners<br/>and visitors"]
+```
+
+- **The lexer** is a default-exported subclass of the runtime's `Lexer` that
+  overrides `nextToken`, with what ANTLR's lexer declares: a static constant
+  per token type and mode (no `DEFAULT_MODE`, no channels, as ANTLR's
+  TypeScript target writes them), `EOF`, the static `channelNames`,
+  `literalNames` and `symbolicNames` (escaped as ANTLR escapes them, trailing
+  nulls left out), `modeNames` and `ruleNames`, and their getters. It runs
+  the native TypeScript lexer's DFA. It reads the stream's code points
+  directly when the stream is the runtime's own `CharStream`, and through
+  `LA` otherwise, so a stream that overrides `LA` (ANTLR's documented
+  `CaseChangingStream`) works unchanged. Lines and columns live in
+  `_interp`, a `LexerATNSimulator` with no ATN that only counts; a token
+  recognition error is the runtime's `LexerNoViableAltException`, which the
+  package exports only in its default export's `error` namespace.
+- **The parser module** imports ANTLR's generated parser module
+  (`./ExprParser.js`), re-exports all of it (the context classes the
+  program's code names), and default-exports `ExprGalopParser`, a subclass
+  of `ExprParser` whose rule methods return `_galopParse(this, rule)`. The
+  native parser's code, in the same module, is not exported. The build is the
+  Python flavor's: the direct build for a parse without errors, parse
+  listeners or overridden tree-building methods; the replay through the
+  parser's `enterRule`, `enterOuterAlt`, `exitRule` and left-recursion
+  methods otherwise, with the stream consumed and the terminal nodes added
+  as `Parser.consume` adds them; errors to the error listeners where ANTLR
+  reports them, with ANTLR's exceptions and state numbers.
+- **`BailErrorStrategy`**: the bail replay finds the error, and the parser's
+  own strategy throws: its `recover` for a failed prediction or predicate
+  (reported first, as ANTLR's rule reports it), its `recoverInline` for a
+  failed match. The exception is the strategy's `ParseCancellationException`,
+  which the runtime does not export, with the contexts of the rules being
+  parsed marked with the `RecognitionException`, and the stream where ANTLR
+  leaves it.
+- **Types.** ANTLR's generated TypeScript does not type-check against the
+  `antlr4` package's declarations, so it is compiled with `tsc --noCheck`.
+  galop's modules pass `tsc --strict` against the declarations of ANTLR's
+  modules (`--declaration`). The runtime's declarations cover its public API
+  only; the parser module handles the parser, its stream and its contexts as
+  `any` where it reads their other fields (`_ctx`, `_errHandler`,
+  `_parseListeners`).
+- A grammar with actions or predicates gets a parser class that is ANTLR's,
+  unchanged, with the reasons in the module's comment.
+
+`//differential/typescript`'s `<grammar>_antlr_test` checks it against
+ANTLR's lexer, parser, listener and visitor on the inputs of the native
+flavor's test, each test grammar and corpus grammar of the native test (see
+`antlr_parser_test.mjs`): parse listener events with the lexer's and
+parser's errors among them (each with its exception, offending token, and
+the parser's state and expected tokens), every context (class, start and
+stop tokens, invoking state, exception, fields, children), `toStringTree`,
+the events of `ParseTreeWalker` walking the grammar's listener, the visits
+of its visitor, the stream's position, the parser's state and its count of
+syntax errors; the same without a parse listener; and with
+`BailErrorStrategy`, the errors, what is thrown, the exception the strategy
+sets on the contexts, and the stream's position. `<name>_test` of the lexer
+tests compares the antlr flavor's lexer with ANTLR's too, read directly and
+through a `CaseChangingStream`.
+
+**Differences** from ANTLR's TypeScript parser, beyond the Python flavor's
+(the parser's state between errors, LL prediction in SLL mode, the lexer's
+errors recorded while the stream fills, the precedence argument ignored):
+
+- A list label's set match leaves the temporary field ANTLR's code fills
+  first unset: `__tset<n>`, which ANTLR's tool numbers by the set's position
+  in the grammar's text. The list itself is ANTLR's, and so are the other
+  temporary fields (`_ID`, `_expr`, `_s<type>`).
+- A terminal node has no `invokingState`: ANTLR's JavaScript
+  `Parser.consume` sets that field, which `TerminalNode` does not declare, to
+  the parser's state.
+- Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
+  fails.
 
 ### The typed API of the TypeScript and native Python trees
 

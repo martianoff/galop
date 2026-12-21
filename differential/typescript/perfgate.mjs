@@ -1,29 +1,36 @@
-// The TypeScript performance gate: measures galop's native TypeScript parsers
-// against ANTLR's at their fastest and has perfjudge judge the numbers against
+// The TypeScript performance gate: measures galop's TypeScript parsers, native
+// and antlr flavor, against ANTLR's at their fastest and has perfjudge judge
+// the numbers against
 // differential/perf/typescript_baseline.json, with the rules of the Go and
 // Python gates (see docs/FUZZ_AND_PERF.md).
 //
 // Usage: node perfgate.mjs --judge=<perfjudge> --baseline=<file> [--json=<file>]
 // [--update=<path>] [--enforce=true] [--passes=N] <workload>..., each workload
-// eight arguments, as bench.mjs takes them: <name> <grammar name> <native base>
-// <start rule> <ANTLR dir> <antlr4ng dir> <galop dir> <inputs>. The inputs are
+// nine arguments, as bench.mjs takes them: <name> <grammar name> <native base>
+// <start rule> <ANTLR dir> <antlr4ng dir> <galop dir> <antlr flavor dir>
+// <inputs>. The inputs are
 // those every timed engine parses without a syntax error, or, for inputs
 // "mutants:..." (see engines.mjs), those every engine finds an error in.
 //
 // Engines: ANTLR's TypeScript parsers on the antlr4 and antlr4ng runtimes, each
 // in two stages (SLL with BailErrorStrategy, then LL where that fails), its
-// fastest; and galop's native parser. For inputs with errors, ANTLR's parsers
-// in SLL mode with its default error strategy, which recovers and reports
-// every error, and galop's parse<Start>WithRecovery (recoveringEngines).
+// fastest; galop's native parser; and galop's antlr flavor, its lexer and
+// parser classes called as ANTLR's are. For inputs with errors, ANTLR's
+// parsers in SLL mode with its default error strategy, which recovers and
+// reports every error, galop's parse<Start>WithRecovery, and the antlr
+// flavor with ANTLR's default error strategy (recoveringEngines).
 //
 // - Ratio, "<name>/w1/warm/native-vs-fastest": galop's warm time over the
 //   faster of the two ANTLR runtimes' in the same round, the median over
 //   rounds; a sample lasts at least 50 ms. A workload whose ratio is worse
 //   than the baseline is timed again, and judged on the better of the two.
-// - Counter, "native/<name>/bytes-per-pass": the bytes galop's native parser
-//   allocates on the JavaScript heap in one warm pass, the median of seven
-//   (V8's heap statistics around each garbage collection, from
-//   v8.GCProfiler). It does not depend on the machine's speed or load.
+// - Ratio, "<name>/w1/warm/antlrflavor-vs-antlr4": the same for the antlr
+//   flavor, over ANTLR's on the antlr4 runtime the flavor runs on.
+// - Counter, "<flavor>/<name>/bytes-per-pass": the bytes galop's native
+//   parser (native) or antlr flavor (antlrflavor) allocates on the JavaScript
+//   heap in one warm pass, the median of seven (V8's heap statistics around
+//   each garbage collection, from v8.GCProfiler). It does not depend on the
+//   machine's speed or load.
 
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
@@ -74,11 +81,11 @@ function warm(runs, texts, rounds) {
   return out;
 }
 
-// measureTimes adds workload name's ratio and times to report r.
+// measureTimes adds workload name's ratios and times to report r.
 function measureTimes(name, runs, texts, rounds, r) {
   const t = warm(runs, texts, rounds);
-  const ratios = t.native.map((g, k) => g / Math.min(t.antlr4[k], t.antlr4ng[k]));
-  r.ratios[name + "/w1/warm/native-vs-fastest"] = median(ratios);
+  r.ratios[name + "/w1/warm/native-vs-fastest"] = median(t.native.map((g, k) => g / Math.min(t.antlr4[k], t.antlr4ng[k])));
+  r.ratios[name + "/w1/warm/antlrflavor-vs-antlr4"] = median(t.antlrflavor.map((g, k) => g / t.antlr4[k]));
   for (const [n, ts] of Object.entries(t)) {
     r.info[name + "/w1/warm/" + n + "-ms"] = median(ts);
   }
@@ -116,34 +123,38 @@ const rounds = Number(flags.passes || 5);
 const baseline = JSON.parse(readFileSync(flags.baseline, "utf8"));
 const r = { counters: {}, ratios: {}, info: {} };
 
-for (let i = 0; i + 8 <= workloads.length; i += 8) {
-  const [name, grammar, base, start, antlrDir, ngDir, galopDir, spec] = workloads.slice(i, i + 8);
+for (let i = 0; i + 9 <= workloads.length; i += 9) {
+  const [name, grammar, base, start, antlrDir, ngDir, galopDir, flavorDir, spec] = workloads.slice(i, i + 9);
   const withErrors = spec.startsWith("mutants:");
   let runs;
   if (withErrors) {
-    const all = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir);
-    runs = { antlr4: all[0][1], antlr4ng: all[1][1], native: all[2][1] };
+    const all = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
+    runs = { antlr4: all[0][1], antlr4ng: all[1][1], native: all[2][1], antlrflavor: all[3][1] };
   } else {
-    const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir);
-    runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1] };
+    const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
+    runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1], antlrflavor: all[5][1] };
   }
   const texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
   r.counters["native/" + name + "/files"] = texts.length;
 
   measureTimes(name, runs, texts, rounds, r);
-  const key = name + "/w1/warm/native-vs-fastest";
-  if (r.ratios[key] > (baseline.ratios?.[key] ?? Infinity)) {
+  const keys = [name + "/w1/warm/native-vs-fastest", name + "/w1/warm/antlrflavor-vs-antlr4"];
+  if (keys.some((key) => r.ratios[key] > (baseline.ratios?.[key] ?? Infinity))) {
     const again = { ratios: {}, info: {} };
     measureTimes(name, runs, texts, rounds, again);
-    r.ratios[key] = Math.min(r.ratios[key], again.ratios[key]);
+    for (const key of keys) {
+      r.ratios[key] = Math.min(r.ratios[key], again.ratios[key]);
+    }
     r.info[name + "/timed-again"] = 1;
   }
 
-  const bytes = [];
-  for (let k = 0; k < ALLOC_SAMPLES; k++) {
-    bytes.push(allocated(() => pass(runs.native, texts)));
+  for (const flavor of ["native", "antlrflavor"]) {
+    const bytes = [];
+    for (let k = 0; k < ALLOC_SAMPLES; k++) {
+      bytes.push(allocated(() => pass(runs[flavor], texts)));
+    }
+    r.counters[flavor + "/" + name + "/bytes-per-pass"] = Math.round(median(bytes));
   }
-  r.counters["native/" + name + "/bytes-per-pass"] = Math.round(median(bytes));
 }
 
 const out = flags.json || join(mkdtempSync(join(tmpdir(), "perfgate-ts-")), "report.json");
