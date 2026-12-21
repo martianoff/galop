@@ -3,6 +3,7 @@ package atn
 import (
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/go_interop"
+    "martianoff/gala/stream"
 
     "github.com/martianoff/galop/diag"
 )
@@ -32,23 +33,50 @@ func DecodeLiteral(body string) Either[diag.Diagnostic, Array[int]] {
 }
 
 // DecodeCharSet turns the body of a lexer set `[...]` into the set it
-// denotes. `a-z` is a range; inside a set `\]`, `\-` and `\\` are escapes too.
-func DecodeCharSet(body string) Either[diag.Diagnostic, IntervalSet] = DecodeCharSetRanges(body).Map(normalize)
+// denotes. `a-z` is a range; inside a set `\]`, `\-` and `\\` are escapes too,
+// and `\p{name}` and `\P{name}` are the code points with and without a
+// Unicode property (see UnicodeProperty).
+func DecodeCharSet(body string) Either[diag.Diagnostic, IntervalSet] =
+    DecodeCharSetBody(body).Map((parts) => normalize(parts.Ranges).Union(parts.Properties))
 
-// DecodeCharSetRanges turns the body of a lexer set `[...]` into its ranges
+// CharSetBody is the body of a lexer set, decoded: its characters and ranges
 // as written, a single character being a range of one, in order and not
-// merged (the caseInsensitive option expands each on its own).
-func DecodeCharSetRanges(body string) Either[diag.Diagnostic, Array[Interval]] {
+// merged (the caseInsensitive option expands each on its own), and the union
+// of its property escapes, which that option leaves as they are, as ANTLR does.
+struct CharSetBody(Ranges Array[Interval], Properties IntervalSet)
+
+// DecodeCharSetBody decodes the body of a lexer set `[...]` (see CharSetBody).
+// A property escape cannot be either end of a range: `[\p{L}-z]` and
+// `[a-\p{L}]` are errors, while a '-' first or last in the set is itself.
+func DecodeCharSetBody(body string) Either[diag.Diagnostic, CharSetBody] {
     val rs = ToRunes(body)
     var i = 0
     var acc = EmptyArray[Interval]()
+    var props = EmptySet()
+    val inRange = () => diag.UnicodePropertyNotAllowedInRange.New("[" + body + "]")
     // next reads one possibly escaped character at i.
     val next = (at int) => if (rs[at] == '\\') decodeEscape(rs, at, true) else Right[diag.Diagnostic, Tuple[int, int]](Tuple(int(rs[at]), at + 1))
     for i < rs.Size() {
+        if isPropertyEscape(rs, i) {
+            decodeProperty(rs, i) match {
+                case Left(d) => { return Left(d) }
+                case Right(prop) => {
+                    if prop.V2 + 1 < rs.Size() && rs[prop.V2] == '-' {
+                        return Left(inRange())
+                    }
+                    props = props.Union(prop.V1)
+                    i = prop.V2
+                }
+            }
+            continue
+        }
         next(i) match {
             case Left(d) => { return Left(d) }
             case Right(first) => {
                 val isRange = first.V2 + 1 < rs.Size() && rs[first.V2] == '-'
+                if isRange && isPropertyEscape(rs, first.V2 + 1) {
+                    return decodeProperty(rs, first.V2 + 1).FlatMap((_) => Left[diag.Diagnostic, CharSetBody](inRange()))
+                }
                 if isRange {
                     next(first.V2 + 1) match {
                         case Left(d) => { return Left(d) }
@@ -68,7 +96,37 @@ func DecodeCharSetRanges(body string) Either[diag.Diagnostic, Array[Interval]] {
             }
         }
     }
-    Right(acc)
+    Right(CharSetBody(acc, props))
+}
+
+// isPropertyEscape says whether a `\p` or `\P` escape starts at rs[at].
+func isPropertyEscape(rs []rune, at int) bool =
+    at + 1 < rs.Size() && rs[at] == '\\' && (rs[at + 1] == 'p' || rs[at + 1] == 'P')
+
+// decodeProperty decodes the property escape `\p{name}` or `\P{name}` (its
+// complement) starting with the backslash at rs[at], in a set's body, and
+// returns (its set, index after the escape). A malformed escape or a name
+// ANTLR does not know is ANTLR's error 156, quoting what ANTLR's
+// EscapeSequenceParsing quotes: the rest of the body when it is too short
+// for `\p{x}` or has no `}`, `\p` and the character after it when that is
+// not `{`, and the whole escape when the name is unknown.
+func decodeProperty(rs []rune, at int) Either[diag.Diagnostic, Tuple[IntervalSet, int]] {
+    val open = at + 2
+    val rest = diag.InvalidEscapeSequence.New(escapeText(rs, at, rs.Size()))
+    if open + 3 > rs.Size() {
+        return Left(rest)
+    }
+    if rs[open] != '{' {
+        return Left(diag.InvalidEscapeSequence.New(escapeText(rs, at, open + 1)))
+    }
+    stream.Range(open, rs.Size()).Find((i) => rs[i] == '}') match {
+        case None() => Left(rest)
+        case Some(close) => UnicodeProperty(escapeText(rs, open + 1, close)) match {
+            case Some(set) if rs[at + 1] == 'P' => Right(Tuple(set.Complement(0, MaxCodePoint), close + 1))
+            case Some(set) => Right(Tuple(set, close + 1))
+            case None() => Left(diag.InvalidEscapeSequence.New(escapeText(rs, at, close + 1)))
+        }
+    }
 }
 
 // decodeEscape decodes the escape starting with the backslash at rs[at] and
@@ -94,7 +152,6 @@ func decodeEscape(rs []rune, at int, inSet bool) Either[diag.Diagnostic, Tuple[i
     simple match {
         case Some(cp) => Right(Tuple(cp, at + 2))
         case None() if c == 'u' => decodeUnicode(rs, at + 2)
-        case None() if c == 'p' || c == 'P' => Left(diag.Unsupported.New("unicode property escapes (\\p{...})"))
         case None() => Left(diag.InvalidEscapeSequence.New(escapeText(rs, at, at + 2)))
     }
 }

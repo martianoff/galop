@@ -1,0 +1,83 @@
+package atn
+
+import (
+    "strconv"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    m "martianoff/gala/collection_mutable"
+)
+
+// UnicodeProperty is the set of code points the escape `\p{name}` matches in
+// a lexer set, as ANTLR 4.13.1 resolves it (its UnicodeData, built from
+// ICU 72.1, Unicode 15.0): a general category (`Lu`, `Uppercase_Letter`, or
+// a group such as `L`), a binary property (`Alpha`, `White_Space`, `Emoji`),
+// a script (`Greek`, `Script=Latin`), a block (`InBasic_Latin`), any other
+// enumerated property as `name=value` (`Line_Break=Alphabetic`), or one of
+// ANTLR's own sets (`Extended_Pictographic`, `EmojiPresentation=Text`). Names
+// are matched as ANTLR matches them: ignoring case, with '-' taken as '_'.
+// It is None for a name ANTLR does not accept. The table is generated: see
+// unicode_data.gala.
+func UnicodeProperty(name string) Option[IntervalSet] =
+    propertyIndex.Get(normalizePropertyName(name)).Map((n) => decodePropertySet(propertySetLines.Get(n)))
+
+// propertyIndex maps each name of unicodePropertyNames to its set's line.
+val propertyIndex = parsePropertyNames(unicodePropertyNames)
+
+// propertySetLines are the lines of unicodePropertySets, one set each.
+val propertySetLines = ArrayFromSlice(strings.Split(unicodePropertySets, "\n"))
+
+// parsePropertyNames reads the `name number` lines of the names table.
+func parsePropertyNames(text string) HashMap[string, int] =
+    ArrayFromSlice(strings.Split(strings.TrimSpace(text), "\n")).FoldLeft(EmptyHashMap[string, int](), (acc, line) => {
+        val name, number, _ = strings.Cut(line, " ")
+        Try(strconv.Atoi(number)) match {
+            case Success(n) => acc.Put(name, n)
+            case Failure(_) => acc
+        }
+    })
+
+// normalizePropertyName is name as ANTLR looks it up: lower case as Java's
+// String.toLowerCase(Locale.US) has it, and '-' replaced by '_'. Only ASCII
+// letters and the Kelvin sign (lower case 'k') lower to a character a table
+// name can hold, so the other characters are kept as they are.
+func normalizePropertyName(name string) string =
+    strings.Map((r rune) => r match {
+        case _ if r >= 'A' && r <= 'Z' => r + 32
+        case _ if r == 0x212A => 'k'
+        case '-' => '_'
+        case _ => r
+    }, name)
+
+// propertyLastDigits and propertyMoreDigits are the table's base-32 digits:
+// a number's last digit is written from the first, its others from the
+// second (see atn/unicodegen/UnicodeGen.java).
+val propertyLastDigits = "0123456789abcdefghijklmnopqrstuv"
+val propertyMoreDigits = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&*"
+
+// decodePropertySet reads one set of the table: each interval's start as its
+// distance from the previous interval's end (from 0 for the first), then its
+// end as its distance from its start.
+func decodePropertySet(line string) IntervalSet {
+    val out = m.EmptyArray[Interval]()
+    var value = 0
+    var prev = 0
+    var start = -1
+    for i := 0; i < line.ByteSize(); i++ {
+        val more = strings.IndexByte(propertyMoreDigits, line[i])
+        if more >= 0 {
+            value = value * 32 + more
+        } else {
+            value = value * 32 + strings.IndexByte(propertyLastDigits, line[i])
+            if start < 0 {
+                start = prev + value
+            } else {
+                out.Append(Interval(start, start + value))
+                prev = start + value
+                start = -1
+            }
+            value = 0
+        }
+    }
+    IntervalSet(ArrayFromSlice(out.ToGoSlice()))
+}

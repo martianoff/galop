@@ -1202,6 +1202,8 @@ ignored inside a called rule), and the longest accepted prefix wins.
   `SELECT options { caseInsensitive = true; } : 'select' ;` is no alias.
 - **The `caseInsensitive` option** is expanded when the ATN is built; see
   [below](#the-caseinsensitive-option).
+- **Unicode property escapes** (`\p{...}`, `\P{...}`) in sets become code
+  point sets when the ATN is built; see [below](#unicode-property-escapes).
 - **Not supported yet:** predicates and embedded actions in lexer rules
   (reported as errors).
 
@@ -1239,8 +1241,8 @@ two ranges would differ in length (`0-z`); then it stays as written. So:
 - A set's ranges are expanded one by one, as written, before they are
   merged: `[A-Z[-\]]` matches both cases of `A-Z`.
 - `~` complements the expanded set: `~'a'` matches neither `a` nor `A`.
-  `.` and `EOF` are unchanged, as are Unicode property escapes, which galop
-  does not support yet.
+  `.` and `EOF` are unchanged, as are Unicode property escapes (`[\p{Lu}]`
+  matches upper case letters only), as in ANTLR.
 - Each rule uses its own setting where its elements are written: a fragment
   with `caseInsensitive = false` stays case sensitive when a case-insensitive
   rule calls it. A combined grammar's implicit literal tokens (`T__0` for a
@@ -1272,6 +1274,69 @@ Two differences remain, both documented here rather than hidden:
   expanded) and about a range of mixed case such as `A-z` (185), with or
   without the option. galop reports neither, as before: they change nothing
   the lexer matches.
+
+### Unicode property escapes
+
+In a lexer set, `\p{name}` is every code point with a Unicode property and
+`\P{name}` every other one: `[\p{L}_][\p{L}\p{N}_]*`. ANTLR resolves the name
+when it builds its ATN, from a table its build generates with ICU
+(`org.antlr.v4.unicode.UnicodeData`), so the sets are fixed by the tool's
+version and not by the runtime's: ANTLR 4.13.1 has ICU4J 72.1's, Unicode 15.0.
+galop ships the same table and resolves names in `atn` the same way, so a
+set is a set of code points like any other by the time `lexgen` sees it, in
+every target and flavor; a code point beyond the BMP is matched as one
+character, as in a `\u{1F600}` escape.
+
+```mermaid
+flowchart LR
+    ICU["ICU4J 72.1"] --> GEN["atn/unicodegen<br/>(ANTLR's generator code)"]
+    ANTLR["ANTLR 4.13.1 tool jar<br/>(its UnicodeData)"] -->|"checked name by name"| GEN
+    GEN --> TABLE["atn/unicode_data.gala"]
+    TABLE --> ATN["atn: set escapes to code point sets"]
+    ATN --> LEX["lexgen: Go, Python, TypeScript lexers"]
+```
+
+`atn/unicodegen/UnicodeGen.java` computes the table with ANTLR's own code
+(`UnicodeDataTemplateController`, copied) over ICU4J 72.1, then compares every
+name with the ANTLR 4.13.1 jar's `UnicodeData` and fails on any difference
+before it writes `atn/unicode_data.gala`; `//atn/unicodegen:unicodegen_test`
+fails when the committed table is not what it would write. The licenses of
+ANTLR's code and of the Unicode data are in `atn/unicodegen/NOTICE.md`.
+
+The names are ANTLR's, quirks included:
+
+- Matching ignores case and reads `-` as `_` (`\p{white-space}`), as
+  `UnicodeData.normalize` does with Java's `toLowerCase(Locale.US)`; the
+  Kelvin sign lowers to `k` there, and `İ` to `i` and a combining dot.
+- General categories by short or long name (`Lu`, `Uppercase_Letter`), the
+  one-letter groups (`L`, `Letter`, `N`, ...), and `gc=Lu` or
+  `General_Category=Uppercase_Letter`.
+- Binary properties by short or long name (`Alpha`, `Alphabetic`, `Emoji`,
+  `ID_Start`, `White_Space`).
+- Scripts by short or long name (`Grek`, `Greek`) or as
+  `Script=Latin`, `Script=Latn`, `sc=Latn`; `sc=Latin` is not a name ANTLR
+  knows (the short property name takes only the short value name).
+- Blocks as `In` and the block's name (`InBasic_Latin`, `InASCII`), not
+  `InBasicLatin`.
+- Every other enumerated property ICU has, as `name=value`
+  (`Line_Break=Alphabetic`, `lb=AL`).
+- ANTLR's own sets: `Extended_Pictographic` (and `EP`) is ANTLR's hand-written
+  list from Unicode's TR35 data, not ICU's `ExtPict`, which `\p{ExtPict}`
+  gives; `EmojiRK`, `EmojiNRK`, `EmojiPresentation=EmojiDefault`,
+  `EmojiPresentation=TextDefault`, `EmojiPresentation=Text`.
+
+`\P` complements over 0..U+10FFFF. With the `caseInsensitive` option a
+property's set is used as it is, while the set's characters and ranges are
+expanded. A property cannot be either end of a range: `[a-\p{L}]` and
+`[\p{L}-z]` are ANTLR's error 182, while a `-` first or last in the set is
+itself. An unknown name, or a malformed escape, is error 156 quoting what
+ANTLR quotes (`\p{Foo}`, `\pL`, `\p{L` up to the end of the set). A string
+literal has no property escapes: `'\p{L}'` is error 156 on `\p`, as in ANTLR.
+
+`differential/unicodeprops` checks a grammar of every kind of name against
+ANTLR's Go, Python and TypeScript lexers, on inputs from all planes (letters,
+digits and emoji beyond the BMP, which are surrogate pairs in JavaScript), and
+in Go on every code point outside the surrogates.
 
 ### The Go lexer, `antlr` flavor
 
@@ -2287,7 +2352,7 @@ problems only galop has use codes from 500 up:
 
 | Code | Problem |
 |---|---|
-| 500 | a construct galop does not support yet (rule arguments, Unicode property escapes, ...) |
+| 500 | a construct galop does not support yet (rule arguments, ...) |
 | 501 | a parser rule references a fragment rule |
 | 502 | `-check -roundtrip`: the formatter does not preserve the grammar |
 | 503 | an element that cannot appear in this kind of rule (a `[set]` in a parser rule) |

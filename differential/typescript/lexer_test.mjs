@@ -77,9 +77,10 @@ function galopTokens(text) {
   return { tokens, errors: ts.errors.map((e) => [e.line, e.column, e.msg]), errorAt: ts.errorAt };
 }
 
-// unescape reads an input line's backslash escapes.
+// unescape reads an input line's backslash escapes: \n, \r, \t, \xHH,
+// \uHHHH and \UHHHHHHHH, as Python's unicode_escape codec reads them.
 function unescape(line) {
-  return line.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)/g, (_, e) => {
+  return line.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g, (_, e) => {
     switch (e[0]) {
       case "n":
         return "\n";
@@ -89,6 +90,7 @@ function unescape(line) {
         return "\t";
       case "x":
       case "u":
+      case "U":
         return String.fromCodePoint(parseInt(e.slice(1), 16));
       default:
         return e;

@@ -582,14 +582,23 @@ sources for a `go_library`.
   when galop generates the lexer. ANTLR's warnings 84 and 187 and, for other rule
   options, 83 are reported as ANTLR reports them (see
   [design](docs/DESIGN.md#the-caseinsensitive-option))
+- Unicode property escapes in lexer sets, `\p{...}` and `\P{...}`, in every
+  form ANTLR 4.13 accepts: general categories (`\p{Lu}`, `\p{Uppercase_Letter}`,
+  `\p{L}`), scripts and blocks (`\p{Greek}`, `\p{Script=Latin}`,
+  `\p{InBasic_Latin}`), binary properties (`\p{Emoji}`, `\p{White_Space}`,
+  `\p{ID_Start}`), other enumerated properties (`\p{Line_Break=Alphabetic}`)
+  and ANTLR's own sets (`\p{Extended_Pictographic}`,
+  `\p{EmojiPresentation=EmojiDefault}`). The sets are ANTLR 4.13.1's exactly
+  (Unicode 15.0), checked name by name against its table; an unknown name is
+  ANTLR's error 156 (see [design](docs/DESIGN.md#unicode-property-escapes))
 
 Not supported yet, and reported as errors rather than ignored: rule arguments,
 `returns`/`locals`, rule actions, options at the start of an
 alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
-(where they change how ANTLR's rewrite reads it), Unicode
-property escapes (`\p{...}`), embedded actions and predicates in lexer rules,
-and in the Go target, semantic predicates in parser rules.
+(where they change how ANTLR's rewrite reads it), embedded actions and
+predicates in lexer rules, and in the Go target, semantic predicates in parser
+rules.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a
 precedence loop as ANTLR rewrites them, which `-report` shows, and both flavors
