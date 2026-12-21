@@ -51,6 +51,18 @@ lists every merged pull request.
   backslash escape (`'\t'`, `'\n'`) with the escape read: its error messages
   held a real tab or newline where ANTLR's show `'\t'` as the grammar writes
   it.
+- **Added:** error recovery in the Java target's native parser:
+  `parse<Rule>WithRecovery(tokens)` returns `Recovered<XNode>`, the tree
+  ANTLR 4.13's Java parser builds while its default error strategy recovers
+  (error tokens have `isError` and reach `visitErrorNode`), and every syntax
+  error it reports; `mergeErrors` puts the lexer's errors among them as
+  ANTLR reports them. It follows the Java runtime where it differs from the
+  JavaScript one: the expected tokens of a mismatched token after a sync that
+  noted its state, the name of a made-up token, and when a lexer error is
+  reported after "no viable alternative" (see
+  [design](docs/DESIGN.md#the-java-target)). It is checked against ANTLR's
+  Java runtime on every input with an error, and the Java performance gate
+  has a recovering workload (`parse-signoz-errors`).
 - **Added:** the Java target's native parser: for a combined grammar, or a
   parser grammar with `tokenVocab`, `-Dlanguage=Java` also writes
   `<Grammar>Parser.java`, a class with no dependency whose
@@ -59,8 +71,8 @@ lists every merged pull request.
   getters, a class per rule and labeled alternative, a listener and, with
   `-visitor`, a visitor. Any number of threads may parse at once. It is
   checked against ANTLR's Java runtime on the test grammars and the GALA
-  corpus, and the Java performance gate measures it. Error recovery and the
-  `antlr` flavor follow (see [design](docs/DESIGN.md#the-java-target)).
+  corpus, and the Java performance gate measures it. The `antlr` flavor
+  follows (see [design](docs/DESIGN.md#the-java-target)).
 - **Added:** semantic predicates in parser rules (`{...}?`, with
   `<fail='msg'>` or `<fail={code}>`) in the Go target. Prediction evaluates
   them where ANTLR 4.13's does: at the decision, at the position where it

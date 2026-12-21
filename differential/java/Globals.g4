@@ -4,7 +4,7 @@
 grammar Globals;
 
 prog : item* EOF ;
-item : List | Arrays | Set | Math | Integer | HashMap | BitSet | Tree | Node | Terminal | ParseError | parent | childCount | start | index | alt | '(' item* ')' ;
+item : List | Arrays | Set | Math | Integer | HashMap | BitSet | Tree | Node | Terminal | ParseError | Recovered | parent | childCount | start | index | alt | '(' item* ')' ;
 parent : 'parent' item? ;
 childCount : 'children' item* ';' ;
 start : 'start' ;
@@ -22,4 +22,5 @@ Tree : 'tree' ;
 Node : 'node' ;
 Terminal : 'terminal' ;
 ParseError : 'parseerror' ;
+Recovered : 'recovered' ;
 WS : [ \t\n]+ -> skip ;

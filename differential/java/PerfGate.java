@@ -45,8 +45,10 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  * classes of a parsing workload a prefix and a rule instead
  * (antlrgen.FilterQuery#query: its Lexer and Parser classes), the
  * inputs "json:&lt;rloc&gt;" (a JSON array of strings), "join:&lt;bytes&gt;:&lt;n&gt;:&lt;rloc&gt;"
- * (n inputs of about that many bytes joined from them; see Inputs.join) or
- * "nth:&lt;n&gt;:&lt;rloc&gt;" (every nth file of a corpus manifest).
+ * (n inputs of about that many bytes joined from them; see Inputs.join),
+ * "nth:&lt;n&gt;:&lt;rloc&gt;" (every nth file of a corpus manifest) or
+ * "mutants:&lt;n&gt;:&lt;inputs&gt;" (n inputs with syntax errors made from
+ * those inputs; see mutants).
  *
  * <p>ANTLR's lexer runs at its fastest: its nextToken loop with no error
  * listener, its DFA cache shared by every lexer of the process as ANTLR
@@ -55,7 +57,12 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  * where that fails), with no error listener and its DFAs shared as ANTLR
  * shares them, against galop's parse&lt;Rule&gt; over lex's tokens; ANTLR's
  * parser in its default LL mode is timed warm too, reported, not judged
- * ("antlr-ll-ms"). It keeps the inputs both parse without an error.
+ * ("antlr-ll-ms"). It keeps the inputs both parse without an error. A
+ * parsing workload of mutants parses inputs with syntax errors, recovering:
+ * ANTLR's parser at its fastest there, SLL prediction with its default error
+ * strategy, which recovers and reports every error, against galop's
+ * parse&lt;Rule&gt;WithRecovery with the lexer's errors merged in
+ * (mergeErrors); it keeps the inputs both find a syntax error in.
  *
  * <ul>
  *   <li>Ratio "&lt;name&gt;/w1/warm/native-vs-antlr": galop's warm time over
@@ -161,6 +168,75 @@ public final class PerfGate {
   }
 
   /**
+   * antlrRecover lexes and parses with ANTLR's classes prefix + Lexer and
+   * Parser in SLL mode with the default error strategy, which recovers from
+   * syntax errors; it returns the number of syntax errors.
+   */
+  static Engine antlrRecover(String prefix, String rule) throws ReflectiveOperationException {
+    MethodHandle lexer = MethodHandles.publicLookup()
+        .findConstructor(Class.forName(prefix + "Lexer"), MethodType.methodType(void.class, CharStream.class))
+        .asType(MethodType.methodType(Lexer.class, CharStream.class));
+    Class<?> pc = Class.forName(prefix + "Parser");
+    MethodHandle parser = MethodHandles.publicLookup()
+        .findConstructor(pc, MethodType.methodType(void.class, TokenStream.class))
+        .asType(MethodType.methodType(Parser.class, TokenStream.class));
+    MethodHandle parse = MethodHandles.publicLookup().unreflect(pc.getMethod(rule))
+        .asType(MethodType.methodType(ParserRuleContext.class, Parser.class));
+    return (text) -> {
+      Lexer l = (Lexer) lexer.invokeExact((CharStream) CharStreams.fromString(text));
+      l.removeErrorListeners();
+      Parser p = (Parser) parser.invokeExact((TokenStream) new CommonTokenStream(l));
+      p.removeErrorListeners();
+      p.getInterpreter().setPredictionMode(PredictionMode.SLL);
+      ParserRuleContext tree = (ParserRuleContext) parse.invokeExact(p);
+      return p.getNumberOfSyntaxErrors() + (tree.getStop() == null ? 0 : 1);
+    };
+  }
+
+  /**
+   * galopRecover lexes and parses with galop's classes prefix + Lexer and
+   * Parser, recovering (parse&lt;Rule&gt;WithRecovery), and merges the
+   * lexer's errors in; it returns the number of errors.
+   */
+  static Engine galopRecover(String prefix, String rule) throws ReflectiveOperationException {
+    Class<?> lc = Class.forName(prefix + "Lexer");
+    Class<?> tokens = Class.forName(prefix + "Lexer$Tokens");
+    Class<?> pc = Class.forName(prefix + "Parser");
+    Class<?> recovered = Class.forName(prefix + "Parser$Recovered");
+    MethodHandle lex = MethodHandles.publicLookup()
+        .findStatic(lc, "lex", MethodType.methodType(tokens, String.class));
+    Method entry = pc.getMethod("parse" + Character.toUpperCase(rule.charAt(0)) + rule.substring(1) + "WithRecovery", tokens);
+    MethodHandle parse = MethodHandles.publicLookup().unreflect(entry);
+    MethodHandle merge = MethodHandles.publicLookup().unreflect(pc.getMethod("mergeErrors", recovered));
+    MethodHandle size = MethodHandles.publicLookup().findVirtual(List.class, "size", MethodType.methodType(int.class));
+    MethodHandle run = MethodHandles.filterReturnValue(
+        MethodHandles.filterReturnValue(MethodHandles.filterReturnValue(lex, parse), merge), size);
+    return (text) -> (int) run.invokeExact(text);
+  }
+
+  /**
+   * hasSyntaxErrors says whether ANTLR's parser prefix + Parser finds a
+   * syntax error parsing text as rule, and galop's parser galopPrefix +
+   * Parser too.
+   */
+  static boolean hasSyntaxErrors(String prefix, String galopPrefix, String rule, String text) throws Throwable {
+    Lexer l = (Lexer) Class.forName(prefix + "Lexer").getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
+    l.removeErrorListeners();
+    Parser p = (Parser) Class.forName(prefix + "Parser").getConstructor(TokenStream.class).newInstance(new CommonTokenStream(l));
+    p.removeErrorListeners();
+    p.getClass().getMethod(rule).invoke(p);
+    if (p.getNumberOfSyntaxErrors() == 0) {
+      return false;
+    }
+    try {
+      galopParse(galopPrefix, rule).run(text);
+      return false;
+    } catch (RuntimeException e) {
+      return true;
+    }
+  }
+
+  /**
    * parsesCleanly says whether ANTLR's parser prefix + Parser parses text as
    * rule without a syntax error, its lexer without a token recognition
    * error, and galop's parser galopPrefix + Parser too.
@@ -204,6 +280,10 @@ public final class PerfGate {
         return antlrParse(prefix, rule, true);
       case "antlr-ll":
         return antlrParse(prefix, rule, false);
+      case "antlr-recover":
+        return antlrRecover(prefix, rule);
+      case "native-recover":
+        return galopRecover(prefix, rule);
       default:
         return galopParse(prefix, rule);
     }
@@ -339,9 +419,57 @@ public final class PerfGate {
     return f;
   }
 
+  /**
+   * mutants is count inputs made from texts, in turn, each with one to three
+   * edits at places a fixed seed picks: a punctuation character or a space
+   * inserted, a character removed, or two swapped. Most have a syntax error.
+   * They are the TypeScript gate's mutants (differential/typescript/engines.mjs).
+   */
+  static List<String> mutants(List<String> texts, int count) {
+    int[] seed = {1};
+    java.util.function.IntUnaryOperator next = (n) -> {
+      // xorshift32
+      seed[0] ^= seed[0] << 13;
+      seed[0] ^= seed[0] >>> 17;
+      seed[0] ^= seed[0] << 5;
+      return (int) (Integer.toUnsignedLong(seed[0]) % n);
+    };
+    int[] alphabet = "(){}[];,.=+:\" \n".codePoints().toArray();
+    List<String> out = new ArrayList<>();
+    for (int k = 0; k < count; k++) {
+      List<Integer> s = new ArrayList<>();
+      texts.get(k % texts.size()).codePoints().forEach(s::add);
+      for (int n = 1 + next.applyAsInt(3); n > 0; n--) {
+        int i = next.applyAsInt(s.size() + 1);
+        switch (next.applyAsInt(3)) {
+          case 0:
+            s.add(i, alphabet[next.applyAsInt(alphabet.length)]);
+            break;
+          case 1:
+            if (i < s.size()) {
+              s.remove(i);
+            }
+            break;
+          default:
+            if (i + 1 < s.size()) {
+              s.set(i, s.set(i + 1, s.get(i)));
+            }
+        }
+      }
+      StringBuilder b = new StringBuilder();
+      s.forEach(b::appendCodePoint);
+      out.add(b.toString());
+    }
+    return out;
+  }
+
   static List<String> inputsOf(String spec) {
     String[] parts = spec.split(":", 2);
     switch (parts[0]) {
+      case "mutants": {
+        String[] rest = parts[1].split(":", 2);
+        return mutants(inputsOf(rest[1]), Integer.parseInt(rest[0]));
+      }
       case "json":
         return Inputs.json(parts[1]);
       case "join": {
@@ -400,22 +528,27 @@ public final class PerfGate {
       String antlrClass = workloads.get(i + 1);
       String galopClass = workloads.get(i + 2);
       List<String> texts = inputsOf(workloads.get(i + 3));
-      // A parsing workload keeps the inputs both parse without an error.
+      boolean recovering = workloads.get(i + 3).startsWith("mutants:");
+      // A parsing workload keeps the inputs both parse without an error, or,
+      // recovering, those both find a syntax error in.
       if (antlrClass.contains("#")) {
         String rule = antlrClass.substring(antlrClass.indexOf('#') + 1);
+        String antlrPrefix = antlrClass.substring(0, antlrClass.indexOf('#'));
         String galopPrefix = galopClass.substring(0, galopClass.indexOf('#'));
         List<String> kept = new ArrayList<>();
         for (String t : texts) {
-          if (parsesCleanly(antlrClass.substring(0, antlrClass.indexOf('#')), galopPrefix, rule, t)) {
+          if (recovering ? hasSyntaxErrors(antlrPrefix, galopPrefix, rule, t) : parsesCleanly(antlrPrefix, galopPrefix, rule, t)) {
             kept.add(t);
           }
         }
         texts = kept;
       }
+      String antlrKind = recovering ? "antlr-recover" : "antlr";
+      String galopKind = recovering ? "native-recover" : "native";
       Map<String, Engine> engines = new LinkedHashMap<>();
-      engines.put("antlr", engine("antlr", antlrClass));
-      engines.put("native", engine("native", galopClass));
-      if (antlrClass.contains("#")) {
+      engines.put("antlr", engine(antlrKind, antlrClass));
+      engines.put("native", engine(galopKind, galopClass));
+      if (antlrClass.contains("#") && !recovering) {
         // ANTLR's parser as it runs by default, for the record.
         engines.put("antlr-ll", engine("antlr-ll", antlrClass));
       }
@@ -426,8 +559,8 @@ public final class PerfGate {
       List<Double> antlrCold = new ArrayList<>();
       List<Double> galopCold = new ArrayList<>();
       for (int k = 0; k < COLD_RUNS; k++) {
-        antlrCold.add(cold("antlr", antlrClass, samples));
-        galopCold.add(cold("native", galopClass, samples));
+        antlrCold.add(cold(antlrKind, antlrClass, samples));
+        galopCold.add(cold(galopKind, galopClass, samples));
       }
       ratios.put(name + "/w1/cold/native-vs-antlr", median(galopCold) / median(antlrCold));
       info.put(name + "/w1/cold/antlr-ms", median(antlrCold));

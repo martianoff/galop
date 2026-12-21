@@ -19,7 +19,8 @@ import (
 // settles ahead of time read the lookahead it computed; the others are
 // predicted at runtime as ANTLR's Java runtime predicts them in its default
 // LL mode (predictTemplate). On a syntax error it throws ParseError with the
-// first error ANTLR reports (errorsTemplate).
+// first error ANTLR reports (errorsTemplate);
+// parse<Rule>WithRecovery recovers as ANTLR does (recoveryTemplate).
 
 // penv is what emitting one grammar's parser needs; listener and visitor
 // add the typed API's listener and visitor (see typedAPI).
@@ -90,12 +91,13 @@ func parserBody(e penv) string {
         s"  // _NUM_EDGES is the size of a DFA state's edges: one per token type, EOF\n  // first.\n  private static final int _NUM_EDGES = ${e.vocab.MaxType() + 2};\n",
         atnTables(e),
         errorTables(e),
+        recoveryTables(e),
         javaSets("_SET", setDefs, "are the token sets the rules and decisions match and test."),
         automatonTables(e.plans),
         lexgen.JavaDecoders,
     ).MkString("\n")
     val text = "  // The token types, as the lexer declares them.\n" + tokens + "\n\n" + ruleConsts + "\n\n" + ruleNames + treeTemplate +
-        typedAPI(e) + setsTemplate + tables + predictTemplate + errorsTemplate + parserTemplate +
+        typedAPI(e) + setsTemplate + tables + predictTemplate + errorsTemplate + recoveryTemplate + parserTemplate +
         rulesCode + "\n" + decisionsCode + "  }\n\n" + ruleSwitch + "\n" + parseTemplate + entries
     strings.ReplaceAll(text, "@LEXER@", e.lexerClass)
 }
@@ -477,4 +479,46 @@ func errorTables(e penv) string {
         javaSets("_ESETS", m.Sets, "are the sets the error strategy reads."),
         "  // _DISPLAY is each token type's name in ANTLR's error messages.\n" + strings.Replace(lexgen.JavaStrings("_DISPLAY", display, ""), "  /** _DISPLAY  */\n  public", "  private", 1),
     ).MkString("")
+}
+
+// recoveryTables renders what a recovering parse reads beyond the error
+// tables, as the TypeScript target's recoveryTables does: each state's
+// label number (_S_LABEL, numbered as the getters number them) and whether
+// it matches a wildcard; each decision's alternative numbers of its rule's
+// labeled alternatives (_DEC_OUTER, empty for none); each rule's first
+// alternative number (_RULE_ALT); and the steps that make a new context
+// (_CONTEXT_STEPS, three numbers each: whether it pushes a recursion context,
+// the alternative, the left operand's label; _S_CONTEXT_STEP is each state's
+// step number plus one, 0 for none). The token ANTLR's recovery makes up is
+// named with _DISPLAY, as ANTLR's Java runtime names it.
+func recoveryTables(e penv) string {
+    val a = e.parser
+    val byRule = e.rules.Map(codegen.RuleLabels)
+    val altLabels = e.rules.Map(codegen.AltLabels)
+    val labels = a.States.Map((s) => a.Labels.Get(s.Id).Map((l) => byRule.Get(s.Rule).IndexOf(l.Name) + 1).GetOrElse(0))
+    val byDecision = analysis.DecisionRules(e.rules)
+    val outer = a.Decisions.Map((d) => byDecision.Get(d.Id).Filter((r) => altLabels.Get(r.Index).NonEmpty()).Map((r) =>
+        r.Alts.Map((alt) => altLabels.Get(r.Index).IndexOf(alt.Label.GetOrElse("")) + 1)
+    ).GetOrElse(EmptyArray[int]()))
+    val ruleAlt = e.rules.Map((r) => if (r.Decision.IsEmpty() && r.Rewrite.IsEmpty() && altLabels.Get(r.Index).NonEmpty()) 1 else 0)
+    val steps = a.ContextSteps.ZipWithIndex().Collect({ case (Some(step), s) => (s, contextStep(step, altLabels.Get(a.State(s).Rule), byRule.Get(a.State(s).Rule))) })
+    val stepOf = steps.ZipWithIndex().FoldLeft(ArrayFill(a.States.Size(), 0), (acc, si) => acc.Updated(si.V1.V1, si.V2 + 1))
+    ArrayOf(
+        "  // What a recovering parse reads beyond the error tables (see recoveryTables\n  // in galop's java/parser_emit.gala).\n",
+        lexgen.JavaInts("_S_LABEL", labels, ""),
+        javaBools("_S_WILDCARD", a.Wildcards),
+        lexgen.JavaIntLists("_DEC_OUTER", outer, ""),
+        lexgen.JavaInts("_RULE_ALT", ruleAlt, ""),
+        lexgen.JavaInts("_CONTEXT_STEPS", steps.FlatMap((st) => st.V2), ""),
+        lexgen.JavaInts("_S_CONTEXT_STEP", stepOf, ""),
+    ).MkString("")
+}
+
+// contextStep is _CONTEXT_STEPS' entry for step: 1, the alternative and the
+// left operand's label for an op alternative's new recursion context; 0, the
+// alternative and 0 for a labeled primary one's.
+func contextStep(step atn.Step, altLabels Array[string], labels Array[string]) Array[int] = step match {
+    case atn.RecursionStart(label, left) => ArrayOf(1, label.Map((l) => altLabels.IndexOf(l) + 1).GetOrElse(0), left.Map((l) => labels.IndexOf(l.Name) + 1).GetOrElse(0))
+    case atn.ReplaceContext(label) => ArrayOf(0, altLabels.IndexOf(label) + 1, 0)
+    case _ => ArrayOf(0, 0, 0)
 }

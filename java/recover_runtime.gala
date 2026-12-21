@@ -1,0 +1,470 @@
+package java
+
+// recoveryTemplate is the native Java parser's error recovery:
+// parse<Rule>WithRecovery parses as ANTLR 4.13's Java parser does with its
+// default error strategy, and returns the tree ANTLR's recovery builds and
+// every syntax error ANTLR reports. It is the TypeScript target's _Recovery
+// (see typescript/recover_runtime.gala) in Java: errorsTemplate's replay
+// carried past the first error, with what ANTLR's runtime does next (single
+// token deletion and insertion, a raised error ending the rule being parsed
+// and recover skipping to what can follow, sync at a loop back skipping to
+// what can follow, errors reported only outside error recovery mode), and
+// the tree built as the runtime builds its contexts.
+//
+// The Java runtime recovers as the JavaScript one does but for three
+// things: the state and context a sync notes (see errorsTemplate), which it
+// neither notes nor forgets in error recovery mode; the token single-token
+// insertion makes up, which it names with the vocabulary's display name
+// (_DISPLAY), as its error messages do; and "no viable alternative", whose
+// message lexes no further than the offending token (the JavaScript runtime
+// lexes the whole input for it, and so reports every lexer error first).
+val recoveryTemplate = `
+  // _Frame is a rule being parsed: its rule, invoking state, first token,
+  // the start of its kids and of its labels, its serial (its node's index in
+  // nodeOf), and its alternative.
+  private static final class _Frame {
+    final int rule;
+    final int invoking;
+    final int start;
+    final int kids;
+    final int labs;
+    int serial;
+    int alt;
+
+    _Frame(int rule, int invoking, int start, int kids, int labs, int serial, int alt) {
+      this.rule = rule;
+      this.invoking = invoking;
+      this.start = start;
+      this.kids = kids;
+      this.labs = labs;
+      this.serial = serial;
+      this.alt = alt;
+    }
+  }
+
+  // _Err is a reported syntax error: its token, message, failed
+  // prediction's first token and how far the parse had read.
+  private static final class _Err {
+    final int at;
+    final String msg;
+    final int start;
+    final int read;
+
+    _Err(int at, String msg, int start, int read) {
+      this.at = at;
+      this.msg = msg;
+      this.start = start;
+      this.read = read;
+    }
+  }
+
+  // _Recovery is a parse that recovers from syntax errors as ANTLR's Java
+  // runtime does; see recoveryTemplate in galop's java/recover_runtime.gala.
+  private static final class _Recovery extends _Replay {
+    int state = -1;
+    boolean recovering;
+    int lastIndex = -1;
+    final _Ints lastStates = new _Ints(4);
+    final ArrayList<_Frame> frames = new ArrayList<>();
+    // kids are the children of the rules being parsed, innermost last, and
+    // kidErr the positions in kids of the error tokens, ascending.
+    final _Ints kids = new _Ints(64);
+    final _Ints kidErr = new _Ints(8);
+    // labs are labeled children, three numbers each: label, node (-1 for a
+    // token) and token.
+    final _Ints labs = new _Ints(16);
+    final ArrayList<_Err> errs = new ArrayList<>();
+    final _Ints nodeOf = new _Ints(64);
+    int root = -1;
+    final _Ints rule = new _Ints(64);
+    final _Ints alt = new _Ints(64);
+    final _Ints start = new _Ints(64);
+    final _Ints stop = new _Ints(64);
+    final _Ints kidStart = new _Ints(64);
+    final _Ints kidList = new _Ints(128);
+    final _Ints nodeLabel = new _Ints(64);
+    final _Ints tokenLabels = new _Ints(16);
+    final BitSet errorKids = new BitSet();
+    // conjured are the made-up tokens as Tree has them.
+    final _Ints conjured = new _Ints(4);
+    final ArrayList<String> conjuredText = new ArrayList<>();
+
+    _Recovery(@LEXER@.Tokens ts) {
+      super(ts);
+      kidStart.add(0);
+    }
+
+    @Override
+    int _la(int i) {
+      int j = pos + i - 1;
+      if (j > peek) {
+        peek = j;
+      }
+      return j < types.length ? types[j] : types[types.length - 1];
+    }
+
+    // read is how far ANTLR's token stream has read: the current token, or
+    // one prediction or single-token deletion looked ahead to.
+    int read() {
+      return Math.min(Math.max(pos, peek), types.length - 1);
+    }
+
+    void _reportMatch() {
+      recovering = false;
+      lastIndex = -1;
+      lastStates.n = 0;
+    }
+
+    // _take adds the current token to the rule being parsed (an error node
+    // when isErr) and moves past it, not past EOF; it returns its index.
+    int _take(boolean isErr) {
+      int i = pos;
+      if (isErr) {
+        kidErr.add(kids.n);
+      }
+      kids.add(-1 - i);
+      if (types[i] != EOF) {
+        pos = i + 1;
+      }
+      return i;
+    }
+
+    // _reportErr reports err unless in error recovery mode, which it starts.
+    void _reportErr(_Report err) {
+      if (recovering) {
+        return;
+      }
+      recovering = true;
+      errs.add(new _Err(err.at, err.msg, err.start, read()));
+    }
+
+    // _conjure makes up the token ANTLR's getMissingSymbol makes, of the
+    // first type of exp, adds it as an error node when add, and returns its
+    // index.
+    int _conjure(TreeSet<Integer> exp, boolean add) {
+      int typ = exp.isEmpty() ? 0 : exp.first();
+      String name = typ == 0 ? "0" : _DISPLAY.get(typ);
+      int at = pos;
+      if (types[at] == EOF && at > 0) {
+        at--;
+      }
+      conjured.add(typ);
+      conjured.add(ts.lines[at]);
+      conjured.add(ts.columns[at]);
+      conjuredText.add(typ == EOF ? "<missing EOF>" : "<missing " + name + ">");
+      int ref = types.length + conjuredText.size() - 1;
+      if (add) {
+        kidErr.add(kids.n);
+        kids.add(-1 - ref);
+      }
+      return ref;
+    }
+
+    // _recoverInline is recoverInline at match state s, whose transition
+    // leads to nxt: the token single-token deletion consumes, or the made-up
+    // one (added when add), or a thrown mismatch, expecting what the noted
+    // state expects if one is noted. It returns the token's index.
+    int _recoverInline(int s, int nxt, boolean add) {
+      TreeSet<Integer> exp = _expected(s);
+      if (exp.contains(_la(2))) {
+        _reportErr(_report("extraneous", exp));
+        _take(true);
+        _reportMatch();
+        return _take(false);
+      }
+      if (_expected(nxt).contains(types[pos])) {
+        _reportErr(new _Report(pos, "missing " + _setStr(exp) + " at " + _quote(ts.text(pos))));
+        return _conjure(exp, add);
+      }
+      throw _report("mismatched", nextStack == null ? exp : _expected(nextState, nextStack, nextStack.length));
+    }
+
+    // _sync is sync at s, a block start or a loop back.
+    @Override
+    void _sync(int s, boolean blockStart) {
+      if (recovering) {
+        return;
+      }
+      if (_S_END[s] != 0 || _ESETS[_S_NEXT[s]].has(types[pos])) {
+        _note(s);
+        return;
+      }
+      TreeSet<Integer> exp = _expected(s);
+      if (blockStart) {
+        if (!exp.contains(_la(2))) {
+          throw _report("mismatched", exp);
+        }
+        _reportErr(_report("extraneous", exp));
+        _take(true);
+        _reportMatch();
+        return;
+      }
+      _reportErr(_report("extraneous", exp));
+      exp.addAll(_recoverySet());
+      _consumeUntil(exp);
+    }
+
+    // In error recovery mode, sync returns before it notes or forgets.
+    @Override
+    void _note(int s) {
+      if (!recovering) {
+        super._note(s);
+      }
+    }
+
+    // _recoverySet is getErrorRecoverySet: what can follow each rule being
+    // parsed but the entry rule.
+    Set<Integer> _recoverySet() {
+      Set<Integer> x = new HashSet<>();
+      for (int i = 0; i < stack.n; i++) {
+        for (int t : _ESETS[_S_NEXT[stack.a[i]]].vals) {
+          x.add(t);
+        }
+      }
+      return x;
+    }
+
+    void _consumeUntil(Set<Integer> stop) {
+      while (types[pos] != EOF && !stop.contains(types[pos])) {
+        _take(recovering);
+      }
+    }
+
+    @Override
+    int _decide(int d, int s, boolean fromBack) {
+      // A star loop's next iteration decides at its loop back's state.
+      if (!(_DEC_KIND[d] == 2 && fromBack)) {
+        state = s;
+      }
+      return super._decide(d, s, fromBack);
+    }
+
+    void _enter(int rule, int invoking) {
+      frames.add(new _Frame(rule, invoking, pos, kids.n, labs.n, nodeOf.n, _RULE_ALT[rule]));
+      nodeOf.add(-1);
+    }
+
+    // _finishFrame adds the node of frame f, ending at the token before the
+    // current one, with its children and labels; it returns its index.
+    int _finishFrame(_Frame f) {
+      int node = rule.n;
+      int mark = f.kids;
+      rule.add(f.rule);
+      alt.add(f.alt);
+      start.add(f.start);
+      stop.add(pos - 1);
+      int e = kidErr.n;
+      while (e > 0 && kidErr.a[e - 1] >= mark) {
+        e--;
+      }
+      for (int i = e; i < kidErr.n; i++) {
+        errorKids.set(kidList.n + kidErr.a[i] - mark);
+      }
+      kidErr.n = e;
+      for (int j = mark; j < kids.n; j++) {
+        kidList.add(kids.a[j]);
+      }
+      kidStart.add(kidList.n);
+      kids.n = mark;
+      nodeLabel.add(0);
+      for (int i = f.labs; i < labs.n; i += 3) {
+        if (labs.a[i + 1] >= 0) {
+          nodeLabel.a[labs.a[i + 1]] = labs.a[i];
+        } else {
+          tokenLabels.add(node);
+          tokenLabels.add(labs.a[i + 2]);
+          tokenLabels.add(labs.a[i]);
+        }
+      }
+      labs.n = f.labs;
+      nodeOf.a[f.serial] = node;
+      return node;
+    }
+
+    void _lab(int label, int node, int token) {
+      labs.add(label);
+      labs.add(node);
+      labs.add(token);
+    }
+
+    // _exit ends the rule being parsed; it returns the state its caller goes
+    // on at, or -1 after the entry rule, whose node is root.
+    int _exit() {
+      _Frame f = frames.remove(frames.size() - 1);
+      int node = _finishFrame(f);
+      if (frames.isEmpty()) {
+        root = node;
+        return -1;
+      }
+      kids.add(node);
+      int label = _S_LABEL[f.invoking];
+      if (label != 0) {
+        _lab(label, node, -1);
+      }
+      state = f.invoking;
+      precs.pop();
+      return stack.pop();
+    }
+
+    // _errorExit is the generated code's catch clause: reportError, then
+    // recover.
+    void _errorExit(_Report err) {
+      _reportErr(err);
+      boolean seen = false;
+      for (int i = 0; i < lastStates.n; i++) {
+        seen |= lastStates.a[i] == state;
+      }
+      if (lastIndex == pos && seen) {
+        _take(recovering);
+      }
+      lastIndex = pos;
+      lastStates.add(state);
+      _consumeUntil(_recoverySet());
+    }
+
+    // _contextStep is a rule's step that makes a new context
+    // (_S_CONTEXT_STEP).
+    void _contextStep(int k) {
+      boolean push = _CONTEXT_STEPS[k] != 0;
+      int alt = _CONTEXT_STEPS[k + 1];
+      int left = _CONTEXT_STEPS[k + 2];
+      _Frame f = frames.get(frames.size() - 1);
+      if (!push) {
+        // copyFrom keeps the error nodes, the only children the rule has yet.
+        f.alt = alt;
+        return;
+      }
+      // pushNewRecursionContext: the node so far is the new one's first
+      // child.
+      int node = _finishFrame(f);
+      kids.add(node);
+      if (left != 0) {
+        _lab(left, node, -1);
+      }
+      f.serial = nodeOf.n;
+      nodeOf.add(-1);
+      f.alt = alt;
+    }
+
+    // recover parses from the first token as rule; it returns the root's
+    // index.
+    int recover(int rule) {
+      _enter(rule, -1);
+      int s = _RULE_START[rule];
+      boolean back = false;
+      for (;;) {
+        boolean fromBack = back;
+        back = false;
+        try {
+          if (_S_STOP[s] != 0) {
+            s = _exit();
+            if (s < 0) {
+              return root;
+            }
+            continue;
+          }
+          int d = _S_DEC[s];
+          if (d >= 0) {
+            int after = _DEC_SET_AFTER[d];
+            if (after >= 0) {
+              state = s;
+              if (_ll1Alt(d) != 0) {
+                _reportMatch();
+                _take(false);
+              } else {
+                _recoverInline(s, after, false);
+              }
+              s = after;
+              continue;
+            }
+            int alt = _decide(d, s, fromBack);
+            int[] outer = _DEC_OUTER[d];
+            if (outer.length > 0) {
+              frames.get(frames.size() - 1).alt = outer[alt - 1];
+            }
+            back = _DEC_KIND[d] == 3 && alt == _DEC_LOOP_ALT[d];
+            s = _TRANS[3 * (_TRANS_START[s] + alt - 1) + 1];
+            continue;
+          }
+          int sync = _S_SYNC[s];
+          if (sync == 2) {
+            state = s;
+            _sync(s, false);
+            back = true;
+          } else if (sync == 1 && !fromBack) {
+            state = s;
+            _sync(s, true);
+          }
+          int step = _S_CONTEXT_STEP[s];
+          if (step != 0) {
+            _contextStep(3 * (step - 1));
+          }
+          int i = _TRANS_START[s];
+          int kind = _TRANS[3 * i];
+          int target = _TRANS[3 * i + 1];
+          int arg = _TRANS[3 * i + 2];
+          if (kind == 1) {
+            state = s;
+            stack.add(arg);
+            precs.add(_S_CALL_PREC[s]);
+            _enter(_S_RULE[target], s);
+          } else if (kind == 4) {
+            if (arg < _prec()) {
+              state = s;
+              throw new _Report(pos, "rule " + RULE_NAMES.get(_S_RULE[s]) + " failed predicate: {precpred(_ctx, " + arg + ")}?");
+            }
+          } else if (kind == 2 || kind == 3) {
+            state = s;
+            int t = types[pos];
+            boolean wildcard = _S_WILDCARD[s] != 0;
+            int label = _S_LABEL[s];
+            int tok;
+            if (wildcard ? t != EOF : (kind == 2 ? t == arg : _TSETS[arg].has(t))) {
+              _reportMatch();
+              tok = _take(false);
+            } else if (kind == 3 && !wildcard && label != 0) {
+              // A set match's label is set to the current token first: it
+              // keeps it if the match throws (as -label).
+              try {
+                tok = _recoverInline(s, target, false);
+              } catch (_Report e) {
+                _lab(-label, -1, pos);
+                throw e;
+              }
+            } else {
+              // match and matchWildcard add the token they make up; a set
+              // match does not.
+              tok = _recoverInline(s, target, kind == 2 || wildcard);
+            }
+            if (label != 0 && tok >= 0) {
+              _lab(label, -1, tok);
+            }
+          }
+          s = target;
+        } catch (_Report e) {
+          _errorExit(e);
+          s = _exit();
+          if (s < 0) {
+            return root;
+          }
+        }
+      }
+    }
+
+    Tree tree() {
+      Tree t = new Tree(ts, rule.toArray(), alt.toArray(), start.toArray(), stop.toArray(), kidStart.toArray(),
+          kidList.toArray(), nodeLabel.toArray(), tokenLabels.toArray(), errorKids, conjured.toArray(),
+          conjuredText.toArray(new String[0]));
+      t.read = read();
+      return t;
+    }
+
+    List<ParseError> errors() {
+      List<ParseError> out = new ArrayList<>(errs.size());
+      for (_Err e : errs) {
+        out.add(new ParseError(ts.lines[e.at], ts.columns[e.at], e.msg, e.at, e.start, e.read, false));
+      }
+      return out;
+    }
+  }
+`

@@ -65,7 +65,12 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  *       must give what ANTLR's generated contexts give (see apiProblems);
  *   <li>where ANTLR reports a syntax error (parsing again with empty DFAs,
  *       as in a fresh process: galop reports what ANTLR reports there),
- *       parse&lt;Start&gt; must throw ParseError with ANTLR's first error.
+ *       parse&lt;Start&gt; must throw ParseError with ANTLR's first error;
+ *   <li>where ANTLR reports any error, lexical or syntactic,
+ *       parse&lt;Start&gt;WithRecovery must give the tree ANTLR's error
+ *       recovery builds and, merged with the lexer's errors (mergeErrors),
+ *       every error ANTLR reports, in order, and the typed API of the tree
+ *       must give what ANTLR's contexts give, error nodes included.
  * </ul>
  *
  * <p>It exits 1 on any mismatch, or when no input is valid.
@@ -75,6 +80,8 @@ public final class ParserTest {
   private final Class<?> antlrParser;
   private final Method lex;
   private final Method parse;
+  private final Method recover;
+  private final Method mergeErrors;
   private final Class<?> galopParser;
   private final Class<?> node;
   private final Class<?> terminal;
@@ -98,7 +105,10 @@ public final class ParserTest {
     terminal = Class.forName(galop + "Parser$Terminal");
     parseError = Class.forName(galop + "Parser$ParseError");
     Class<?> tokens = Class.forName(galop + "Lexer$Tokens");
-    parse = galopParser.getMethod("parse" + Character.toUpperCase(start.charAt(0)) + start.substring(1), tokens);
+    String entry = "parse" + Character.toUpperCase(start.charAt(0)) + start.substring(1);
+    parse = galopParser.getMethod(entry, tokens);
+    recover = galopParser.getMethod(entry + "WithRecovery", tokens);
+    mergeErrors = galopParser.getMethod("mergeErrors", Class.forName(galop + "Parser$Recovered"));
     this.start = start;
     altNames = (List<?>) galopParser.getField("ALT_NAMES").get(null);
     ruleNames = (List<?>) galopParser.getField("RULE_NAMES").get(null);
@@ -118,13 +128,13 @@ public final class ParserTest {
     }
   }
 
-  /** Recorder counts every error, the lexer's and the parser's. */
+  /** Recorder records every error, the lexer's and the parser's, in order. */
   static final class Recorder extends BaseErrorListener {
-    int errors;
+    final List<String> errors = new ArrayList<>();
 
     @Override
     public void syntaxError(Recognizer<?, ?> r, Object symbol, int line, int column, String msg, RecognitionException e) {
-      errors++;
+      errors.add(line + ":" + column + " " + msg);
     }
   }
 
@@ -220,6 +230,9 @@ public final class ParserTest {
       return node.isInstance(b) && nodes.get(a) != null && nodes.get(a) == index(b);
     }
     if (!terminal.isInstance(b)) {
+      return false;
+    }
+    if (a instanceof TerminalNode && (a instanceof ErrorNode) != terminal.getField("isError").getBoolean(b)) {
       return false;
     }
     Token t = a instanceof TerminalNode ? ((TerminalNode) a).getSymbol() : (Token) a;
@@ -465,6 +478,7 @@ public final class ParserTest {
       b.append("  @Override public void enterEveryRule(").append(nodeName).append(" n) { out.add(\"enterEveryRule\"); }\n");
       b.append("  @Override public void exitEveryRule(").append(nodeName).append(" n) { out.add(\"exitEveryRule\"); }\n");
       b.append("  @Override public void visitTerminal(").append(termName).append(" t) { out.add(\"t \" + t.getText()); }\n");
+      b.append("  @Override public void visitErrorNode(").append(termName).append(" t) { out.add(\"e \" + t.getText()); }\n");
       for (Method m : listener.getDeclaredMethods()) {
         if (m.getName().matches("(enter|exit)[A-Z].*") && !m.getName().endsWith("EveryRule")) {
           b.append("  @Override public void ").append(m.getName()).append("(")
@@ -481,8 +495,11 @@ public final class ParserTest {
           .append(" List<String> r = new ArrayList<>(a); r.addAll(n); return r; }\n");
       b.append("  @Override public List<String> visitTerminal(").append(termName)
           .append(" t) { List<String> r = new ArrayList<>(); r.add(\"t \" + t.getText()); return r; }\n");
+      b.append("  @Override public List<String> visitErrorNode(").append(termName)
+          .append(" t) { List<String> r = new ArrayList<>(); r.add(\"e \" + t.getText()); return r; }\n");
       for (Method m : visitor.getDeclaredMethods()) {
-        if (m.getName().matches("visit[A-Z].*") && !m.getName().equals("visitChildren") && !m.getName().equals("visitTerminal")) {
+        if (m.getName().matches("visit[A-Z].*") && !m.getName().equals("visitChildren") && !m.getName().equals("visitTerminal")
+            && !m.getName().equals("visitErrorNode")) {
           b.append("  @Override public List<String> ").append(m.getName()).append("(")
               .append(m.getParameterTypes()[0].getCanonicalName()).append(" n) { List<String> r = new ArrayList<>(); r.add(\"")
               .append(m.getName()).append("\"); r.addAll(visitChildren(n)); return r; }\n");
@@ -618,7 +635,7 @@ public final class ParserTest {
       antlrNanos += t1 - t0;
       galopNanos += System.nanoTime() - t1;
       String galop = error == null ? got : ((Throwable) error).getMessage();
-      if (want.recorder.errors == 0) {
+      if (want.recorder.errors.isEmpty()) {
         valid++;
         if (!want.text.equals(got)) {
           problems.add(brief + ":\n  ANTLR " + want.text + "\n  galop " + galop);
@@ -642,6 +659,24 @@ public final class ParserTest {
         String first = c.getField("line").get(error) + ":" + c.getField("column").get(error) + " " + c.getField("msg").get(error);
         if (!first.equals(fresh.counter.first)) {
           problems.add(brief + ": different first errors:\n  ANTLR " + fresh.counter.first + "\n  galop " + first);
+        }
+      }
+      Object recovered = t.recover.invoke(null, t.lex.invoke(null, text));
+      Object rroot = recovered.getClass().getField("root").get(recovered);
+      String rtree = (String) t.node.getMethod("toStringTree").invoke(rroot);
+      List<String> rerrors = new ArrayList<>();
+      for (Object e : (List<?>) t.mergeErrors.invoke(null, recovered)) {
+        Class<?> c = e.getClass();
+        rerrors.add(c.getField("line").get(e) + ":" + c.getField("column").get(e) + " " + c.getField("msg").get(e));
+      }
+      if (!rtree.equals(fresh.text)) {
+        problems.add(brief + ": different recovered trees:\n  ANTLR " + fresh.text + "\n  galop " + rtree);
+      } else if (!rerrors.equals(fresh.recorder.errors)) {
+        problems.add(brief + ": different errors:\n  ANTLR " + fresh.recorder.errors + "\n  galop " + rerrors);
+      } else {
+        String p = t.apiProblems(fresh.tree, rroot);
+        if (p != null) {
+          problems.add(brief + ": the typed API of the recovered tree differs: " + p);
         }
       }
     }

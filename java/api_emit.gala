@@ -197,9 +197,9 @@ val visitorTemplate = `
    * aggregateResult, while shouldVisitNextChild.
    */
   public static class @V@<R> {
-    /** visit visits a token: visitTerminal. */
+    /** visit visits a token: visitTerminal, or visitErrorNode for an error token. */
     public R visit(Terminal t) {
-      return visitTerminal(t);
+      return t.isError ? visitErrorNode(t) : visitTerminal(t);
     }
 
     /** visitChildren visits node's children in order and combines their results. */
@@ -217,6 +217,11 @@ val visitorTemplate = `
 
     /** visitTerminal visits a token; by default it gives defaultResult(). */
     public R visitTerminal(Terminal node) {
+      return defaultResult();
+    }
+
+    /** visitErrorNode visits an error token; by default it gives defaultResult(). */
+    public R visitErrorNode(Terminal node) {
       return defaultResult();
     }
 
@@ -241,8 +246,9 @@ val listenerTemplate = `
   /**
    * @L@ hears a walk of a tree (see walk) as the listener ANTLR generates
    * does: enterX and exitX for each rule and labeled alternative X, around
-   * enterEveryRule and exitEveryRule, and visitTerminal for the tokens. Its
-   * methods do nothing; a subclass overrides those it needs.
+   * enterEveryRule and exitEveryRule, and visitTerminal and visitErrorNode
+   * for the tokens. Its methods do nothing; a subclass overrides those it
+   * needs.
    */
   public static class @L@ {
     /** enterEveryRule is called as a walk enters any node, before its enterX. */
@@ -251,8 +257,11 @@ val listenerTemplate = `
     /** exitEveryRule is called as a walk leaves any node, after its exitX. */
     public void exitEveryRule(Node node) {}
 
-    /** visitTerminal is called for each token. */
+    /** visitTerminal is called for each token that is not an error token. */
     public void visitTerminal(Terminal node) {}
+
+    /** visitErrorNode is called for each error token. */
+    public void visitErrorNode(Terminal node) {}
 `
 
 // walkTemplate is walk.
@@ -271,14 +280,20 @@ val walkTemplate = `
     while (!stack.isEmpty()) {
       int[] top = stack.get(stack.size() - 1);
       if (top[1] < t.kidStart[top[0] + 1]) {
-        int k = t.kidList[top[1]++];
+        int j = top[1]++;
+        int k = t.kidList[j];
         if (k >= 0) {
           Node child = _node(t, k);
           listener.enterEveryRule(child);
           _enter(listener, child);
           stack.add(new int[] {k, t.kidStart[k]});
         } else {
-          listener.visitTerminal(new Terminal(t, -1 - k));
+          Terminal term = t._terminal(j);
+          if (term.isError) {
+            listener.visitErrorNode(term);
+          } else {
+            listener.visitTerminal(term);
+          }
         }
       } else {
         Node node = _node(t, top[0]);
