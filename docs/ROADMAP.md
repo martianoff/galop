@@ -261,7 +261,10 @@ embeds galop's base parser where it embedded ANTLR's (see
 [design](DESIGN.md#code-in-parser-rules), "A parser's superclass"). What
 blocks the most now: the same option in the native Python and TypeScript
 parsers, which is later work (a superclass extending galop's base parser
-class in place of ANTLR's `Parser`).
+class in place of ANTLR's `Parser`). Also later: a native lexer superclass that overrides
+`NextToken` or `SetMode`/`PushMode` (to insert indentation tokens or keep a mode
+stack of its own), which the native lexers' token loop does not call; the lexer
+bases of yaklang's Python, C# and PHP grammars need it.
 
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with
