@@ -70,7 +70,7 @@ to `_4` generate fixed sets from `gala.g4`:
 
 | Target | Sentences | Nesting | Max tokens | Used by |
 |---|---:|---:|---:|---|
-| `samples` | 600 | 2 | 300 | `generated_test`, `perfgate` |
+| `samples` | 600 | 2 | 300 | `generated_test` |
 | `samples_deep` | 200 | 4 | 800 | `generated_deep_test` |
 | `samples_large_1` … `_4` | 4 × 1,000 | 3 | 600 | `generated_large_1_test` … `_4_test` (run on main) |
 
@@ -185,7 +185,13 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 `bazel run //differential/cmd/perfgate` measures thirteen fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
-- **generated:** `//differential:samples`;
+- **generated:** `differential/perf/samples.txt`, 600 sentences that
+  galop-sample wrote with the flags of `//differential:samples`. The file is
+  checked in, not generated, because galop-sample walks galop's ATN: a fix to
+  how galop builds the ATN changes the sentences, and the gate would compare
+  different input with its baseline. A fix to tail calls did that, and the
+  gate's `generated` counters moved while the parser did the same work on the
+  same sentences. Regenerate the file only together with the baseline;
 - **mutants:** 100 mutants of the corpus subset (seed 1);
 - **large:** one GALA file of about 400 KB, a package clause and then the
   top-level declarations of the corpus subset, in order. Some of them fail the
