@@ -77,7 +77,7 @@ func parserBody(e penv) string {
     val setKeys = setDefs.Map(_.String())
     val setNames = (s atn.IntervalSet) => s"_SET[${setKeys.IndexOf(s.String())}]"
     val items = e.rules.Exists((r) => itemsIn(e, r))
-    val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) itemMethod + itemSwitch(e) else "")
+    val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) fill(itemMethod, "@ITEMFUSE@", if (e.antlr) itemFuse else "") + itemSwitch(e) else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
     val tokens = ArrayTabulate(e.vocab.MaxType(), (k) => k + 1).Map((t) =>
         s"  public static final int ${lexgen.NativeJavaName(e.vocab.Names.Get(t))} = $t;").MkString("\n")
@@ -285,7 +285,7 @@ val itemMethod = `
     int _retryItem(int rule, int prec, int at, int nodes, boolean top) {
       if (!(sll && top)) {
         throw _STOP;
-      }
+      }@ITEMFUSE@
       this.rule.n = nodes;
       this.alt.n = nodes;
       this.start.n = nodes;
@@ -309,6 +309,31 @@ val itemMethod = `
       }
     }
 `
+
+// itemFuse is the antlr flavor's _retryItem in a parse that builds ANTLR's
+// contexts as it goes (see _Fuse), which keeps only the nodes' rules and
+// labels; the contexts of the nodes it drops are made again. Where the
+// failed item matched EOF, whether the parser had matched it before is
+// unknown, and the whole parse runs again in LL mode.
+val itemFuse = `
+      if (fuse != null) {
+        if (fuse.matchedEOF) {
+          throw _STOP;
+        }
+        this.rule.n = nodes;
+        nodeLabel.n = nodes;
+        stack.n = 1;
+        labs.n = 0;
+        kids = new int[16];
+        nk = 0;
+        pos = at;
+        sll = false;
+        try {
+          return _runItem(rule, prec);
+        } finally {
+          sll = true;
+        }
+      }`
 
 // altSteps are an alternative's statements: the label's number in `alt` for
 // a labeled alternative, then its steps.
