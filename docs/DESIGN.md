@@ -2992,6 +2992,22 @@ flowchart LR
   methods otherwise, with the stream consumed and the terminal nodes added
   as `Parser.consume` adds them; errors to the error listeners where ANTLR
   reports them, with ANTLR's exceptions and state numbers.
+- **The direct build happens during the parse.** Where the direct build
+  applies (known before parsing: no lexer errors, no parse listeners, no
+  overridden methods), the native parse runs as `_CtxParser`, which makes
+  each context as its node is finished instead of a tree to walk afterwards.
+  The rule code finishes a node with its rule's `_fin<rule>`; the tree
+  parser forwards that to the generic `_finish`, and `_CtxParser` has one
+  written per rule: it calls the rule's context class (or its labeled
+  alternative's) directly, adds the children's contexts and tokens, sets
+  labels through a per-rule `_set<rule>` that names the fields, and for a
+  left-recursive iteration takes the context before it as its first child,
+  as `pushNewRecursionContext` does. A child's parent and invoking state are
+  set when its parent finishes, the root's when the parse ends, so contexts
+  of an SLL pass that fails or of an item the parse retries are dropped
+  without trace. Each call site stays monomorphic. Where the SLL pass fails,
+  the LL pass makes contexts too: on valid input SLL cannot parse (one
+  Quint specification in ten) that costs less than a tree and a replay.
 - **`BailErrorStrategy`**: the bail replay finds the error, and the parser's
   own strategy throws: its `recover` for a failed prediction or predicate
   (reported first, as ANTLR's rule reports it), its `recoverInline` for a

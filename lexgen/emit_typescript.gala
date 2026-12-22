@@ -79,6 +79,7 @@ func EmitTypeScript(d DFA, grammar string, className string, channels Array[stri
     val body = if (code) tsAntlrCodeLexer(d, named, superClass, if (combined) grammar + "Lexer" else grammar) else tsLexerTemplate
     fill(
         body,
+        "@CLASSES@", classArray(m.Classes.Size()),
         "@CLASS@", className,
         "@GRAMMAR@", grammar,
         "@GRAMMARFILE@", grammar + ".g4",
@@ -86,6 +87,16 @@ func EmitTypeScript(d DFA, grammar string, className string, channels Array[stri
         "@CONSTS@", consts,
         "@NAMES@", names,
     ) + tables
+}
+
+// classArray is the typed array the lexer keeps the input classes of a
+// grammar with numClasses classes in: the narrowest that holds them. For a
+// short input it costs about what a plain array does; for a long one it
+// costs less to fill, and an Int32Array more than a byte array.
+func classArray(numClasses int) string = numClasses match {
+    case n if n <= 256 => "Uint8Array"
+    case n if n <= 65536 => "Uint16Array"
+    case _ => "Int32Array"
 }
 
 // trimNulls drops the trailing nulls of a name list, as ANTLR's lists end at
@@ -334,16 +345,17 @@ val tsNextTokenTemplate = `  /**
 val tsLexerTailTemplate = `}
 
 // _Read is what the lexer reads from a stream: the input class of each of its
-// code points, by index, and where its lines are: for each index i of it,
+// code points, by index, in the narrowest typed array that holds them (see
+// classArray in emit_typescript.gala), and where its lines are: for each index i of it,
 // through its size, how many "\n" come before i (nls) and the index of the
 // last one (lastNl, -1 for none).
 class _Read {
-  readonly classes: Int32Array;
+  readonly classes: @CLASSES@;
   readonly nls: Int32Array;
   readonly lastNl: Int32Array;
 
   constructor(size: number) {
-    this.classes = new Int32Array(size);
+    this.classes = new @CLASSES@(size);
     this.nls = new Int32Array(size + 1);
     this.lastNl = new Int32Array(size + 1);
     this.lastNl[0] = -1;

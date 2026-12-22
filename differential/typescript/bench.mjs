@@ -24,29 +24,47 @@
 // with ANTLR's BailErrorStrategy, and an LL parse again where that fails, as
 // ANTLR's documentation advises; galop's native lex and parse<Start>; and
 // galop's antlr flavor, its lexer and parser classes called as ANTLR's are
-// (see engines.mjs). After one pass to warm up (ANTLR's DFA caches are
-// filled, as in a long-running process), the best of five passes is
-// reported, as a Markdown table, with galop's speed-ups against the fastest
+// (see engines.mjs). After a pass that fills ANTLR's DFA caches, as in a
+// long-running process, each engine runs untimed passes for at least
+// WARM_MS, so that a short workload is timed in optimized code, as a long
+// one is; then the best of five samples is reported, each the mean pass of
+// as many passes as take SAMPLE_MS (one, for a pass that takes longer), as a
+// Markdown table, with galop's speed-ups against the fastest
 // ANTLR configuration and, for the antlr flavor, against ANTLR's on the
 // antlr4 runtime it runs on.
 
 import { engines, inputsOf } from "./engines.mjs";
 
 const PASSES = Number(process.env.PASSES || 5);
+const WARM_MS = 1000;
+const SAMPLE_MS = 50;
 
 async function workload(label, grammar, base, start, antlrDir, ngDir, galopDir, flavorDir, spec) {
   const all = inputsOf(spec);
   const runs = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
-  // The warm-up pass, which also keeps the inputs every engine accepts.
+  // The first pass, which also keeps the inputs every engine accepts.
   const texts = all.filter((t) => runs.every(([, run]) => run(t) === 0));
+  const pass = (run) => {
+    const t0 = performance.now();
+    for (const t of texts) {
+      run(t);
+    }
+    return performance.now() - t0;
+  };
   const times = runs.map(([name, run]) => {
+    let spent = 0;
+    while (spent < WARM_MS) {
+      spent += pass(run);
+    }
     let best = Infinity;
     for (let k = 0; k < PASSES; k++) {
-      const t0 = performance.now();
-      for (const t of texts) {
-        run(t);
-      }
-      best = Math.min(best, performance.now() - t0);
+      let n = 0;
+      let t = 0;
+      do {
+        t += pass(run);
+        n++;
+      } while (t < SAMPLE_MS);
+      best = Math.min(best, t / n);
     }
     return [name, best];
   });
@@ -85,5 +103,5 @@ for (const r of rows) {
     console.error(r.label + ": " + r.dropped + " inputs dropped (an engine reported a syntax error)");
   }
 }
-console.log("\nNode " + process.version + "; best of " + PASSES + " warm passes; speed-ups against the fastest ANTLR column, " +
+console.log("\nNode " + process.version + "; best of " + PASSES + " warm samples; speed-ups against the fastest ANTLR column, " +
   "the antlr flavor's against the faster antlr4 column.");

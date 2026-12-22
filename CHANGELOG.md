@@ -5,6 +5,14 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** generating a parser allocates 13% less: the ATN builder kept
+  its tables by state (each state's kind, transitions, labels, ANTLR state
+  number and so on) in immutable arrays, and every new state copied the tail
+  of each of them; they are mutable arrays now, frozen once the network is
+  built. Generating `gala.g4`'s Go parser allocated 455 MB, up from 447 MB
+  as the ATN gained ANTLR's state numbers (#168) and the outer alternative of
+  each state (#174); it now allocates 398 MB. The generated code is unchanged,
+  byte for byte.
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that
@@ -304,6 +312,14 @@ lists every merged pull request.
   entry edge that ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` keeps.
   `differential/preds` and `differential/attrs` cover them, with
   full-context predicates that read the next token.
+- **Performance:** the TypeScript `antlr` flavor makes ANTLR's contexts as
+  it parses, with a context maker per rule, where it used to build a native
+  tree and then walk it, in its LL pass too; its lexer keeps input classes
+  in the narrowest typed array that holds them and counts lines on the code
+  points it already holds. On SigNoz's short filter expressions it is now
+  about as fast as ANTLR's SLL parse (0.9×, from 0.6×); it is 1.1× to 1.4×
+  faster on SigNoz's queries and CEL, 3.2× on the GALA corpus and 17× on
+  Quint's specifications (see the [README](README.md) for the numbers).
 - **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
   -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
   listener and visitor ANTLR's TypeScript target generates on the `antlr4`

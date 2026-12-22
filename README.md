@@ -122,26 +122,26 @@ queries; CEL sentences from galop-sample; the GALA corpus; each keeping what
 every engine parses without an error. Speed-ups are against the fastest ANTLR
 column. From `bazel run -c opt //differential/typescript:bench`, Node.js
 22.23, same machine (busier than for the tables above), best of five warm
-passes:
+samples (each engine warmed up for a second first), the median of three runs:
 
 | Lex and parse, warm | `antlr4` 4.13.2, LL (default) | `antlr4`, SLL then LL | antlr4ng 3.1.0, LL (default) | antlr4ng, SLL then LL | galop, `native` | galop, `antlr` flavor |
 |---|---:|---:|---:|---:|---:|---:|
-| SigNoz filter expressions (845 inputs, 31 KB) | 167 ms | 4.7 ms | 99 ms | 6.7 ms | 2.6 ms (1.8×) | 7.8 ms (0.6×) |
-| SigNoz, 1 KB queries (100 inputs, 103 KB) | 451 ms | 14 ms | 315 ms | 17 ms | 4.4 ms (3.2×) | 11 ms (1.2×) |
-| SigNoz, 10 KB queries (10 inputs, 100 KB) | 489 ms | 15 ms | 372 ms | 19 ms | 5.2 ms (3.0×) | 12 ms (1.3×) |
-| SigNoz, one 100 KB query | 564 ms | 15 ms | 348 ms | 22 ms | 6.1 ms (2.4×) | 17 ms (0.9×) |
-| CEL expressions (300 inputs, 141 KB) | 83 ms | 59 ms | 115 ms | 89 ms | 17 ms (3.5×) | 67 ms (0.9×) |
-| GALA compiler corpus (721 inputs, 1.8 MB) | 47.3 s | 1.62 s | 30.1 s | 1.56 s | 224 ms (6.9×) | 577 ms (2.8×) |
-| Quint specifications (217 inputs, 917 KB) | 16.6 s | 2.27 s | 8.13 s | 1.43 s | 62 ms (23×) | 147 ms (15×) |
+| SigNoz filter expressions (845 inputs, 31 KB) | 141 ms | 3.8 ms | 91 ms | 5.8 ms | 1.2 ms (3.2×) | 4.2 ms (0.9×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 433 ms | 11 ms | 286 ms | 16 ms | 4.0 ms (2.8×) | 9.1 ms (1.2×) |
+| SigNoz, 10 KB queries (10 inputs, 100 KB) | 445 ms | 11 ms | 292 ms | 16 ms | 4.1 ms (2.7×) | 9.4 ms (1.2×) |
+| SigNoz, one 100 KB query | 468 ms | 12 ms | 298 ms | 23 ms | 6.7 ms (1.8×) | 11 ms (1.1×) |
+| CEL expressions (300 inputs, 141 KB) | 80 ms | 57 ms | 113 ms | 89 ms | 14 ms (4.1×) | 41 ms (1.4×) |
+| GALA compiler corpus (721 inputs, 1.8 MB) | 48.1 s | 1.69 s | 30.9 s | 1.42 s | 195 ms (7.3×) | 522 ms (3.2×) |
+| Quint specifications (217 inputs, 917 KB) | 15.0 s | 2.34 s | 8.29 s | 1.44 s | 62 ms (23×) | 138 ms (17×) |
 
 The `antlr` flavor's speed-ups are against `antlr4`, SLL then LL: it runs
-on that runtime. It parses with galop and then builds ANTLR's contexts with
-the runtime's own classes, which costs about what ANTLR's SLL parse of a
-short expression costs: it is faster than ANTLR at its best on the GALA
-corpus, about as fast on SigNoz's queries and CEL, and slower on SigNoz's
-short expressions. Against ANTLR as it runs by default (LL), the flavor is
-20× to 80× faster on SigNoz's inputs and the GALA corpus (ANTLR's LL parse
-of CEL is nearly as fast as its SLL one).
+on that runtime. It parses with galop and makes ANTLR's contexts with the
+runtime's own classes as it goes, which costs about what ANTLR's SLL parse
+of a short expression costs: it is about as fast as ANTLR at its best on
+SigNoz's short expressions (0.9×), 1.1× to 1.4× faster on its queries and
+CEL, 3.2× on the GALA corpus and 17× on Quint's specifications. Against ANTLR as it runs by default (LL), the flavor is 35×
+to 90× faster on SigNoz's inputs and the GALA corpus (ANTLR's LL parse of CEL
+is nearly as fast as its SLL one).
 
 The Quint row is Quint's grammar with its code stripped out, on every
 specification in Quint's repository; 18 of them fail ANTLR's SLL stage, and its
@@ -151,8 +151,8 @@ an SLL first pass in left-recursive grammars it took 865 ms on all 217, and
 324 ms on the 199.
 
 ANTLR's TypeScript parsers run in LL mode unless the program switches them to
-SLL, as SigNoz's front end does not: against that default, galop is 55× to
-110× faster on SigNoz's queries.
+SLL, as SigNoz's front end does not: against that default, galop is 65× to
+120× faster on SigNoz's queries.
 
 In Java, against ANTLR 4.13's generated Java lexers and parsers on ANTLR's
 Java runtime, warm after a second of JIT warm-up (median of seven rounds) and
