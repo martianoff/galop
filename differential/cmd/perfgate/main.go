@@ -319,9 +319,10 @@ func timedPhases(input string) []string {
 
 // timedWorkers are the goroutine counts measureTimes times an input on. The
 // large input is one file, which one goroutine parses whatever the count;
-// chain's ten files would leave most of 32 goroutines idle.
+// chain's ten files would leave most of 32 goroutines idle; plsql is judged
+// on one goroutine only, against ANTLR's lexer on one.
 func timedWorkers(input string) []int {
-	if input == "large" || input == "chain" {
+	if input == "large" || input == "chain" || input == "plsql" {
 		return []int{1}
 	}
 	return []int{1, 32}
@@ -355,10 +356,6 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 			key := fmt.Sprintf("%s/w%d/%s/", name, workers, phase)
 			r.Info[key+"warm-ms"], r.Info[key+"first-ms"], r.Info[key+"gap-ms"] = w, f, f-w
 		}
-		// The lexer's warm time is the floor every parse pays; its first pass
-		// is too short to time well, so both of galop's times are compared
-		// with the warm one.
-		lexer := median(warmMS["lexer"])
 		for when, ms := range map[string]map[string][]float64{"warm": warmMS, "first": firstMS} {
 			key := fmt.Sprintf("%s/w%d/%s/", name, workers, when)
 			for _, ref := range timed {
@@ -372,7 +369,10 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 				}
 			}
 			if slices.Contains(timed, "lexer") {
-				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / lexer
+				// The lexer's warm time is the floor every parse pays; its
+				// first pass is too short to time well, so both of galop's
+				// times are compared with the warm one.
+				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / median(warmMS["lexer"])
 			} else {
 				// A lexer workload: the antlr flavor against ANTLR too.
 				r.Ratios[key+"antlrflavor-vs-antlr"] = medianRatio(ms["antlrflavor"], ms["antlr"])
