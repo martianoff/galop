@@ -51,6 +51,9 @@ lists every merged pull request.
   parser, drops from 1.81 s to 1.13 s, against 2.82 s for ANTLR's
   SLL-then-LL route (0.40 of its time, down from 0.64). The parser alone, on
   ANTLR's lexer, drops from 2.02 s to 1.27 s (0.45, down from 0.72).
+- **Added:** the Go performance gate times galop's antlr flavor on
+  grammars-v4's PostgreSQL grammar, on 27 of its example scripts, against
+  ANTLR's SLL-then-LL route, and holds it to no slower (`postgres`).
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that

@@ -1,0 +1,107 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+# The grammars as grammars-v4 builds them for Go: its transformGrammar.py
+# rewrites the code in them (`this.` to `p.`), run here unchanged on the
+# verbatim copies.
+genrule(
+    name = "go_grammars",
+    srcs = [
+        "//differential/postgres:upstream/PostgreSQLLexer.g4",
+        "//differential/postgres:upstream/PostgreSQLParser.g4",
+    ],
+    outs = [
+        "PostgreSQLLexer.g4",
+        "PostgreSQLParser.g4",
+    ],
+    cmd = """
+        set -e
+        here=$$PWD
+        py=$(PYTHON3)
+        if [ -e "$$here/$$py" ]; then py="$$here/$$py"; fi
+        work=$(RULEDIR)/transform
+        rm -rf "$$work"
+        mkdir -p "$$work/parser"
+        cp $(SRCS) "$$work/parser/"
+        (cd "$$work" && "$$py" "$$here/$(location //differential/postgres:upstream/Go/transformGrammar.py)" >/dev/null)
+        cp "$$work"/parser/PostgreSQLLexer.g4 "$$work"/parser/PostgreSQLParser.g4 $(RULEDIR)/
+        rm -rf "$$work"
+    """,
+    toolchains = ["@rules_python//python:current_py_toolchain"],
+    tools = ["//differential/postgres:upstream/Go/transformGrammar.py"],
+)
+
+# The superclasses and their helper, copied into this package.
+genrule(
+    name = "bases",
+    srcs = [
+        "//differential/postgres:upstream/Go/postgresql_lexer_base.go",
+        "//differential/postgres:upstream/Go/postgresql_parser_base.go",
+        "//differential/postgres:upstream/Go/string_stack.go",
+    ],
+    outs = [
+        "postgresql_lexer_base.go",
+        "postgresql_parser_base.go",
+        "string_stack.go",
+    ],
+    cmd = "cp $(SRCS) $(RULEDIR)/",
+)
+
+# ANTLR 4.13.1's lexer and parser.
+genrule(
+    name = "antlr_go",
+    srcs = [
+        "PostgreSQLLexer.g4",
+        "PostgreSQLParser.g4",
+    ],
+    outs = [
+        "PostgreSQLLexer.tokens",
+        "postgresql_lexer.go",
+        "postgresql_parser.go",
+    ],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package parser -no-listener \
+            -Xexact-output-dir -o "$$out" $(location PostgreSQLLexer.g4)
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package parser -no-listener \
+            -Xexact-output-dir -o "$$out" -lib "$$out" $(location PostgreSQLParser.g4)
+        cp "$$out"/*.go "$$out"/PostgreSQLLexer.tokens $(RULEDIR)/
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+# galop's antlr flavor of the lexer and the parser; the parser reads the
+# lexer's tokens file ANTLR wrote.
+genrule(
+    name = "galop_go",
+    srcs = [
+        "//cmd/galop",
+        "PostgreSQLLexer.g4",
+        "PostgreSQLLexer.tokens",
+        "PostgreSQLParser.g4",
+    ],
+    outs = [
+        "postgresql_galop_lexer.go",
+        "postgresql_galop_parser.go",
+    ],
+    cmd = """
+        set -e
+        $(location //cmd/galop) -Dlanguage=Go -Dflavor=antlr -package parser -Xexact-output-dir -o $(RULEDIR) $(location PostgreSQLLexer.g4)
+        $(location //cmd/galop) -Dlanguage=Go -Dflavor=antlr -package parser -Xexact-output-dir -o $(RULEDIR) $(location PostgreSQLParser.g4)
+    """,
+)
+
+go_library(
+    name = "parser",
+    srcs = [
+        "postgresql_lexer.go",
+        "postgresql_parser.go",
+        ":bases",
+        ":galop_go",
+    ],
+    importpath = "github.com/martianoff/galop/differential/postgres/parser",
+    visibility = ["//differential/postgres:__pkg__"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)

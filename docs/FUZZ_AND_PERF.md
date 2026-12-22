@@ -314,6 +314,17 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   Python, TypeScript and Java gates time the same input with the same bar.
   `//differential/plsql:plsql_test` checks that both flavors give ANTLR's
   tokens on it and on mutants of it.
+- **postgres:** 27 of PostgreSQL's regression test scripts (673 KB) from
+  grammars-v4's PostgreSQL grammar, parsed with that grammar
+  ([`differential/postgres`](../differential/postgres)) by the antlr flavor,
+  lexer and parser, as a drop-in for ANTLR's: a fresh lexer and parser per
+  script. Its parser has a superclass, an action and a semantic predicate at
+  the end of every expression, so full-context prediction meets a predicate
+  in most of its start states. ANTLR's side is its fastest route, SLL
+  prediction and LL again only after an SLL error (8 of the 27 scripts), and
+  both ratios to it, first pass and warm, have a fixed bar of 1. It has no
+  counters. `//differential/postgres:postgres_test` checks that galop's lexer
+  gives ANTLR's tokens and its parser ANTLR's tree and errors on each script.
 
 ### Counters
 
@@ -367,7 +378,8 @@ Three operations are timed on 1 and on 32 goroutines:
 - the native lexer alone, which is the floor every parse pays.
 
 On flow the native flavor's place is taken by the antlr flavor, and ANTLR's by its
-SLL-then-LL route; on cypher too, with ANTLR's parser in its default LL mode. On
+SLL-then-LL route; on cypher too, with ANTLR's parser in its default LL mode,
+and on postgres, with ANTLR's SLL-then-LL route. On
 corpus the antlr flavor (`antlrflavor`) is timed as well, against the same ANTLR
 strategy: its first pass in a fresh process builds the prediction's DFA states
 where more than one alternative is left, which a warm pass finds cached.
