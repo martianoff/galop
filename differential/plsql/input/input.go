@@ -1,12 +1,13 @@
-// Package plsql is ANTLR's Go lexer for grammars-v4's PlSqlLexer.g4, galop's
-// antlr flavor next to it (galop's native flavor is in plsql/native), their
-// superclass, and the input the performance gates lex with them: PL/SQL-like
-// scripts made from a fixed seed. PlSqlLexer.g4 has about 2,000 keywords,
-// matched in any case, so galop's static DFA for it stops at its state limit
-// and the lexer matches the rest of most keywords on the DFA its simulator
-// fills in at runtime, as ANTLR's lexer matches every token. The gates hold
-// galop's lexers to be no slower than ANTLR's on it.
-package plsql
+// Package input is the input the performance gates lex with grammars-v4's
+// PlSqlLexer.g4 (see //differential/plsql): PL/SQL-like scripts made from a
+// fixed seed. PlSqlLexer.g4 has about 2,000 keywords, matched in any case,
+// so galop's static DFA for it stops at its state limit and the lexer
+// matches the rest of most keywords on the DFA its simulator fills in at
+// runtime, as ANTLR's lexer matches every token. The gates hold galop's
+// lexers to be no slower than ANTLR's on it. It is a package of its own, with
+// no generated code, so that the tool writing the gates' input builds
+// quickly.
+package input
 
 import (
 	"math/rand"

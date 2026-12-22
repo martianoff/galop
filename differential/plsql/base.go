@@ -1,3 +1,7 @@
+// Package plsql is ANTLR's Go lexer for grammars-v4's PlSqlLexer.g4, galop's
+// antlr flavor next to it (galop's native flavor is in plsql/native) and
+// their superclass; the input the performance gates lex with them is in
+// plsql/input.
 package plsql
 
 import "github.com/antlr4-go/antlr/v4"

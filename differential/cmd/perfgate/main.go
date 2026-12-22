@@ -87,6 +87,7 @@ import (
 	"github.com/martianoff/galop/differential/nativegala"
 	"github.com/martianoff/galop/differential/perf"
 	"github.com/martianoff/galop/differential/plsql"
+	plsqlinput "github.com/martianoff/galop/differential/plsql/input"
 	plsqlnative "github.com/martianoff/galop/differential/plsql/native"
 )
 
@@ -802,7 +803,7 @@ func loadInputs() (map[string][]string, error) {
 		return nil, err
 	}
 	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "flow": flow.Input(flow.Files, flow.Items),
-		"plsql": plsql.Input(plsql.Keywords(string(grammar)), plsql.Files, plsql.Lines)}
+		"plsql": plsqlinput.Input(plsqlinput.Keywords(string(grammar)), plsqlinput.Files, plsqlinput.Lines)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
 			return nil, fmt.Errorf("input %s is empty: check -every and -mutants", in)

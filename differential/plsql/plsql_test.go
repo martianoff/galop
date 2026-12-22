@@ -10,6 +10,7 @@ import (
 	"github.com/antlr4-go/antlr/v4"
 
 	"github.com/martianoff/galop/differential/corpus"
+	"github.com/martianoff/galop/differential/plsql/input"
 	"github.com/martianoff/galop/differential/plsql/native"
 )
 
@@ -24,11 +25,11 @@ func inputs(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keywords := Keywords(string(g))
+	keywords := input.Keywords(string(g))
 	if len(keywords) < 1000 {
 		t.Fatalf("%d keywords in the grammar", len(keywords))
 	}
-	srcs := Input(keywords, Files, Lines)
+	srcs := input.Input(keywords, input.Files, input.Lines)
 	r := rand.New(rand.NewSource(1))
 	alphabet := []rune("#<>/[]{}()\"'!~%^*+@.$=:q_az09AZ \n\té😀")
 	out := append([]string(nil), srcs...)
