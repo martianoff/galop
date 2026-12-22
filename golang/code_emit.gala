@@ -19,8 +19,47 @@ import (
 // Go translation of it, in functions the walk calls by number.
 
 // codeInfo is what emitting a code grammar's parser needs beyond env: the
-// grammar, for its rules' declarations and actions.
-struct codeInfo(Grammar g4.Grammar)
+// grammar, for its rules' declarations and actions; its parser rules, by
+// index; and its code's sites, once withSites has worked them out.
+struct codeInfo(
+    Grammar g4.Grammar,
+    ParserRules Array[g4.Rule],
+    Sites Option[codeSites] = None[codeSites](),
+)
+
+// newCodeInfo is the codeInfo of grammar g, its sites not yet worked out.
+func newCodeInfo(g g4.Grammar) codeInfo = codeInfo(g, g.Rules.Filter((r) => !r.IsLexer()))
+
+// codeSites are where a code grammar's code reads the parse: the calls
+// written with arguments (see callSites), the implicit sites (see
+// implicitSites), and the implicit label names of each rule that has any
+// (see implicitNames). Emitting reads them for every rule and context, so
+// withSites works them out once.
+struct codeSites(Calls Array[callSite], Implicit Array[implicitSite], Names HashMap[int, Array[string]])
+
+// withSites is e with its code grammar's sites worked out.
+func withSites(e env) env = e.code match {
+    case Some(c) => e.Copy(code = Some(c.Copy(Sites = Some(sitesFor(e)))))
+    case None() => e
+}
+
+// sitesOf are e's code sites: those withSites worked out, or else worked
+// out now.
+func sitesOf(e env) codeSites = e.code.FlatMap(_.Sites) match {
+    case Some(s) => s
+    case None() => sitesFor(e)
+}
+
+// sitesFor works out e's code sites.
+func sitesFor(e env) codeSites {
+    val calls = findCallSites(e)
+    val implicit = findImplicitSites(e, calls)
+    val names = implicit.FoldLeft(EmptyHashMap[int, Array[string]](), (acc, s) => {
+        val known = acc.Get(s.Rule).GetOrElse(EmptyArray[string]())
+        if (known.Contains(s.Name)) acc else acc.Put(s.Rule, known.Append(s.Name))
+    })
+    codeSites(calls, implicit, names)
+}
 
 // HasCode says whether g, compiled to c, has code in the target language in
 // its parser rules.
@@ -31,7 +70,7 @@ func HasCode(g g4.Grammar, c atn.Compiled) bool =
 func (e env) hasCode() bool = e.code.IsDefined()
 
 // grammarRule is the grammar's parser rule of rule index i.
-func (e env) grammarRule(i int) g4.Rule = e.code.Get().Grammar.Rules.Filter((r) => !r.IsLexer()).Get(i)
+func (e env) grammarRule(i int) g4.Rule = e.code.Get().ParserRules.Get(i)
 
 // codeScope is the scope code at a site of rule index rule, in outer
 // alternative alt, resolves against: a left-recursive rule's whole rewrite,
@@ -138,14 +177,16 @@ func codeTables(e env) string {
         return s"\n// ${x}HasCode says the grammar has code (actions, rule arguments, ...).\nconst ${x}HasCode = false\n\n${onlyPredicatesConst(x, false)}var ${x}StateAction []int32\n\nvar ${x}StateImplicit []uint16\n"
     }
     val actions = e.parser.Codes.Filter((c) => !c.Predicate)
-    val byState = ArrayTabulate(e.parser.States.Size(), (s) => actions.Map(_.State).IndexOf(s))
-    val implicit = implicitLabels(e)
+    // The first action, and the first implicit label, of each state that has one.
+    val actionAt = actions.ZipWithIndex().FoldLeft(EmptyHashMap[int, int](), (acc, ai) => if (acc.Contains(ai.V1.State)) acc else acc.Put(ai.V1.State, ai.V2))
+    val byState = ArrayTabulate(e.parser.States.Size(), (s) => actionAt.Get(s).GetOrElse(-1))
+    val implicit = implicitLabels(e).FoldLeft(EmptyHashMap[int, int](), (acc, p) => if (acc.Contains(p.V1)) acc else acc.Put(p.V1, p.V2))
     s"\n// ${x}HasCode says the grammar has code (actions, rule arguments, ...): the\n// parser runs it while it parses (see codeParse).\nconst ${x}HasCode = true\n\n" +
         onlyPredicatesConst(x, e.onlyPredicates()) +
         s"// ${x}StateAction is, by state, the number of the action its transition runs\n// (see runAction), -1 for none.\n" +
         goSlice(s"${x}StateAction", "int32", byState.Map((a) => s"$a")) +
         s"\n// ${x}StateImplicit is, by state, the label ANTLR's generated code stores the\n// state's token match or rule call in because code refers to it by name\n// (`_ID`, `_expr`), in setLabel's encoding; 0 for none.\n" +
-        goSlice(s"${x}StateImplicit", "uint16", ArrayTabulate(e.parser.States.Size(), (s) => implicit.Find(_.V1 == s).Map((p) => s"${p.V2}").GetOrElse("0")))
+        goSlice(s"${x}StateImplicit", "uint16", ArrayTabulate(e.parser.States.Size(), (s) => implicit.Get(s).Map((c) => s"$c").GetOrElse("0")))
 }
 
 // onlyPredicatesConst declares PFXOnlyPredicates (prefix x) as only.
@@ -169,8 +210,7 @@ func implicitCode(e env, rule int, name string) int =
 
 // implicitNames are the implicit labels code of rule (its index) needs, in
 // order of first appearance.
-func implicitNames(e env, rule int) Array[string] =
-    implicitSites(e).Filter(_.Rule == rule).Map(_.Name).Distinct()
+func implicitNames(e env, rule int) Array[string] = sitesOf(e).Names.Get(rule).GetOrElse(EmptyArray[string]())
 
 // implicitSite is a state whose match or call ANTLR's code stores in the
 // implicit label Name of rule Rule.
@@ -183,19 +223,29 @@ struct implicitSite(State int, Rule int, Name string)
 // and every token with a list label, whose `_ID` ANTLR's code fills before
 // it appends (ParserFactory.tokenRef). A call's arguments are code of its
 // alternative too.
-func implicitSites(e env) Array[implicitSite] {
-    val codes = e.parser.Codes
-    val calls = callSites(e)
+func implicitSites(e env) Array[implicitSite] = sitesOf(e).Implicit
+
+// findImplicitSites works out implicitSites, given the call sites calls.
+// The code of an outer alternative (of a whole rule, for a left-recursive
+// rule: its rewrite is one scope) refers to the same names from every state
+// in it, so they are found once per scope with code, and a state in a scope
+// without code refers to none.
+func findImplicitSites(e env, calls Array[callSite]) Array[implicitSite] {
+    val texts = e.parser.Codes.Map((c) => (scopeKey(e, c.Rule, c.Alt), c.Body))
+        .AppendAll(calls.Map((c) => (scopeKey(e, c.Rule, c.Alt), c.Args.Text)))
+    val byScope = texts.FoldLeft(EmptyHashMap[int, Array[string]](), (acc, kt) =>
+        acc.Put(kt.V1, acc.Get(kt.V1).GetOrElse(EmptyArray[string]()).Append(kt.V2)))
+    val labels = texts.Map(_.V1).Distinct().FoldLeft(EmptyHashMap[int, Array[string]](), (acc, k) => {
+        val rule = k >> 16
+        val alt = (k & 0xffff) - 1
+        val found = if (alt < 0 && !e.recursive(rule)) EmptyArray[string]()
+            else g4.ImplicitLabels(e.codeScope(rule, if (alt < 0) 0 else alt), byScope.Get(k).GetOrElse(EmptyArray[string]()))
+        acc.Put(k, found)
+    })
     e.parser.States.FlatMap((st) => {
         val rule = st.Rule
-        val alt = e.parser.OuterAlts.Get(st.Id)
-        val sameAlt = (r int, a int) => r == rule && (e.recursive(rule) || a == alt)
-        val refs = (name string) => {
-            val texts = codes.Filter((c) => sameAlt(c.Rule, c.Alt)).Map(_.Body)
-                .AppendAll(calls.Filter((c) => sameAlt(c.Rule, c.Alt)).Map(_.Args.Text))
-            if (alt < 0 && !e.recursive(rule)) false
-            else g4.ImplicitLabels(e.codeScope(rule, if (alt < 0) 0 else alt), texts).Contains(name)
-        }
+        val inScope = labels.Get(scopeKey(e, rule, e.parser.OuterAlts.Get(st.Id))).GetOrElse(EmptyArray[string]())
+        val refs = (name string) => inScope.Contains(name)
         st.Out.Collect({
             case atn.Atom(_, t) if e.parser.Labels.Get(st.Id).Exists(_.Append) =>
                 implicitSite(st.Id, rule, "_" + e.vocab.Name(t))
@@ -209,6 +259,10 @@ func implicitSites(e env) Array[implicitSite] {
     })
 }
 
+// scopeKey numbers the scope of code in outer alternative alt of rule (its
+// index): the whole rule for a left-recursive rule, else the alternative.
+func scopeKey(e env, rule int, alt int) int = if (e.recursive(rule)) rule << 16 else rule << 16 | (alt + 1)
+
 // implicitLabels pairs each implicit site's state with its label's code.
 func implicitLabels(e env) Array[Tuple[int, int]] =
     implicitSites(e).Map((s) => (s.State, implicitCode(e, s.Rule, s.Name)))
@@ -221,12 +275,21 @@ struct callSite(State int, Rule int, Alt int, Args g4.ArgAction)
 // calls of each outer alternative, in source order, are its rule call
 // states in the order they were built (a binary or suffix alternative of a
 // left-recursive rule drops its leading call, which has no state).
-func callSites(e env) Array[callSite] = e.rules.FlatMap((ir) => {
-    val r = e.grammarRule(ir.Index)
-    val calls = e.parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
+func callSites(e env) Array[callSite] = sitesOf(e).Calls
+
+// findCallSites works out callSites.
+func findCallSites(e env) Array[callSite] {
+    val byRule = e.parser.States.Filter((st) => st.Out.Exists((t) => t match {
         case atn.RuleCall(_, _, _) => true
         case _ => false
-    }))
+    })).FoldLeft(EmptyHashMap[int, Array[atn.State]](), (acc, st) => acc.Put(st.Rule, acc.Get(st.Rule).GetOrElse(EmptyArray[atn.State]()).Append(st)))
+    e.rules.FlatMap((ir) => ruleCallSites(e, ir, byRule.Get(ir.Index).GetOrElse(EmptyArray[atn.State]())))
+}
+
+// ruleCallSites are the call sites of rule ir, whose rule call states are
+// calls, in order.
+func ruleCallSites(e env, ir atn.RuleIR, calls Array[atn.State]) Array[callSite] {
+    val r = e.grammarRule(ir.Index)
     val located = r.Located()
     val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
     val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
@@ -243,7 +306,7 @@ func callSites(e env) Array[callSite] = e.rules.FlatMap((ir) => {
         val states = calls.Filter((st) => e.parser.OuterAlts.Get(st.Id) == ai.V2)
         refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => callSite(st.Id, ir.Index, ai.V2, r.ArgsOf(n).Get()) })
     })
-})
+}
 
 // codeFunctions are the functions the walk calls to run a code grammar's
 // code (see codeWalkHooks): runAction, runInit, runAfter, newContext's
