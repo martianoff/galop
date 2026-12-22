@@ -39,6 +39,11 @@ lists every merged pull request.
   embeds under an alias (`ExprBaseParser_`); a superclass still embeds
   `*ExprBaseParser`. `differential/rulenames` checks both flavors against
   ANTLR's Go target.
+- **Fixed:** the Go antlr flavor's lexer compiles with a superclass that
+  declares its own `Interpreter` field, as PHP's `PHPLexerBase` does for
+  ANTLR's constructor to set. As ANTLR's constructor does, the lexer's now
+  sets that field, to the ANTLR simulator its own simulator embeds (the line,
+  column and `Consume`), and runs its matches in `BaseLexer`'s.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target

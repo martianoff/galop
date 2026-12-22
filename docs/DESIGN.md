@@ -2185,7 +2185,17 @@ A superclass often overrides `NextToken`/`nextToken` (to insert tokens, or to
 track the last token) and calls the runtime's. So in the `antlr` flavors the
 lexer leaves the token loop to the runtime, as ANTLR's does: it has no
 `NextToken`, and replaces only the simulator, the lexer's `Interpreter`
-(Go) or `_interp` (Python, TypeScript, Java). `BaseLexer.NextToken`/`Lexer.nextToken` call its
+(Go) or `_interp` (Python, TypeScript, Java). In Go the constructor sets
+`l.Interpreter`, as ANTLR's does, to the `*antlr.LexerATNSimulator` galop's
+simulator embeds, which keeps the line and column and consumes code points,
+and then `BaseLexer`'s `Interpreter` to galop's simulator. So a superclass
+that declares an `Interpreter` field of its own, as PHP's `PHPLexerBase`
+does, finds a simulator in it at the lexer's line and column, as with
+ANTLR's lexer; only matching on it differs, since its ATN has no token rules
+and the matches are `BaseLexer`'s simulator's. `differential/superclass`'s
+superclass declares such a field, records its line and column after each
+token, and hands it to `BaseLexer` when `BaseLexer`'s is nil, as PHP's does.
+`BaseLexer.NextToken`/`Lexer.nextToken` call its
 `Match`/`match` as they call ANTLR's `LexerATNSimulator`: it runs one match on
 the DFA from the input's position, runs the token's commands, actions and
 predicates on the lexer (through its methods, so a superclass's overrides of
