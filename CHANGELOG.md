@@ -23,17 +23,19 @@ lists every merged pull request.
   Before, it guessed there and replayed the parse when a guess was wrong,
   and each replay built ANTLR's contexts again. On openCypher's `Cypher.g4`,
   whose property lookups and projection items it guessed wrong, a drop-in
-  parse of 1,343 real-world queries took about 40 µs a query against
-  ANTLR's 57 µs, where it took 75 to 100 µs before. On the GALA corpus the
-  antlr flavor's warm pass is about 27% faster (129 to 94 ms on one
-  machine). Its first pass in a fresh process is about 17% slower (130 to
-  152 ms): it builds the prediction's DFA states a guess did without. That
-  is still a fifth of ANTLR's own fresh-process time on the same files (274
-  against 1,357 ms in the performance gate). Trees and errors are
-  unchanged, and the native flavor still guesses. The Go performance gate
-  gains a `cypher` input, openCypher queries parsed by the antlr flavor
-  against ANTLR's parser, and times the antlr flavor on the corpus warm and
-  in a fresh process (`corpus/…/antlrflavor-vs-antlr`).
+  parse of the performance gate's 500 queries took about 3.5 times ANTLR's
+  warm time and now takes 0.42 times (72 against 171 ms), 0.10 times in a
+  fresh process (239 against 2,317 ms). On the GALA corpus
+  (`//differential/cmd/bench`, side by side on one machine) the antlr
+  flavor's warm pass is 17% faster (304 to 251 ms; 4.14 M to 3.75 M
+  allocations) and its first pass in a fresh process 8% slower (317 to
+  341 ms; on 32 goroutines 84 to 114 ms): it builds the prediction's DFA
+  states a guess did without. ANTLR's own fresh process takes 2,459 ms on
+  the same files. Trees and errors are unchanged, and the native flavor
+  still guesses. The Go performance gate gains a `cypher` input, openCypher
+  queries parsed by the antlr flavor against ANTLR's parser, and times the
+  antlr flavor on the corpus warm and in a fresh process
+  (`corpus/…/antlrflavor-vs-antlr`).
 
 - **Faster:** the native TypeScript, Python and Java parsers run their SLL
   first pass in grammars with left recursion too, as the Go native flavor

@@ -59,7 +59,11 @@ slow mode. The native flavor's first pass predicts nothing at runtime and
 settles a wrong guess by replaying, so a fresh process costs about what a warm
 pass does (see [design](docs/DESIGN.md#guessing-first-pass-and-search)). The
 `antlr` flavor's predicts where more than one alternative is left, as ANTLR's
-does, so its fresh process pays for building the prediction's caches.
+does, so its fresh process pays for building the prediction's caches. The table's
+`antlr` column predates that: side by side on one machine, it made the
+flavor's warm pass on the GALA corpus 17% faster and its fresh process 8%
+slower (35% on 32 goroutines), still about a seventh of ANTLR's fresh-process
+time.
 
 **Large files.** galop's native parsers are fastest where a file is large. A
 first pass that fails is settled one top-level declaration at a time, not by

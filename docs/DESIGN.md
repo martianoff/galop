@@ -3951,6 +3951,12 @@ GALA corpus (723 files, 1.8 MB):
 | Fresh process, 32 goroutines | 773 ms | 66.5 ms | 11.7 ms | 145 ms |
 | Allocations per warm pass | 6.84 M, 526 MB | 4.13 M, 325 MB | 23 k, 75 MB | 22 k, 73 MB |
 
+The `antlr` column predates its first pass predicting where more than one
+alternative is left (see [the antlr flavor does not guess](#guessing-first-pass-and-search)):
+side by side on one machine, that made its warm pass 17% faster (304 to
+251 ms, 4.14 M to 3.75 M allocations) and its fresh process 8% slower (317 to
+341 ms; 84 to 114 ms on 32 goroutines), against 2,459 ms for ANTLR's.
+
 Held-out code (gala_team, gala_tui and gala-server; 247 files, 3.5 MB, not
 used to tune galop):
 
