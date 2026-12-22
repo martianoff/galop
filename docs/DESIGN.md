@@ -1005,9 +1005,16 @@ depends on more than the token where the input stops making sense:
   configuration, ANTLR reports "no viable alternative" for the text from the
   decision's first token to the token where that happened. If a configuration
   had already left the decision's rule by then, ANTLR predicts the lowest such
-  alternative instead and parses on. When full-context prediction fails, ANTLR
+  alternative instead and parses on. When full-context prediction fails,
+  where the error is reported depends on the runtime. ANTLR's Go runtime
   rewinds the input before it builds the error, so the error names only the
-  decision's first token.
+  decision's first token and is reported there. Its Java, Python and
+  JavaScript runtimes build the error before they rewind, so it runs from
+  the decision's first token to the token where prediction failed, and is
+  reported at that token. Each galop target reports what its own runtime
+  reports: `differential/tails` checks it for Go, both flavors, and the
+  Tails.g4 parser tests in `differential/python`, `differential/typescript`
+  and `differential/java` for the other targets.
 
 So when the final parse fails (after the repair or the LL rerun), the parser
 replays ANTLR's generated parser from the first token over galop's ATN, up to
@@ -1928,6 +1935,21 @@ JavaScript runtimes evaluate the predicates of a conjunction in the order of
 a hash set.
 Predicates with side effects can therefore see different counts; the
 checks below found none in their grammars.
+
+**ANTLR's Go runtime is not deterministic here.** It builds a combined
+predicate (`NewOR`, `NewAND`) from a map, so the operands come in map order,
+and two combined predicates with the same operands in different orders are
+not equal. Where a grammar's predicates meet in one prediction, the same
+input can get different trees or errors from one run to the next. On a C#
+grammar whose predicates are Go code, each of 20 inputs got two or three
+different results over 100 runs, and galop's result was always one of them.
+On the upstream C# grammar (grammars-v4 `csharp/v8-spec`), ANTLR's Go
+target gave the same result in each of 10 runs, and galop's Go target
+equals it on all 208 inputs. galop's Java target leaves that grammar's
+parser to ANTLR, since 19 of its rules hold code (see [The Java
+target](#the-java-target)); its lexer gives ANTLR's tokens on the same
+inputs. The differential tests compare on grammars where ANTLR's result does
+not vary.
 
 `differential/preds` compares the antlr flavor with ANTLR's Go target on a
 grammar whose predicates read members, the next tokens, labels and
