@@ -292,11 +292,12 @@ lists every merged pull request.
   full-context predicates that read the next token.
 - **Performance:** the TypeScript `antlr` flavor makes ANTLR's contexts as
   it parses, with a context maker per rule, where it used to build a native
-  tree and then walk it; its lexer keeps input classes in the narrowest
-  typed array that holds them and counts lines on the code points it already
-  holds. It is no longer slower than ANTLR's SLL parse anywhere: 1.1× faster on SigNoz's
-  short filter expressions, 1.1× to 1.3× on its queries and CEL, 3.2× on
-  the GALA corpus (see the [README](README.md) for the numbers).
+  tree and then walk it, in its LL pass too; its lexer keeps input classes
+  in the narrowest typed array that holds them and counts lines on the code
+  points it already holds. On SigNoz's short filter expressions it is now
+  about as fast as ANTLR's SLL parse (0.9×, from 0.6×); it is 1.1× to 1.4×
+  faster on SigNoz's queries and CEL, 3.2× on the GALA corpus and 17× on
+  Quint's specifications (see the [README](README.md) for the numbers).
 - **Added:** the TypeScript target's `antlr` flavor (`-Dlanguage=TypeScript
   -Dflavor=antlr`), for programs written against the lexer, parser, contexts,
   listener and visitor ANTLR's TypeScript target generates on the `antlr4`
