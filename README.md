@@ -831,10 +831,16 @@ warm, one goroutine, on the corpus copies of `gala.g4` and Milvus's
 | Grammar with one plain action | ANTLR 4.13.1, SLL | ANTLR 4.13.1, LL (default) | galop `native` flavor |
 |---|---:|---:|---:|
 | gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15×) |
-| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23×) | The superClass, contextSuperClass and TokenLabelType options are
-rejected in the native flavor, since the types they name extend ANTLR's
-runtime, and so are arguments of a left-recursive rule, in both (see
-[design](docs/DESIGN.md#code-in-parser-rules)).
+| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23×) | A parser's `superClass` option works in the native flavor as in ANTLR's
+Go target: the parser type embeds the superclass, which embeds galop's base
+parser (`*ExprBaseParser`) where ANTLR's embeds `*antlr.BaseParser`, and the
+code calls its methods. A superclass written for ANTLR ports by changing
+that embedded type and dropping its constructor; its methods compile
+unchanged (see [design](docs/DESIGN.md#code-in-parser-rules), "A parser's
+superclass", for the PostgreSQL grammar's). The contextSuperClass and
+TokenLabelType options are rejected in the native flavor, since the types
+they name extend ANTLR's runtime, and so are arguments of a left-recursive
+rule, in both (see [design](docs/DESIGN.md#code-in-parser-rules)).
 
 Semantic predicates (`{...}?`, with `<fail=...>`) decide alternatives
 where ANTLR's prediction evaluates them: at the decision, at the input

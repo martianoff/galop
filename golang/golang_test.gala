@@ -808,11 +808,36 @@ func TestNativeFlavorDefersOnlyWhatCannotSeeTheParser(t T) T {
 }
 
 func TestNativeFlavorCodeOptions(t T) T {
-    // superClass and the like name types that extend ANTLR's runtime.
-    val src = "grammar A;\noptions { superClass = B; contextSuperClass = C; }\ns : X {n++} EOF ;\nX : 'x' ;\n"
+    // contextSuperClass and TokenLabelType name types that extend ANTLR's
+    // runtime.
+    val src = "grammar A;\noptions { contextSuperClass = C; TokenLabelType = D; }\ns : X {n++} EOF ;\nX : 'x' ;\n"
     Eq(t, generate(src, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)), Left[Array[string], Array[string]](ArrayOf(
-        "Go target: the native flavor does not support the superClass, contextSuperClass options yet: the types it names extend ANTLR's runtime; flavor=antlr does",
+        "Go target: the native flavor does not support the contextSuperClass, TokenLabelType options yet: the types it names extend ANTLR's runtime; flavor=antlr does",
     )))
+}
+
+func TestNativeFlavorParserSuperClass(t T) T {
+    // The parser type embeds the superclass where it embeds galop's base
+    // parser, as ANTLR's embeds it where it embeds BaseParser, and the
+    // constructor sets the base the superclass embeds.
+    val superClass = ArrayOf(g4.OptionEntry("superClass", "B"))
+    val action = "grammar A;\ns : X {p.Seen()} EOF ;\nX : 'x' ;\n"
+    val code = parserOf(generate(action, superClass))
+    val wants = ArrayOf(
+        "type AParser struct {\n\tB\n}",
+        "\tthis.ABaseParser = AGalopNewBaseParser(ts, this)",
+        "\t\tp.Seen()",
+    )
+    val embedded = wants.FoldLeft(t, (acc, want) => IsTrue(acc, strings.Contains(code, want)))
+    // Without it, the type embeds galop's base parser.
+    val plainCode = parserOf(generate(action, EmptyArray[g4.OptionEntry]()))
+    val plain = IsTrue(embedded, strings.Contains(plainCode, "type AParser struct {\n\t*ABaseParser\n}"))
+    // A predicate that reads no attribute is plain Go to the rule functions,
+    // where p is galop's internal parser; with a superclass it may call the
+    // superclass's methods, so the grammar is a code grammar.
+    val pred = "grammar A;\ns : {p.Ok()}? X EOF ;\nX : 'x' ;\n"
+    val withBase = IsTrue(plain, strings.Contains(parserOf(generate(pred, superClass)), "type AParser struct {\n\tB\n}"))
+    IsFalse(withBase, strings.Contains(parserOf(generate(pred, EmptyArray[g4.OptionEntry]())), "type AParser struct"))
 }
 
 func TestANTLRFlavorRunsCode(t T) T {
