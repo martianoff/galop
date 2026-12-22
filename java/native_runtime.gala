@@ -601,6 +601,17 @@ val parserTemplate = `
 
   private static final ThreadLocal<_Buffers> _BUFFERS = ThreadLocal.withInitial(_Buffers::new);
 
+  // _giveBack gives buffers b back to this thread, if they are its.
+  private static void _giveBack(_Buffers b) {
+    if (b == _BUFFERS.get()) {
+      if (b.kidList.a.length > _KEPT_NODES || b.rule.a.length > _KEPT_NODES) {
+        _BUFFERS.remove();
+      } else {
+        b.taken = false;
+      }
+    }
+  }
+
   // _takeBuffers is this thread's _Buffers, emptied, or new ones if a parse
   // has them.
   private static _Buffers _takeBuffers() {
@@ -648,15 +659,8 @@ val parserTemplate = `
 
     // _release gives the parse's buffers back, once nothing reads them.
     void _release() {
-      _Buffers b = buf;
-      b.kids = kids;
-      if (b == _BUFFERS.get()) {
-        if (b.kidList.a.length > _KEPT_NODES || b.rule.a.length > _KEPT_NODES) {
-          _BUFFERS.remove();
-        } else {
-          b.taken = false;
-        }
-      }
+      buf.kids = kids;
+      _giveBack(buf);
     }
 
     int _la(int i) {
@@ -882,7 +886,9 @@ val parseTemplate = `
       p._release();
       _Recovery r = new _Recovery(ts);
       int root = r.recover(rule);
-      return new Recovered<>(c.cast(_node(r.tree(), root)), r.errors());
+      Tree tree = r.tree();
+      r._release();
+      return new Recovered<>(c.cast(_node(tree, root)), r.errors());
     }
     Tree tree = p._tree();
     p._release();
@@ -895,6 +901,7 @@ val parseTemplate = `
         // How far ANTLR's parse reads decides which lexer errors it reports.
         _Recovery r = new _Recovery(ts);
         r.recover(rule);
+        r._release();
         tree.read = r.read();
       }
     }

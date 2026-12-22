@@ -610,13 +610,15 @@ val antlrRuntimeTemplate = `
     final HashMap<Long, RecognitionException> reported = new HashMap<>();
     final _Ints[] labels;
     // exceptions are the tree's exceptions by node, six numbers each:
-    // token, kind, start, state, noted state and noted node.
-    final HashMap<Integer, _Ints> exceptions = new HashMap<>();
+    // token, kind, start, state, noted state and noted node; null for a
+    // node without.
+    final _Ints[] exceptions;
     // contexts holds each node's context, once the build has made it.
-    final HashMap<Integer, ParserRuleContext> contexts = new HashMap<>();
-    // iterating holds the left-recursive nodes whose loop began an iteration
-    // that an error ended, with their number of children then.
-    final HashMap<Integer, Integer> iterating = new HashMap<>();
+    final ParserRuleContext[] contexts;
+    // iterating holds, for each left-recursive node whose loop began an
+    // iteration that an error ended, its number of children then; -1 for
+    // other nodes. It is null for a tree without such nodes.
+    final int[] iterating;
 
     _Build(@CLASS@ parser, int[] starts, Tree tree, List<_Event> events, int[] calls, int[] excStates, int[] excNotes,
         BitSet inline) {
@@ -628,9 +630,15 @@ val antlrRuntimeTemplate = `
       this.events = events;
       this.calls = calls;
       labels = _labelsByNode(tree.tokenLabels, tree.tokenLabels.length);
+      int nodes = tree.rule.length;
+      contexts = new ParserRuleContext[nodes];
+      exceptions = new _Ints[nodes];
       int[] ex = tree.exceptions;
       for (int i = 0; i < ex.length; i += 4) {
-        _Ints list = exceptions.computeIfAbsent(ex[i], (k) -> new _Ints(4));
+        _Ints list = exceptions[ex[i]];
+        if (list == null) {
+          list = exceptions[ex[i]] = new _Ints(6);
+        }
         list.add(ex[i + 1]);
         list.add(ex[i + 2]);
         list.add(ex[i + 3]);
@@ -639,8 +647,12 @@ val antlrRuntimeTemplate = `
         list.add(excNotes[i / 2 + 1]);
       }
       int[] open = tree.openIterations;
+      iterating = open.length == 0 ? null : new int[nodes];
+      if (iterating != null) {
+        java.util.Arrays.fill(iterating, -1);
+      }
       for (int i = 0; i < open.length; i += 4) {
-        iterating.put(open[i], open[i + 1]);
+        iterating[open[i]] = open[i + 1];
       }
     }
 
@@ -694,14 +706,14 @@ val antlrRuntimeTemplate = `
       if (kind == NO_VIABLE_ALT) {
         return new NoViableAltException(p, p.getInputStream(), start >= 0 ? token(start) : tok, tok, null, p.getContext());
       }
-      ParserRuleContext noted = notedNode >= 0 ? contexts.get(notedNode) : null;
+      ParserRuleContext noted = notedNode >= 0 ? contexts[notedNode] : null;
       return _exceptionAt(p, kind, tok, msg, notedState, noted);
     }
 
     // setException sets the exception of node's context, ctx, if an error
     // ended it.
     void setException(int node, ParserRuleContext ctx) {
-      _Ints list = exceptions.get(node);
+      _Ints list = exceptions[node];
       if (list == null) {
         return;
       }
@@ -839,7 +851,7 @@ val antlrRuntimeTemplate = `
       } else if (_ALT_CONTEXTS[rule] == 0) {
         p.enterOuterAlt(ctx, 1);
       }
-      contexts.put(node, ctx);
+      contexts[node] = ctx;
       kids(node, 0, -1);
       end(node);
       setException(node, ctx);
@@ -862,14 +874,14 @@ val antlrRuntimeTemplate = `
         ctx = _newAltContext(rule, tree.alt[primary], ctx);
         p.setContext(ctx);
       }
-      contexts.put(primary, ctx);
+      contexts[primary] = ctx;
       // The generated code sets the stop token as the loop begins: after
       // the primary alternative, unless it threw.
       int loop = -1;
-      Integer iter = iterating.get(primary);
-      if (iter != null) {
+      int iter = iterating == null ? -1 : iterating[primary];
+      if (iter >= 0) {
         loop = iter;
-      } else if (!exceptions.containsKey(primary)) {
+      } else if (exceptions[primary] == null) {
         loop = tree.kidStart[primary + 1] - tree.kidStart[primary];
       }
       kids(primary, 0, loop);
@@ -885,7 +897,7 @@ val antlrRuntimeTemplate = `
           _setLabel(p, ctx, rule, left, prev);
         }
         p.pushNewRecursionContext(ctx, start, rule);
-        contexts.put(n, ctx);
+        contexts[n] = ctx;
         kids(n, 1, -1);
         end(n);
         setException(n, ctx);
@@ -893,7 +905,7 @@ val antlrRuntimeTemplate = `
       // The generated code's last state: the loop's, at its last decision,
       // unless an error ended the rule.
       int last = chain[chain.length - 1];
-      if (!exceptions.containsKey(last)) {
+      if (exceptions[last] == null) {
         p.setState(_LOOP_STATES[rule][last != primary ? 1 : 0]);
       }
       p.unrollRecursionContexts(parent);
@@ -1152,13 +1164,16 @@ val antlrRuntimeTemplate = `
     // them being built.
     boolean fused = ts.errors.isEmpty() && _DIRECT.get(parser.getClass()) && parser.getParseListeners().isEmpty()
         && parser.getBuildParseTree();
+    boolean bail = parser.getErrorHandler() instanceof BailErrorStrategy;
     _Parser np = null;
     try {
-      np = _firstPass(ts, rule, fused ? parser : null);
+      // Where the SLL pass fails, the recovering walk parses as the LL pass
+      // would until the first error, so it runs in the LL pass's place.
+      np = bail ? _firstPass(ts, rule, fused ? parser : null) : _onePass(ts, rule, fused ? parser : null);
     } catch (_Stop e) {
       // np stays null: the parse has a syntax error.
     }
-    if (np == null && parser.getErrorHandler() instanceof BailErrorStrategy) {
+    if (np == null && bail) {
       throw _bail(parser, ts, rule);
     }
     if (np != null && np.fuse != null) {
@@ -1196,6 +1211,7 @@ val antlrRuntimeTemplate = `
       _Walk r = new _Walk(ts);
       root = r.recover(rule);
       tree = r.tree();
+      r._release();
       calls = r.nodeCalls.toArray();
       excStates = r.excStates.toArray();
       excNotes = r.excNotes.toArray();
@@ -1232,6 +1248,21 @@ val antlrRuntimeTemplate = `
     ParserRuleContext ctx = b.build(root);
     b.finish();
     return ctx;
+  }
+
+  // _onePass is _firstPass's first pass alone: SLL where _SLL_FIRST allows
+  // it, LL otherwise.
+  private static _Parser _onePass(Tokens tokens, int rule, @CLASS@ fused) {
+    _Parser p = new _Parser(tokens);
+    p._fuse(fused);
+    p.sll = _SLL_FIRST[rule] != 0;
+    try {
+      p.root = _runRule(p, rule);
+    } catch (_Stop e) {
+      p._release();
+      throw e;
+    }
+    return p;
   }
 
   // _lexed adds the event of the next lexer error, at its point.
