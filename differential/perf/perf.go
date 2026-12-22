@@ -32,6 +32,25 @@ type Report struct {
 	// Info is reported and never judged: the median times behind the ratios,
 	// in milliseconds, which depend on the machine.
 	Info map[string]float64 `json:"info,omitempty"`
+	// CPU is the model of the machine's processor (see CPUModel). Shared CI
+	// runners come with different processors, which speed galop and its
+	// references up by different amounts, so a ratio depends on the model.
+	CPU string `json:"cpu,omitempty"`
+}
+
+// CPUModel is the model name of this machine's processor, as Linux reports
+// it in /proc/cpuinfo, or "" where that is not known.
+func CPUModel() string {
+	data, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return ""
+	}
+	for line := range strings.Lines(string(data)) {
+		if key, value, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(key) == "model name" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 // Rule sets how the numbers whose names match Pattern are judged.
@@ -140,6 +159,9 @@ var verdictText = map[string]string{
 // Markdown renders the findings and r's Info as tables.
 func Markdown(fs []Finding, r Report) string {
 	var sb strings.Builder
+	if r.CPU != "" {
+		fmt.Fprintf(&sb, "CPU: %s\n\n", r.CPU)
+	}
 	sb.WriteString("| Measure | Kind | Now | Baseline | Verdict |\n|---|---|---:|---:|---|\n")
 	for _, f := range fs {
 		fmt.Fprintf(&sb, "| `%s` | %s | %s | %s | %s |\n", f.Name, f.Kind, number(f.Kind, f.Got), number(f.Kind, f.Want), verdictText[f.Verdict])

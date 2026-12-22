@@ -372,7 +372,17 @@ ratios measured in the same job:
 - **`recovery/…/antlrflavor-vs-antlr-ll`:** the antlr flavor's recovering rule
   method's time over ANTLR's generated method's (one LL parse that recovers).
 - **`…/galop-vs-lexer`:** galop's time over the lexer's warm time. The lexer's first
-  pass is too short to time well.
+  pass is too short to time well. The warm ratio is taken round by round, like the
+  ratios to ANTLR; the first pass's is its median over the lexer's median.
+
+**The runner's processor.** CI runners come with different processor models, and a
+model speeds galop and its references up by different amounts. On main the lexer's
+warm pass over chain took either about 1.1 ms or about 1.8 ms, and the warm ratio
+to it was 27 to 30 on the faster machines and 23 to 25 on the slower ones; Milvus's
+warm ratio to its driver was about 0.04 on one kind and 0.10 on another. A retry
+runs on the same machine, so it cannot tell such a difference from a regression. Each
+gate's report names the model (`CPU:` above its table, `cpu` in the JSON), read
+from `/proc/cpuinfo`.
 
 **The 10× bar.** galop's target on left-recursive expression grammars is at least 10
 times ANTLR's throughput on 32 goroutines, against both of Milvus's baselines (see
@@ -740,8 +750,10 @@ with the [rules](#the-baselines-rules) the other gates use.
   50 ms). An input with a ratio worse than its baseline is timed again, and
   judged on the better of the two. `<input>/w1/cold/native-vs-antlr` is one
   pass in a fresh JVM, class loading and ANTLR's ATN deserialization or
-  galop's table decoding included, galop's median over ANTLR's, of seven JVMs
-  each.
+  galop's table decoding included: seven pairs of fresh JVMs, ANTLR's then
+  galop's, and the median of each pair's ratio. An input with a cold ratio
+  worse than its baseline is timed again too, and judged on the better of the
+  two.
 - **Counters, within 20%:** `native/<input>/bytes-per-pass` (the antlr
   flavor's `antlrflavor/<input>/bytes-per-pass`), the bytes galop's
   lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's
