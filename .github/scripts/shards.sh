@@ -4,46 +4,46 @@
 # (a change to the generator, which every differential test depends on) fits
 # the job's limit.
 #
-#   shards.sh targets SHARD   the target patterns SHARD tests, for `bazel test`
+#   shards.sh targets SHARD   the labels of the tests SHARD runs
 #   shards.sh check           fail unless every test `bazel test //...` runs is
 #                             in exactly one shard
 #
-# The Python, TypeScript and Java differential tests each take a shard; core is
-# every other test, so a test added anywhere else lands in core.
+# A shard is a query over the tests `bazel test //...` runs (those not tagged
+# manual). Core takes every test outside //differential, and differential
+# every test under it outside the Python, TypeScript and Java areas, so a test
+# in a new package lands in one of those two rather than in no shard. Python
+# and TypeScript split by name: the tests of the antlr flavor (named *antlr*)
+# and the rest.
 set -euo pipefail
 
-SHARDS="core python typescript java"
-AREAS="//differential/python/... //differential/typescript/... //differential/java/..."
+TESTS="tests(//...) except attr(tags, '\\bmanual\\b', //...)"
 
-# patterns SHARD: the shard's target patterns, as `bazel test` takes them.
-patterns() {
+# query SHARD: the shard's tests, as a query expression.
+query() {
+  local py="tests(//differential/python/...)" ts="tests(//differential/typescript/...)"
   case "$1" in
-  core) printf -- '-- //...'; for a in $AREAS; do printf ' -%s' "$a"; done; echo ;;
-  python) echo //differential/python/... ;;
-  typescript) echo //differential/typescript/... ;;
-  java) echo //differential/java/... ;;
+  differential) echo "($TESTS) intersect (tests(//differential/...) - $py - $ts - tests(//differential/java/...))" ;;
+  python) echo "($TESTS) intersect ($py - attr(name, antlr, $py))" ;;
+  antlr-python) echo "($TESTS) intersect attr(name, antlr, $py)" ;;
+  typescript) echo "($TESTS) intersect ($ts - attr(name, antlr, $ts))" ;;
+  antlr-typescript) echo "($TESTS) intersect attr(name, antlr, $ts)" ;;
+  java) echo "($TESTS) intersect tests(//differential/java/...)" ;;
+  core) echo "($TESTS) - tests(//differential/...)" ;;
   *) echo "unknown shard $1" >&2; exit 2 ;;
   esac
 }
 
-# query SHARD: the shard's tests as a query expression; `bazel test` skips
-# tests tagged manual, and so does the expression.
-query() {
-  local set
-  case "$1" in
-  core) set="//..."; for a in $AREAS; do set="$set - $a"; done ;;
-  *) set=$(patterns "$1") ;;
-  esac
-  echo "tests($set) except attr(tags, '\\bmanual\\b', //...)"
-}
+SHARDS="core differential python antlr-python typescript antlr-typescript java"
 
 case "${1:-}" in
 targets)
-  patterns "$2"
+  labels=$(bazel query "$(query "$2")")
+  if [ -z "$labels" ]; then echo "shard $2 has no tests" >&2; exit 1; fi
+  echo "$labels"
   ;;
 check)
   dir=$(mktemp -d)
-  bazel query "tests(//...) except attr(tags, '\\bmanual\\b', //...)" | sort > "$dir/all"
+  bazel query "$TESTS" | sort > "$dir/all"
   : > "$dir/union"
   for s in $SHARDS; do
     bazel query "$(query "$s")" | sort > "$dir/$s"
