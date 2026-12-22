@@ -1231,7 +1231,10 @@ its outer alternative, which says what the code there resolves against.
 use the same templates (`ctx(a)` is `localctx.(*XContext)` for the nearest
 labeled alternative's context, a getter for a label, a nil-checking closure
 for a token's property), the contexts are ANTLR's generated types and the
-`@members` are ANTLR's parser's, in the same package. Two orders matter, and
+`@members` are ANTLR's parser's, in the same package. Code that names
+`localctx` itself sees it with the type ANTLR's rule function declares it
+with, the rule's context interface (`IExprContext`); in a call's arguments it
+is the caller's. Both Go flavors rebind it so, only in code that names it. Two orders matter, and
 the walk keeps both:
 
 ```mermaid

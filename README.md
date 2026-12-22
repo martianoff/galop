@@ -789,8 +789,9 @@ locals, `@init`, `@after` and attribute references) is Go, and the Go target's
 `antlr` flavor runs it as ANTLR's generated parser does: once, in ANTLR's
 order, on valid input and on input with syntax errors. Attribute references
 are translated as ANTLR's Go target translates them (`$e.v` is
-`localctx.(*SContext).GetE().GetV()`), and the contexts are ANTLR's, so the
-code and `@members` see what they see in ANTLR. Such a grammar is parsed by
+`localctx.(*SContext).GetE().GetV()`), `localctx` itself has the rule's
+context interface (`ISContext`) as its type, and the contexts are ANTLR's, so
+the code and `@members` see what they see in ANTLR. Such a grammar is parsed by
 galop's recovering parse alone, in ANTLR's default (LL) prediction mode,
 since a second pass would run the code again; it is checked against ANTLR's
 Go target on a grammar with each kind of reference

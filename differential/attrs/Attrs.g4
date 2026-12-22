@@ -4,7 +4,9 @@
 // ANTLR's Go target drops the `;` of an assignment `$x = e;`, so each one
 // ends its line; and it reads a return value as the rule's context, which a
 // labeled alternative's is not, so those read their operands instead (and
-// the rules with labeled alternatives have no @init or @after).
+// the rules with labeled alternatives have no @init or @after). Some code
+// passes localctx itself, which has the type of the rule's context interface
+// there, to a function that reads what an attribute reference would.
 grammar Attrs;
 
 @parser::members {
@@ -24,6 +26,12 @@ func calc(op string, a, b int) int {
 	}
 	return a / b
 }
+
+func stmtText(c IStmtContext) string { return c.GetText() }
+
+func stmtD(c IStmtContext) int { return c.GetD() }
+
+func nameSize(c INameContext) int { return c.GetSize() }
 }
 
 prog[int depth] returns [int count] locals [int seen = 0]
@@ -38,21 +46,21 @@ stmt[int d] returns [int n]
     : ID '=' e=expr ';' { $n = $e.v;
         tr("assign %s=%d d=%d line=%d pos=%d", $ID.text, $e.v, $d, $ID.line, $ID.pos) } # Assign
     | 'print' ids+=ID (',' ids+=ID)* ';' { $n = len($ids);
-        tr("print %d %s last=%s", len($ids), $ctx.GetText(), $ID.text) } # Print
+        tr("print %d %s last=%s", len($ids), stmtText(localctx), $ID.text) } # Print
     | '{' { tr("block d=%d outer=%d", $d, $prog::depth) } (inner+=stmt[$d + 1])* '}' { $n = len($inner); } # Block
     | INT ';' { $n = $INT.int;
         tr("int %d type=%d idx=%d", $INT.int, $INT.type, $INT.index) } # Num
     | 'call' name[$d] ';' { $n = $name.size;
         tr("call %s %d %s", $name.text, $name.size, $name.stop.GetText()) } # Call
     | 'pass' INT name[$INT.int] ';' { $n = $name.size; } # Pass
-    | 'twice' list name[$list.ctx.GetChildCount() + $d] ';' { $n = $name.size; } # Twice
+    | 'twice' list name[$list.ctx.GetChildCount() + stmtD(localctx)] ';' { $n = $name.size; } # Twice
     ;
 
 list : ID (',' ID)* ;
 
 name[int d] returns [int size]
 @init { tr("name init d=%d", $d) }
-@after { tr("name after d=%d size=%d stop=%s text=%q", $d, $size, $stop, $text) }
+@after { tr("name after d=%d size=%d stop=%s text=%q", $d, nameSize(localctx), $stop, $text) }
     : first=ID ('.' rest+=ID)* { $size = len($rest) + $d;
         tr("name %s %d", $first.text, $size) }
     ;

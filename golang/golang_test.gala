@@ -807,6 +807,24 @@ func TestNativeFlavorDefersOnlyWhatCannotSeeTheParser(t T) T {
     })
 }
 
+// Code that names localctx sees it as ANTLR's generated rule function
+// declares it, with the rule's context interface for its type: in an action,
+// @init, @after (after the stop token is set) and a call's arguments, where it
+// is the caller's. Code that does not name it gets no binding.
+func TestGoCodeTypesLocalctx(t T) T {
+    val src = "grammar A;\ns : X {use(localctx)} n[size(localctx)] EOF ;\n" +
+        "n[int k]\n@init {initN(localctx)}\n@after {afterN(localctx)}\n : X {_ = 1} ;\nX : 'x' ;\n"
+    val bindS = "localctx := localctx.(ISContext)\n\t\t_ = localctx\n\t\tuse(localctx)"
+    val bindN = "localctx := localctx.(INContext)\n\t\t_ = localctx\n\t\tinitN(localctx)"
+    val after = "localctx.SetStop(p.GetTokenStream().LT(-1))\n\t\tlocalctx := localctx.(INContext)\n\t\t_ = localctx\n\t\tafterN(localctx)"
+    val call = "localctx := parent.(ISContext)\n\t\t\t_ = localctx\n\t\t\t"
+    ArrayOf(antlrDefines, EmptyArray[g4.OptionEntry]()).FoldLeft(t, (acc, defines) => {
+        val code = parserOf(generate(src, defines))
+        val t1 = ArrayOf(bindS, bindN, after, call).FoldLeft(acc, (a, s) => IsTrue(a, strings.Contains(code, s)))
+        IsTrue(t1, strings.Contains(code, "\t\t_ = 1") && !strings.Contains(code, "_ = localctx\n\t\t_ = 1"))
+    })
+}
+
 func TestNativeFlavorCodeOptions(t T) T {
     // contextSuperClass and TokenLabelType name types that extend ANTLR's
     // runtime.
