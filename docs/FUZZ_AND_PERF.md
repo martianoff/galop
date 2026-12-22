@@ -251,6 +251,37 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   fastest route: SLL prediction, and LL again only after an SLL error.
   `//differential/flow:flow_test` checks that galop builds ANTLR's tree and
   reports ANTLR's errors on each program and on 3,000 mutants.
+- **attrs:** 40 programs of 200 top-level statements each (about 180 KB,
+  seeds 1 to 40) in `Attrs.g4`
+  ([`differential/attrs/workload`](../differential/attrs/workload)), whose
+  rule arguments, return values, locals, `@init` and `@after` actions and
+  embedded actions run on every statement. The native flavor parses it, its
+  code running on contexts shaped like ANTLR's (see
+  [DESIGN.md](DESIGN.md#code-in-parser-rules)); ANTLR's side is its
+  generated parser used out of the box, LL prediction, since a grammar with
+  actions has no second pass to take. Both lex first. It is timed on one
+  goroutine only: the actions append to a package variable. Its counters are
+  the actions run (`actions`), which `//differential/attrs/workload:workload_test`
+  holds to ANTLR's count, and `allocs-per-pass`.
+  `//differential/attrs:attrs_test` checks that the native parser's actions
+  see what ANTLR's see, in the same order, and that it builds ANTLR's tree
+  and reports ANTLR's errors, on each program and on 3,000 mutants.
+- **gala-actions** and **plan-actions:** the corpus subset and Milvus's
+  expressions, parsed with `GalaActions.g4` and `PlanActions.g4`
+  ([`differential/deferred`](../differential/deferred)), made at build time
+  from the corpus copies of `gala.g4` and `Plan.g4` by adding one plain
+  action, a count of the top-level declarations and of the field names.
+  The native flavor defers such actions: the rule functions' passes log
+  them, and they run once the parse has succeeded (see
+  [DESIGN.md](DESIGN.md#code-in-parser-rules), "Deferred actions"). Before,
+  the rule functions ran them inline, in passes that failed too; these
+  inputs hold the native parse to that route's time. ANTLR's side is its
+  fastest route, SLL prediction and LL again only after an SLL error, and
+  the warm ratio to it has a fixed bar of 1. They are timed on one goroutine
+  only: the actions count into a package variable. Their counters are the
+  actions run (`actions`), which `//differential/deferred:deferred_test`
+  holds to ANTLR's LL parse on every corpus file and every expression, and
+  `allocs-per-pass`.
 
 ### Counters
 
@@ -263,7 +294,9 @@ for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files`
 `allocs-per-pass`, `files` and `accepted`; on chain, for the native flavor: `predictions`,
 `full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
 `files` and `accepted`; on flow, for the antlr flavor: `replayed-files`,
-`predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
+`predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`; on
+attrs, gala-actions and plan-actions, for the native flavor: `actions`,
+`allocs-per-pass`, `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
 antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's
 generated parser is used out of the box, is mostly what setting up a parse costs.
 
@@ -278,6 +311,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
 | `sll-contexts`, `full-context-contexts` | contexts the caches' current generations hold (chain only): the ones their states reach |
 | `full-context-resets` | how many times the full-context cache started over (chain only) |
+| `actions` | the actions run (attrs, gala-actions and plan-actions): each runs once, in ANTLR's order |
 | `allocs-per-pass` | allocations of a warm pass: the fewest of three, on one P (the parsers reuse themselves through a `sync.Pool`, which on several Ps makes a new parser at random), since the count is process-wide and the Go runtime adds a few at random |
 | `files`, `accepted` | the input's size and how much of it parses (reported, not judged: the parity tests check acceptance) |
 
@@ -328,7 +362,11 @@ times, so the bar has a wide margin over the runner's noise.
 **The SLL-then-LL bar.** On a grammar with semantic predicates galop's antlr flavor
 must be no slower than ANTLR's fastest route, SLL prediction and LL only after an SLL
 error. The baseline's rules hold `flow/w1/warm/galop-vs-antlr` to a fixed bar of 1,
-whatever its baseline; its first-pass ratio is judged as the others are.
+whatever its baseline; its first-pass ratio is judged as the others are. The
+same bar holds the native flavor's deferred actions, `gala-actions/w1/warm/galop-vs-antlr`
+and `plan-actions/w1/warm/galop-vs-antlr`; their ratios to the lexer, judged as the
+others are, start from main's medians when the rule functions ran the actions inline,
+so the deferral is held to that route's time.
 
 Apart from the 10× bar, the ratios on 32 goroutines are only reported. The CI runner has four cores, and two
 runs of the same code differed by up to a third there. Ratios on one goroutine moved
@@ -468,6 +506,8 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "milvus/w32/warm/galop-vs-antlr", "tolerance": 0, "max": 0.1},
   {"pattern": "milvus/w32/warm/galop-vs-driver", "tolerance": 0, "max": 0.1},
   {"pattern": "flow/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
+  {"pattern": "gala-actions/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
+  {"pattern": "plan-actions/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},
   {"pattern": "generate/corpus/w1/seconds", "tolerance": 1},
   {"pattern": "generate/Keywords/w1/seconds", "tolerance": 0, "max": 30},

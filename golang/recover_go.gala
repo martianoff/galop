@@ -76,49 +76,59 @@ type @X@ParseError struct {
 // syntax error ANTLR reports, in order. The root is missing (its Ok is
 // false) only when the tokens do not end with EOF or there is no such rule.
 func @X@ParseWithRecovery(ts *@X@Tokens, rule int) (@X@NodeRef, []@X@ParseError) {
-	if rule < 0 || rule >= len(PFXRuleFuncs) {
+/*p*/	if rule < 0 || rule >= len(PFXRuleFuncs) {
+/*P*/	if rule < 0 || rule >= len(@X@RuleNames) {
 		return @X@NodeRef{}, []@X@ParseError{{@X@SyntaxError: @X@SyntaxError{Msg: "no rule with index " + strconv.Itoa(rule)}, Token: -1, Node: -1}}
 	}
-	if err := PFXNoEOF(ts); err != nil {
-		return @X@NodeRef{}, []@X@ParseError{{@X@SyntaxError: *err, Token: -1, Node: -1}}
-	}
-	// The parses run on pooled parsers, as the Parse functions' do: a
-	// recovering parse's scratch is several times the tree it returns.
-	p := PFXGetParser(ts)
-	p.keepErr = true
-	t, root, err := p.run(PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule])
-	if err != nil {
-		rt, rroot, errs := p.recoverParse(rule)
-		p.put(rt)
-		if len(errs) > 0 {
-			return @X@NodeRef{rt, rroot}, errs
-		}
-		// ANTLR reports no error: its prediction fell back on an alternative
-		// where the parse's prediction failed (see deadEnd). The Parse function's
-		// run takes those, and its tree is the one to return.
-		if t, root, err = PFXRun(ts, PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule]); err != nil {
-			return @X@NodeRef{rt, rroot}, errs
-		}
-	} else {
-		p.put(t)
-	}
-	switch {
-	case len(ts.ErrorAt) > 0 && int(ts.ErrorAt[len(ts.ErrorAt)-1]) <= t.Next:
-		// ANTLR reads at least to Next, so it reports every token
-		// recognition error.
-		t.Read = t.Next
-	case len(ts.Errors) > 0:
-		// Where ANTLR's parse stops reading decides which of them it
-		// reports, so the replay runs for Read alone (on a parser of its
-		// own: the replay reuses its parser's tree).
-		q := PFXGetParser(ts)
-		r, _, _ := q.recoverParse(rule)
-		t.Read = r.Read
-		q.put(nil)
-	default:
-		t.Read = -1
-	}
-	return @X@NodeRef{t, root}, nil
+/*P*/	if t, root, ok := PFXDeferred(ts, rule); ok {
+/*P*/		t.Read = -1
+/*P*/		return @X@NodeRef{t, root}, nil
+/*P*/	}
+/*P*/	// Otherwise a code grammar is parsed by the recovering walk alone (see
+/*P*/	// codeParse).
+/*P*/	cp := New@XP@(ts)
+/*P*/	cp.codeParse(rule, false)
+/*P*/	return cp.Root(), cp.Errors()
+/*p*/	if err := PFXNoEOF(ts); err != nil {
+/*p*/		return @X@NodeRef{}, []@X@ParseError{{@X@SyntaxError: *err, Token: -1, Node: -1}}
+/*p*/	}
+/*p*/	// The parses run on pooled parsers, as the Parse functions' do: a
+/*p*/	// recovering parse's scratch is several times the tree it returns.
+/*p*/	p := PFXGetParser(ts)
+/*p*/	p.keepErr = true
+/*p*/	t, root, err := p.run(PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule])
+/*p*/	if err != nil {
+/*p*/		rt, rroot, errs := p.recoverParse(rule)
+/*p*/		p.put(rt)
+/*p*/		if len(errs) > 0 {
+/*p*/			return @X@NodeRef{rt, rroot}, errs
+/*p*/		}
+/*p*/		// ANTLR reports no error: its prediction fell back on an alternative
+/*p*/		// where the parse's prediction failed (see deadEnd). The Parse function's
+/*p*/		// run takes those, and its tree is the one to return.
+/*p*/		if t, root, err = PFXRun(ts, PFXRuleFuncs[rule], PFXRuleStartState[rule], PFXRuleRepairs[rule]); err != nil {
+/*p*/			return @X@NodeRef{rt, rroot}, errs
+/*p*/		}
+/*p*/	} else {
+/*p*/		p.put(t)
+/*p*/	}
+/*p*/	switch {
+/*p*/	case len(ts.ErrorAt) > 0 && int(ts.ErrorAt[len(ts.ErrorAt)-1]) <= t.Next:
+/*p*/		// ANTLR reads at least to Next, so it reports every token
+/*p*/		// recognition error.
+/*p*/		t.Read = t.Next
+/*p*/	case len(ts.Errors) > 0:
+/*p*/		// Where ANTLR's parse stops reading decides which of them it
+/*p*/		// reports, so the replay runs for Read alone (on a parser of its
+/*p*/		// own: the replay reuses its parser's tree).
+/*p*/		q := PFXGetParser(ts)
+/*p*/		r, _, _ := q.recoverParse(rule)
+/*p*/		t.Read = r.Read
+/*p*/		q.put(nil)
+/*p*/	default:
+/*p*/		t.Read = -1
+/*p*/	}
+/*p*/	return @X@NodeRef{t, root}, nil
 }
 
 // recoverParse parses from the first token with ANTLR's error recovery; see
@@ -151,6 +161,12 @@ func (p *PARSER) recoverParse(rule int) (*@X@Tree, int32, []@X@ParseError) {
 		errs:       r.errs[:0],
 		nodeOf:     r.nodeOf[:0],
 		aligner:    PFXAligner{labels: r.aligner.labels[:0], failed: r.aligner.failed[:0]},
+/*P*/		code:       r.code,
+/*P*/		ctxs:       r.ctxs[:0],
+/*P*/		conjToks:   r.conjToks[:0],
+/*P*/		extra:      r.extra[:0],
+/*P*/		base:       r.base,
+/*P*/		stopFirst:  r.stopFirst,
 	}
 	root := r.parse(rule)
 	r.tree.Next = p.pos
@@ -167,6 +183,10 @@ func (p *PARSER) recoverParse(rule int) (*@X@Tree, int32, []@X@ParseError) {
 			Read:           x.read,
 			Expected:       x.expected,
 		}
+/*P*/		if x.tok != nil {
+/*P*/			// An error the grammar's code reports is at its token.
+/*P*/			errs[i].Line, errs[i].Column = x.tok.line, x.tok.column
+/*P*/		}
 	}
 	return r.tree, root, errs
 }
@@ -204,6 +224,20 @@ type PFXRecovery struct {
 	// aligner aligns the children of nodes whose labels ANTLR keeps only
 	// the last match of (see labelNode).
 	aligner PFXAligner
+/*P*/	// A code grammar's parse runs code, the base parser's: ctxs are ANTLR's
+/*P*/	// contexts of the rules being parsed, rootCtx the entry rule's once it
+/*P*/	// is done; conjToks the tokens of the tree's Conjured and extra those
+/*P*/	// single-token insertion made up for a label alone, as code sees them
+/*P*/	// (see codeToken); initState the rule start state plus one while an
+/*P*/	// init action runs. stopFirst stops the parse at the first syntax error.
+/*P*/	code      PFXCode
+/*P*/	base      *@X@BaseParser
+/*P*/	ctxs      []@X@ParserRuleContext
+/*P*/	rootCtx   @X@ParserRuleContext
+/*P*/	conjToks  []*@X@CommonToken
+/*P*/	extra     []*@X@CommonToken
+/*P*/	initState int32
+/*P*/	stopFirst bool
 }
 
 // PFXRecFrame is a rule being parsed: ANTLR's context for it.
@@ -239,6 +273,8 @@ type PFXRecError struct {
 	kids     int
 	read     int
 	expected []int32
+/*P*/	// tok is the token of an error the grammar's code reports, or nil.
+/*P*/	tok *@X@CommonToken
 }
 
 // enter starts rule, called from state invoking: ANTLR's EnterRule, which
@@ -252,17 +288,24 @@ func (r *PFXRecovery) enter(rule, invoking int32) {
 		kids: len(r.kids), errs: len(r.errPos), labs: len(r.labs), last: r.last,
 		serial: serial, alt: PFXRuleAlt[rule],
 	})
+/*P*/	r.codeEnter(rule, invoking)
 }
 
-// action and after run a code grammar's code, which the native flavor runs
-// in its rule functions only (see codeTables).
-func (r *PFXRecovery) action(a int32) {}
+/*p*/// action and after run a code grammar's code, which the native flavor runs
+/*p*/// in its rule functions only (see codeTables).
+/*p*/func (r *PFXRecovery) action(a int32) {}
+/*P*/// action runs action a (see PFXStateAction) in the context of the rule
+/*P*/// being parsed, and after the after action of that rule, as it ends
+/*P*/// without an error pending.
+/*P*/func (r *PFXRecovery) action(a int32) { r.code.galopAction(a, r.top()) }
 
-func (r *PFXRecovery) after() {}
+/*p*/func (r *PFXRecovery) after() {}
+/*P*/func (r *PFXRecovery) after() { r.code.galopAfter(int32(r.top().GetRuleIndex()), r.top()) }
 
 // predicate evaluates semantic predicate k at the current token, and
 // predicateFail is its fail option's message once it failed (see sempred).
-func (r *PFXRecovery) predicate(k int32) bool { return r.e.p.sempred(k) }
+/*p*/func (r *PFXRecovery) predicate(k int32) bool { return r.e.p.sempred(k) }
+/*P*/func (r *PFXRecovery) predicate(k int32) bool { return r.code.galopPredicate(k, r.top()) }
 
 func (r *PFXRecovery) predicateFail(k int32) string { return r.e.p.predicateFail(k) }
 
@@ -279,6 +322,7 @@ func (r *PFXRecovery) enterOuterAlt(alt uint8) {
 	r.kids = r.kids[:f.kids]
 	r.errPos = r.errPos[:f.errs]
 	r.last = f.last
+/*P*/	r.codeAlt(alt)
 }
 
 // exit ends the rule being parsed: ANTLR's ExitRule. It adds the rule's node
@@ -289,6 +333,7 @@ func (r *PFXRecovery) exit() (int32, int32) {
 	f := r.frames[len(r.frames)-1]
 	r.frames = r.frames[:len(r.frames)-1]
 	id := r.finish(f)
+/*P*/	r.codeExit(f.invoking)
 	if len(r.frames) == 0 {
 		return -1, id
 	}
@@ -327,6 +372,7 @@ func (r *PFXRecovery) finish(f PFXRecFrame) int32 {
 // starts where it did, has no exception, and stores it in label left (if
 // not 0).
 func (r *PFXRecovery) recursionStart(alt uint8, left uint16) {
+/*P*/	r.codeRecursion(alt, left)
 	f := &r.frames[len(r.frames)-1]
 	id := r.finish(*f)
 	r.kids = append(r.kids, id)
@@ -383,6 +429,7 @@ func (r *PFXRecovery) label(s int32, tok int32) {
 	if l := PFXStateLabel[s]; l != 0 {
 		r.labs = append(r.labs, PFXRecLabel{l, -1, tok})
 	}
+/*P*/	r.codeLabel(s, tok)
 }
 
 // take adds the current token to the rule being parsed, as an error token
@@ -395,6 +442,7 @@ func (r *PFXRecovery) take(isErr bool) int32 {
 	}
 	r.kids = append(r.kids, int32(-i-1))
 	r.last = int32(i)
+/*P*/	r.codeTake(i, isErr)
 	if p.types[i] != @EOF@ {
 		p.pos++
 	}
@@ -408,11 +456,13 @@ func (r *PFXRecovery) report(err *PFXEmuError) {
 	if r.recovering {
 		return
 	}
+/*P*/	r.codeReport(err)
 	r.recovering = true
 	f := r.frames[len(r.frames)-1]
 	// An error listener asks the parser at its state, in the rules being parsed.
 	exp := r.e.expected(r.state).types()
-	r.errs = append(r.errs, PFXRecError{*err, f.serial, len(r.kids) - f.kids, r.read(), exp})
+/*p*/	r.errs = append(r.errs, PFXRecError{*err, f.serial, len(r.kids) - f.kids, r.read(), exp})
+/*P*/	r.errs = append(r.errs, PFXRecError{*err, f.serial, len(r.kids) - f.kids, r.read(), exp, nil})
 }
 
 // missing is single-token insertion's result: the token conjure adds when
@@ -420,7 +470,8 @@ func (r *PFXRecovery) report(err *PFXEmuError) {
 // the converter leaves out a made-up token that is not in the tree.
 func (r *PFXRecovery) missing(exp *PFXExpected, add bool) int32 {
 	if !add {
-		return -1
+/*p*/		return -1
+/*P*/		return r.codeExtra(exp)
 	}
 	return r.conjure(exp)
 }
@@ -433,6 +484,7 @@ func (r *PFXRecovery) pend(err *PFXEmuError) { r.e.pending = err }
 // ANTLR's generated code first sets the rule's exception field.
 func (r *PFXRecovery) reportPending(err *PFXEmuError) {
 	r.frames[len(r.frames)-1].exc = true
+/*P*/	r.top().SetException(r.codeException(err))
 	r.report(err)
 }
 
@@ -458,6 +510,9 @@ func (r *PFXRecovery) conjure(exp *PFXExpected) int32 {
 	pos := t.Tokens[min(int(r.last)+1, len(t.Tokens)-1)].Start
 	t.Conjured = append(t.Conjured, @X@Token{Type: typ, Start: pos, End: pos, Line: at.Line, Column: at.Column})
 	t.ConjuredText = append(t.ConjuredText, text)
+/*P*/	ct := r.codeMissing(typ, text, at)
+/*P*/	r.conjToks = append(r.conjToks, ct)
+/*P*/	r.top().AddErrorNode(ct)
 	ref := int32(len(t.Tokens) + len(t.Conjured) - 1)
 	r.errPos = append(r.errPos, len(r.kids))
 	r.kids = append(r.kids, -ref-1)
@@ -966,8 +1021,8 @@ func alignPrefix(e env) string = e.pfx + "Align"
 // recoveryCode is the native flavor's error recovery for e's parser: its
 // tables and recoverySource.
 func recoveryCode(e env) string =
-    recoveryTables(e, true) + fill(recoverySource + recoveryWalkSource, "ALIGNNFA", fill(alignNFASource, "NFAP", alignPrefix(e)),
-        "@EOF@", e.exported() + "EOF", "@LABELMAX@", s"$maxRuleLabels", "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported())
+    recoveryTables(e, true) + fill(codeVariant(recoverySource, e.hasCode()) + recoveryWalkSource, "ALIGNNFA", fill(alignNFASource, "NFAP", alignPrefix(e)),
+        "@EOF@", e.exported() + "EOF", "@LABELMAX@", s"$maxRuleLabels", "PARSER", e.parserType, "PFX", e.pfx, "@XP@", e.names.ParserType(), "@X@", e.exported())
 
 // recoveryTables emits what the recovering parse needs beyond the error
 // emulator's tables: the label of each labeled match, the labeled

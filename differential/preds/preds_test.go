@@ -1,8 +1,8 @@
-// Package preds checks galop's antlr flavor against ANTLR's Go target on
-// Preds.g4, a grammar whose semantic predicates decide alternatives and fail
-// with their own messages: on each program, the actions must see what
-// ANTLR's see, in the same order, and the parse must build ANTLR's tree and
-// report ANTLR's syntax errors.
+// Package preds checks galop's antlr and native flavors against ANTLR's Go
+// target on Preds.g4, a grammar whose semantic predicates decide alternatives
+// and fail with their own messages: on each program, the actions must see
+// what ANTLR's see, in the same order, and the parse must build ANTLR's tree
+// and report ANTLR's syntax errors.
 package preds
 
 import (
@@ -137,28 +137,29 @@ func TestProgramsMatchANTLR(t *testing.T) {
 	}
 }
 
-// TestPredicatesDecide checks programs whose parse turns on a predicate,
-// each against what ANTLR gives.
+// decideCases are programs whose parse turns on a predicate.
+var decideCases = []string{
+	// Cmd or ExprStmt, by the keywords declared so far.
+	`go 1;`, `kw go; go 1;`, `kw go; go;`, `kw go; go + 1;`,
+	// A failed predicate with a fail option, a string or code.
+	`n 1;`, `n 3;`, `m 3;`, `m 2;`,
+	// A predicate in a called rule, and a context-dependent one.
+	`g k k;`, `g k 1 k;`, `g 1 k;`,
+	// A predicate past an action is not one prediction evaluates.
+	`plus; a z;`,
+	// A predicate after the decision's first token.
+	`x.y;`, `x. y;`, `x. y z;`,
+	// A predicate in a loop, and one in a left-recursive rule.
+	`w a stop;`, `w stop;`, `plus; x + y;`, `plus; x * y;`,
+	// A predicate past a rule's end, in the caller's follow.
+	`p a, b;`, `p a, b c;`, `plus; p a, b c;`,
+	// A predicate full-context prediction evaluates.
+	`c k;`, `d k e;`, `c k e;`, `plus; d k e;`, `plus; c k e;`, `plus; d k e e;`,
+}
+
+// TestPredicatesDecide checks decideCases, each against what ANTLR gives.
 func TestPredicatesDecide(t *testing.T) {
-	cases := []string{
-		// Cmd or ExprStmt, by the keywords declared so far.
-		`go 1;`, `kw go; go 1;`, `kw go; go;`, `kw go; go + 1;`,
-		// A failed predicate with a fail option, a string or code.
-		`n 1;`, `n 3;`, `m 3;`, `m 2;`,
-		// A predicate in a called rule, and a context-dependent one.
-		`g k k;`, `g k 1 k;`, `g 1 k;`,
-		// A predicate past an action is not one prediction evaluates.
-		`plus; a z;`,
-		// A predicate after the decision's first token.
-		`x.y;`, `x. y;`, `x. y z;`,
-		// A predicate in a loop, and one in a left-recursive rule.
-		`w a stop;`, `w stop;`, `plus; x + y;`, `plus; x * y;`,
-		// A predicate past a rule's end, in the caller's follow.
-		`p a, b;`, `p a, b c;`, `plus; p a, b c;`,
-		// A predicate full-context prediction evaluates.
-		`c k;`, `d k e;`, `c k e;`, `plus; d k e;`, `plus; c k e;`, `plus; d k e e;`,
-	}
-	for i, src := range cases {
+	for i, src := range decideCases {
 		check(t, fmt.Sprintf("case %d", i), src)
 	}
 }

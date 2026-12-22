@@ -1,8 +1,8 @@
-// Package attrs checks galop's antlr flavor against ANTLR's Go target on
-// Attrs.g4, a grammar with rule arguments, return values, locals, @init,
-// @after, embedded actions and attribute references: on each program, the
-// actions must see what ANTLR's see, in the same order, and the parse must
-// build ANTLR's tree and report ANTLR's syntax errors.
+// Package attrs checks galop's antlr and native flavors against ANTLR's Go
+// target on Attrs.g4, a grammar with rule arguments, return values, locals,
+// @init, @after, embedded actions and attribute references: on each program,
+// the actions must see what ANTLR's see, in the same order, and the parse
+// must build ANTLR's tree and report ANTLR's syntax errors.
 package attrs
 
 import (
