@@ -103,7 +103,8 @@ func parserBody(e penv) string {
     // (every node is a Node) and no entry methods.
     val head = if (e.antlr) ruleNames else "  // The token types, as the lexer declares them.\n" + tokens + "\n\n" + ruleConsts + "\n\n" + ruleNames
     val nodes = if (e.antlr) plainNodes else typedAPI(e)
-    val parse = if (e.antlr) firstPassTemplate else parseTemplate + firstPassTemplate + entries
+    val parse = if (e.antlr) fill(firstPassTemplate, "@FUSEPARAM@", ", @CLASS@ fused", "@FUSESET@", "\n    p._fuse(fused);")
+        else parseTemplate + fill(firstPassTemplate, "@FUSEPARAM@", "", "@FUSESET@", "") + entries
     val text = head + treeTemplate + nodes + setsTemplate + tables + predictTemplate + errorsCode(e) + recoveryTemplate + parserCode(e) +
         rulesCode + "\n" + decisionsCode + "  }\n\n" + ruleSwitch + "\n" + parse
     strings.ReplaceAll(text, "@LEXER@", e.lexerClass)
@@ -126,11 +127,46 @@ func errorsCode(e penv) string =
         "@CALLPOP@", "\n          calls.pop();")
     else fill(errorsTemplate, "@CALLFIELD@", "", "@CALLPUSH@", "", "@CALLPOP@", "")
 
-// parserCode is parserTemplate, with the antlr flavor's calls: the state, in
-// ANTLR's numbers, of the rule call that made each node (-1 for none).
+// parserCode is parserTemplate, with the antlr flavor's calls (the state,
+// in ANTLR's numbers, of the rule call that made each node, -1 for none) and
+// its _Fuse, which builds ANTLR's contexts as the parse finishes each node.
 func parserCode(e penv) string =
-    if (e.antlr) fill(parserTemplate, "@CALLFIELD@", "\n    _Ints calls = new _Ints(64);\n\n    void _call(int node, int state) {\n      while (calls.n <= node) {\n        calls.add(-1);\n      }\n      calls.a[node] = state;\n    }")
-    else fill(parserTemplate, "@CALLFIELD@", "")
+    if (e.antlr) fill(parserTemplate, "@CALLFIELD@", antlrParserFields, "@FINISHHOOK@", antlrFinish,
+        "@CONSUMEHOOK@", "\n      if (fuse != null && types[i] == EOF) {\n        fuse.matchedEOF = true;\n      }")
+    else fill(parserTemplate, "@CALLFIELD@", "", "@FINISHHOOK@", "", "@CONSUMEHOOK@", "")
+
+// antlrFinish is the start of the antlr flavor's _finish: a parse that
+// builds ANTLR's contexts (see _Fuse) keeps only the nodes' rules and labels.
+val antlrFinish = `
+      if (fuse != null) {
+        nodeLabel.add(0);
+        fuse.finish(this, node, rule, alt, start, mark, labs);
+        nk = mark;
+        this.labs.n = labs;
+        return node;
+      }`
+
+// antlrParserFields are the antlr flavor's fields and methods of _Parser.
+val antlrParserFields = `
+    final _Ints calls = buf.calls;
+    _Fuse fuse;
+
+    void _call(int node, int state) {
+      if (fuse != null) {
+        fuse.contexts[node].invokingState = state;
+        return;
+      }
+      while (calls.n <= node) {
+        calls.add(-1);
+      }
+      calls.a[node] = state;
+    }
+
+    // _fuse has the parse build parser's contexts (see _Fuse) as it goes,
+    // if parser is not null.
+    void _fuse(@CLASS@ parser) {
+      fuse = parser == null ? null : new _Fuse(parser, ts.antlr);
+    }`
 
 // stepSets are the token sets steps match with MatchSet.
 func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) => s match {
