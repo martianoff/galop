@@ -20,14 +20,14 @@ import (
 
 // programs are valid inputs; the test mutates them.
 var programs = []string{
-	`N a W b ; ( c N d ( ) ) e`,
+	`N a W b ; ( c N d ( ) ) e P f B g`,
 	`( ( ( x ) ) ) W y ; N z q`,
 	`a b c`,
 	``,
 }
 
 // insertions are text the test puts between tokens.
-var insertions = []string{"N", "W", ";", "(", ")", "x"}
+var insertions = []string{"N", "W", "P", "B", ";", "(", ")", "x"}
 
 // listener records the syntax errors a parser reports, and how long Trace
 // was at the first.
@@ -75,12 +75,14 @@ func galopParse(src string) result {
 }
 
 // nativeParse parses src with the native parser's Root method, the rule's:
-// the result and the native tree, which the parser's base gives.
+// the result and the native tree, which the parser's base gives. The rule
+// namesBaseParser takes the base's name, so the parser embeds it as
+// NamesBaseParser_.
 func nativeParse(src string) (result, string) {
 	nn.Trace = nil
 	p := nn.NewNamesParser(nn.NamesLex(src))
 	ctx := p.Root()
-	return result{nn.Trace, ctx.ToStringTree(nil, p), messages(p.NamesBaseParser.Errors()), 0}, p.NamesBaseParser.Root().ToStringTree()
+	return result{nn.Trace, ctx.ToStringTree(nil, p), messages(p.NamesBaseParser_.Errors()), 0}, p.NamesBaseParser_.Root().ToStringTree()
 }
 
 func messages(errs []nn.NamesParseError) []string {

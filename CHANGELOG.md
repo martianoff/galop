@@ -33,10 +33,12 @@ lists every merged pull request.
   `GetNumberOfSyntaxErrors` that ANTLR's `antlr.Parser` does not have. In the
   antlr flavor, a rule named `getNumberOfSyntaxErrors` or
   `getExpectedTokensWithinCurrentRule` declared its method twice. Each now
-  compiles and parses as in ANTLR. A rule whose method would have the name
-  of the field the parser embeds (`exprParser` in the antlr flavor,
-  `exprBaseParser` in a native code grammar) is reported as an error.
-  `differential/rulenames` checks both flavors against ANTLR's Go target.
+  compiles and parses as in ANTLR. So does a rule whose method has the name
+  of the type the parser embeds (`exprParser` in the antlr flavor,
+  `exprBaseParser` in a native code grammar), which galop's parser then
+  embeds under an alias (`ExprBaseParser_`); a superclass still embeds
+  `*ExprBaseParser`. `differential/rulenames` checks both flavors against
+  ANTLR's Go target.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target
