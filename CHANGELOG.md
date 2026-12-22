@@ -54,6 +54,14 @@ lists every merged pull request.
 - **Added:** the Go performance gate times galop's antlr flavor on
   grammars-v4's PostgreSQL grammar, on 27 of its example scripts, against
   ANTLR's SLL-then-LL route, and holds it to no slower (`postgres`).
+- **Fixed:** a rule call that ends an alternative after another call now
+  returns where ANTLR's does, to the state after it, in every target. galop
+  pointed every call that ends an alternative at the block's end, where
+  ANTLR's ATN factory points only those its `TailEpsilonRemover` reaches
+  without passing a call. Full-context prediction then took the lower of two
+  alternatives that ANTLR's tells apart, or fails on: PHP's
+  `list($a) = $d $e;` is no viable alternative at `list` with ANTLR, and was
+  only an extraneous `$e` with galop. `differential/tails` checks it.
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that

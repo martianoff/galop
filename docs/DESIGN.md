@@ -158,12 +158,22 @@ runtime prediction and the speed ratios from regressing (see
   A call that ends an alternative returns where ANTLR's does: ANTLR's
   `TailEpsilonRemover` points a call whose follow state only leads, by one
   epsilon, to a block end or a loop back straight at that state, and galop does
-  the same to its network and the IR once the rules are built. Calls ending
-  alternatives of one block then share a return state, so two alternatives whose
-  paths meet in such calls have the same context, which full-context prediction
-  sees: it takes the lower alternative as soon as their configurations agree, as
-  ANTLR does (Milvus's `(1 < A < {max)` reads as a range there, not as two
-  comparisons). galop's network otherwise keeps its own states, numbered
+  the same to its network and the IR once the rules are built. The remover
+  walks each alternative of a block from its start when the block is made,
+  and follows a rule call into the rule called, never to the state after the
+  call: it reaches only the calls some path to which calls no rule, those
+  whose right state ANTLR drops (see `dropsRight`), and only those galop
+  points at the block's end. Calls ending alternatives of one block then share
+  a return state, so two alternatives whose paths meet in such calls have the
+  same context, which full-context prediction sees: it takes the lower
+  alternative as soon as their configurations agree, as ANTLR does (Milvus's
+  `(1 < A < {max)` reads as a range there, not as two comparisons). A call
+  after another call keeps its own return state, and the configurations inside
+  it stay apart from the other alternative's: in PHP's expression rule,
+  `List '(' assignmentList ')' Eq expression` and `leftArrayCreation Eq
+  expression` both match `list($a) = $d`, and with `$d $e` full-context
+  prediction reads to `$e` and finds no viable alternative
+  (`differential/tails`). galop's network otherwise keeps its own states, numbered
   differently from ANTLR's; `ANTLRStates` gives ANTLR's number for the ones
   the antlr flavor needs (see [ANTLR's state numbers](#antlrs-state-numbers)).
 - `Lexer`: the lexer ATN, rules in ANTLR's lexer order (implicit `T__n` rules first),
