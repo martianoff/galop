@@ -1324,8 +1324,11 @@ place of the `antlr.` package (`ExprParserRuleContext` for
   its rule methods (`p.Expr(args)`) take the rule's arguments and return
   the rule's context, as ANTLR's do; the parse recovers from syntax errors,
   and `p.Errors()` and `p.Root()` are its errors and its native tree, built
-  together with the contexts. `p.ParseExpr(args)` stops at the first syntax
-  error, once the code ANTLR runs before reporting it has run.
+  together with the contexts (`p.ExprBaseParser.Errors()` and
+  `p.ExprBaseParser.Root()` where a rule's method takes the name; see
+  [Code generation](#code-generation-codegen-golang)). `p.ParseExpr(args)`
+  stops at the first syntax error, once the code ANTLR runs before reporting
+  it has run.
   `ParseExpr(ts, args)` and `ParseExprWithRecovery(ts, args)` return the
   native tree, as for a grammar without code; the `Expr` method is new, so a
   rule whose name it shares with another entry point (`parseX` and `x`) is
@@ -3402,6 +3405,29 @@ silently keeps the second definition: in Go's native flavor rules `x` and
 `xWithRecovery` (both give `ParseXWithRecovery`), in its antlr flavor `x` and
 `parseX` (`ParseX`), in Python `x` and `x_with_recovery`
 (`parse_x_with_recovery`), in TypeScript `x` and `xWithRecovery`.
+
+A Go rule's method may have the name of a method of the parser's runtime,
+as in ANTLR, whose parser's rule method then shadows `BaseParser`'s: rule
+`root` gives the native parser's `Root` method, which parses the rule, and
+`errors` its `Errors`. galop's own code reaches the base's methods through
+the field (`p.ExprBaseParser.Root()`), so `ParseRoot` and
+`ParseRootWithRecovery` return the parser's tree and errors and run the rule
+once, and `p.ExprBaseParser.Root()` is the tree for a caller too. The native
+parser is the contexts' `GetParser()`, an `ExprRecognizer`, whose methods
+are those of ANTLR's `antlr.Parser`, so a rule named like another of its
+methods (`getNumberOfSyntaxErrors`) still parses. The antlr flavor's parser
+answers `GetExpectedTokens`, `IsExpectedToken`,
+`GetExpectedTokensWithinCurrentRule` and `GetNumberOfSyntaxErrors` itself
+(see [Code in parser rules](#code-in-parser-rules)), but not one a rule's
+method takes. A rule named like a method of ANTLR's `antlr.Parser`
+(`getTokenStream`) does not compile in ANTLR's Go target, nor in galop's
+code flavors. **Difference:** the parser embeds a field ANTLR's does not, so
+a rule whose method has that field's name is an error galop reports: rule
+`exprParser` in the antlr flavor (it embeds ANTLR's `ExprParser`), rule
+`exprBaseParser` in a native code grammar. `differential/rulenames` checks
+both flavors against ANTLR on rules named `root`, `errors`,
+`getNumberOfSyntaxErrors`, `getExpectedTokensWithinCurrentRule`,
+`inContext` and `getInvokingContext`.
 
 ### The native tree
 

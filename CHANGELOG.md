@@ -25,6 +25,18 @@ lists every merged pull request.
   point past the BMP is `'\U0001F600'` in Go and Python).
   `differential/literals` checks the Go names against ANTLR's; the Python and
   TypeScript tests check theirs on the same grammar.
+- **Fixed:** in the Go target's native flavor, a grammar with code and a rule
+  named `root` or `errors` did not compile, because the rule's method hid
+  the parser's `Root` or `Errors` tree accessor from galop's entry points.
+  For `root`, `ParseRootWithRecovery` also ran the rule a second time where
+  it meant to read the tree. The native parser's `ExprRecognizer` asked for a
+  `GetNumberOfSyntaxErrors` that ANTLR's `antlr.Parser` does not have. In the
+  antlr flavor, a rule named `getNumberOfSyntaxErrors` or
+  `getExpectedTokensWithinCurrentRule` declared its method twice. Each now
+  compiles and parses as in ANTLR. A rule whose method would have the name
+  of the field the parser embeds (`exprParser` in the antlr flavor,
+  `exprBaseParser` in a native code grammar) is reported as an error.
+  `differential/rulenames` checks both flavors against ANTLR's Go target.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target

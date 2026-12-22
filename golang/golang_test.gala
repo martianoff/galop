@@ -677,6 +677,44 @@ func TestElementOptionsChangeNothing(t T) T {
     Eq(t2, contents(withElementOptions, EmptyArray[g4.OptionEntry]()), contents(withoutElementOptions, EmptyArray[g4.OptionEntry]()))
 }
 
+// baseMethodRules are rules named like a method of a parser's runtime: the
+// native base parser's, and the antlr flavor parser's own (ANTLR's API it
+// answers itself, antlrParserMethods).
+val baseMethodRules = ArrayOf("root", "errors", "getNumberOfSyntaxErrors", "getTokenStream", "getCurrentToken",
+    "getParserRuleContext", "getState", "getPrecedence", "precpred", "getInvokingContext", "getRuleInvocationStack",
+    "inContext", "notifyErrorListeners", "getRuleNames", "getLiteralNames", "getSymbolicNames", "getExpectedTokens",
+    "isExpectedToken", "getExpectedTokensWithinCurrentRule")
+
+// A rule's method may have the name of a method of the parser's runtime: as
+// in ANTLR's parser, it takes the name, and galop's code reaches the base's
+// method through the base. The native glue (ParseR, ParseRWithRecovery and
+// the parse by rule index) reads the tree and errors from the base, and the
+// antlr flavor's parser declares a method of ANTLR's API itself only if no
+// rule's method takes its name. (ParseRWithRecovery calls the rule's method
+// R, which may be named Root, once.)
+func TestRuleMethodsTakeRuntimeNames(t T) T = baseMethodRules.FoldLeft(t, (acc, name) => {
+    val src = s"grammar R;\ns : $name EOF ;\n$name : X {_ = 1} ;\nX : 'x' ;\n"
+    val method = capitalize(name)
+    val native = parserOf(generate(src, EmptyArray[g4.OptionEntry]()))
+    val t1 = ArrayOf("{p.Root()}", ", p.Errors()", "p.Root().t", "cp.Root()", "cp.Errors()").FoldLeft(acc, (a, call) => IsFalse(a, strings.Contains(native, call)))
+    val t2 = IsTrue(t1, strings.Contains(native, "Node{p.RBaseParser.Root()}, p.RBaseParser.Errors()"))
+    val antlrCode = parserOf(generate(src, antlrDefines))
+    Eq(t2, strings.Count(antlrCode, s"func (p *RGalopParser) $method("), 1)
+})
+
+// A rule whose method would have the name of the field the parser embeds is
+// an error, not Go that fails to compile: galop's base parser in a native
+// code grammar, ANTLR's parser in the antlr flavor.
+func TestRuleNamedLikeTheEmbeddedParser(t T) T {
+    val messages = (src string, defines Array[g4.OptionEntry]) => generate(src, defines).Fold((msgs) => msgs.MkString("; "), (_) => "")
+    val t1 = Eq(t, messages("grammar R;\ns : rBaseParser EOF ;\nrBaseParser : X {_ = 1} ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()),
+        "Go target: rule rBaseParser's method has the name of the field RBaseParser the parser embeds; rename the rule")
+    val t2 = Eq(t1, messages("grammar R;\ns : rParser EOF ;\nrParser : X ;\nX : 'x' ;\n", antlrDefines),
+        "Go target: rule rParser's method has the name of the field RParser the parser embeds; rename the rule")
+    // Without code the native flavor has no parser type to embed anything.
+    Eq(t2, messages("grammar R;\ns : rBaseParser EOF ;\nrBaseParser : X ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()), "")
+}
+
 // TestEntryNameClash checks that rules whose entry points would have the same
 // name are an error in either flavor, not Go that fails to compile: the
 // native flavor's ParseX and ParseXWithRecovery, the antlr flavor's X and

@@ -1,6 +1,8 @@
 package golang
 
 import (
+    "strings"
+
     . "martianoff/gala/collection_immutable"
 
     "github.com/martianoff/galop/atn"
@@ -383,6 +385,21 @@ func (p *PARSER) expectedSet(types []int32) *antlr.IntervalSet {
 	return p.GetATN().NextTokensInContext(s, nil)
 }
 
+OVERRIDES// PFXANTLRStateOf is the number of galop's state s in ANTLR's ATN (see
+// PFXANTLRState); -1 for none.
+func PFXANTLRStateOf(s int32) int32 {
+	if s < 0 {
+		return -1
+	}
+	return PFXANTLRState[s]
+}
+`
+
+// antlrParserMethods are the methods of ANTLR's parser API the antlr flavor's
+// parser answers itself, from galop's state machine, by name. A rule whose
+// method has one of their names takes it instead (see antlrParserOverrides).
+val antlrParserMethods = ArrayOf(
+    ("GetExpectedTokens", `
 // GetExpectedTokens is, while an error listener runs, ANTLR's
 // GetExpectedTokens at that error: the tokens that can follow the parser's
 // state through the rules being parsed. The listeners get the embedded
@@ -399,7 +416,8 @@ func (p *PARSER) GetExpectedTokens() *antlr.IntervalSet {
 	}
 	return p.expected
 }
-
+`),
+    ("IsExpectedToken", `
 // IsExpectedToken reports whether symbol can follow the parser's state
 // through the rules being parsed, as ANTLR's does: while an error listener
 // runs, whether GetExpectedTokens holds it.
@@ -411,7 +429,8 @@ func (p *PARSER) IsExpectedToken(symbol int) bool {
 	}
 	return false
 }
-
+`),
+    ("GetExpectedTokensWithinCurrentRule", `
 // GetExpectedTokensWithinCurrentRule is, while an error listener runs, ANTLR's
 // at that error: the tokens that can follow the parser's state within its
 // rule, and antlr.TokenEpsilon when the rule's end can be reached. galop
@@ -429,26 +448,26 @@ func (p *PARSER) GetExpectedTokensWithinCurrentRule() *antlr.IntervalSet {
 	}
 	return p.expectedSet(types)
 }
-
+`),
+    ("GetNumberOfSyntaxErrors", `
 // GetNumberOfSyntaxErrors is the number of syntax errors the parser reported
 // to its error listeners, as ANTLR's.
 func (p *PARSER) GetNumberOfSyntaxErrors() int { return p.syntaxErrors }
+`),
+)
 
-// PFXANTLRStateOf is the number of galop's state s in ANTLR's ATN (see
-// PFXANTLRState); -1 for none.
-func PFXANTLRStateOf(s int32) int32 {
-	if s < 0 {
-		return -1
-	}
-	return PFXANTLRState[s]
-}
-`
+// antlrParserOverrides are antlrParserMethods but those whose name a rule's
+// method of e's parser takes: there the rule's method shadows BaseParser's
+// in ANTLR's parser, and so it does in galop's.
+func antlrParserOverrides(e env) string = antlrParserMethods
+    .Collect({ case (name, code) if !e.rules.Exists((r) => e.names.RuleMethod(r.Name) == name) => strings.TrimPrefix(code, "\n") + "\n" })
+    .MkString("")
 
 // antlrRecoveryCode is the antlr flavor's error recovery for e's parser: the
 // recovery tables, the shared walk, antlrRecoverySource and the functions
 // that make and label its contexts.
 func antlrRecoveryCode(e env) string =
-    recoveryTables(e, false) + antlrStateTable(e) + fill(antlrRecoverySource + recoveryWalkSource,
+    recoveryTables(e, false) + antlrStateTable(e) + fill(strings.Replace(antlrRecoverySource, "OVERRIDES", antlrParserOverrides(e), 1) + recoveryWalkSource,
         "@EOF@", "antlr.TokenEOF", "@LABELMAX@", s"$maxRuleLabels", "PARSER", e.parserType, "PFX", e.pfx,
         "ANTLRP", e.names.ParserType()) + "\n" + contextMakers(e) + "\n" + labelSetter(e) + "\n" + codeParts(e)
 
