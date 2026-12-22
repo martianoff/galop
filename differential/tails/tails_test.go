@@ -44,6 +44,14 @@ var entries = []entry{
 		func(src string) error { _, err := tn.ParseS2(tn.TailsLex(src)); return err },
 		[]string{"k = b + c.d; a + k = c; k = k = c + d;", "k = b;"},
 	},
+	{
+		"s3",
+		func(p *ta.TailsParser) antlr.Tree { return p.S3() },
+		func(p *ta.TailsGalopParser) antlr.Tree { return p.S3() },
+		func(p *ta.TailsGalopParser) error { _, err := p.ParseS3(); return err },
+		func(src string) error { _, err := tn.ParseS3(tn.TailsLex(src)); return err },
+		[]string{"a - -b - -(c) - d", "-(a)"},
+	},
 }
 
 // TestPredictionStopsAsANTLRs pins ANTLR's answers on inputs whose error
@@ -65,6 +73,20 @@ func TestPredictionStopsAsANTLRs(t *testing.T) {
 		}
 		compare(t, e, c.src)
 	}
+}
+
+// TestRecursionAtTheInputsStart checks the antlr flavor's recovery where a
+// left-recursive rule's loop starts an iteration before any token was read:
+// its first element failed at the first token and recovered without reading
+// one. The context so far then ends at no token, as in ANTLR's tree.
+func TestRecursionAtTheInputsStart(t *testing.T) {
+	e := entryNamed("s3")
+	src := "- ) - a"
+	want := "line 1:2 no viable alternative at input '-)'"
+	if errs, _ := parseANTLR(e, src); len(errs) == 0 || errs[0] != want {
+		t.Errorf("%q: ANTLR reports %q, want %s first", src, errs, want)
+	}
+	compare(t, e, src)
 }
 
 // TestMutantsMatchANTLR compares the parsers on mutants of each entry's
@@ -165,7 +187,7 @@ func text(err error) string {
 	return err.Error()
 }
 
-var insertions = []string{"l", "k", "(", ")", "=", "+", ".", ";", "a"}
+var insertions = []string{"l", "k", "(", ")", "=", "+", "-", ".", ";", "a"}
 
 func mutate(r *rand.Rand, src string) string {
 	lexer := ta.NewTailsLexer(antlr.NewInputStream(src))
@@ -184,4 +206,3 @@ func mutate(r *rand.Rand, src string) string {
 		return src[:start] + insertions[r.Intn(len(insertions))] + " " + src[start:]
 	}
 }
-

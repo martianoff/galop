@@ -64,11 +64,14 @@ lists every merged pull request.
   different syntax error, recover differently, or build a different tree
   for an ambiguous input: PHP's `list($a) = $d $e;` is no viable
   alternative at `list` with ANTLR, and was only an extraneous `$e` with
-  galop. `differential/tails` checks it. The change also exposed a crash in
-  the Go antlr flavor's error recovery: a left-recursive rule whose first
-  element recovered without reading a token, at the input's start, read
-  the token before the first; it now ends that context at no token, as
-  ANTLR's does.
+  galop. `differential/tails` checks it.
+- **Fixed:** the Go antlr flavor's rule methods panicked (index out of
+  range) on input whose first token fails a left-recursive rule's first
+  element when the rule's loop then goes on, as `- ) - a` does for
+  `e : e '-' e | u ;` with `u : '-' ID | '-' '(' ID ')' | ID ;`. The
+  recovery ended the rule's context so far at the token before the first;
+  it now ends it at no token, as ANTLR's does. `differential/tails`
+  checks it.
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that

@@ -32,5 +32,13 @@ y : y '+' y # YAdd
   | n # YName
   ;
 
+// Not a tail call: the antlr flavor's recovery at the input's start, which
+// CEL's tests reached once calls returned where ANTLR's do. On "- ) - a", w
+// fails at the first token and recovers without reading one, and z's loop
+// then starts an iteration before any token was read.
+s3 : z EOF ;
+z : z '-' z | w ;
+w : '-' ID | '-' '(' ID ')' | ID ;
+
 ID : [a-z]+ ;
 WS : [ \t\r\n]+ -> skip ;
