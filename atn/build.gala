@@ -4,6 +4,7 @@ import (
     "strings"
 
     . "martianoff/gala/collection_immutable"
+    m "martianoff/gala/collection_mutable"
 
     "github.com/martianoff/galop/diag"
     "github.com/martianoff/galop/g4"
@@ -84,11 +85,14 @@ struct Piece(Frag Frag, Steps Array[Step])
 // rule index), before it is placed in the source.
 struct Problem(Rule int, Element Option[g4.Element], Diagnostic diag.Diagnostic)
 
+// builder grows the network one state at a time; the tables kept by state
+// are mutable arrays, which a new state appends to and a state's details
+// update in place, and finish freezes them into the ATN.
 type builder struct {
-    var kinds Array[StateKind]
-    var owner Array[int]
-    var outs Array[Array[Transition]]
-    var decisionOf Array[Option[int]]
+    kinds Ptr[m.Array[StateKind]]
+    owner Ptr[m.Array[int]]
+    var outs Ptr[m.Array[Array[Transition]]]
+    decisionOf Ptr[m.Array[Option[int]]]
     var decisions Array[Decision]
     var problems Array[Problem]
     // current is the element being compiled, for placing problems.
@@ -96,27 +100,27 @@ type builder struct {
     var ruleStart Array[int]
     var ruleStop Array[int]
     // labels is the label of each state's labeled transition, by state.
-    var labels Array[Option[LabelRef]]
+    labels Ptr[m.Array[Option[LabelRef]]]
     // wildcards marks the states that match a parser wildcard.
-    var wildcards Array[bool]
+    wildcards Ptr[m.Array[bool]]
     // precedences is the precedence each state's rule call passes.
-    var precedences Array[int]
+    precedences Ptr[m.Array[int]]
     // contextSteps is the context step each state starts an alternative of
     // a rewritten rule with.
-    var contextSteps Array[Option[Step]]
+    contextSteps Ptr[m.Array[Option[Step]]]
     // antlr is, by state, the number of ANTLR's ATN state the generated
     // code of ANTLR's parser has set when galop's walk is at the state (-1
     // for none); next is the number ANTLR gives the next state its ATN
     // factory makes and keeps, and dropRight says it drops the right state
     // of the simple element being compiled (see antlrSize).
-    var antlr Array[int]
+    antlr Ptr[m.Array[int]]
     var next int
     var dropRight bool
     // codes are the actions and predicates compiled so far; outerAlt is the
     // outer alternative being compiled (see CodeSite), and depth how many
     // elements enclose the element being compiled.
     var codes Array[CodeSite]
-    var altOf Array[int]
+    altOf Ptr[m.Array[int]]
     var outerAlt int
     var depth int
     // rewrites is, by rule, ANTLR's rewrite of a directly left-recursive rule.
@@ -140,24 +144,24 @@ func newBuilder(
     caseInsensitive Array[bool] = EmptyArray[bool](),
 ) Ptr[builder] {
     val b = &builder{
-        kinds: EmptyArray[StateKind](),
-        owner: EmptyArray[int](),
-        outs: EmptyArray[Array[Transition]](),
-        decisionOf: EmptyArray[Option[int]](),
+        kinds: m.EmptyArray[StateKind](),
+        owner: m.EmptyArray[int](),
+        outs: m.EmptyArray[Array[Transition]](),
+        decisionOf: m.EmptyArray[Option[int]](),
         decisions: EmptyArray[Decision](),
         problems: EmptyArray[Problem](),
         current: None[g4.Element](),
         ruleStart: EmptyArray[int](),
         ruleStop: EmptyArray[int](),
-        labels: EmptyArray[Option[LabelRef]](),
-        wildcards: EmptyArray[bool](),
-        precedences: EmptyArray[int](),
-        contextSteps: EmptyArray[Option[Step]](),
-        antlr: EmptyArray[int](),
+        labels: m.EmptyArray[Option[LabelRef]](),
+        wildcards: m.EmptyArray[bool](),
+        precedences: m.EmptyArray[int](),
+        contextSteps: m.EmptyArray[Option[Step]](),
+        antlr: m.EmptyArray[int](),
         next: 2 * rules.Size(),
         dropRight: false,
         codes: EmptyArray[CodeSite](),
-        altOf: EmptyArray[int](),
+        altOf: m.EmptyArray[int](),
         outerAlt: -1,
         depth: 0,
         rewrites: rewrites,
@@ -176,25 +180,25 @@ func newBuilder(
 
 func (b Ptr[builder]) state(rule int, kind StateKind) int {
     val id = b.kinds.Size()
-    b.kinds = b.kinds.Append(kind)
-    b.owner = b.owner.Append(rule)
-    b.outs = b.outs.Append(EmptyArray[Transition]())
-    b.decisionOf = b.decisionOf.Append(None[int]())
-    b.labels = b.labels.Append(None[LabelRef]())
-    b.wildcards = b.wildcards.Append(false)
-    b.precedences = b.precedences.Append(0)
-    b.contextSteps = b.contextSteps.Append(None[Step]())
-    b.antlr = b.antlr.Append(-1)
+    b.kinds.Append(kind)
+    b.owner.Append(rule)
+    b.outs.Append(EmptyArray[Transition]())
+    b.decisionOf.Append(None[int]())
+    b.labels.Append(None[LabelRef]())
+    b.wildcards.Append(false)
+    b.precedences.Append(0)
+    b.contextSteps.Append(None[Step]())
+    b.antlr.Append(-1)
     // Only parser code reads the outer alternatives.
     if !b.lexer {
-        b.altOf = b.altOf.Append(b.outerAlt)
+        b.altOf.Append(b.outerAlt)
     }
     id
 }
 
 // number makes ANTLR's state n the one galop's state stands for.
 func (b Ptr[builder]) number(state int, n int) {
-    b.antlr = b.antlr.Updated(state, n)
+    b.antlr.Set(state, n)
 }
 
 // take numbers the next count states ANTLR's ATN factory makes and keeps,
@@ -206,7 +210,7 @@ func (b Ptr[builder]) take(count int) int {
 }
 
 func (b Ptr[builder]) edge(from int, t Transition) {
-    b.outs = b.outs.Updated(from, b.outs.Get(from).Append(t))
+    b.outs.Set(from, b.outs.Get(from).Append(t))
 }
 
 func (b Ptr[builder]) eps(from int, to int) {
@@ -219,7 +223,7 @@ func (b Ptr[builder]) eps(from int, to int) {
 func (b Ptr[builder]) decide(state int, rule int, kind DecisionKind, greedy bool, text string, precedence bool = false) int {
     val id = b.decisions.Size()
     b.decisions = b.decisions.Append(Decision(id, state, rule, kind, greedy, b.outs.Get(state).Size(), text, precedence))
-    b.decisionOf = b.decisionOf.Updated(state, Some(id))
+    b.decisionOf.Set(state, Some(id))
     id
 }
 
@@ -278,11 +282,15 @@ func retargetCalls(steps Array[Step], returns Array[int]) Array[Step] = steps.Ma
 
 func (b Ptr[builder]) finish(kind ATNKind, name string, tokensStart Option[int], tokenTypes Array[Option[int]]) ATN {
     val states = ArrayTabulate(b.kinds.Size(), (i) => State(i, b.owner.Get(i), b.kinds.Get(i), b.outs.Get(i), b.decisionOf.Get(i)))
-    ATN(kind, name, states, b.names, b.ruleStart, b.ruleStop, b.decisions, b.vocab, tokensStart, tokenTypes, b.labels, b.wildcards, b.precedences, b.contextSteps,
+    ATN(kind, name, states, b.names, b.ruleStart, b.ruleStop, b.decisions, b.vocab, tokensStart, tokenTypes,
+        frozen(b.labels), frozen(b.wildcards), frozen(b.precedences), frozen(b.contextSteps),
         Codes = b.codes,
-        OuterAlts = b.altOf,
+        OuterAlts = frozen(b.altOf),
         ANTLRStates = if (b.lexer) EmptyArray[int]() else ArrayTabulate(b.antlr.Size(), (s) => if (b.kinds.Get(s) == RuleStartState() || b.kinds.Get(s) == RuleStopState()) s else b.antlr.Get(s)))
 }
+
+// frozen is the immutable copy of a builder table.
+func frozen[T any](a Ptr[m.Array[T]]) Array[T] = ArrayTabulate(a.Size(), (i) => a.Get(i))
 
 // tokensStart creates the start state of a lexer mode: one alternative per
 // token rule in the mode (inMode, by rule), in rule order, which is the
@@ -447,7 +455,7 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
     case g4.Range(from, to) if !b.lexer => b.empty(rule, diag.TokenRangeInParser.New(s"'$from'", s"'$to'"))
     case g4.Wildcard() if !b.lexer => {
         val p = b.matchSet(rule, b.universe(), label, false)
-        b.wildcards = b.wildcards.Updated(p.Frag.Entry, true)
+        b.wildcards.Set(p.Frag.Entry, true)
         p
     }
     case _ => b.setOf(rule, e) match {
@@ -604,8 +612,8 @@ func (b Ptr[builder]) ruleCall(rule int, name string, label Option[LabelRef], pr
     val follow = b.state(rule, BasicState())
     b.number(from, b.take(b.antlrStates()))
     b.edge(from, RuleCall(b.ruleStart.Get(target), target, follow))
-    b.labels = b.labels.Updated(from, label)
-    b.precedences = b.precedences.Updated(from, precedence)
+    b.labels.Set(from, label)
+    b.precedences.Set(from, precedence)
     Piece(Frag(from, follow), ArrayOf(CallRule(target, follow, label, precedence, from)))
 }
 
@@ -624,7 +632,7 @@ func (b Ptr[builder]) matchSet(rule int, set IntervalSet, label Option[LabelRef]
     b.number(from, b.take(b.antlrStates()))
     val atom = set.Size() == 1 && (b.lexer || (listed && !alternatives))
     if (atom) b.edge(from, Atom(to, set.Min().Get())) else b.edge(from, SetMatch(to, set))
-    b.labels = b.labels.Updated(from, label)
+    b.labels.Set(from, label)
     val step = if (atom) MatchToken(set.Min().Get(), label) else MatchSet(set, label, listed)
     Piece(Frag(from, to), ArrayOf(step))
 }

@@ -5,6 +5,14 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** generating a parser allocates 13% less: the ATN builder kept
+  its tables by state (each state's kind, transitions, labels, ANTLR state
+  number and so on) in immutable arrays, and every new state copied the tail
+  of each of them; they are mutable arrays now, frozen once the network is
+  built. Generating `gala.g4`'s Go parser allocated 455 MB, up from 447 MB
+  as the ATN gained ANTLR's state numbers (#168) and the outer alternative of
+  each state (#174); it now allocates 398 MB. The generated code is unchanged,
+  byte for byte.
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that
