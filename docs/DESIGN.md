@@ -462,7 +462,7 @@ flowchart TD
 |---|---|---|
 | [SLL automata](#sll-automata) | decide a decision without runtime prediction | always tried, and kept only when the automaton settles every input (none in `gala.g4`) |
 | [Bracket abstraction](#bracket-abstraction) | reads each bracketed group as one symbol, so prediction stops scanning operands | `-Xno-brackets`; the grammar has actions, predicates or left recursion, or no entry rule may be repaired (the grammar's `repair.Plan`: no bracket families are generated); an entry rule that may not be repaired; after a failed first pass |
-| [Guessing first pass](#guessing-first-pass-and-search) | settles every runtime decision of a first pass without predicting: go-on-or-stop decisions guess, others are scanned or read a bounded automaton; searches a failed first pass by replaying it with other guesses | whenever repair is off (below), and after the search |
+| [Guessing first pass](#guessing-first-pass-and-search) | settles every runtime decision of a first pass without predicting: go-on-or-stop decisions guess, others are scanned or read a bounded automaton; searches a failed first pass by replaying it with other guesses | whenever repair is off (below), and after the search; in the Go antlr flavor, which predicts wherever more than one alternative is left and never searches |
 | [Repair](#repairing-a-failed-sll-parse) | settles a failed first pass with a few full-context predictions instead of ANTLR's whole-input LL rerun | the grammar has actions, predicates or left recursion, or the entry rule does not end with EOF or can be called again from inside itself: then the parser reruns in LL mode, as ANTLR does; also after 8 passes, or once its replays would cover more tokens than the input holds |
 | [Full-context cache](#full-context-cache) | caches full-context prediction per decision and call stack | under call stacks deeper than 64 frames; it starts over past 32,768 states, 2^20 contexts or 2^21 configurations |
 
@@ -667,6 +667,25 @@ passes more; now it settles each item where it is (see
 [Why a retry of one item is exact](#why-a-retry-of-one-item-is-exact) and
 [Performance](#performance)). The antlr flavor searches as before: its
 contexts cannot be taken back to an item.
+
+**The antlr flavor does not guess.** In the Go antlr flavor, a first pass
+makes no guesses: where a decision's lookahead, scan or bounded automaton
+leaves one alternative it takes it, and where more than one is left it
+predicts, as ANTLR's SLL pass would. An SLL conflict takes its lowest
+alternative, as ANTLR's SLL pass does, rather than becoming a guess point,
+and a first pass that fails goes on to the repair or the LL rerun with no
+search. Its parse builds ANTLR's contexts as it goes, so every replay of the
+search would build them again, and on some grammars wrong guesses are the
+rule: openCypher's `Cypher.g4` guessed a property lookup (`n.name`) and a
+projection item (`n.name AS x`) wrong, so a query with four of them took 13
+passes, and a drop-in parse was slower than ANTLR's. Predicting costs a
+little where a guess would have been right and saves a whole pass where it
+would have been wrong. A first pass still fails where SLL prediction's
+answer is not LL's, as ANTLR's SLL pass would, and the repair settles it
+with one replay (in `Cypher.g4`, a predicate before a space and `)`, as in
+`count( p IS NOT NULL )`). The native flavor, whose replays build nothing
+but arrays it takes back, keeps guessing. The trees and errors are the same
+either way (see *Why it is exact* above).
 
 ### Repairing a failed SLL parse
 
@@ -3931,6 +3950,12 @@ GALA corpus (723 files, 1.8 MB):
 | Fresh process, 1 goroutine | 1.48 s | 174 ms | 48.9 ms | 154 ms |
 | Fresh process, 32 goroutines | 773 ms | 66.5 ms | 11.7 ms | 145 ms |
 | Allocations per warm pass | 6.84 M, 526 MB | 4.13 M, 325 MB | 23 k, 75 MB | 22 k, 73 MB |
+
+The `antlr` column predates its first pass predicting where more than one
+alternative is left (see [the antlr flavor does not guess](#guessing-first-pass-and-search)):
+side by side on one machine, that made its warm pass 17% faster (304 to
+251 ms, 4.14 M to 3.75 M allocations) and its fresh process 8% slower (317 to
+341 ms; 84 to 114 ms on 32 goroutines), against 2,459 ms for ANTLR's.
 
 Held-out code (gala_team, gala_tui and gala-server; 247 files, 3.5 MB, not
 used to tune galop):

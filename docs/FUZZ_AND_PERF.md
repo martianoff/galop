@@ -8,7 +8,8 @@ Two harnesses guard the generated parsers.
 
 Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
-whose expression rule is left-recursive). The [Python gate](#the-python-gate), the
+whose expression rule is left-recursive), on openCypher queries (openCypher's
+`Cypher.g4`) and on the inputs listed below. The [Python gate](#the-python-gate), the
 [TypeScript gate](#the-typescript-gate) and the [Java gate](#the-java-gate) hold
 galop's Python, TypeScript and Java parsers to the same rules. The input generator works for any grammar
 galop accepts.
@@ -181,7 +182,7 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 ## The performance gate: `perfgate`
 
-`bazel run //differential/cmd/perfgate` measures eight fixed inputs:
+`bazel run //differential/cmd/perfgate` measures twelve fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
 - **generated:** `//differential:samples`;
@@ -282,6 +283,21 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   actions run (`actions`), which `//differential/deferred:deferred_test`
   holds to ANTLR's LL parse on every corpus file and every expression, and
   `allocs-per-pass`.
+- **cypher:** 500 openCypher queries made from a fixed seed (seeds 1 to 500,
+  about 300 bytes each), parsed with openCypher's `Cypher.g4`
+  ([`differential/cypher`](../differential/cypher)) by the antlr flavor, as a
+  drop-in for ANTLR's generated parser: a fresh lexer and parser per query.
+  Its whitespace is a token the rules name, and its property lookups and
+  projection items need lookahead past a whole expression. A first pass that
+  guessed them, as the antlr flavor's did before it predicted wherever more
+  than one alternative is left, guessed wrong and replayed most queries,
+  building ANTLR's contexts again each time, and was slower than ANTLR's
+  parser (see [DESIGN.md](DESIGN.md#guessing-first-pass-and-search)). Its
+  counters guard that: `replayed-files` and `replays` (each query's passes
+  beyond the first) and `allocs-per-pass` would rise. ANTLR's side is its
+  generated parser used out of the box, in its default LL mode.
+  `//differential/cypher:cypher_test` checks that the antlr flavor gives
+  ANTLR's tree and errors for each query, and for each cut short.
 
 ### Counters
 
@@ -296,7 +312,9 @@ for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files`
 `files` and `accepted`; on flow, for the antlr flavor: `replayed-files`,
 `predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`; on
 attrs, gala-actions and plan-actions, for the native flavor: `actions`,
-`allocs-per-pass`, `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
+`allocs-per-pass`, `files` and `accepted`; on cypher, for the antlr flavor:
+`predictions`, `full-context`, `replayed-files`, `replays`, `allocs-per-pass`,
+`files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
 antlr flavor's count there, a fresh lexer and parser per expression as ANTLR's
 generated parser is used out of the box, is mostly what setting up a parse costs.
 
@@ -306,6 +324,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `full-context` | full-context (LL) predictions |
 | `replayed-files` | files that needed more than one pass (repair, rerun over tokens) |
 | `replays-median`, `replays-max` | extra passes per such file; the maximum is the worst file, so a rise there fails even when the median holds |
+| `replays` | extra passes over all files (cypher only) |
 | `item-replays` | the native search's replays of one item alone, in the middle of a pass (0 in the antlr flavor) |
 | `sll-states`, `full-context-states` | states the prediction caches built: the warm-up |
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
@@ -332,7 +351,10 @@ Three operations are timed on 1 and on 32 goroutines:
 - the native lexer alone, which is the floor every parse pays.
 
 On flow the native flavor's place is taken by the antlr flavor, and ANTLR's by its
-SLL-then-LL route.
+SLL-then-LL route; on cypher too, with ANTLR's parser in its default LL mode. On
+corpus the antlr flavor (`antlrflavor`) is timed as well, against the same ANTLR
+strategy: its first pass in a fresh process builds the prediction's DFA states
+where more than one alternative is left, which a warm pass finds cached.
 
 On milvus there is a fourth: ANTLR's parser as Milvus drives it (`driver`: a pooled
 lexer and parser, SLL prediction first, LL again only after an SLL error), next to
@@ -346,6 +368,7 @@ ratios measured in the same job:
 
 - **`…/galop-vs-antlr`:** galop's time over ANTLR's.
 - **`milvus/…/galop-vs-driver`:** galop's time over Milvus's driver's.
+- **`corpus/…/antlrflavor-vs-antlr`:** the antlr flavor's time over ANTLR's.
 - **`recovery/…/antlrflavor-vs-antlr-ll`:** the antlr flavor's recovering rule
   method's time over ANTLR's generated method's (one LL parse that recovers).
 - **`…/galop-vs-lexer`:** galop's time over the lexer's warm time. The lexer's first

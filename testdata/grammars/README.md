@@ -20,6 +20,7 @@ Each file's license and copyright notice, as its license requires, is in
 | `OmegaConfGrammarLexer.g4`, `OmegaConfGrammarParser.g4` | [omry/omegaconf](https://github.com/omry/omegaconf) `omegaconf/grammar/OmegaConfGrammarLexer.g4`, `omegaconf/grammar/OmegaConfGrammarParser.g4` | `master` at `3ea73190` | BSD-3-Clause |
 | `lolcode.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `esolang/lolcode/lolcode.g4` | `master` at `11fff9da` | BSD-3-Clause |
 | `SQLiteLexer.g4`, `SQLiteParser.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `sql/sqlite/SQLiteLexer.g4`, `sql/sqlite/SQLiteParser.g4` | `master` at `11fff9da` | MIT |
+| `Cypher.g4` | [openCypher](https://opencypher.org) M19 release artifact, `https://s3.amazonaws.com/artifacts.opencypher.org/M19/Cypher.g4` | M19 | Apache-2.0 |
 
 `.gitattributes` stores every grammar with LF line endings; `grulev3.g4` has CRLF
 upstream.
@@ -47,3 +48,10 @@ any case; `SQLiteParser.g4` takes its tokens from it (`tokenVocab`).
 ANTLR's on SQL statements written in mixed case (`sqlite_inputs.txt`) and
 mutants of them, and `//differential/python` and `//differential/typescript`
 check the Python and TypeScript lexers on the same inputs.
+
+`Cypher.g4` is the openCypher query language. Its whitespace is a token (`SP`)
+the rules name, and many of its decisions need lookahead past a whole
+expression (a projection item's optional `AS` alias, a property lookup), which
+galop's first pass settles at runtime. `//differential/convert` checks it
+against ANTLR, and the performance gate parses its sentences with the Go
+antlr flavor (`cypher` in `//differential/cmd/perfgate`).

@@ -17,6 +17,26 @@ lists every merged pull request.
   that read no attribute is a code grammar, since they may call it.
   `differential/parserbase` checks a superclass shaped like the PostgreSQL
   grammar's against ANTLR's Go target.
+- **Faster:** the Go antlr flavor on grammars whose guesses often fail. Its
+  first pass now predicts wherever more than one alternative is left, as
+  ANTLR's SLL pass does, and takes an SLL conflict's lowest alternative.
+  Before, it guessed there and replayed the parse when a guess was wrong,
+  and each replay built ANTLR's contexts again. On openCypher's `Cypher.g4`,
+  whose property lookups and projection items it guessed wrong, a drop-in
+  parse of the performance gate's 500 queries took about 3.5 times ANTLR's
+  warm time and now takes 0.42 times (72 against 171 ms), 0.10 times in a
+  fresh process (239 against 2,317 ms). On the GALA corpus
+  (`//differential/cmd/bench`, side by side on one machine) the antlr
+  flavor's warm pass is 17% faster (304 to 251 ms; 4.14 M to 3.75 M
+  allocations) and its first pass in a fresh process 8% slower (317 to
+  341 ms; on 32 goroutines 84 to 114 ms): it builds the prediction's DFA
+  states a guess did without. ANTLR's own fresh process takes 2,459 ms on
+  the same files. Trees and errors are unchanged, and the native flavor
+  still guesses. The Go performance gate gains a `cypher` input, openCypher
+  queries parsed by the antlr flavor against ANTLR's parser, and times the
+  antlr flavor on the corpus warm and in a fresh process
+  (`corpus/…/antlrflavor-vs-antlr`).
+
 - **Faster:** the native TypeScript, Python and Java parsers run their SLL
   first pass in grammars with left recursion too, as the Go native flavor
   does, and parse again in LL mode only where that pass fails. Before, a

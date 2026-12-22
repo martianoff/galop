@@ -1,0 +1,58 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# ANTLR 4.13.1's Go parser for openCypher's Cypher.g4 and galop's antlr flavor
+# of it, both generated at build time, and the queries the performance gate
+# parses with them (//differential/cmd/perfgate).
+genrule(
+    name = "antlr_go",
+    srcs = ["//testdata/grammars:Cypher.g4"],
+    outs = [
+        "cypher_lexer.go",
+        "cypher_parser.go",
+    ],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package cypher -no-listener \
+            -Xexact-output-dir -o "$$out" $(location //testdata/grammars:Cypher.g4)
+        cp "$$out"/*.go $(RULEDIR)/
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "galop_go",
+    srcs = [
+        "//cmd/galop",
+        "//testdata/grammars:Cypher.g4",
+    ],
+    outs = [
+        "cypher_galop_lexer.go",
+        "cypher_galop_parser.go",
+    ],
+    cmd = "$(location //cmd/galop) -Dlanguage=Go -Dflavor=antlr -package cypher -Xexact-output-dir -o $(RULEDIR) $(location //testdata/grammars:Cypher.g4)",
+)
+
+go_library(
+    name = "cypher",
+    srcs = [
+        "cypher.go",
+        "input.go",
+        ":antlr_go",
+        ":galop_go",
+    ],
+    importpath = "github.com/martianoff/galop/differential/cypher",
+    visibility = ["//differential:__subpackages__"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)
+
+# The gate's queries, and each cut short, against ANTLR's parser.
+go_test(
+    name = "cypher_test",
+    size = "small",
+    srcs = ["cypher_test.go"],
+    embed = [":cypher"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)
