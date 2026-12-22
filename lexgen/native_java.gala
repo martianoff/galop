@@ -1,7 +1,6 @@
 package lexgen
 
 import (
-    "regexp"
     "strconv"
     gostrings "strings"
     galastrings "martianoff/gala/strings"
@@ -79,7 +78,7 @@ func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, c
         // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
         .AppendAll(modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => s"  public static final int ${NativeJavaName(mi.V1)} = ${mi.V2};"))
     val names = ArrayOf(
-        JavaStrings("LITERAL_NAMES", literalNames(vocab).Map((l) => if (l == "") l else JavaLiteralValue(l)), "are the token types' literal names, by type, as ANTLR lists them."),
+        JavaStrings("LITERAL_NAMES", literalNamesUTF16(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         JavaStrings("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
     fill(
@@ -1176,29 +1175,3 @@ val JavaDecoders = `  // _ints decodes a table JavaEncode wrote: numbers in digi
   }
 
 `
-
-// JavaLiteralValue is the string ANTLR's generated Java code holds for
-// literal name l (atn.LiteralName's text): ANTLR's Java target keeps the
-// escapes of n, r, t, b and f, reads `\\` as a backslash, and writes a code
-// point given as `\u` escape, or outside printable ASCII, as `\u` and four
-// upper-case hex digits (a code point past the BMP as its two surrogates),
-// so `'\u00e9'` and `'é'` are both `'\u00E9'`.
-func JavaLiteralValue(l string) string {
-    val escaped = regexp.MustCompile(`\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|.)|[^\x20-\x7e]`)
-    escaped.ReplaceAllStringFunc(l, (m) => m match {
-        case "\\\\" => "\\"
-        case _ if gostrings.HasPrefix(m, "\\u{") => javaUnicodeEscape(hexValue(gostrings.TrimSuffix(gostrings.TrimPrefix(m, "\\u{"), "}")))
-        case _ if gostrings.HasPrefix(m, "\\u") => javaUnicodeEscape(hexValue(gostrings.TrimPrefix(m, "\\u")))
-        case _ if gostrings.HasPrefix(m, "\\") => m
-        case _ => javaUnicodeEscape(int(ArrayFromSlice(ToRunes(m)).Head()))
-    })
-}
-
-// hexValue is the number hex digits h spell.
-func hexValue(h string) int = Try(strconv.ParseInt(h, 16, 32)).Map((v) => int(v)).GetOrElse(0)
-
-// javaUnicodeEscape is code point c as `\u` escapes: one, or past the BMP
-// one per surrogate.
-func javaUnicodeEscape(c int) string =
-    if (c > 0xFFFF) javaUnicodeEscape(0xD800 + ((c - 0x10000) >> 10)) + javaUnicodeEscape(0xDC00 + ((c - 0x10000) & 0x3FF))
-    else "\\u" + leftPad(gostrings.ToUpper(strconv.FormatInt(int64(c), 16)), 4)

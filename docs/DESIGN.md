@@ -49,11 +49,20 @@ galop's contract is "the same grammar means the same thing as in ANTLR 4":
   one literal (with at most two commands) and have no type yet. A rule with
   such a command that is not one literal defines no token, and a parser rule
   that uses its name gets warning 125. A lexer grammar numbers its
-  `tokens {}` names before its rules. Literal names (`'+'`) are written as
-  ANTLR's code generator writes them: the escapes of `n`, `r`, `t`, `b`, `f`,
-  `u` and the backslash are kept, and other escapes lose their backslash
-  (`'\''` is named `'''`). Generated code can therefore consume tokens from an
-  ANTLR-generated lexer and vice versa.
+  `tokens {}` names before its rules. Literal names (`'+'`) hold what ANTLR's
+  generated code holds (`atn.LiteralName`): the escapes of `n`, `r`, `t`,
+  `b` and `f` stay a backslash and the letter (`'\n'` is two characters),
+  `\\` is a backslash (`'\\'` is named `'\'`), a code point given as a `\u`
+  escape, or outside printable ASCII, is an escape with upper-case hex
+  digits (`'é'` and `'\u00e9'` are named `'\u00E9'`), and other escapes lose
+  their backslash (`'\''` is named `'''`). A code point past the BMP is
+  `\U0001F600` in Go and Python, and its surrogates' escapes `\uD83D\uDE00`
+  in Java and TypeScript (`atn.LiteralNameUTF16`). There galop differs:
+  ANTLR's Java and TypeScript code holds the first escape and then the low
+  surrogate itself, which no Go string can hold. `differential/literals`
+  checks the Go names against ANTLR's, and the Python and TypeScript tests
+  check theirs on the same grammar. Generated code can therefore consume
+  tokens from an ANTLR-generated lexer and vice versa.
 - **Decisions and alternative numbers** come from an ATN built the way ANTLR builds
   it (`atn/build.gala`): an optional block's alternatives and its exit share one
   decision; a loop has its own enter/exit (or repeat/exit) decision; a non-greedy
@@ -3168,11 +3177,10 @@ its tables and runtime follow the TypeScript ones; what differs is below.
 - The tables are strings decoded when the class loads, as the lexer's are;
   the token sets are tables by token type.
 - `LITERAL_NAMES` and the token names in error messages hold literal names
-  as ANTLR's Java code holds them (`lexgen.JavaLiteralValue`): the escapes
-  of `n`, `r`, `t`, `b` and `f` kept (`'\n'` is a backslash and an `n`, as
-  ANTLR's error messages show it), `\\` a backslash, and a code point given
-  as a `\u` escape, or outside printable ASCII, as `\u` and four upper-case
-  hex digits (`'\u00E9'`). `differential/java/Literals.g4` checks them.
+  as ANTLR's Java code holds them (`atn.LiteralNameUTF16`, see "Token types"
+  under [Compatibility with ANTLR](#compatibility-with-antlr)): `'\n'` is a
+  backslash and an `n`, as ANTLR's error messages show it, and `'é'` is
+  `'\u00E9'`. `differential/java/Literals.g4` checks them.
 
 ANTLR's Java runtime reports errors and recovers as its JavaScript one does
 (a loop's sync copies the expected set, so the Python runtime's leak is not

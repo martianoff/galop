@@ -49,7 +49,7 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -no-listener \
+            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -encoding UTF-8 -no-listener \
                 -Xexact-output-dir -o "$$out" $(location {grammar})
             cp "$$out"/{module}.py $@
             rm -rf "$$out"
@@ -164,7 +164,7 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -no-listener \
+            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -encoding UTF-8 -no-listener \
                 -Xexact-output-dir -o "$$out" {grammars}
             cp "$$out"/{g}Lexer.py "$$out"/{g}Parser.py $(RULEDIR)/{name}/
             rm -rf "$$out"
@@ -235,7 +235,7 @@ def py_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -no-listener \
+            "$(JAVA)" -jar $(location {tool}) -Dlanguage=Python3 -encoding UTF-8 -no-listener \
                 -Xexact-output-dir -o "$$out" $(location {grammar})
             cp "$$out"/{g}Lexer.py "$$out"/{g}Parser.py $(RULEDIR)/{name}/
             rm -rf "$$out"

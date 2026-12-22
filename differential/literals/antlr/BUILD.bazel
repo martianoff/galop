@@ -1,0 +1,48 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+# ANTLR 4.13.1's lexer and parser for Lit.g4, and galop's antlr flavor next
+# to them, both generated at build time (see //differential/antlrgala).
+genrule(
+    name = "antlr_go",
+    srcs = ["//differential/literals:Lit.g4"],
+    outs = [
+        "lit_base_listener.go",
+        "lit_lexer.go",
+        "lit_listener.go",
+        "lit_parser.go",
+    ],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -encoding UTF-8 -package antlr \
+            -Xexact-output-dir -o "$$out" $(location //differential/literals:Lit.g4)
+        cp "$$out"/*.go $(RULEDIR)/
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "galop_go",
+    srcs = [
+        "//cmd/galop",
+        "//differential/literals:Lit.g4",
+    ],
+    outs = [
+        "lit_galop_lexer.go",
+        "lit_galop_parser.go",
+    ],
+    cmd = "$(location //cmd/galop) -Dlanguage=Go -Dflavor=antlr -package antlr -Xexact-output-dir -o $(RULEDIR) $(location //differential/literals:Lit.g4)",
+)
+
+go_library(
+    name = "antlr",
+    srcs = [
+        ":antlr_go",
+        ":galop_go",
+    ],
+    importpath = "github.com/martianoff/galop/differential/literals/antlr",
+    visibility = ["//differential/literals:__pkg__"],
+    deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+)

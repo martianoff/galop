@@ -18,6 +18,13 @@ lists every merged pull request.
   that token, and its lexer reports the later errors as `fill()` reads on;
   galop's now does the same. The Python differential tests fill the stream
   after each bail and compare the lexer's errors and the stream's size.
+- **Fixed:** literal names in the Go, Python and TypeScript targets now hold
+  what ANTLR's generated code holds, in the lexers' and parsers' lists and in
+  error messages. `'\\'` was named `'\\'` where ANTLR names it `'\'`, and
+  `'é'` or `'\u00e9'` kept as written where ANTLR writes `'\u00E9'` (a code
+  point past the BMP is `'\U0001F600'` in Go and Python).
+  `differential/literals` checks the Go names against ANTLR's; the Python and
+  TypeScript tests check theirs on the same grammar.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target
