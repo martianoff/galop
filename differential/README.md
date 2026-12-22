@@ -30,6 +30,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `lexcode/` | `LexCode.g4`, a grammar with code in its lexer and its parser rules, and `Order.g4`, which shows when lexer actions run: the native flavor against ANTLR's Go parser (below) |
 | `deferred/` | `gala.g4` with `{ Decls++ }` and Milvus's `Plan.g4` with `{ Names++ }`, derived at build time from the corpus copies: the native flavor, which defers these actions, against ANTLR's Go parser (below), and the performance gate's `gala-actions` and `plan-actions` inputs |
 | `parserbase/` | `Pg.g4`, a grammar with a parser superclass shaped like the PostgreSQL grammar's (`antlr/base.go`, and its port to the native flavor `native/base.go`): the native flavor against ANTLR's Go parser (below) |
+| `csharp/` | grammars-v4's C# grammar (`csharp/v8-spec`), its Go superclasses and examples, verbatim under `upstream/` (see [`csharp/NOTICE.md`](csharp/NOTICE.md)): the antlr flavor's parser against ANTLR's Go parser (below) |
 | `rulenames/` | `Names.g4`, whose rules are named like methods of the parsers' runtimes (`root`, `errors`, `getNumberOfSyntaxErrors`) and like the types the parsers embed (`namesParser`, `namesBaseParser`): both Go flavors against ANTLR's Go parser (below) |
 | `more/` | A split test grammar (`MoreLexer.g4`, `MoreParser.g4`) whose lexer can end the input inside a `more` token, when ANTLR's EOF token holds that token's text: both Go flavors against ANTLR's Go parser here, and the Python and TypeScript targets in `python/` and `typescript/` |
 | `caseless/` | `Caseless.g4`, a grammar written for a stream whose `LA` changes the input's case (ANTLR's `CaseChangingStream`): the antlr flavor's lexer and parser against ANTLR's Go ones, read through such streams; `//differential/python:caseless_test` does the same for the Python lexers |
@@ -184,6 +185,16 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   in: what the methods see, in
   order, the trees and the syntax errors, on valid programs and 3,000
   mutants, and `ParseProg`'s first error.
+- `//differential/csharp:csharp_test` checks the antlr flavor's parser on
+  grammars-v4's C# grammar (`csharp/v8-spec`), whose predicates and actions
+  call its superclass, built for Go with grammars-v4's own
+  `transformGrammar.py`: the trees and the syntax errors, on the grammar's 26
+  examples and 150 mutants of them, against ANTLR's Go parser with a fresh
+  DFA per parse. Both parsers read the tokens of ANTLR's lexer, whose
+  superclass overrides `NextToken`. ANTLR's Go runtime can give such a
+  grammar different results from run to run (see
+  [DESIGN.md](../docs/DESIGN.md#semantic-predicates)); on this one it gives
+  one, and galop must match it exactly.
 - `//differential/rulenames:rulenames_test` checks both Go flavors on
   [`rulenames/Names.g4`](rulenames/Names.g4), whose rules are named like
   methods of the parsers' runtimes or like the types the parsers embed,
