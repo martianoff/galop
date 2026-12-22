@@ -11,6 +11,13 @@ lists every merged pull request.
   passed it where that type is wanted did not compile, in both flavors. It
   now has ANTLR's type in actions, `@init`, `@after` and a call's arguments
   (the caller's there). `differential/attrs` covers each.
+- **Fixed:** the Python `antlr` flavor under `BailErrorStrategy` never
+  reported the lexer's errors after the token the parse stopped at when the
+  token stream was filled afterwards: galop had lexed the whole input before
+  the parse, so `fill()` read nothing more. ANTLR's stream has read only to
+  that token, and its lexer reports the later errors as `fill()` reads on;
+  galop's now does the same. The Python differential tests fill the stream
+  after each bail and compare the lexer's errors and the stream's size.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target

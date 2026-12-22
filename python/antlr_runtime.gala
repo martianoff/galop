@@ -46,6 +46,9 @@ class _StreamTokens:
         self.antlr = antlr
         self.errors = []
         self.error_at = []
+        # error_n is, by error, how many tokens the stream held when the
+        # lexer made it.
+        self.error_n = []
 
     def __len__(self):
         return len(self.types)
@@ -129,7 +132,33 @@ def _stream_tokens(stream):
             k += 1
         ts.errors.append(call)
         ts.error_at.append(k)
+        ts.error_n.append(n)
     return ts
+
+
+def _lex_later(stream, keep, pending):
+    """Leaves stream as ANTLR's parse leaves it when it stops reading early:
+    holding its first keep tokens, its lexer not yet at the end. Filling the
+    stream had lexed the rest; the lexer now hands those tokens out again as
+    the stream reads on, and reports each of pending's errors, (n, call),
+    where the lexer made it, as it hands out token n."""
+    lexer = stream.tokenSource
+    rest = stream.tokens[keep:]
+    rest.reverse()
+    pending = pending[::-1]
+    del stream.tokens[keep:]
+    stream.fetchedEOF = False
+
+    def next_token():
+        t = rest.pop()
+        while pending and pending[-1][0] <= t.tokenIndex:
+            call = pending.pop()[1]
+            call[0].getErrorListenerDispatch().syntaxError(*call)
+        if not rest:
+            del lexer.nextToken
+        return t
+
+    lexer.nextToken = next_token
 
 
 class _Tables:
@@ -664,7 +693,8 @@ def _bail(parser, ts, rule):
     raises in a rule, whose generated code reports it before the strategy's
     recover cancels; a failed match cancels unreported. The lexer's errors
     are reported up to the token the parse read, or all of them when the
-    report's message filled the token stream."""
+    report's message filled the token stream; the stream then holds the
+    tokens to that one, and the later errors come when it is read on."""
     r = _BailReplay(ts)
     try:
         r.run(_RULE_START[rule])
@@ -679,6 +709,11 @@ def _bail(parser, ts, rule):
     for call, at in zip(ts.errors, ts.error_at):
         if at <= read:
             call[0].getErrorListenerDispatch().syntaxError(*call)
+    # ANTLR's stream holds the tokens to the last one the parse read; its
+    # lexer reports the later errors when the stream is read on (fill).
+    if read < len(ts.types) - 1:
+        keep = ts.antlr[read].tokenIndex + 1
+        _lex_later(parser._input, keep, [(n, call) for n, call in zip(ts.error_n, ts.errors) if n >= keep])
     tok = ts.antlr[err.at]
     # The contexts of the rules being parsed, as ANTLR's code has entered
     # them, for the exception and the listeners: their classes, parents and
