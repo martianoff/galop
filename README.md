@@ -12,10 +12,12 @@ and finishing the parse proves the guess, so it picks exactly what ANTLR would
 pick while its first pass predicts nothing at runtime. ANTLR's prediction
 algorithm, compiled into the generated file, runs only to recover from a guess
 that replaying cannot settle and to report a syntax error; grammars with
-embedded actions do not guess and predict as before. It
+embedded actions do not guess and predict as before, and so does the `antlr`
+flavor wherever more than one alternative is left, since a replay there would
+build ANTLR's tree objects again. It
 needs no grammar file at runtime and no deserialization.
 
-**Every decision of the first pass is made at generation time: no warm-up.
+**Every decision of the native flavor's first pass is made at generation time: no warm-up.
 ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
@@ -53,9 +55,11 @@ The `native` flavor is the default; the `antlr` flavor is for programs already
 written against ANTLR's trees, and spends most of its time building ANTLR's
 token and tree objects. Most of ANTLR's time on the second corpus goes to two
 large files where its fast pass fails and it parses the whole file again in its
-slow mode. galop's first pass predicts nothing at runtime and settles a wrong
-guess by replaying, so a fresh process costs about what a warm pass does (see
-[design](docs/DESIGN.md#guessing-first-pass-and-search)).
+slow mode. The native flavor's first pass predicts nothing at runtime and
+settles a wrong guess by replaying, so a fresh process costs about what a warm
+pass does (see [design](docs/DESIGN.md#guessing-first-pass-and-search)). The
+`antlr` flavor's predicts where more than one alternative is left, as ANTLR's
+does, so its fresh process pays for building the prediction's caches.
 
 **Large files.** galop's native parsers are fastest where a file is large. A
 first pass that fails is settled one top-level declaration at a time, not by

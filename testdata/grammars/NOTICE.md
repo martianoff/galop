@@ -226,3 +226,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SO
 `SQLiteParser.g4`: the same license text, with the copyright line
 `Copyright (c) 2014 by Bart Kiers`.
 
+## `Cypher.g4`, from [openCypher](https://opencypher.org)
+
+Apache License, Version 2.0 (its full text is galop's [LICENSE](../../LICENSE)).
+The file keeps its own notice at its top: "Copyright (c) 2015-2022 "Neo
+Technology," Network Engine for Objects in Lund AB", the license, and the
+openCypher community's attribution notice.
