@@ -131,13 +131,15 @@ func (p *PARSER) search(rule @RULE@) (root @ROOT@, ok bool) {
 `
 
 // guessOrSource is the helper of the decisions that guess (see
-// guess.PlanFor), emitted only when some do.
+// guess.PlanFor), emitted only when some do. @ONEALT@ narrows the guess to a
+// single alternative where the flavor predicts rather than guesses among
+// several (see guessesAmong).
 val guessOrSource = `
 // guessOr guesses decision d among alts in the first pass and its search,
 // and predicts it otherwise (in a repair or LL pass, or reporting an error:
 // the first pass is over by then).
 func (p *PARSER) guessOr(d int, alts uint64) int {
-	if p.first {
+	if p.first@ONEALT@ {
 		return p.guess(alts)
 	}
 	return p.adaptivePredict(d)
@@ -157,6 +159,21 @@ func runtimeChoice(e env, d int, alts Array[int]) string = (altMask(alts), e.gue
     case (Some(m), Some(guess.Scanned(_, _))) => s"return p.scanned$d($m)"
     case (Some(m), Some(guess.Bounded(_))) => s"return p.bounded$d($m)"
     case _ => if (e.precedenceDecision(d)) s"return p.predictAt($d, _p)" else s"return p.adaptivePredict($d)"
+}
+
+// guessesAmong says whether e's first pass guesses where more than one
+// alternative is left, and records SLL conflicts as guess points. The native
+// flavor does, and a failed first pass is searched by replays, which cost it
+// little. The antlr flavor makes no guesses: it predicts there, and takes an
+// SLL conflict's lowest alternative as ANTLR's SLL pass does, since each of
+// its replays would build ANTLR's contexts again; on a grammar whose guesses
+// often fail (openCypher's, where most property lookups took three replays)
+// the search cost more than prediction saves. Its lookahead and automata
+// still settle without prediction every decision they leave one alternative
+// at.
+func guessesAmong(e env) bool = e.flavor match {
+    case NativeFlavor(_) => true
+    case ANTLRFlavor() => false
 }
 
 // guessesGoOn says some decision of e's plan goes on (and needs guessOr).
