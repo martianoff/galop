@@ -830,8 +830,8 @@ warm, one goroutine, on the corpus copies of `gala.g4` and Milvus's
 
 | Grammar with one plain action | ANTLR 4.13.1, SLL | ANTLR 4.13.1, LL (default) | galop `native` flavor |
 |---|---:|---:|---:|
-| gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15×) |
-| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23×) | The superClass, contextSuperClass and TokenLabelType options are
+| gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15Ã—) |
+| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23Ã—) | The superClass, contextSuperClass and TokenLabelType options are
 rejected in the native flavor, since the types they name extend ANTLR's
 runtime, and so are arguments of a left-recursive rule, in both (see
 [design](docs/DESIGN.md#code-in-parser-rules)).
