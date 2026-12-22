@@ -320,8 +320,9 @@ func (p *PARSER) predictLLUncached(d int) int {
 
 // PFXFullGen is one generation of the full-context prediction cache. For a
 // decision and a call stack, ANTLR's full-context prediction depends only on
-// the tokens ahead, so it is cached like the SLL DFA, as a DFA per (decision,
-// stack): states are configuration sets whose contexts live in the
+// the tokens ahead and on the semantic predicates its start state evaluates,
+// so it is cached like the SLL DFA, as a DFA per (decision, stack, values of
+// those predicates): states are configuration sets whose contexts live in the
 // generation's pool, which is never reset, so they keep their meaning. A
 // start state is found by a hash of its key, the decision, the precedence
 // and the stack (see PFXFullHash), and the key is checked against the entry:
@@ -337,8 +338,10 @@ type PFXFullGen struct {
 	// those with that hash, which next chains.
 	starts    map[uint64]int32
 	startList []PFXFullEntry
-	// frames holds the entries' stacks, one after another.
+	// frames holds the entries' stacks, one after another, and preds the
+	// predicates their start states took, as k*2+value (0 false, 1 true).
 	frames []int32
+	preds  []int32
 	states map[string]*PFXDFAState
 	// configs counts the configurations the states hold.
 	configs int
@@ -348,12 +351,13 @@ type PFXFullGen struct {
 
 // PFXFullEntry is a cached start state, st, and its key: decision d,
 // the precedence a left-recursive rule's decision starts from (-1 for any
-// other decision), and the stack, frames[from:to] of its generation; outer
-// is the stack's context in the generation's pool, and next the entry with
-// the same hash added before it, or -1.
+// other decision), the stack, frames[from:to] of its generation, and the
+// values of the semantic predicates the start state took, preds[predFrom:
+// predTo]; outer is the stack's context in the generation's pool, and next
+// the entry with the same hash added before it, or -1.
 type PFXFullEntry struct {
-	d, prec, from, to, outer, next int32
-	st                             *PFXDFAState
+	d, prec, from, to, predFrom, predTo, outer, next int32
+	st                                               *PFXDFAState
 }
 
 // PFXFullHash is the hash of the start state key (d, prec, stack).
@@ -445,16 +449,34 @@ func (g *PFXFullGen) replace() {
 }
 
 // start is g's start state for the key (d, prec, stack), whose hash is h,
-// or nil. It adds nothing, so it may run under the read lock.
-func (g *PFXFullGen) start(h uint64, d int, prec int32, stack []int32) *PFXDFAState {
+// whose predicates have the values answers gives (see PFXPredictor), or
+// nil. need lists the predicates an entry of the key took that answers
+// has no value for. It adds nothing, so it may run under the read lock.
+func (g *PFXFullGen) start(h uint64, d int, prec int32, stack []int32, answers []int8) (st *PFXDFAState, need []int32) {
 	i, ok := g.starts[h]
 	for ; ok && i >= 0; i = g.startList[i].next {
 		e := &g.startList[i]
-		if int(e.d) == d && e.prec == prec && slices.Equal(g.frames[e.from:e.to], stack) {
-			return e.st
+		if int(e.d) != d || e.prec != prec || !slices.Equal(g.frames[e.from:e.to], stack) {
+			continue
+		}
+		match := true
+		for _, code := range g.preds[e.predFrom:e.predTo] {
+			k := code >> 1
+			switch v := answers[k]; {
+			case v == 0:
+				match = false
+				if !slices.Contains(need, k) {
+					need = append(need, k)
+				}
+			case int32(v-1) != code&1:
+				match = false
+			}
+		}
+		if match {
+			return e.st, nil
 		}
 	}
-	return nil
+	return nil, need
 }
 
 // intern returns g's state for the configurations in set, computed in a
@@ -471,8 +493,11 @@ func (g *PFXFullGen) intern(set *PFXConfigSet) *PFXDFAState {
 
 // PFXFullStart returns the current generation and its start state of
 // decision d under stack, prec being the precedence the parser is at; a nil
-// state when the stack is too deep to cache.
-func PFXFullStart(d int, stack []int32, prec int32) (*PFXFullGen, *PFXDFAState) {
+// state when the stack is too deep to cache. Where the start state takes
+// semantic predicates, p evaluates them, with the input at the decision's
+// first token, outside the cache's lock: a predicate may run code that
+// predicts with this cache too.
+func PFXFullStart(d int, stack []int32, prec int32, p *PARSER) (*PFXFullGen, *PFXDFAState) {
 	if len(stack) > PFXFullMaxDepth {
 		return nil, nil
 	}
@@ -482,46 +507,75 @@ func PFXFullStart(d int, stack []int32, prec int32) (*PFXFullGen, *PFXDFAState) 
 		keyPrec = prec
 	}
 	h := PFXFullHash(d, keyPrec, stack)
-	PFXFull.mu.RLock()
-	g := PFXFull.gen.Load()
-	if st := g.start(h, d, keyPrec, stack); st != nil {
-		PFXFull.mu.RUnlock()
-		return g, st
+	// The parser's own predictor, which evaluates predicates itself, keeps
+	// the answers as scratch.
+	n := len(PFXPredCtxDep)
+	if cap(p.pred.answers) < n {
+		p.pred.answers = make([]int8, n)
 	}
-	PFXFull.mu.RUnlock()
+	answers := p.pred.answers[:n]
+	clear(answers)
+	for {
+		PFXFull.mu.RLock()
+		g := PFXFull.gen.Load()
+		st, need := g.start(h, d, keyPrec, stack, answers)
+		PFXFull.mu.RUnlock()
+		if st == nil && len(need) == 0 {
+			g, st, need = PFXFullAdd(h, d, keyPrec, stack, prec, answers)
+		}
+		if st != nil {
+			return g, st
+		}
+		for _, k := range need {
+			answers[k] = 1
+			if p.sempred(k) {
+				answers[k] = 2
+			}
+		}
+	}
+}
+
+// PFXFullAdd computes the start state of decision d under stack, for the
+// predicates' values answers gives, and adds it to the current generation
+// under the write lock, unless another prediction added it first. Where the
+// start state takes a predicate answers has no value for, it adds nothing
+// and returns those predicates.
+func PFXFullAdd(h uint64, d int, keyPrec int32, stack []int32, prec int32, answers []int8) (*PFXFullGen, *PFXDFAState, []int32) {
 	PFXFull.mu.Lock()
 	defer PFXFull.mu.Unlock()
-	g = PFXFull.gen.Load()
+	g := PFXFull.gen.Load()
 	if !g.grows() {
 		g.replace()
 		g = PFXFull.gen.Load()
 	}
-	if st := g.start(h, d, keyPrec, stack); st != nil {
-		return g, st
+	if st, need := g.start(h, d, keyPrec, stack, answers); st != nil || len(need) > 0 {
+		return g, st, need
 	}
+	pr := &g.pr
 	outer := int32(0)
 	for _, ret := range stack {
-		outer = g.pr.pool.singleton(outer, ret)
+		outer = pr.pool.singleton(outer, ret)
 	}
-	g.pr.prec = prec
-	g.pr.pool.begin()
-	g.pr.met = false
-	g.pr.startLL(d, stack, &g.pr.sets[0])
-	st := PFXFullUncached
-	if g.pr.met {
-		g.pr.pool.keep(nil)
-	} else {
-		st = g.intern(&g.pr.sets[0])
+	pr.prec = prec
+	pr.pool.begin()
+	pr.answers, pr.used, pr.asks, pr.met = answers, pr.used[:0], pr.asks[:0], false
+	pr.startLL(d, stack, &pr.sets[0])
+	pr.answers = nil
+	if pr.met {
+		pr.pool.keep(nil)
+		return g, nil, slices.Clone(pr.asks)
 	}
+	st := g.intern(&pr.sets[0])
 	next, ok := g.starts[h]
 	if !ok {
 		next = -1
 	}
 	g.starts[h] = int32(len(g.startList))
-	from := int32(len(g.frames))
+	from, predFrom := int32(len(g.frames)), int32(len(g.preds))
 	g.frames = append(g.frames, stack...)
-	g.startList = append(g.startList, PFXFullEntry{d: int32(d), prec: keyPrec, from: from, to: int32(len(g.frames)), outer: outer, next: next, st: st})
-	return g, st
+	g.preds = append(g.preds, pr.used...)
+	g.startList = append(g.startList, PFXFullEntry{d: int32(d), prec: keyPrec, from: from, to: int32(len(g.frames)), predFrom: predFrom, predTo: int32(len(g.preds)), outer: outer, next: next, st: st})
+	return g, st, nil
 }
 
 // next computes and caches the edge of from, a state of g, on token t; nil
@@ -562,14 +616,12 @@ func (g *PFXFullGen) next(from *PFXDFAState, t int32) *PFXDFAState {
 
 // predictLL runs ANTLR's full-context prediction of decision d from the
 // current token, with the parser's call stack as the outer context, through
-// the cache when it can: not when the start state collects a semantic
-// predicate, as it then depends on what the predicate evaluates to. Which
-// predicates a start state collects depends only on the cache's key, and
-// only a start state collects any.
+// the cache when it can. Only a start state collects semantic predicates, so
+// the cache keys its start states by their values too.
 func (p *PARSER) predictLL(d int) int {
 	p.stats.FullContext++
-	g, st := PFXFullStart(d, p.stack, p.prec)
-	for i := 1; st != nil && st != PFXFullUncached; i++ {
+	g, st := PFXFullStart(d, p.stack, p.prec, p)
+	for i := 1; st != nil; i++ {
 		p.peekAt(p.pos + i - 1)
 		t := p.la(i)
 		if t < -1 || int(t)+1 >= len(st.edges) {

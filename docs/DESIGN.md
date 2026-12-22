@@ -784,11 +784,30 @@ first inputs' states for good, and every later prediction it lacked ran
 uncached. `PFXFullStats` reports its states, the most any generation held and
 the resets; `PFXFullReset` empties it; `PFXFullMaxStates`,
 `PFXFullMaxContexts`, `PFXFullMaxConfigs` and `PFXFullMaxFrames` set the
-bounds. A start state that collects a semantic predicate is not cached (its
-key is marked so): its configurations depend on what the predicate evaluates
-to. Which predicates a start state collects depends only on its key, and no
-later state collects any, so every other prediction of such a grammar is
-cached as before. It speeds up the
+bounds.
+
+A start state that collects semantic predicates depends on their values,
+and no later state collects any, so the cache keys such a start state by the
+values of the predicates its closure took as well. Full-context prediction
+evaluates a predicate at once, with the input at the decision's first
+token, and a failing one stops its path, so the closure is the same for the
+same key and the same values. An entry records which predicates its closure
+took and what they evaluated to; a lookup evaluates those, and takes the
+entry where all of them agree. Where no entry agrees, the cache computes the
+start state with the values known so far; a predicate it meets with no value
+stops that computation, and the parser evaluates it and the computation runs
+again. The parser evaluates predicates only outside the cache's lock, since a
+predicate's code may parse with the same grammar. A lookup evaluates each
+predicate the entry took once, where ANTLR evaluates it on every path of the
+closure that meets it, so counts of evaluations differ, as they already do
+(see [Semantic predicates](#semantic-predicates)). Through 0.16.0 such start
+states were not cached. PostgreSQL's grammar (grammars-v4) checks
+`OnlyAcceptableOps()` at the end of every expression, so 64% of its
+full-context predictions on its 213 examples ran uncached. Lexing included,
+the antlr flavor's warm parse of them took 2.0 s; cached, 1.24 s, against
+2.75 s for ANTLR's SLL-then-LL route and 3.95 s for its LL mode.
+
+The cache speeds up the
 conflicts the repair checks, and the whole-input rerun where that still runs.
 
 ### Why the first pass is exact
@@ -1775,7 +1794,8 @@ configuration by its semantic context too, and by whether it is collecting.
 An SLL state that accepts or conflicts keeps its alternatives' predicates,
 and every prediction that reaches it evaluates them, as ANTLR evaluates
 them on every prediction through a predicated DFA state. The full-context
-cache skips only the start states that collect a predicate.
+cache keys a start state that collects predicates by their values too (see
+[Full-context cache](#full-context-cache)).
 
 **An SLL pass first.** A parse of a grammar with predicates starts with a
 pass in SLL mode, as a parse of one without does, when its entry rule ends

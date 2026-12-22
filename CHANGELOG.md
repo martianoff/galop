@@ -42,6 +42,13 @@ lists every merged pull request.
   loaded machine, and now takes under a minute, the same output byte for
   byte. The generation-time gate times that grammar now, as a guard
   (`differential/perf/grammars`).
+- **Faster:** in the Go target, full-context prediction in grammars with
+  semantic predicates. A start state whose closure takes a predicate was
+  never cached; the cache now keys it by the values of the predicates it
+  took, which a lookup evaluates outside the cache's lock. On PostgreSQL's
+  grammar (grammars-v4), whose every expression ends in a predicate, the
+  antlr flavor's warm parse of the grammar's 213 examples drops from 2.0 s
+  to 1.24 s, against 2.75 s for ANTLR's SLL-then-LL route.
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that
