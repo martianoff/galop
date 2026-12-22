@@ -677,6 +677,51 @@ func TestElementOptionsChangeNothing(t T) T {
     Eq(t2, contents(withElementOptions, EmptyArray[g4.OptionEntry]()), contents(withoutElementOptions, EmptyArray[g4.OptionEntry]()))
 }
 
+// baseMethodRules are rules named like a method of a parser's runtime: the
+// native base parser's, and the antlr flavor parser's own (ANTLR's API it
+// answers itself, antlrParserMethods).
+val baseMethodRules = ArrayOf("root", "errors", "getNumberOfSyntaxErrors", "getTokenStream", "getCurrentToken",
+    "getParserRuleContext", "getState", "getPrecedence", "precpred", "getInvokingContext", "getRuleInvocationStack",
+    "inContext", "notifyErrorListeners", "getRuleNames", "getLiteralNames", "getSymbolicNames", "getExpectedTokens",
+    "isExpectedToken", "getExpectedTokensWithinCurrentRule")
+
+// A rule's method may have the name of a method of the parser's runtime: as
+// in ANTLR's parser, it takes the name. The native glue (ParseR,
+// ParseRWithRecovery and the parse by rule index) reads the tree and errors
+// through the base's galopRoot and galopErrors, which no rule's method can
+// hide, and the antlr flavor's parser declares a method of ANTLR's API itself
+// only if no rule's method takes its name. (ParseRWithRecovery calls the
+// rule's method R, which may be named Root, once.)
+func TestRuleMethodsTakeRuntimeNames(t T) T = baseMethodRules.FoldLeft(t, (acc, name) => {
+    val src = s"grammar R;\ns : $name EOF ;\n$name : X {_ = 1} ;\nX : 'x' ;\n"
+    val method = capitalize(name)
+    val native = parserOf(generate(src, EmptyArray[g4.OptionEntry]()))
+    val t1 = ArrayOf("{p.Root()}", ", p.Errors()", "p.Root().t", "cp.Root()", "cp.Errors()").FoldLeft(acc, (a, call) => IsFalse(a, strings.Contains(native, call)))
+    val t2 = IsTrue(t1, strings.Contains(native, "Node{p.galopRoot()}, p.galopErrors()"))
+    val antlrCode = parserOf(generate(src, antlrDefines))
+    Eq(t2, strings.Count(antlrCode, s"func (p *RGalopParser) $method("), 1)
+})
+
+// A rule whose method would have the name of the field the parser embeds
+// takes it, as in ANTLR's parser: the parser embeds the type under an alias
+// with an underscore appended (more where a rule takes that too), galop's
+// base parser in a native code grammar, ANTLR's parser in the antlr flavor.
+// With a superclass, which embeds galop's base parser by its name, the
+// constructor sets it through the superclass's field.
+func TestRuleNamedLikeTheEmbeddedParser(t T) T {
+    val native = parserOf(generate("grammar R;\ns : rBaseParser rBaseParser_ EOF ;\nrBaseParser : X {_ = 1} ;\nrBaseParser_ : X ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+    val t1 = ArrayOf("type RBaseParser__ = RBaseParser\n", "type RParser struct {\n\t*RBaseParser__\n}", "\tthis.RBaseParser__ = RGalopNewBaseParser(ts, this)")
+        .FoldLeft(t, (a, want) => IsTrue(a, strings.Contains(native, want)))
+    val antlrCode = parserOf(generate("grammar R;\ns : rParser EOF ;\nrParser : X ;\nX : 'x' ;\n", antlrDefines))
+    val t2 = ArrayOf("type RParser_ = RParser\n", "\t*RParser_\n", "p := &RGalopParser{RParser_: NewRParser(input), input: input}", "NewRParserContext(p.RParser_, ")
+        .FoldLeft(t1, (a, want) => IsTrue(a, strings.Contains(antlrCode, want)))
+    val superClass = parserOf(generate("grammar R;\ns : rBaseParser EOF ;\nrBaseParser : X {p.Seen()} ;\nX : 'x' ;\n", ArrayOf(g4.OptionEntry("superClass", "B"))))
+    val t3 = IsTrue(t2, strings.Contains(superClass, "type RParser struct {\n\tB\n}") && strings.Contains(superClass, "\tthis.B.RBaseParser = RGalopNewBaseParser(ts, this)"))
+    // Without such a rule the names are the types'.
+    val plain = parserOf(generate("grammar R;\ns : X {_ = 1} EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+    IsTrue(t3, strings.Contains(plain, "\tthis.RBaseParser = RGalopNewBaseParser(ts, this)") && !strings.Contains(plain, "type RBaseParser_"))
+}
+
 // TestEntryNameClash checks that rules whose entry points would have the same
 // name are an error in either flavor, not Go that fails to compile: the
 // native flavor's ParseX and ParseXWithRecovery, the antlr flavor's X and

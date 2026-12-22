@@ -43,10 +43,14 @@ a_expr
     ;
 
 a_expr_lessless
-    : ID
+    : pgBaseParser
     | NUM
     | '(' a_expr ')'
     ;
+
+// A rule whose method, PgBaseParser, has the name of the field the
+// superclass embeds galop's base parser in, as ANTLR's parser allows.
+pgBaseParser : ID ;
 
 qual_op : Operator ;
 

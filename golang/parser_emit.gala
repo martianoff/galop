@@ -62,6 +62,18 @@ func (e env) exported() string = e.flavor match {
     case ANTLRFlavor() => ""
 }
 
+// antlrField is the name of the field the antlr flavor's parser embeds
+// ANTLR's parser in: its type's name (`ExprParser`), or where a rule's method
+// would have that name, an alias of it that no method of the parser has (see
+// antlrAlias).
+func (e env) antlrField() string = uniqueField(e, e.names.ParserType())
+
+// antlrAlias declares antlrField's alias where it is one, followed by a
+// blank line; "" otherwise.
+func antlrAlias(e env) string =
+    if (e.antlrField() == e.names.ParserType()) ""
+    else s"// ${e.antlrField()} is ${e.names.ParserType()} under a name no method of ${e.parserType} has.\ntype ${e.antlrField()} = ${e.names.ParserType()}\n\n"
+
 // tokenRef is the Go constant for token type t: ANTLR's (`galaParserIDENTIFIER`,
 // antlr.TokenEOF), or the native flavor's own (`GalaIDENTIFIER`, `GalaEOF`).
 func (e env) tokenRef(t int) string = e.flavor match {
@@ -186,7 +198,7 @@ func parserCore(e env) string {
     val x = e.pfx
     val predictor = predictorFields(e)
     val retry = retryCode(e, "ctx")
-    fill(`// PARSER parses GRAMMAR input with decisions galop made at generation time,
+    fill(`ANTLRALIAS// PARSER parses GRAMMAR input with decisions galop made at generation time,
 // as a drop-in for ANTLR's ANTLRPARSER: it builds the same contexts, and on a
 // syntax error it reports each error ANTLR reports to its error listeners and
 // returns the contexts ANTLR's default error strategy builds. It embeds an
@@ -197,10 +209,11 @@ func parserCore(e env) string {
 // invoking state, an exception's offending state) are ANTLR's; the parser
 // answers GetExpectedTokens, IsExpectedToken and
 // GetExpectedTokensWithinCurrentRule itself, as ANTLR's does while an error
-// listener runs. Each instance is single-use and not safe for concurrent use;
-// separate instances are independent.
+// listener runs, unless a rule's method has the name. Each instance is
+// single-use and not safe for concurrent use; separate instances are
+// independent.
 type PARSER struct {
-	*ANTLRPARSER
+	*ANTLRFIELD
 	input antlr.TokenStream
 	toks  []antlr.Token
 	types []int32
@@ -246,7 +259,7 @@ type PFXErrorSource interface {
 // flushLexErrors). Any other token source reports them as it lexes, here.
 func NewPARSER(input antlr.TokenStream) *PARSER {
 	// ANTLR's parser reads the first token as it starts.
-	p := &PARSER{ANTLRPARSER: NewANTLRPARSER(input), input: input}
+	p := &PARSER{ANTLRFIELD: NewANTLRPARSER(input), input: input}
 	if cts, ok := input.(*antlr.CommonTokenStream); ok {
 		src, deferring := cts.GetTokenSource().(PFXErrorSource)
 		if deferring {
@@ -395,7 +408,7 @@ func (p *PARSER) matchIf(ctx antlr.ParserRuleContext, ok bool) antlr.Token {
 func (p *PARSER) noViableAlt(decision int) {
 	panic(&PFXSyntaxError{p.toks[p.pos], "no viable alternative at input " + PFXTokenText(p.toks[p.pos])})
 }
-`, "PARSER", p, "PFX", x, "GRAMMAR", e.names.Grammar, "ANTLRPARSER", e.names.ParserType(), "PREDICTOR", predictor, "GROUPON", groupsOn(e), "RETRY", retry, "ERRORS", errorsHook("ctx"), "RESETSTACK", resetPass)
+`, "PARSER", p, "PFX", x, "GRAMMAR", e.names.Grammar, "ANTLRALIAS", antlrAlias(e), "ANTLRFIELD", e.antlrField(), "ANTLRPARSER", e.names.ParserType(), "PREDICTOR", predictor, "GROUPON", groupsOn(e), "RETRY", retry, "ERRORS", errorsHook("ctx"), "RESETSTACK", resetPass)
 }
 
 // entryMethod is the public methods that parse input as one rule: ANTLR's
@@ -457,14 +470,14 @@ func emitRule(e env, r atn.RuleIR) string {
     val precedence = if (r.Rewrite.IsDefined()) ", _p int32" else ""
     val header = ArrayOf(
         s"func (p *${e.parserType}) ${e.ruleFunc(r.Index)}(parent antlr.ParserRuleContext, invokingState int$precedence) antlr.ParserRuleContext {",
-        s"\tvar localctx antlr.ParserRuleContext = New$ctxType(p.${e.names.ParserType()}, parent, invokingState)",
+        s"\tvar localctx antlr.ParserRuleContext = New$ctxType(p.${e.antlrField()}, parent, invokingState)",
         "\tp.enter(localctx)",
     )
     // A labeled alternative first turns localctx into the label's context
     // (`# Only` makes an OnlyContext), as ANTLR does, whether or not the rule
     // has other alternatives.
     val body = ruleBody(e, r, (alt, ind) => alt.Label match {
-        case Some(l) => ArrayOf(s"${ind}localctx = New${e.names.Context(l)}(p.${e.names.ParserType()}, localctx)")
+        case Some(l) => ArrayOf(s"${ind}localctx = New${e.names.Context(l)}(p.${e.antlrField()}, localctx)")
             .AppendAll(emitSteps(e, alt.Steps, ind, scope(CtxType = e.names.Context(l))))
         case None() => emitSteps(e, alt.Steps, ind, scope(CtxType = ctxType, Rule = r.Index))
     })
@@ -593,7 +606,7 @@ func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
         case NativeFlavor(_) => ArrayOf(s"${ind}alt = ${sc.AltLabels.IndexOf(label) + 1}")
         // ANTLR's recRuleReplaceContext: the label's context copies the
         // rule's, none of its children.
-        case ANTLRFlavor() => ArrayOf(s"${ind}localctx = New${e.names.Context(label)}(p.${e.names.ParserType()}, localctx)")
+        case ANTLRFlavor() => ArrayOf(s"${ind}localctx = New${e.names.Context(label)}(p.${e.antlrField()}, localctx)")
     }
 }
 
@@ -608,7 +621,7 @@ func loopScope(sc scope, body Array[atn.Step]) scope = sc.Copy(ItemCall = sc.Ite
 // and makes it the new one's first child, starting where it did.
 func antlrRecursionStart(e env, ind string, sc scope, label Option[string], left Option[atn.LabelRef]) Array[string] {
     val ruleName = e.ruleName(sc.Rule)
-    val parser = s"p.${e.names.ParserType()}"
+    val parser = s"p.${e.antlrField()}"
     val fresh = s"New${e.names.Context(ruleName)}($parser, parent, invokingState)"
     val ctx = label.Map((l) => s"New${e.names.Context(l)}($parser, $fresh)").GetOrElse(fresh)
     val store = left.Map((l) => {

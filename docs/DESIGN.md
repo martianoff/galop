@@ -1324,8 +1324,11 @@ place of the `antlr.` package (`ExprParserRuleContext` for
   its rule methods (`p.Expr(args)`) take the rule's arguments and return
   the rule's context, as ANTLR's do; the parse recovers from syntax errors,
   and `p.Errors()` and `p.Root()` are its errors and its native tree, built
-  together with the contexts. `p.ParseExpr(args)` stops at the first syntax
-  error, once the code ANTLR runs before reporting it has run.
+  together with the contexts (`p.ExprBaseParser.Errors()` and
+  `p.ExprBaseParser.Root()` where a rule's method takes the name; see
+  [Code generation](#code-generation-codegen-golang)). `p.ParseExpr(args)`
+  stops at the first syntax error, once the code ANTLR runs before reporting
+  it has run.
   `ParseExpr(ts, args)` and `ParseExprWithRecovery(ts, args)` return the
   native tree, as for a grammar without code; the `Expr` method is new, so a
   rule whose name it shares with another entry point (`parseX` and `x`) is
@@ -1429,7 +1432,10 @@ and its constructor sets `this.BaseParser = antlr.NewBaseParser(input)`, so
 `Base` must embed `*antlr.BaseParser`. galop's `ExprParser` embeds `Base` in
 place of galop's base parser, `*ExprBaseParser` (`<X>BaseParser`, with the
 native flavor's prefix `X`), and `NewExprParser` sets `this.ExprBaseParser`,
-so `Base` embeds `*ExprBaseParser`. The superclass's methods run on the
+so `Base` embeds `*ExprBaseParser`, always by that name. Where a rule's
+method has that name too (rule `exprBaseParser`), as ANTLR's parser allows,
+it hides the promoted field, and `NewExprParser` sets
+`this.Base.ExprBaseParser` instead. The superclass's methods run on the
 parser the code sees: `p.Method()` in an action or a predicate calls them.
 They read what ANTLR's API gives on galop's types (`GetTokenStream().LT(1)`,
 `GetCurrentToken`, `GetParserRuleContext`, the contexts' getters, `GetText`).
@@ -3402,6 +3408,38 @@ silently keeps the second definition: in Go's native flavor rules `x` and
 `xWithRecovery` (both give `ParseXWithRecovery`), in its antlr flavor `x` and
 `parseX` (`ParseX`), in Python `x` and `x_with_recovery`
 (`parse_x_with_recovery`), in TypeScript `x` and `xWithRecovery`.
+
+A Go rule's method may have the name of a method of the parser's runtime,
+as in ANTLR, whose parser's rule method then shadows `BaseParser`'s: rule
+`root` gives the native parser's `Root` method, which parses the rule, and
+`errors` its `Errors`. galop's own code reads the tree and errors through
+the base's unexported `galopRoot` and `galopErrors`, which no rule's
+method, exported, can hide, so `ParseRoot` and `ParseRootWithRecovery`
+return the parser's tree and errors and run the rule once;
+`p.ExprBaseParser.Root()` is the tree for a caller. The native parser is the
+contexts' `GetParser()`, an `ExprRecognizer`, whose methods are those of
+ANTLR's `antlr.Parser`, so a rule named like another of its methods
+(`getNumberOfSyntaxErrors`) still parses. The antlr flavor's parser answers
+`GetExpectedTokens`, `IsExpectedToken`, `GetExpectedTokensWithinCurrentRule`
+and `GetNumberOfSyntaxErrors` itself (see
+[Code in parser rules](#code-in-parser-rules)), but not one a rule's method
+takes. A rule named like a method of ANTLR's `antlr.Parser`
+(`getTokenStream`) does not compile in ANTLR's Go target, nor in galop's
+code flavors.
+
+galop's parser embeds a type ANTLR's does not: the antlr flavor's ANTLR's
+`ExprParser`, a native code grammar's galop's base parser `ExprBaseParser`.
+A rule whose method has that type's name (`exprParser`, `exprBaseParser`),
+which ANTLR accepts, would clash with the embedded field, so there the
+parser embeds the type under an alias with an underscore appended, more
+while a method of the parser has the name (`type ExprBaseParser_ =
+ExprBaseParser`, and `p.ExprBaseParser_.Root()` is the tree). The type
+keeps its name, which a superclass embeds (see "A parser's superclass"
+under [Code in parser rules](#code-in-parser-rules)). `differential/rulenames`
+checks both flavors against ANTLR on rules named `root`, `errors`,
+`getNumberOfSyntaxErrors`, `getExpectedTokensWithinCurrentRule`,
+`inContext`, `getInvokingContext`, `namesParser` and `namesBaseParser`, and
+`differential/parserbase` a superclass grammar with a rule `pgBaseParser`.
 
 ### The native tree
 
