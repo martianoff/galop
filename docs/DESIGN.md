@@ -2699,7 +2699,12 @@ flowchart LR
   strategy cancels at. A failed prediction or precedence predicate is still
   reported first (the rule's except clause reports it before the strategy's
   recover cancels), and its message lexes the whole input, which reports
-  every lexer error before it.
+  every lexer error before it. Otherwise ANTLR's stream has read only to the
+  token the parse stopped at, and its lexer reports the later errors when
+  the stream is read on (`fill()` after the exception). So the bail cuts the
+  filled stream back to that token, and the lexer hands out the rest again
+  as the stream reads on, reporting each later error as it hands out the
+  token it was made at.
 - A grammar with code in its parser rules, which the antlr flavor does not
   run, gets a subclass that is ANTLR's parser, unchanged, with the reasons in
   the module's docstring (the native flavor runs it).
@@ -2733,7 +2738,8 @@ exception with its offending state and expected tokens, offending token, and
 the parser's state and expected tokens), every context (class, start and stop
 tokens, invoking state, exception, labels, children, error nodes and made-up
 tokens), the stream's position and the number of syntax errors; and with
-`BailErrorStrategy`, the errors and the exception. It first checks every
+`BailErrorStrategy`, the errors and the exception, then the lexer's errors
+and the stream's size after filling the stream. It first checks every
 state the walk can be at against ANTLR's ATN.
 
 The parser module names no ANTLR version: it subclasses the parser of

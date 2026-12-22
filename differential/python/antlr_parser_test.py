@@ -26,7 +26,9 @@ Making galop's parser prints what making ANTLR's prints: ANTLR's version
 check, which galop's parser inherits, and nothing else.
 
 With BailErrorStrategy, both must raise ParseCancellationException with the
-same exception type and offending token, after the same errors.
+same exception type and offending token, after the same errors; filling the
+token stream after it must then report the same lexer errors and read the
+same tokens.
 
 Where ANTLR reports an error, ANTLR parses again as in a fresh process (see
 parser_test.py), which is what galop parses as; each parse starts with the
@@ -247,9 +249,13 @@ def main(argv):
             parser._errHandler = BailErrorStrategy()
             try:
                 getattr(parser, method)()
+                cancelled = None
             except ParseCancellationException as e:
-                return [x for x in out if x[0] in ("lexer", "parser")], exc(e.args[0] if e.args else None)
-            return [x for x in out if x[0] in ("lexer", "parser")], None
+                cancelled = exc(e.args[0] if e.args else None)
+            # Reading the stream on lexes the rest of the input, reporting
+            # the lexer's errors after where the parse stopped.
+            stream.fill()
+            return [x for x in out if x[0] in ("lexer", "parser")], cancelled, len(stream.tokens)
         if listen:
             parser.addParseListener(Trace(out))
         tree = getattr(parser, method)()
