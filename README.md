@@ -222,6 +222,26 @@ file being typed: cut off, a bracket left open or removed, a line half written) 
 18,000 mutants of six test grammars, it reports every error ANTLR reports, in
 order, and builds the error-recovered tree ANTLR builds, more than 10 times faster.
 
+**A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
+2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
+the lexer matches with the ATN, caching what it learns in a runtime DFA as
+ANTLR's does and resuming from the static DFA where it can. Lexing the
+performance gates' PL/SQL input (100 scripts of 30 lines), on CI
+(ubuntu-latest, one run); the cell in parentheses is how many times faster than
+ANTLR's lexer galop's is:
+
+| Lex PL/SQL | ANTLR 4.13 | galop, `native` | galop, `antlr` flavor |
+|---|---:|---:|---:|
+| Go, warm | 21.5 ms | 5.8 ms (3.7×) | 12.6 ms (1.7×) |
+| Go, first pass | 143 ms | 54 ms (2.6×) | 61 ms (2.4×) |
+| Python, warm | 358 ms | 76 ms (4.7×) | 162 ms (2.2×) |
+| Python, first pass | 1.64 s | 329 ms (5.0×) | 421 ms (3.9×) |
+| TypeScript (`antlr4`), warm | 40.0 ms | 9.2 ms (4.3×) | 25.9 ms (1.5×) |
+| Java, warm | 6.15 ms | | 5.11 ms (1.2×) |
+| Java, fresh JVM | 488 ms | | 281 ms (1.7×) |
+
+The native Java flavor doesn't run grammar code yet, so it has no PL/SQL lexer.
+
 ## Why
 
 A parser keeps choosing which grammar alternative comes next. ANTLR makes those
@@ -830,8 +850,8 @@ warm, one goroutine, on the corpus copies of `gala.g4` and Milvus's
 
 | Grammar with one plain action | ANTLR 4.13.1, SLL | ANTLR 4.13.1, LL (default) | galop `native` flavor |
 |---|---:|---:|---:|
-| gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15�) |
-| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23�) | The superClass, contextSuperClass and TokenLabelType options are
+| gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15×) |
+| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23×) | The superClass, contextSuperClass and TokenLabelType options are
 rejected in the native flavor, since the types they name extend ANTLR's
 runtime, and so are arguments of a left-recursive rule, in both (see
 [design](docs/DESIGN.md#code-in-parser-rules)).
