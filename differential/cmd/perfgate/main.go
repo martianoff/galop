@@ -183,7 +183,7 @@ func run() int {
 		files[in] = filepath.Join(dir, in+".txt")
 		check(corpus.WriteSamples(files[in], inputs[in]))
 	}
-	r := perf.Report{Counters: measureCounters(files), Ratios: map[string]float64{}, Info: map[string]float64{}}
+	r := perf.Report{Counters: measureCounters(files), Ratios: map[string]float64{}, Info: map[string]float64{}, CPU: perf.CPUModel()}
 	if *times {
 		for _, in := range inputNames {
 			measureTimes(r, inputs[in], in, files[in])
@@ -379,7 +379,8 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 		}
 		// The lexer's warm time is the floor every parse pays; its first pass
 		// is too short to time well, so both of galop's times are compared
-		// with the warm one.
+		// with the warm one: the warm time round by round, as with ANTLR,
+		// the first pass with the median.
 		lexer := median(warmMS["lexer"])
 		for when, ms := range map[string]map[string][]float64{"warm": warmMS, "first": firstMS} {
 			key := fmt.Sprintf("%s/w%d/%s/", name, workers, when)
@@ -399,7 +400,11 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 					r.Ratios[key+"galop-vs-"+ref] = medianRatio(ms["native"], ms[ref])
 				}
 			}
-			r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / lexer
+			if when == "warm" {
+				r.Ratios[key+"galop-vs-lexer"] = medianRatio(ms["native"], warmMS["lexer"])
+			} else {
+				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / lexer
+			}
 		}
 	}
 }

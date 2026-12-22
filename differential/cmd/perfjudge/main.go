@@ -36,6 +36,10 @@ func run() int {
 	check(err)
 	var r perf.Report
 	check(json.Unmarshal(data, &r))
+	// The gates run the judge on the machine they measured on.
+	if r.CPU == "" {
+		r.CPU = perf.CPUModel()
+	}
 	b, err := perf.ReadBaseline(corpus.Locate(*baseline))
 	check(err)
 	findings := perf.Judge(r, b)
