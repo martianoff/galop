@@ -5,6 +5,12 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** in the Go target, code in parser rules that names `localctx`
+  saw it as a `ParserRuleContext`, not with the rule's context interface
+  (`IExprContext`) that ANTLR's generated rule function gives it, so code that
+  passed it where that type is wanted did not compile, in both flavors. It
+  now has ANTLR's type in actions, `@init`, `@after` and a call's arguments
+  (the caller's there). `differential/attrs` covers each.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target

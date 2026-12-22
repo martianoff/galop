@@ -405,14 +405,14 @@ func nativeCodeFunctions(e env) string {
     val tok = s"*${e.exported()}CommonToken"
     val actions = e.parser.Codes.Filter((c) => !c.Predicate).ZipWithIndex().Map((ci) => {
         val c = ci.V1
-        s"\tcase ${ci.V2}:\n\t\t${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Body))}"
+        s"\tcase ${ci.V2}:\n\t\t${typedLocalctx(e, c.Rule, "localctx", c.Body, "\t\t").GetOrElse("")}${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Body))}"
     })
     // Before a rule's @after, ANTLR's rulePostamble sets the context's stop
     // token, which the action may read.
     val ruleActions = (name string, prefix string) => e.rules.Collect((ir) => {
         val r = e.grammarRule(ir.Index)
         r.Actions().Find(_.Name == name).Map((a) =>
-            s"\tcase ${ir.Index}:\n\t\t$prefix${strings.TrimSpace(translated(e, ir.Index, g4.RuleScope(r), e.names.Context(r.Name), a.Body))}")
+            s"\tcase ${ir.Index}:\n\t\t$prefix${typedLocalctx(e, ir.Index, "localctx", a.Body, "\t\t").GetOrElse("")}${strings.TrimSpace(translated(e, ir.Index, g4.RuleScope(r), e.names.Context(r.Name), a.Body))}")
     })
     val code = (c atn.CodeSite, text string) => strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), text))
     val tests = e.preds.ZipWithIndex().Map((pi) => s"\tcase ${pi.V2}:\n\t\treturn ${code(pi.V1.Site, pi.V1.Site.Body)}")
@@ -427,7 +427,7 @@ func nativeCodeFunctions(e env) string {
         if (decls.IsEmpty()) s"\tcase ${r.Index}:\n\t\treturn $ctor(p, parent, invoking)"
         else {
             val calls = callSites(e).Filter((c) => calleeOf(e, c.State) == r.Index).Map((c) =>
-                s"\t\tcase ${c.State}:\n\t\t\tlocalctx := parent\n\t\t\t_ = localctx\n\t\t\treturn $ctor(p, parent, invoking, ${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Args.Text))})")
+                s"\t\tcase ${c.State}:\n\t\t\t${callerLocalctx(e, c)}return $ctor(p, parent, invoking, ${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Args.Text))})")
             val zeros = decls.Map((d) => s"*new(${goType(d.Type)})").MkString(", ")
             s"\tcase ${r.Index}:\n" + (if (calls.IsEmpty()) "" else s"\t\tswitch call {\n${calls.MkString("\n")}\n\t\t}\n") +
                 s"\t\tif call == -1 && p.entry != nil {\n\t\t\treturn p.entry(parent, invoking)\n\t\t}\n\t\treturn $ctor(p, parent, invoking, $zeros)"
