@@ -11,6 +11,7 @@ import (
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
 )
 
 // Code grammars. A grammar with code in its parser rules (actions,
@@ -32,6 +33,28 @@ func HasCode(g g4.Grammar, a atn.ATN) bool = a.Codes.NonEmpty() || g.Rules.Exist
 
 // hasCode says whether e's grammar is a code grammar.
 func (e penv) hasCode() bool = e.code.IsDefined()
+
+// sllCode is how a parse of a code grammar that starts at rule may take an
+// SLL pass (see codeRuntimeTemplate's _run), where its entry ends with EOF
+// and cannot be called inside itself, as for a grammar without code
+// (repair.Plan.SLLFirst):
+//
+//   - 1 where the grammar's only code is semantic predicates: the walk runs
+//     in SLL mode first, and again in LL mode if that fails, as the Go
+//     target's walk does (only predicates run twice, as ANTLR's prediction
+//     may run them);
+//   - 2 where it has no semantic predicate: its code cannot change what the
+//     walk predicts, so the rule functions parse first in SLL mode without
+//     it, and where they parse the whole input the walk runs once, the code
+//     with it, taking the same SLL answers;
+//   - 0 otherwise: the walk in LL mode alone.
+func (e penv) sllCode(rule int) int {
+    val codes = e.parser.Codes
+    if (!e.analysis.Repair.RepairableEntries.Contains(rule)) 0
+    else if (codes.ForAll((c) => !c.Predicate)) 2
+    else if (codes.ForAll(_.Predicate) && e.code.Get().Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty())) 1
+    else 0
+}
 
 // grammarRule is the grammar's parser rule of rule index i.
 func (e penv) grammarRule(i int) g4.Rule = e.code.Get().Rules.Filter((r) => !r.IsLexer()).Get(i)
@@ -651,8 +674,14 @@ func codeParserBody(e penv) string {
     val ruleConsts = e.rules.Map((r) => s"export const RULE_${r.Name} = ${r.Index};").MkString("\n")
     val ruleNames = "/** RULE_NAMES are the parser's rule names, by index. */\nexport const RULE_NAMES: readonly string[] = [\n" +
         e.rules.Grouped(8).Map((row) => "  " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n];\n"
+    val sll = e.rules.Map((r) => e.sllCode(r.Index))
+    // The code-free first pass, where a rule takes it.
+    val funcs = When(sll.Contains(2), ruleFunctions(e))
     headerCode(e.code.Get()) + "\n" + ruleConsts + "\n\n" + ruleNames + variant(treeTemplate, true) + typedAPI(e) + setsTemplate +
-        atnTables(e) + errorTables(e) + recoveryTables(e) + codeTables(e) + "\n" +
-        variant(predictTemplate, true) + errorsCode(e) + variant(recoveryTemplate, true) + codeRuntimeTemplate +
+        atnTables(e) + errorTables(e) + recoveryTables(e) + codeTables(e) + "\n" + funcs.Map(_.Tables).GetOrElse("") +
+        variant(predictTemplate, true) + errorsCode(e) + funcs.Map((f) => f.Parser + codeFirstPassTemplate).GetOrElse("") +
+        lexgen.TsInts("_SLL_CODE", sll, "says how a parse of each rule may take an SLL pass (see\n// _CodeParser._run).") +
+        "\n" + variant(recoveryTemplate, true) +
+        fill(codeRuntimeTemplate, "@FIRSTPASS@", funcs.Map((_) => "sll === 2 && _sllParses(this._tokens, rule)").GetOrElse("false")) +
         "\n" + contextClasses(e) + "\n" + parserClass(e) + parseTokensTemplate + mergeErrorsTemplate + codeEntries(e)
 }

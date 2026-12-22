@@ -684,6 +684,15 @@ Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
   mode without an error (199), so that ANTLR's time is its SLL parse alone.
   Without the first pass in left-recursive grammars galop took about 2.5
   times ANTLR's SLL time here;
+- **quint-code:** the same specifications with Quint's grammar as it is, its
+  actions and rule arguments run (`differential/quint/Quint.g4`, with a
+  stand-in for the module its `@header` imports), against ANTLR's parsers of
+  that grammar in their two stages. The grammar has code but no predicate,
+  so galop's code-free rule functions parse in SLL mode first and the parse
+  with the code takes SLL mode's answers (see
+  [design](DESIGN.md#code-in-parser-rules)); without that it took about 0.4
+  times ANTLR's two stages. The native flavor alone: the antlr flavor of a
+  grammar with code is ANTLR's own parser;
 - **plsql:** the Go gate's PL/SQL input, lexed only: galop's lexers, both
   flavors, against ANTLR's lexer for `PlSqlLexer.g4` on the `antlr4` runtime,
   after a check that each gives ANTLR's tokens on every script. Its ratios,
@@ -704,8 +713,9 @@ with the [rules](#the-baselines-rules) the other gates use.
   flavor runs on (on signoz-errors, with ANTLR's default error strategy). An
   input with a ratio worse than its baseline is timed again, and judged on the
   better of the two.
-- **A fixed bar for quint:** `quint/w1/warm/native-vs-fastest` and
-  `quint-sll/w1/warm/native-vs-fastest` must be at most 1, galop no slower
+- **A fixed bar for quint:** `quint/w1/warm/native-vs-fastest`,
+  `quint-sll/w1/warm/native-vs-fastest` and
+  `quint-code/w1/warm/native-vs-fastest` must be at most 1, galop no slower
   than ANTLR's SLL-then-LL route, and than ANTLR's SLL parse where it
   succeeds, whatever the baseline's ratios, as the Go gate's
   `flow/w1/warm/galop-vs-antlr`.

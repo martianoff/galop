@@ -9,7 +9,8 @@ package typescript
 // recovering walk (_Recovery) as ANTLR's parser builds them; TokenStream is
 // the parser's _input over the module's Tokens; _CodeParser is the base of
 // the generated parser class, with the members of ANTLR's Parser that
-// grammar code calls. A token is made when code first asks for it.
+// grammar code calls. A token is made when code first asks for it. @FIRSTPASS@
+// is how _run asks for the code-free first pass (see sllCode).
 val codeRuntimeTemplate = `
 // for code written for ANTLR's TypeScript target, which declares it too
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -504,11 +505,36 @@ abstract class _CodeParser {
 
   // _run parses the tokens as rule with args, stopping at the first syntax
   // error when stop is set (it throws it), and returns the tree's root and
-  // the errors.
+  // the errors. The walk predicts in LL mode, as ANTLR's default mode does,
+  // but for tokens without lexer errors where _SLL_CODE lets the parse take
+  // an SLL pass (see sllCode in galop's typescript/code_emit.gala); the tree
+  // and the errors are LL mode's. With only predicates for code (1), the
+  // walk runs in SLL mode first, to its first syntax error, and in LL mode
+  // after one. With no predicate (2), the code cannot change what the walk
+  // predicts: the rule functions parse in SLL mode first, without it, and
+  // where they parse the whole input, the walk, in SLL mode, takes the same
+  // answers, the LL ones, and runs the code once, as ANTLR does.
   _run(rule: number, stop: boolean, args: readonly unknown[]): [Node, ParseError[]] {
+    const sll = this._tokens.errors.length === 0 ? _SLL_CODE[rule] : 0;
+    if (sll === 1) {
+      try {
+        return this._walkAs(rule, true, args, true);
+      } catch {
+        // The LL walk parses again, from the start.
+      }
+    }
+    return this._walkAs(rule, stop, args, @FIRSTPASS@);
+  }
+
+  // _walkAs is _run's walk, in SLL mode where sll is set.
+  _walkAs(rule: number, stop: boolean, args: readonly unknown[], sll: boolean): [Node, ParseError[]] {
     const r = new _Recovery(this._tokens);
     r.p = this;
     r.stopFirst = stop;
+    if (sll) {
+      r.sll = true;
+      r.skipped = [];
+    }
     this._walk = r;
     this._args = args;
     this._syntaxErrors = 0;
@@ -617,6 +643,26 @@ abstract class _CodeParser {
   // _fill reads the whole stream, as the runtime's getText does.
   _fill(): void {
     this._walk!._read(this._tokens.types.length - 1);
+  }
+}
+`
+
+// codeFirstPassTemplate is the first pass of a code grammar whose code
+// cannot change what the walk predicts (see sllCode in code_emit.gala).
+val codeFirstPassTemplate = `
+// _sllParses says whether the rule functions parse tokens as rule in SLL
+// mode, without the grammar's code (see _CodeParser._run).
+function _sllParses(tokens: Tokens, rule: number): boolean {
+  const p = new _Parser(tokens);
+  p.sll = true;
+  try {
+    _RULE_FUNCS[rule](p);
+    return true;
+  } catch (e) {
+    if (e !== _STOP) {
+      throw e;
+    }
+    return false;
   }
 }
 `

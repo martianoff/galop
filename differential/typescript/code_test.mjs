@@ -9,11 +9,14 @@
 // <ANTLR dir> holds ANTLR's lexer and parser compiled to JavaScript
 // (<grammar name>Lexer.js, <grammar name>Parser.js); <galop dir> galop's
 // (<native base>_lexer.js, <native base>_parser.js). Both parser modules
-// export `trace`, an array the grammar's actions record what they see in.
-// The inputs are the programs, one a line in <programs>, and <mutants>
-// (default 3000) mutants of them: a program with one token removed,
-// duplicated, swapped with the next one, or with the text of another token
-// of the programs put before it.
+// export `trace`, an array the grammar's actions record what they see in
+// (an empty one where they record nothing). The inputs are the programs,
+// one a line in <programs> (or, as samples:<path>, the sentences of a
+// galop-sample file), and <mutants> (default 3000) mutants of them: a
+// program with one token removed, duplicated, swapped with the next one, or
+// with the text of another token of the programs put before it. <mutants>
+// A-B parses mutants A to B-1 alone, without the programs, so that a long
+// run can be split.
 //
 // For each input, galop's parser (<Grammar>Parser.parse<Start>WithRecovery)
 // must give what ANTLR's gives:
@@ -49,6 +52,8 @@ const Parser = antlrModule.default;
 const native = await load(galopDir, base + "_lexer");
 const parser = await load(galopDir, base + "_parser");
 const GalopParser = parser[grammar + "Parser"];
+const antlrTrace = antlrModule.trace ?? [];
+const galopTrace = parser.trace ?? [];
 const entry = "parse" + start[0].toUpperCase() + start.slice(1);
 
 // Recorder records every error, the lexer's and the parser's, in order,
@@ -69,6 +74,21 @@ class Recorder extends ErrorListener {
     }
     this.errors.push([line, column, msg]);
   }
+}
+
+// samples are the sentences of a galop-sample file: each is its length in
+// bytes on a line, then its text and a newline.
+function samples(path) {
+  const data = readFileSync(path);
+  const out = [];
+  let i = 0;
+  while (i < data.length) {
+    const j = data.indexOf(10, i);
+    const n = Number(data.subarray(i, j).toString("ascii"));
+    out.push(data.subarray(j + 1, j + 1 + n).toString("utf8"));
+    i = j + 1 + n + 1;
+  }
+  return out;
 }
 
 // random is a small seeded generator (mulberry32), so the mutants are the
@@ -206,7 +226,7 @@ function antlrRun(text, fresh) {
   if (fresh) {
     Parser.DecisionsToDFA = Parser._ATN.decisionToState.map((ds, i) => new DFA(ds, i));
   }
-  const trace = antlrModule.trace;
+  const trace = antlrTrace;
   trace.length = 0;
   const recorder = new Recorder(trace);
   try {
@@ -231,7 +251,7 @@ function antlrRun(text, fresh) {
 
 // galopRun parses text with galop's parser, recovering from errors.
 function galopRun(text) {
-  const trace = parser.trace;
+  const trace = galopTrace;
   trace.length = 0;
   const tokens = native.lex(text);
   const p = new GalopParser(tokens);
@@ -247,7 +267,7 @@ function galopRun(text) {
 // galopFirst parses text with galop's parse<Start>, which stops at the first
 // syntax error: it gives the error and the trace then, or null.
 function galopFirst(text) {
-  const trace = parser.trace;
+  const trace = galopTrace;
   trace.length = 0;
   try {
     new GalopParser(native.lex(text))[entry](...args);
@@ -260,10 +280,12 @@ function galopFirst(text) {
   }
 }
 
-const programs = readFileSync(programPath, "utf8").split("\n").filter((l) => l.trim() !== "" && !l.startsWith("//"));
+const programs = programPath.startsWith("samples:") ? samples(programPath.slice("samples:".length)) :
+  readFileSync(programPath, "utf8").split("\n").filter((l) => l.trim() !== "" && !l.startsWith("//"));
 const words = [...new Set(programs.flatMap((s) => tokensOf(s).map(([a, b]) => s.slice(a, b))))];
-const inputs = programs.map((s, i) => ["program " + (i + 1), s])
-  .concat(mutants(programs, words, Number(count), random(1)).map((s, i) => ["mutant " + i, s]));
+const [first, end] = count.includes("-") ? count.split("-").map(Number) : [-1, Number(count)];
+const inputs = (first >= 0 ? [] : programs.map((s, i) => ["program " + (i + 1), s]))
+  .concat(mutants(programs, words, end, random(1)).map((s, i) => ["mutant " + i, s]).slice(Math.max(first, 0)));
 
 const problems = [];
 let valid = 0;

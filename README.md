@@ -133,6 +133,7 @@ samples (each engine warmed up for a second first), the median of three runs:
 | CEL expressions (300 inputs, 141 KB) | 80 ms | 57 ms | 113 ms | 89 ms | 14 ms (4.1×) | 41 ms (1.4×) |
 | GALA compiler corpus (721 inputs, 1.8 MB) | 48.1 s | 1.69 s | 30.9 s | 1.42 s | 195 ms (7.3×) | 522 ms (3.2×) |
 | Quint specifications (217 inputs, 917 KB) | 15.0 s | 2.34 s | 8.29 s | 1.44 s | 62 ms (23×) | 138 ms (17×) |
+| Quint specifications, the grammar with its code (216 inputs, 917 KB) | 17.7 s | 3.56 s | 10.1 s | 1.69 s | 323 ms (5.2×) | — |
 
 The `antlr` flavor's speed-ups are against `antlr4`, SLL then LL: it runs
 on that runtime. It parses with galop and makes ANTLR's contexts with the
@@ -149,6 +150,11 @@ LL rerun is most of ANTLR's time there. On the 199 that ANTLR's SLL stage
 parses, ANTLR's SLL parse takes about 130 ms and galop 35 ms. Before galop ran
 an SLL first pass in left-recursive grammars it took 865 ms on all 217, and
 324 ms on the 199.
+The next row, from an earlier run, is the same files with the grammar verbatim, its actions
+included (one file fewer, which the code reports an error in). galop runs
+the code as ANTLR's parser in LL mode runs it, after a pass in SLL mode
+without it; before that pass it took 0.82 s. The `antlr` flavor does not
+yet run this grammar's code, hence the dash.
 
 ANTLR's TypeScript parsers run in LL mode unless the program switches them to
 SLL, as SigNoz's front end does not: against that default, galop is 65× to
@@ -958,15 +964,20 @@ against ANTLR's TypeScript target on a grammar with every kind of reference
 and predicate (`differential/typescript/Code.g4`): what the actions see, the
 contexts with their attributes and labels, and every error, on valid
 programs and 3,000 mutants; Quint's grammar, whose actions report errors
-through `notifyErrorListeners`, gives ANTLR's contexts and errors on its 220
-example and test files and 2,000 mutants of them. Such a grammar is parsed
-in LL mode, ANTLR's default, by galop's recovering parse alone. On
-`Code.g4`, whose actions format strings, that takes about 20% longer than
-ANTLR's parser in its default mode (40 ms to 34 ms for 50 KB); on Quint's files it is 9.5× faster than ANTLR's default
-mode, which Quint uses, and about 9× slower than ANTLR in SLL mode (galop's
-parser of Quint's grammar without its code is 6× slower than that too: the
-grammar's decisions are a gap of the TypeScript target's prediction, not
-of the code). The superClass, contextSuperClass and
+through `notifyErrorListeners`, gives ANTLR's contexts and errors on Quint's
+220 specifications and 1,200 mutants of them (`quint_code_test`). Such a
+grammar is parsed by galop's recovering parse, in LL mode, ANTLR's default,
+or where that is exact after an SLL pass, so that the tree, the errors and
+what the code does are LL mode's: a grammar whose only code is predicates
+parses in SLL mode first, and one with code but no predicate is first
+parsed in SLL mode without its code, which then runs in a parse that takes
+the same answers (see [design](docs/DESIGN.md#code-in-parser-rules)). On
+`Code.g4`, which has actions and predicates and whose actions format
+strings, the parse takes about 20% longer than ANTLR's parser in its
+default mode (40 ms to 34 ms for 50 KB). On Quint's specifications it takes
+0.3 s, against 2.1 s for ANTLR's SLL-then-LL route on `antlr4` (1.5 s on
+antlr4ng) and 16 s for its default mode, which Quint uses; ANTLR's SLL mode
+alone, which does not promise the LL tree, takes 0.2 s. The superClass, contextSuperClass and
 TokenLabelType options are rejected, since their classes extend ANTLR's
 runtime, as are arguments of a left-recursive rule (see
 [design](docs/DESIGN.md#code-in-parser-rules)).

@@ -84,6 +84,30 @@ func nativeParser(e penv) string = fill(
 func parserBody(e penv) string = if (e.hasCode()) codeParserBody(e) else plainParserBody(e)
 
 func plainParserBody(e penv) string {
+    val ruleConsts = e.rules.Map((r) => s"export const RULE_${r.Name} = ${r.Index};").MkString("\n")
+    val ruleNames = "/** RULE_NAMES are the parser's rule names, by index. */\nexport const RULE_NAMES: readonly string[] = [\n" +
+        e.rules.Grouped(8).Map((row) => "  " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n];\n"
+    val entries = e.rules.Map((r) =>
+        fill(entryTemplate, "@RULE@", r.Name, "@ENTRY@", EntryName(r.Name), "@CLASS@", codegen.NodeClass(r.Name), "@INDEX@", s"${r.Index}")
+    ).MkString("\n")
+    val funcs = ruleFunctions(e)
+    val nodes = if (e.antlr) plainNodes else typedAPI(e)
+    val parse = if (e.antlr) firstPassTemplate else parseTemplate + firstPassTemplate + entries
+    ruleConsts + "\n\n" + ruleNames + variant(treeTemplate, false) + nodes + setsTemplate +
+        atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + funcs.Tables +
+        variant(predictTemplate, false) + errorsCode(e) + funcs.Parser +
+        lexgen.TsInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.SLLFirst(r.Index)) 1 else 0), "says whether a parse of each rule may run an SLL first pass (see\n// _Predictor).") +
+        funcs.Items + "\n" + variant(recoveryTemplate, false) + parse
+}
+
+// ruleFuncs is the code of the rule functions: the tables (Tables) the
+// _Parser class (Parser, with _RULE_FUNCS) reads, and the switch of item
+// parses (Items) where the grammar has any.
+struct ruleFuncs(Tables string, Parser string, Items string)
+
+// ruleFunctions is e's rule functions: a parse of each rule as a method of
+// _Parser, with a method per decision.
+func ruleFunctions(e penv) ruleFuncs {
     val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
     val setKeys = setDefs.Map(_.String())
@@ -93,23 +117,14 @@ func plainParserBody(e penv) string {
         (if (e.antlr) treeFinishers(e) else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
     val setCode = setDefs.ZipWithIndex().Map((si) => s"const _SET${si.V2} = _tset([${si.V1.Values().MkString(", ")}]);").MkString("\n")
-    val ruleConsts = e.rules.Map((r) => s"export const RULE_${r.Name} = ${r.Index};").MkString("\n")
-    val ruleNames = "/** RULE_NAMES are the parser's rule names, by index. */\nexport const RULE_NAMES: readonly string[] = [\n" +
-        e.rules.Grouped(8).Map((row) => "  " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n];\n"
-    val entries = e.rules.Map((r) =>
-        fill(entryTemplate, "@RULE@", r.Name, "@ENTRY@", EntryName(r.Name), "@CLASS@", codegen.NodeClass(r.Name), "@INDEX@", s"${r.Index}")
-    ).MkString("\n")
-    val ruleFuncs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) =>
+    val funcs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) =>
         if (e.recursive(r.Index)) s"  (p) => p._r${r.Index}(0)," else s"  (p) => p._r${r.Index}(),"
-    ).MkString("\n") + "\n];\n" +
-        lexgen.TsInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.SLLFirst(r.Index)) 1 else 0), "says whether a parse of each rule may run an SLL first pass (see\n// _Predictor).") +
-        (if (items) itemsSwitch else "")
-    val nodes = if (e.antlr) plainNodes else typedAPI(e)
-    val parse = if (e.antlr) firstPassTemplate else parseTemplate + firstPassTemplate + entries
-    ruleConsts + "\n\n" + ruleNames + variant(treeTemplate, false) + nodes + setsTemplate +
-        atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + setCode + "\n\n" + automatonTables(e.plans) +
-        variant(predictTemplate, false) + errorsCode(e) + parserCode(e) + rulesCode + "\n" + decisionsCode + "}\n\n" + ruleFuncs + "\n" +
-        variant(recoveryTemplate, false) + parse
+    ).MkString("\n") + "\n];\n"
+    ruleFuncs(
+        Tables = setCode + "\n\n" + automatonTables(e.plans),
+        Parser = parserCode(e) + rulesCode + "\n" + decisionsCode + "}\n\n" + funcs,
+        Items = if (items) itemsSwitch else "",
+    )
 }
 
 // plainNodes is how a node gets its class in a module without the typed API
@@ -331,7 +346,10 @@ func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
             .AppendAll(store).Append(s"${ind}this._add(prev);").AppendAll(setAlt)
     }
     case atn.ReplaceContext(label) => ArrayOf(s"${ind}alt = ${sc.AltLabels.IndexOf(label) + 1};")
-    // A code grammar is parsed by the walk alone (see code_emit.gala).
+    // The rule functions of a code grammar are its code-free first pass (see
+    // sllCode in code_emit.gala): its actions run in the walk alone.
+    case atn.RunAction(_, _) => EmptyArray[string]()
+    // A predicate is evaluated in the walk alone (see code_emit.gala).
     case _ => ArrayOf(s"${ind}throw new Error(\"galop: code runs in the recovering walk\");")
 }
 

@@ -15,6 +15,10 @@ embedded actions in `wrongTypeApplication`, `expr`'s `errorEq` alternative,
 arguments its callers pass it. The rules, alternatives, labels and lexer
 rules are `Quint.g4`'s.
 
+`quintError.js` and `quintError.d.ts` are galop's, not copies: a stand-in
+for the `quintError` module the `@header` imports, for the tests that run
+the grammar's code.
+
 Apache License, Version 2.0 (its full text is galop's
 [LICENSE](../../LICENSE)). Quint's repository has no NOTICE file; its LICENSE
 ends with these lines, and the grammar's header comment names its authors
