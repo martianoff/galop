@@ -1360,8 +1360,9 @@ contexts, always use the walk. `differential/deferred` holds the actions
 run to ANTLR's on every GALA corpus file and every Milvus expression, with
 two grammars derived from the corpus copies of `gala.g4` and `Plan.g4` by
 adding one action, and the performance gate's `gala-actions` and
-`plan-actions` inputs time them. **Rejected:** the superClass, contextSuperClass
-and TokenLabelType options (the types they name extend ANTLR's runtime;
+`plan-actions` inputs time them. A parser superclass (the `superClass`
+option) is supported, as below. **Rejected:** the contextSuperClass and
+TokenLabelType options (the types they name extend ANTLR's runtime;
 flavor=antlr runs them) and arguments of a left-recursive rule. **Differences
 from ANTLR:** the native lexer lexes the whole input before the parse, where
 ANTLR's token stream lexes as its parser reads ahead, so a lexer action runs
@@ -1384,6 +1385,68 @@ and parser rules. The performance gate's `attrs` input times it against
 ANTLR's generated parser: on 40 Attrs programs of 200 statements, whose
 actions format strings on every statement, lexing and parsing take about
 15% less time than ANTLR's (see [FUZZ_AND_PERF.md](FUZZ_AND_PERF.md)).
+
+**A parser's superclass (Go, native flavor).** A parser or combined
+grammar's `superClass` option (`options { superClass = Base; }`, or
+`-DsuperClass=Base`) names a type the parser type embeds, as in ANTLR's Go
+target. ANTLR's `ExprParser` embeds `Base` in place of `*antlr.BaseParser`
+and its constructor sets `this.BaseParser = antlr.NewBaseParser(input)`, so
+`Base` must embed `*antlr.BaseParser`. galop's `ExprParser` embeds `Base` in
+place of galop's base parser, `*ExprBaseParser` (`<X>BaseParser`, with the
+native flavor's prefix `X`), and `NewExprParser` sets `this.ExprBaseParser`,
+so `Base` embeds `*ExprBaseParser`. The superclass's methods run on the
+parser the code sees: `p.Method()` in an action or a predicate calls them.
+They read what ANTLR's API gives on galop's types (`GetTokenStream().LT(1)`,
+`GetCurrentToken`, `GetParserRuleContext`, the contexts' getters, `GetText`).
+A grammar with a superclass is a code grammar whenever it has code at all,
+predicates that read no attribute included: such a predicate is plain Go
+to the rule functions, whose `p` is galop's internal parser, and with a
+superclass it may call the superclass. A grammar without code has no
+`ExprParser` type, so its superclass is not used. The native flavor's
+superclass cannot override how the parser parses, since the walk is
+galop's: ANTLR's `BaseParser` methods it overrides are not called.
+
+Porting a superclass written for ANTLR's Go target changes three things:
+the embedded type, the import of ANTLR's runtime when nothing else uses it,
+and the superclass's constructor, which goes, since the generated
+constructor sets the base. The methods, and the helper functions that take
+the contexts, stay as they are. For the PostgreSQL grammar's Go port
+(`PostgreSQLParser.g4`, `superClass = PostgreSQLParserBase`), whose
+parser's prefix is `PostgreSQL`, the declaration
+
+```go
+import "github.com/antlr4-go/antlr/v4"
+
+type PostgreSQLParserBase struct {
+	*antlr.BaseParser
+}
+
+func NewPostgreSQLParserBase(input antlr.TokenStream) *PostgreSQLParserBase {
+	return &PostgreSQLParserBase{BaseParser: antlr.NewBaseParser(input)}
+}
+```
+
+becomes
+
+```go
+type PostgreSQLParserBase struct {
+	*PostgreSQLBaseParser
+}
+```
+
+and `OnlyAcceptableOps` (`p.GetTokenStream().LT(1)`, `token.GetText()`),
+`ParseRoutineBody` and `GetRoutineBodyString(rule *SconstContext)`
+(`rule.Anysconst().(*AnysconstContext)`, `StringConstant()`,
+`AllDollarText()`) compile unchanged. A method that takes ANTLR's own
+types in its signature (`antlr.TokenStream`, `antlr.ParserRuleContext`,
+`*antlr.BaseParserRuleContext`) takes galop's of the same name instead
+(`*PostgreSQLTokenStream`, `PostgreSQLParserRuleContext`,
+`*PostgreSQLBaseParserRuleContext`). `differential/parserbase` checks a
+superclass of that shape, `Pg.g4` with `antlr/base.go` for ANTLR's parser
+and its port `native/base.go`, which differ only in those three things:
+what its methods see, the trees and every syntax error, on valid programs
+and 3,000 mutants, and `ParseProg`'s first error with what the methods saw
+before it.
 
 **Running it (Python).** The native Python parser of a code grammar is
 ANTLR's Python3 target as far as the code can see, on a runtime of its own
