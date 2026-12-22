@@ -124,6 +124,7 @@ passes:
 | SigNoz, one 100 KB query | 564 ms | 15 ms | 348 ms | 22 ms | 6.1 ms (2.4×) | 17 ms (0.9×) |
 | CEL expressions (300 inputs, 141 KB) | 83 ms | 59 ms | 115 ms | 89 ms | 17 ms (3.5×) | 67 ms (0.9×) |
 | GALA compiler corpus (721 inputs, 1.8 MB) | 47.3 s | 1.62 s | 30.1 s | 1.56 s | 224 ms (6.9×) | 577 ms (2.8×) |
+| Quint specifications (217 inputs, 917 KB) | 16.6 s | 2.27 s | 8.13 s | 1.43 s | 62 ms (23×) | 147 ms (15×) |
 
 The `antlr` flavor's speed-ups are against `antlr4`, SLL then LL: it runs
 on that runtime. It parses with galop and then builds ANTLR's contexts with
@@ -133,6 +134,13 @@ corpus, about as fast on SigNoz's queries and CEL, and slower on SigNoz's
 short expressions. Against ANTLR as it runs by default (LL), the flavor is
 20× to 80× faster on SigNoz's inputs and the GALA corpus (ANTLR's LL parse
 of CEL is nearly as fast as its SLL one).
+
+The Quint row is Quint's grammar with its code stripped out, on every
+specification in Quint's repository; 18 of them fail ANTLR's SLL stage, and its
+LL rerun is most of ANTLR's time there. On the 199 that ANTLR's SLL stage
+parses, ANTLR's SLL parse takes about 130 ms and galop 35 ms. Before galop ran
+an SLL first pass in left-recursive grammars it took 865 ms on all 217, and
+324 ms on the 199.
 
 ANTLR's TypeScript parsers run in LL mode unless the program switches them to
 SLL, as SigNoz's front end does not: against that default, galop is 55× to
@@ -718,8 +726,8 @@ sources for a `go_library`.
   references in parser code (`$x`, `$v = e;`, `$ctx`, `$text`, `$start`,
   `$stop`, `$ID.text`, `$ID.int`, `$e.v`, `$e.text`, `$label`, `$list`,
   `$r::x`), with ANTLR's errors for references that resolve to nothing (57,
-  63-67, 79, 80, 135); in the Go target's `antlr` flavor (see
-  [below](#code-in-parser-rules))
+  63-67, 79, 80, 135); in both Go flavors and the Python and TypeScript
+  native parsers (see [below](#code-in-parser-rules))
 - element options on terminals, rule references, `.`, actions and predicates
   (`ID<x>`, `e<p=2>`, `{...}?<fail='msg'>`), with ANTLR's warnings 83 and 157;
   as in ANTLR, they do not change what the grammar matches
@@ -782,6 +790,52 @@ Go target on a grammar with each kind of reference
 time going to the grammar's own code. The `Parse<Rule>` method stops at the
 first syntax error, once the code before it has run.
 
+The `native` flavor, the default, runs it the same way: the code is ANTLR's
+Go translation of it, in a `<Grammar>Parser` type (`ExprParser`) with the
+`@members`, ANTLR's constants and the parser methods code calls
+(`p.GetTokenStream().LT(1)`, `GetCurrentToken`, `GetParserRuleContext`,
+`NotifyErrorListeners`, `Precpred`, `GetInvokingContext`, ...), on contexts
+shaped like ANTLR's (`IExprContext`, `AddContext`, with the getters `GetE`,
+`AllID`, `Expr(i)`), whose runtime types are generated in the package with
+the native prefix (`ExprParserRuleContext`, `ExprCommonToken`).
+`NewExprParser(ExprLex(src)).Prog(args)` runs the code and returns the
+rule's context; the parser's `Errors()` and `Root()` are the syntax errors
+and the native tree, built in the same walk. `ParseProg(ts, args)` and
+`ParseProgWithRecovery(ts, args)` return the native tree, as for a grammar
+without code. It is checked against ANTLR's Go target on `differential/attrs`,
+`differential/preds` and `differential/lexcode` (code in the lexer and the
+parser): what the code sees, the contexts' tree, the native tree and every
+error, on valid programs and thousands of mutants. Lex and parse, warm, one
+goroutine (GOMAXPROCS=1), Go 1.23 on the machine above, the median of 21
+rounds:
+
+| Grammar with code | ANTLR 4.13.1, LL (default) | galop `antlr` flavor | galop `native` flavor |
+|---|---:|---:|---:|
+| Attrs.g4, the performance gate's 40 programs (179 KB), an action, `@init` or `@after` on every statement | 66 ms | 63 ms (1.05×) | 58 ms (1.14×) |
+
+The actions format strings on every statement, which is most of the time on
+both sides.
+
+A grammar whose only code is embedded actions that cannot see the parser
+(no predicates, attributes, `@init` or `@after`, no `p`, `localctx` or
+`return` in them, and no parser type named in them or in the `@members`:
+they only touch package state, such as the `@members`)
+keeps the native parser's speed in `ParseProg(ts)` and
+`ParseProgWithRecovery(ts)`: the parse logs the actions it passes, and once
+it has succeeded runs them, each once, in ANTLR's order (see
+[design](docs/DESIGN.md#code-in-parser-rules), "Deferred actions"). The
+methods that return ANTLR's contexts run the code as above. Lex and parse,
+warm, one goroutine, on the corpus copies of `gala.g4` and Milvus's
+`Plan.g4` with one action added (`differential/deferred`):
+
+| Grammar with one plain action | ANTLR 4.13.1, SLL | ANTLR 4.13.1, LL (default) | galop `native` flavor |
+|---|---:|---:|---:|
+| gala.g4, a count of top-level declarations, the GALA corpus (723 files) | 1,070 ms | about 24 s | 70 ms (15�) |
+| Plan.g4, a count of field names, Milvus's 1,613 expressions | 51 ms | 97 ms | 2.2 ms (23�) | The superClass, contextSuperClass and TokenLabelType options are
+rejected in the native flavor, since the types they name extend ANTLR's
+runtime, and so are arguments of a left-recursive rule, in both (see
+[design](docs/DESIGN.md#code-in-parser-rules)).
+
 Semantic predicates (`{...}?`, with `<fail=...>`) decide alternatives
 where ANTLR's prediction evaluates them: at the decision, at the input
 position where it starts, in SLL and full-context prediction alike, with
@@ -793,18 +847,19 @@ are ANTLR's translation of the code, and prediction calls ANTLR's own
 `Sempred`; this is checked against ANTLR's Go target on
 `differential/preds`, a grammar whose predicates read members, the next
 tokens, attributes and state that actions change. The `native` flavor runs
-a predicate's text as Go in the generated package, with `p` the native
-parser, and checks the same on a grammar whose predicates read package
-state. It rejects actions in a grammar with predicates, since its error
-recovery runs no action and a predicate may read what one sets; and it
-evaluates a predicate again when it parses input with a syntax error a
-second time, so its predicates should have no side effects. A grammar with
-predicates gets no converter (`nativePackage`), which picks alternatives
-without evaluating them.
+the same grammar as a code grammar, as above. In a grammar whose only code is
+predicates that read no attribute, it runs a predicate's text as Go in the
+generated package, with `p` the native parser, and checks the same on a
+grammar whose predicates read package state; it evaluates such a predicate
+again when it parses input with a syntax error a second time, so those
+predicates should have no side effects. A grammar with predicates gets no
+converter (`nativePackage`), which picks alternatives without evaluating
+them.
 
 A parse of a grammar with predicates starts with a pass in SLL mode, as one
 without does, when its entry rule ends with EOF and the grammar runs no code
-but predicates (in the `antlr` flavor; the `native` flavor runs none): it
+but predicates (in the `antlr` flavor; in the `native` flavor, predicates
+that read no attribute): it
 takes ANTLR's LL tree, and LL mode parses only input that pass fails on (see
 [design](docs/DESIGN.md#semantic-predicates)). ANTLR's default LL mode
 settles such grammars with full-context prediction on most statements, and

@@ -238,6 +238,16 @@ ts_parser_test(
     start = "prog",
 )
 
+# Reserved.g4's rules are named like reserved words and collected by list
+# labels.
+ts_parser_test(
+    name = "reserved",
+    grammar = "Reserved.g4",
+    grammar_name = "Reserved",
+    sample_flags = "-n 300 -seed 1 -nesting 4 -tokens 60",
+    start = "prog",
+)
+
 # Neg.g4's `~` sets, which ANTLR's JavaScript runtime gets wrong: compared
 # with its IntervalSet.removeRange corrected, the known difference in
 # docs/DESIGN.md (see parser_test.mjs, --negated-sets).
@@ -261,6 +271,25 @@ ts_parser_test(
     start = "sourceFile",
 )
 
+# Quint's grammar with its code stripped out (//differential/quint:quint_plain),
+# on every Quint specification and four rounds of mutants of them (2,640), a
+# round per test, with both flavors: left-recursive rules, parsed with an SLL
+# first pass.
+[ts_parser_test(
+    name = "quint" + suffix,
+    flags = ["--mutant-rounds=" + rounds],
+    grammar = "//differential/quint:plain/Quint.g4",
+    grammar_name = "Quint",
+    samples = "//differential/quint:quint_samples",
+    size = "large",
+    start = "modules",
+) for suffix, rounds in [
+    ("", "1-1"),
+    ("_2", "2-2"),
+    ("_3", "3-3"),
+    ("_4", "4-4"),
+]]
+
 # The benchmark's parsers, antlr4ng's and galop's antlr flavor included.
 [ts_parsers(
     name = name + "_bench",
@@ -271,6 +300,7 @@ ts_parser_test(
     ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery"),
     ("cel", "//testdata/grammars:CEL.g4", "CEL"),
     ("gala", "//testdata/grammars:gala.g4", "gala"),
+    ("quint", "//differential/quint:plain/Quint.g4", "Quint"),
 ]]
 
 [ts_antlr_flavor(
@@ -281,6 +311,7 @@ ts_parser_test(
     ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery"),
     ("cel", "//testdata/grammars:CEL.g4", "CEL"),
     ("gala", "//testdata/grammars:gala.g4", "gala"),
+    ("quint", "//differential/quint:plain/Quint.g4", "Quint"),
 ]]
 
 # bazel run -c opt //differential/typescript:bench: galop's TypeScript parsers,
@@ -295,6 +326,7 @@ ts_bench(
         ("SigNoz, one 100 KB query", "filterquery_bench", "FilterQuery", "query", "join:100000:1://differential/signoz:exprs.json"),
         ("CEL expressions", "cel_bench", "CEL", "start", "samples::cel_samples"),
         ("GALA compiler corpus", "gala_bench", "gala", "sourceFile", "manifest://differential:corpus"),
+        ("Quint specifications", "quint_bench", "Quint", "modules", "manifest://differential/quint:specs"),
     ],
 )
 
@@ -315,9 +347,11 @@ ts_lexers(
 #   bazel run //differential/typescript:perfgate -- --enforce=true
 #   bazel run //differential/typescript:perfgate -- --update=differential/perf/typescript_baseline.json
 # SigNoz's filter expressions, alone, joined into 1 KB queries, and with
-# syntax errors (parsed with error recovery), and every third file of the
-# GALA corpus; each with the native flavor and the antlr flavor. And
-# PlSqlLexer.g4's lexers on the Go gate's PL/SQL input (see
+# syntax errors (parsed with error recovery), every third file of the GALA
+# corpus, and Quint's specifications with the grammar's code stripped out:
+# all of them, against ANTLR's two stages, and those ANTLR's SLL pass parses,
+# against that pass alone (quint-sll); each with the native flavor and the
+# antlr flavor. And PlSqlLexer.g4's lexers on the Go gate's PL/SQL input (see
 # //differential/plsql), lexed only.
 ts_perfgate(
     name = "perfgate",
@@ -327,6 +361,8 @@ ts_perfgate(
         ("signoz-errors", "filterquery_bench", "FilterQuery", "query", "mutants:300:json://differential/signoz:exprs.json"),
         ("signoz-1k", "filterquery_bench", "FilterQuery", "query", "join:1000:100://differential/signoz:exprs.json"),
         ("gala", "gala_bench", "gala", "sourceFile", "nth:3://differential:corpus"),
+        ("quint", "quint_bench", "Quint", "modules", "manifest://differential/quint:specs"),
+        ("quint-sll", "quint_bench", "Quint", "modules", "sll:manifest://differential/quint:specs"),
         ("plsql", "plsql_bench", "PlSqlLexer", "-", "json://differential/plsql:inputs"),
     ],
 )

@@ -755,9 +755,65 @@ e[int d] returns [int v] : INT { $v = $INT.int * $d; } ;
 ID : [a-z]+ ; INT : [0-9]+ ;
 `
 
-func TestNativeRejectsAttributes(t T) T =
-    Eq(t, generate(attrGrammar, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)),
-        Left[Array[string], Array[string]](ArrayOf("Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules s, e); flavor=antlr does")))
+func TestNativeFlavorRunsCode(t T) T {
+    // The walk parses a grammar with code next to ANTLR's parser type and
+    // contexts; the rules get no functions of their own.
+    val code = parserOf(generate(attrGrammar, EmptyArray[g4.OptionEntry]()))
+    val wants = ArrayOf(
+        "const AGalopHasCode = true",
+        "func NewAParser(ts *ATokens) *AParser {",
+        "func (p *AParser) S(depth int) ISContext {",
+        "func (p *AParser) ParseS(depth int) (ISContext, error) {",
+        "func ParseS(ts *ATokens, depth int) (SNode, error) {",
+        "func ParseSWithRecovery(ts *ATokens, depth int) (SNode, []AParseError) {",
+        "return NewSContext(p, parent, invoking, depth)",
+    )
+    val t1 = wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+    IsFalse(t1, strings.Contains(code, "func (p *AGalopParser) ruleS("))
+}
+
+func TestNativeFlavorDefersPlainActions(t T) T {
+    // Actions that cannot see the parser are logged by the rule functions'
+    // passes and run once the parse has succeeded.
+    val code = parserOf(generate("grammar A;\n@parser::members {\nvar N int\n}\ns : (X {N++})* EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+    val wants = ArrayOf(
+        "const AGalopDefers = true",
+        "func (p *AGalopParser) ruleS(",
+        "p.acts = append(p.acts, 0)",
+        "func AGalopRunAction(a int32) {\n\tswitch a {\n\tcase 0:\n\t\tN++\n\t}\n}",
+        "func ParseS(ts *ATokens) (SNode, error) {\n\tif t, root, ok := AGalopDeferred(ts, 0); ok {",
+        "func (p *AGalopParser) attempt(rule func(*AGalopParser) int32) (root int32, err error) {\n\tp.pos = 0\n\tp.acts = p.acts[:0]",
+    )
+    wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+}
+
+func TestNativeFlavorDefersOnlyWhatCannotSeeTheParser(t T) T {
+    // An action that names the parser or a parser type, a statement that
+    // leaves the action, an attribute, a rule's @init or @members that
+    // mention a parser type keep the walk alone.
+    val grammars = ArrayOf(
+        "grammar A;\ns : (X {_ = p.GetCurrentToken()})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : (X {if true { return }})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : (x=X {_ = $x.text})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\n@parser::members {\nvar N int\n}\ns @init {N = 0} : (X {N++})* EOF ;\nX : 'x' ;\n",
+        // @members that keep a parser, which an action could reach through
+        // a function of theirs.
+        "grammar A;\n@parser::members {\nvar Last *AParser\n\nfunc note() { _ = Last }\n}\ns : (X {note()})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : (X {_ = AGalopParsers.Get()})* EOF ;\nX : 'x' ;\n",
+    )
+    grammars.FoldLeft(t, (acc, src) => {
+        val code = parserOf(generate(src, EmptyArray[g4.OptionEntry]()))
+        IsFalse(IsTrue(acc, strings.Contains(code, "const AGalopDefers = false")), strings.Contains(code, "func (p *AGalopParser) ruleS("))
+    })
+}
+
+func TestNativeFlavorCodeOptions(t T) T {
+    // superClass and the like name types that extend ANTLR's runtime.
+    val src = "grammar A;\noptions { superClass = B; contextSuperClass = C; }\ns : X {n++} EOF ;\nX : 'x' ;\n"
+    Eq(t, generate(src, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)), Left[Array[string], Array[string]](ArrayOf(
+        "Go target: the native flavor does not support the superClass, contextSuperClass options yet: the types it names extend ANTLR's runtime; flavor=antlr does",
+    )))
+}
 
 func TestANTLRFlavorRunsCode(t T) T {
     // The walk parses a grammar with code, which it runs through functions
@@ -857,20 +913,24 @@ func TestNativeFlavorWithPredicatesStartsInSLLMode(t T) T =
     // Its first pass is SLL, as in a grammar without predicates (see llFirst).
     IsTrue(t, strings.Contains(parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]())), "\n\tp.ll = !AGalopRuleEndsWithEOF[AGalopStateRule[start]]"))
 
-func TestNativeFlavorRejectsActionsWithPredicates(t T) T {
-    // Its recovering walk runs no action, and a predicate may read what one
-    // sets.
-    val src = "grammar A;\ns : {ok()}? X {n++} EOF ;\nX : 'x' ;\n"
-    Eq(t, generate(src, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)), Left[Array[string], Array[string]](ArrayOf(
-        "Go target: the native flavor does not support actions in a grammar with semantic predicates yet (rules s); flavor=antlr does",
-    )))
+func TestNativeFlavorRunsActionsWithPredicates(t T) T {
+    // The recovering walk runs actions and predicates alike, in order.
+    val code = parserOf(generate("grammar A;\ns : {ok()}? X {n++} EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+    val t1 = IsTrue(t, strings.Contains(code, "func (p *AParser) galopAction(a int32, localctx AParserRuleContext) {\n\tswitch a {\n\tcase 0:\n\t\tn++\n"))
+    IsTrue(t1, strings.Contains(code, "\tcase 0:\n\t\treturn ok()\n"))
 }
 
-func TestNativeFlavorRejectsPredicatesOnAttributes(t T) T {
-    val src = "grammar A;\ns : x=X {$x.text == \"x\"}? EOF ;\nX : 'x' ;\n"
-    Eq(t, generate(src, EmptyArray[g4.OptionEntry]()).Map((files) => files.Map(_.Name)), Left[Array[string], Array[string]](ArrayOf(
-        "Go target: the native flavor does not support rule arguments, return values, locals, @init, @after or attribute references yet (rules s); flavor=antlr does",
-    )))
+func TestNativeFlavorPredicatesOnAttributes(t T) T {
+    // A predicate that reads an attribute reads it from ANTLR's context.
+    val code = parserOf(generate("grammar A;\ns : x=X {$x.text == \"x\"}? EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+    IsTrue(t, strings.Contains(code, "\t\t\t\treturn localctx.(*SContext).GetX().GetText()\n"))
+}
+
+func TestNativeFlavorPlainPredicatesKeepRuleFunctions(t T) T {
+    // Predicates that read no attribute, in a grammar with no other code,
+    // are evaluated by the rule functions as plain Go.
+    val code = parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]()))
+    IsFalse(t, strings.Contains(code, "func NewAParser("))
 }
 
 // TestImplicitLabelFromCallArguments checks that a rule a call's arguments

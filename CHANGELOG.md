@@ -18,6 +18,20 @@ lists every merged pull request.
   points again. `PlSqlLexer.g4` joins the corpus, and every performance gate
   holds galop's lexers for it to be no slower than ANTLR's
   (`plsql/w1/*/*-vs-antlr*`, a fixed bar of 1).
+- **Faster:** the native TypeScript, Python and Java parsers run their SLL
+  first pass in grammars with left recursion too, as the Go native flavor
+  does, and parse again in LL mode only where that pass fails. Before, a
+  left-recursive grammar parsed in LL mode from the start, with full-context
+  prediction at every SLL conflict. The trees and errors are ANTLR's LL ones
+  (see [design](docs/DESIGN.md#why-the-first-pass-is-exact)). On Quint's
+  grammar the TypeScript parser went from several times slower than ANTLR's
+  SLL-then-LL route to faster than it; the TypeScript performance gate now
+  measures Quint's specifications, with a fixed bar of at most ANTLR's time.
+- **Fixed:** the TypeScript `antlr` flavor stored a list label's element of a
+  rule named like a reserved word under the unescaped name: for
+  `ts+=type`, ANTLR's context has the element in `_type_`, where galop set
+  `_type` and left `_type_` null. `differential/typescript/Reserved.g4`
+  covers it, and Quint's grammar, whose `typeArgs` found it.
 - **Added:** lexer code and a lexer's superclass in the Java target's
   `antlr` flavor: embedded actions, semantic predicates, `@lexer::header`,
   `@lexer::members` and a lexer grammar's `superClass` option, which it
@@ -60,6 +74,53 @@ lists every merged pull request.
   Before, they held the characters themselves, so an error's "expecting" set
   showed a newline where ANTLR shows `'\n'`. `differential/java/Literals.g4`
   covers it.
+- **Added:** code in parser rules in the Go target's native flavor, the
+  default: embedded actions together with semantic predicates (with
+  `<fail=...>`), rule arguments, return values and locals, `@init` and
+  `@after`, every `$` reference, `@header`, `@members` and
+  `@structmembers`, run as ANTLR 4.13's Go target runs them, once and in
+  ANTLR's order, through error recovery too. The code is ANTLR's Go
+  translation of it, in a `<Grammar>Parser` type with ANTLR's constants and
+  the methods code calls (`GetTokenStream().LT/LA`, `GetCurrentToken`,
+  `GetParserRuleContext`, `GetState`, `NotifyErrorListeners`, `Precpred`,
+  `GetInvokingContext`, ...), on contexts shaped like ANTLR's, with its
+  getters (`GetE`, `AllID`, `Expr(i)`, ...). `NewExprParser(ts).Expr(args)`
+  returns the rule's context, and `Errors()` and `Root()` the syntax errors
+  and the native tree; `ParseExpr(ts, args)` and
+  `ParseExprWithRecovery(ts, args)` return the native tree. A combined
+  grammar's native lexer with code gets ANTLR's lexer constants
+  (`ExprLexerSTRING`). `differential/attrs`, `differential/preds` and
+  `differential/lexcode` check it against ANTLR's Go target: what the code
+  sees, the contexts' tree, the native tree, and every error, on valid
+  programs and thousands of mutants; the performance gate's new `attrs`
+  input times it against ANTLR's generated parser. The superClass,
+  contextSuperClass and TokenLabelType options and arguments of
+  left-recursive rules are rejected (see
+  [design](docs/DESIGN.md#code-in-parser-rules)). A grammar whose only code
+  is predicates that read no attribute gets the parser it got before.
+- **Changed:** in the Go native flavor, a grammar with actions but no
+  attributes, whose actions ran in the rule functions alone (not in error
+  recovery, with `p` galop's internal parser), is now a code grammar as
+  above: its actions run once, in ANTLR's order, and see ANTLR's API.
+  Where they cannot see the parser, `ParseX` and `ParseXWithRecovery` still
+  parse with the rule functions (see Fixed below).
+- **Fixed:** in the Go target, a grammar's embedded actions ran in passes
+  the parse then threw away, so they ran more often than ANTLR runs them:
+  the rule functions ran them inline, and a parse that needed a second pass
+  (an SLL pass that failed, the search's replays, the LL pass) ran the
+  actions of the failed passes too. Every release from 0.1.0 to 0.16.0 did:
+  with `gala.g4` and one action per top-level declaration, 16 of the GALA
+  corpus's 723 files ran it 87 times too often. Now a grammar whose actions
+  cannot see the parser (no predicates, attributes, `@init` or `@after`, no
+  `p`, `localctx` or `return` in its actions, and no parser type named in
+  them or in the `@members`) keeps the rule functions'
+  speed in the native flavor: each pass logs the actions it passes, and the
+  successful pass's actions run after the parse, once each, in ANTLR's order
+  (see [design](docs/DESIGN.md#code-in-parser-rules), "Deferred actions").
+  Any other grammar with code runs it in the walk, as above.
+  `differential/deferred` holds the actions run to ANTLR's on every GALA
+  corpus file and Milvus expression, and the performance gate's new
+  `gala-actions` and `plan-actions` inputs time it.
 - **Added:** code in parser rules in the native TypeScript parser: embedded
   actions, semantic predicates (with `<fail=...>`), rule arguments, return
   values and locals, `@init` and `@after`, every `$` reference, `@header`

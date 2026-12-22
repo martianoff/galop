@@ -50,8 +50,14 @@ def main(argv):
         else:
             sys.exit("node_run.py: unknown flag " + flag)
 
+    listings = {}
+
     def listing(manifest):
-        path = os.path.join(work, "corpus.txt")
+        # A file of its own per manifest: a run may read several.
+        if manifest in listings:
+            return listings[manifest]
+        path = os.path.join(work, "corpus%d.txt" % len(listings))
+        listings[manifest] = path
         with open(r.Rlocation(manifest), encoding="utf-8") as m, open(path, "w", encoding="utf-8") as out:
             for line in m:
                 if line.strip():
