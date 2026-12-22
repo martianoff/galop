@@ -5,6 +5,18 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** a parser's superclass in the Go target's native flavor: the
+  `superClass` option of a parser or combined grammar, which the flavor
+  rejected, makes the parser type embed the superclass, as ANTLR's Go target
+  does. The superclass embeds galop's base parser (`*ExprBaseParser`) where
+  ANTLR's embeds `*antlr.BaseParser`, and the grammar's code calls its
+  methods, which read ANTLR's API on galop's types. A superclass written for
+  ANTLR ports by changing that embedded type and dropping its constructor
+  (see [design](docs/DESIGN.md#code-in-parser-rules), "A parser's
+  superclass"). With a superclass, a grammar whose only code is predicates
+  that read no attribute is a code grammar, since they may call it.
+  `differential/parserbase` checks a superclass shaped like the PostgreSQL
+  grammar's against ANTLR's Go target.
 - **Faster:** the native TypeScript, Python and Java parsers run their SLL
   first pass in grammars with left recursion too, as the Go native flavor
   does, and parse again in LL mode only where that pass fails. Before, a

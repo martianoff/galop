@@ -26,10 +26,20 @@ import (
 // nativeRunsCode says whether the native flavor parses grammar g, compiled
 // to c, as a code grammar: one with code in its parser rules other than
 // semantic predicates that read no attribute, which the native parser's
-// rule functions evaluate as plain Go (see nativePredicates).
-func nativeRunsCode(g g4.Grammar, c atn.Compiled) bool =
-    HasCode(g, c) && !(c.Parser.Exists(_.Codes.ForAll((s) => s.Predicate && !g4.UsesAttributes(s.Body))) &&
-        g.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty()))
+// rule functions evaluate as plain Go (see nativePredicates). With a parser
+// superclass (superClass) any code is a code grammar's: the code may call
+// the superclass's methods, which only ANTLR's parser type has.
+func nativeRunsCode(g g4.Grammar, c atn.Compiled, superClass bool) bool =
+    HasCode(g, c) && (superClass || !(c.Parser.Exists(_.Codes.ForAll((s) => s.Predicate && !g4.UsesAttributes(s.Body))) &&
+        g.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty())))
+
+// parserSuperClass is the superClass option of g's parser, from the grammar
+// or a -D option: a parser or combined grammar's, as in ANTLR (a lexer
+// grammar's is its lexer's, see lexgen.LexerSuperClass).
+func parserSuperClass(g g4.Grammar, opts codegen.Options) Option[string] = g.Kind match {
+    case g4.LexerOnly() => None()
+    case _ => opts.Define("superClass").Filter(_ != "")
+}
 
 // Deferred actions. A code grammar whose only code is embedded actions that
 // cannot see the parser keeps its rule functions (see defers), and parses as
@@ -133,9 +143,10 @@ RUN}
 
 // nativeCodeProblems are why the native flavor cannot parse code grammar g:
 // options naming classes of ANTLR's runtime, which galop's types do not
-// extend (see parserProblems).
+// extend (see parserProblems). A parser superclass is supported: it embeds
+// galop's base parser (see nativeParserType).
 func nativeCodeProblems(g g4.Grammar) Array[string] {
-    val options = ArrayOf("superClass", "contextSuperClass", "TokenLabelType").Filter((o) => g.Options.Exists(_.Name == o))
+    val options = ArrayOf("contextSuperClass", "TokenLabelType").Filter((o) => g.Options.Exists(_.Name == o))
     if (options.IsEmpty()) EmptyArray[string]()
     else ArrayOf(s"Go target: the native flavor does not support the ${options.MkString(", ")} option${if (options.Size() > 1) "s" else ""} yet: the types it names extend ANTLR's runtime; flavor=antlr does")
 }
@@ -164,8 +175,11 @@ func symbolicNames(e env) string {
 }
 
 // nativeParserType is ANTLR's parser type and constants: the type embeds
-// galop's base parser, as ANTLR's embeds its BaseParser, and the grammar's
-// @members and @structmembers are ANTLR's.
+// galop's base parser, as ANTLR's embeds its BaseParser, or the grammar's
+// superclass in its place, as ANTLR's does, which must itself embed galop's
+// base parser (`*<X>BaseParser`, as ANTLR's superclass embeds
+// `*antlr.BaseParser`); and the grammar's @members and @structmembers are
+// ANTLR's.
 func nativeParserType(e env) string {
     val xp = e.names.ParserType()
     val x = e.exported()
@@ -178,7 +192,7 @@ func nativeParserType(e env) string {
         "// grammar's code: its methods parse a rule, running the code where ANTLR's",
         "// parser runs it, and the grammar's @members add to them.",
         s"type $xp struct {",
-        s"\t*${x}BaseParser$structMembers",
+        s"\t${e.superClass.GetOrElse(s"*${x}BaseParser")}$structMembers",
         "}",
         "",
         s"// New$xp makes a parser of the tokens of ts.",

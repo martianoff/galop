@@ -29,6 +29,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `preds/` | `Preds.g4`, a grammar with semantic predicates, and `Gate.g4`, one with side-effect-free predicates: the antlr and native flavors against ANTLR's Go parser (below) |
 | `lexcode/` | `LexCode.g4`, a grammar with code in its lexer and its parser rules, and `Order.g4`, which shows when lexer actions run: the native flavor against ANTLR's Go parser (below) |
 | `deferred/` | `gala.g4` with `{ Decls++ }` and Milvus's `Plan.g4` with `{ Names++ }`, derived at build time from the corpus copies: the native flavor, which defers these actions, against ANTLR's Go parser (below), and the performance gate's `gala-actions` and `plan-actions` inputs |
+| `parserbase/` | `Pg.g4`, a grammar with a parser superclass shaped like the PostgreSQL grammar's (`antlr/base.go`, and its port to the native flavor `native/base.go`): the native flavor against ANTLR's Go parser (below) |
 | `more/` | A split test grammar (`MoreLexer.g4`, `MoreParser.g4`) whose lexer can end the input inside a `more` token, when ANTLR's EOF token holds that token's text: both Go flavors against ANTLR's Go parser here, and the Python and TypeScript targets in `python/` and `typescript/` |
 | `caseless/` | `Caseless.g4`, a grammar written for a stream whose `LA` changes the input's case (ANTLR's `CaseChangingStream`): the antlr flavor's lexer and parser against ANTLR's Go ones, read through such streams; `//differential/python:caseless_test` does the same for the Python lexers |
 | `caseinsensitive/` | Lexer grammars with the `caseInsensitive` option: a test grammar (`CaseInsensitive.g4`) and the corpus's `SQLiteLexer.g4`, with inputs in mixed case (`caseinsensitive_inputs.txt`, `sqlite_inputs.txt`): both Go flavors against ANTLR's Go lexer here, and the Python and TypeScript lexers on the same inputs in `python/` and `typescript/` |
@@ -170,6 +171,11 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   [`lexcode/Order.g4`](lexcode/Order.g4), the documented difference in when
   lexer actions run: before the parse in galop, as the parser reads ahead
   in ANTLR.
+- `//differential/parserbase:parserbase_test` checks the native flavor on
+  [`parserbase/Pg.g4`](parserbase/Pg.g4), whose parser has a superclass
+  whose methods an action and a predicate call: what the methods see, in
+  order, the trees and the syntax errors, on valid programs and 3,000
+  mutants, and `ParseProg`'s first error.
 - `//differential/deferred:deferred_test` checks the native flavor's deferred
   actions on two grammars derived from corpus copies (`gala.g4` with
   `{ Decls++ }` and `Plan.g4` with `{ Names++ }`): that the recovering parse

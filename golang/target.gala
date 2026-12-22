@@ -61,7 +61,7 @@ func (t goTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[
 func (t goTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = flavorOf(opts, g) match {
     case Some(f) => nativePackageProblem(opts, f) match {
         case Some(problem) => ArrayOf(problem)
-        case None() => parserProblems(g, c, f, converterImport(opts, f).IsDefined()).AppendAll(lexgen.Problems(c, g.Channels, opts))
+        case None() => parserProblems(g, c, f, converterImport(opts, f).IsDefined(), parserSuperClass(g, opts).IsDefined()).AppendAll(lexgen.Problems(c, g.Channels, opts))
     }
     case None() => ArrayOf(unknownFlavor(opts))
 }
@@ -241,10 +241,11 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
                     guess.PlanFor(parser, compiled.Rules, an.Plans, an.Brackets) else guess.NoPlan(),
                 code = f match {
                     case ANTLRFlavor() if HasCode(in.Grammar, compiled) => Some(codeInfo(in.Grammar))
-                    case NativeFlavor(_) if nativeRunsCode(in.Grammar, compiled) => Some(codeInfo(in.Grammar))
+                    case NativeFlavor(_) if nativeRunsCode(in.Grammar, compiled, parserSuperClass(in.Grammar, opts).IsDefined()) => Some(codeInfo(in.Grammar))
                     case _ => None[codeInfo]()
                 },
                 preds = predicateInfo(in.Grammar, parser),
+                superClass = parserSuperClass(in.Grammar, opts),
             )
             val pkg = lexgen.PackageOf(opts)
             val file = grammar + ".g4"
@@ -269,13 +270,14 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
 // converter's aligner evaluates no predicate, so it could take an
 // alternative one rules out), arguments of a left-recursive rule, a rule
 // with more labels than a node can number, or rules whose entry points
-// would have the same name. Only the first kind found is reported.
-func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor, converter bool) Array[string] {
+// would have the same name. Only the first kind found is reported. With
+// superClass the grammar has a parser superclass (see nativeRunsCode).
+func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor, converter bool, superClass bool) Array[string] {
     if converter && c.Parser.Exists(_.Codes.Exists(_.Predicate)) {
         return ArrayOf("Go target: nativePackage: the converter to the native tree does not evaluate semantic predicates, which this grammar has")
     }
     val parserRules = g.Rules.Filter((r) => !r.IsLexer())
-    val native = f != ANTLRFlavor() && nativeRunsCode(g, c)
+    val native = f != ANTLRFlavor() && nativeRunsCode(g, c, superClass)
     if native && nativeCodeProblems(g).NonEmpty() {
         return nativeCodeProblems(g)
     }
