@@ -37,6 +37,12 @@ lists every merged pull request.
   antlr flavor on the corpus warm and in a fresh process
   (`corpus/…/antlrflavor-vs-antlr`).
 
+- **Fixed:** the Go antlr flavor's parser passed itself to the error
+  listeners as the recognizer, where ANTLR's passes its `*antlr.BaseParser`,
+  so a listener that asks for a `*antlr.BaseParser` found none. It now
+  passes its `BaseParser`, with ANTLR's state, context and current token, so
+  that what the listener asks of it is ANTLR's own answer. The lexer's twin
+  was fixed in 0.16.0.
 - **Faster:** the native TypeScript, Python and Java parsers run their SLL
   first pass in grammars with left recursion too, as the Go native flavor
   does, and parse again in LL mode only where that pass fails. Before, a
