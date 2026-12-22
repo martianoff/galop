@@ -1,6 +1,9 @@
 package perf
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestJudge(t *testing.T) {
 	b := Baseline{
@@ -64,5 +67,15 @@ func TestJudge(t *testing.T) {
 				t.Errorf("Failed = %v", Failed(fs))
 			}
 		})
+	}
+}
+
+func TestMarkdownNamesTheCPU(t *testing.T) {
+	md := Markdown(nil, Report{CPU: "AMD EPYC 7763 64-Core Processor"})
+	if !strings.HasPrefix(md, "CPU: AMD EPYC 7763 64-Core Processor\n\n| Measure") {
+		t.Errorf("Markdown = %q", md)
+	}
+	if md := Markdown(nil, Report{}); !strings.HasPrefix(md, "| Measure") {
+		t.Errorf("without a CPU, Markdown = %q", md)
 	}
 }

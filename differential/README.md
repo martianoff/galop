@@ -30,12 +30,14 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `lexcode/` | `LexCode.g4`, a grammar with code in its lexer and its parser rules, and `Order.g4`, which shows when lexer actions run: the native flavor against ANTLR's Go parser (below) |
 | `deferred/` | `gala.g4` with `{ Decls++ }` and Milvus's `Plan.g4` with `{ Names++ }`, derived at build time from the corpus copies: the native flavor, which defers these actions, against ANTLR's Go parser (below), and the performance gate's `gala-actions` and `plan-actions` inputs |
 | `parserbase/` | `Pg.g4`, a grammar with a parser superclass shaped like the PostgreSQL grammar's (`antlr/base.go`, and its port to the native flavor `native/base.go`): the native flavor against ANTLR's Go parser (below) |
+| `rulenames/` | `Names.g4`, whose rules are named like methods of the parsers' runtimes (`root`, `errors`, `getNumberOfSyntaxErrors`) and like the types the parsers embed (`namesParser`, `namesBaseParser`): both Go flavors against ANTLR's Go parser (below) |
 | `more/` | A split test grammar (`MoreLexer.g4`, `MoreParser.g4`) whose lexer can end the input inside a `more` token, when ANTLR's EOF token holds that token's text: both Go flavors against ANTLR's Go parser here, and the Python and TypeScript targets in `python/` and `typescript/` |
 | `caseless/` | `Caseless.g4`, a grammar written for a stream whose `LA` changes the input's case (ANTLR's `CaseChangingStream`): the antlr flavor's lexer and parser against ANTLR's Go ones, read through such streams; `//differential/python:caseless_test` does the same for the Python lexers |
 | `caseinsensitive/` | Lexer grammars with the `caseInsensitive` option: a test grammar (`CaseInsensitive.g4`) and the corpus's `SQLiteLexer.g4`, with inputs in mixed case (`caseinsensitive_inputs.txt`, `sqlite_inputs.txt`): both Go flavors against ANTLR's Go lexer here, and the Python and TypeScript lexers on the same inputs in `python/` and `typescript/` |
 | `milvus/` | Milvus's filter expressions (`exprs.json`, below) parsed by galop's native flavor of Milvus's `Plan.g4`, by ANTLR out of the box and by ANTLR as Milvus drives it: the performance gate's `milvus` input, and a test that galop builds ANTLR's tree for each |
 | `convert/` | For each test grammar and each corpus grammar with left-recursive rules: ANTLR's parser, both flavors and the converter, checked against each other (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
 | `lexdiff/` | galop's generated lexers (both flavors) against ANTLR's, token by token over the corpus; lexer benchmarks |
+| `literals/` | `Lit.g4`, whose literals ANTLR's code generators escape in their names (`'\\'`, `'é'`, `'\u00e9x'`): both Go flavors' literal names and syntax errors against ANTLR's (below); the Python and TypeScript tests use it too |
 | `python/` | galop's Python lexers and parsers, both flavors, against ANTLR's Python runtime (hermetic Python 3.12, `antlr4-python3-runtime` 4.13.1, and 4.7.2 for the antlr flavor on the oldest runtime it supports, the `_4_7_2` tests): the corpus and test grammars, `Commands.g4` for lexer commands, `Code.g4` for code in parser rules (what its actions see, the contexts and the errors, on `code_programs.txt` and 3,000 mutants, `code_test.py`), the GALA corpus, `bench`, the Python timing table, and `perfgate`, the Python performance gate (against `perf/python_baseline.json`) |
 | `typescript/` | galop's TypeScript lexers and parsers, both flavors, against ANTLR's TypeScript target on the `antlr4` runtime (4.13.2), with a hermetic Node.js (`rules_nodejs`) and the TypeScript compiler fetched from npm: the native flavor in `<name>_test` (`parser_test.mjs`), the antlr flavor against ANTLR's lexer, parser, listener and visitor in `<name>_antlr_test` (`antlr_parser_test.mjs`); SigNoz's filter grammar, the corpus and test grammars, the lexer grammars `Commands.g4` and `Modes.g4` (`lexer_test.mjs`, both flavors' lexers), `Neg.g4` (the known `~` set difference, see DESIGN), `Globals.g4` (tokens named like JavaScript globals), `Reserved.g4` (rules named like reserved words, collected by list labels) and, for the native flavor, `Code.g4` (code in parser rules: what its actions see, the contexts and the errors, on `code_programs.txt` and 3,000 mutants, `code_test.mjs`), the GALA corpus, Quint's grammar without its code on Quint's specifications and mutants of them; `bench`, the TypeScript timing table, against `antlr4` and antlr4ng, and `perfgate`, the TypeScript performance gate |
 | `java/` | galop's native Java lexers and parsers, and its antlr-flavor Java lexers and parsers, against ANTLR's Java lexers and parsers on ANTLR's Java runtime (4.13.2, from Maven), with rules_java's JDK: tokens (`TokensTest.java`, both flavors' lexers, the antlr flavor's with start and stop indexes, its constants, names and vocabulary) for the corpus and test grammars on galop-sample's sentences and mutants, the lexer grammars on their inputs and the GALA corpus; trees, the first syntax error, error recovery on every input (the recovered tree and every error) and the typed API (`ParserTest.java`) for the grammars the TypeScript parsers are checked on, the split grammars, `Globals.g4` (tokens named like the Java types the classes use, rules like `Node`'s methods), `Expected.g4` (the expected tokens the Java runtime reports after a sync that noted its state), `Literals.g4` (literal names with escapes) and the GALA corpus; the antlr flavor's lexer and parser against ANTLR's lexer, parser, listener and visitor on the same grammars and inputs (`AntlrParserTest.java`, `<grammar>_parser_antlr_test`: parse listener events and errors, every context, the walks and visits, `BailErrorStrategy`, the class's declarations), also for `JavaCodeParser.g4` behind a lexer with code and a superclass (`JavaCodeLexer.g4`); the antlr flavor's lexers of grammars with code against ANTLR's (`ActionsTest.java`); `perfgate`, the Java performance gate, both flavors |
@@ -146,6 +148,10 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
 - `//differential/errors:errors_test` checks both flavors' syntax errors against
   ANTLR's on mutations of programs in [`errors/Errors.g4`](errors/Errors.g4), a
   grammar galop decides without runtime prediction.
+- `//differential/literals:literals_test` checks both flavors' literal names
+  for [`literals/Lit.g4`](literals/Lit.g4) against ANTLR's lexer's and
+  parser's, and their syntax errors, whose "expecting" shows the names, on
+  every sequence of up to three tokens.
 - `//differential/attrs:attrs_test` checks that the antlr flavor runs the code
   of [`attrs/Attrs.g4`](attrs/Attrs.g4) as ANTLR's Go parser does: what each
   action sees, in order, the tree, the start rule's return value and the
@@ -173,9 +179,18 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   in ANTLR.
 - `//differential/parserbase:parserbase_test` checks the native flavor on
   [`parserbase/Pg.g4`](parserbase/Pg.g4), whose parser has a superclass
-  whose methods an action and a predicate call: what the methods see, in
+  whose methods an action and a predicate call, and a rule `pgBaseParser`
+  whose method hides the field the superclass embeds galop's base parser
+  in: what the methods see, in
   order, the trees and the syntax errors, on valid programs and 3,000
   mutants, and `ParseProg`'s first error.
+- `//differential/rulenames:rulenames_test` checks both Go flavors on
+  [`rulenames/Names.g4`](rulenames/Names.g4), whose rules are named like
+  methods of the parsers' runtimes or like the types the parsers embed,
+  which the rules' methods take as in ANTLR's parser: the actions run, the trees and the syntax errors of the
+  rules' methods, of the native `ParseRootWithRecovery` (which runs the rule
+  once) and of each flavor's `ParseRoot`, on valid programs and 2,000
+  mutants.
 - `//differential/deferred:deferred_test` checks the native flavor's deferred
   actions on two grammars derived from corpus copies (`gala.g4` with
   `{ Decls++ }` and `Plan.g4` with `{ Names++ }`): that the recovering parse

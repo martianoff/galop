@@ -192,7 +192,7 @@ func run() int {
 		files[in] = filepath.Join(dir, in+".txt")
 		check(corpus.WriteSamples(files[in], inputs[in]))
 	}
-	r := perf.Report{Counters: measureCounters(files), Ratios: map[string]float64{}, Info: map[string]float64{}}
+	r := perf.Report{Counters: measureCounters(files), Ratios: map[string]float64{}, Info: map[string]float64{}, CPU: perf.CPUModel()}
 	if *times {
 		for _, in := range inputNames {
 			measureTimes(r, inputs[in], in, files[in])
@@ -409,14 +409,18 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 					r.Ratios[key+"galop-vs-"+ref] = medianRatio(ms["native"], ms[ref])
 				}
 			}
-			if slices.Contains(timed, "lexer") {
-				// The lexer's warm time is the floor every parse pays; its
-				// first pass is too short to time well, so both of galop's
-				// times are compared with the warm one.
-				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / median(warmMS["lexer"])
-			} else {
+			switch {
+			case !slices.Contains(timed, "lexer"):
 				// A lexer workload: the antlr flavor against ANTLR too.
 				r.Ratios[key+"antlrflavor-vs-antlr"] = medianRatio(ms["antlrflavor"], ms["antlr"])
+			case when == "warm":
+				// The lexer's warm time is the floor every parse pays; its
+				// first pass is too short to time well, so both of galop's
+				// times are compared with the warm one: the warm time round
+				// by round, as with ANTLR, the first pass with the median.
+				r.Ratios[key+"galop-vs-lexer"] = medianRatio(ms["native"], warmMS["lexer"])
+			default:
+				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / median(warmMS["lexer"])
 			}
 		}
 	}

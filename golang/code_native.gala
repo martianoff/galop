@@ -188,17 +188,17 @@ func nativeParserType(e env) string {
     val rules = e.rules.Map((r) => s"\t${e.names.RuleConst(r.Name)} = ${r.Index}")
     val structMembers = parserAction(g, "structmembers").Map((b) => "\n\t// Grammar author supplied members of the instance struct\n" + b).GetOrElse("")
     ArrayOf(
-        s"// $xp is the parser of the ${e.names.Grammar} grammar as ANTLR's Go target generates it, with the",
+        baseAlias(e) + s"// $xp is the parser of the ${e.names.Grammar} grammar as ANTLR's Go target generates it, with the",
         "// grammar's code: its methods parse a rule, running the code where ANTLR's",
         "// parser runs it, and the grammar's @members add to them.",
         s"type $xp struct {",
-        s"\t${e.superClass.GetOrElse(s"*${x}BaseParser")}$structMembers",
+        s"\t${e.superClass.GetOrElse(s"*${e.baseField()}")}$structMembers",
         "}",
         "",
         s"// New$xp makes a parser of the tokens of ts.",
         s"func New$xp(ts *${x}Tokens) *$xp {",
         s"\tthis := new($xp)",
-        s"\tthis.${x}BaseParser = ${e.pfx}NewBaseParser(ts, this)",
+        s"\tthis.${e.baseFieldPath()} = ${e.pfx}NewBaseParser(ts, this)",
         "\treturn this",
         "}",
         "",
@@ -209,6 +209,42 @@ func nativeParserType(e env) string {
     ).AppendAll(tokens).AppendAll(ArrayOf(")", "", s"// $xp rules.", "const (")).AppendAll(rules)
         .AppendAll(ArrayOf(")", "", e.rules.Map((r) => nativeCodeEntry(e, r)).MkString("\n"))).MkString("\n")
 }
+
+// baseField is the name of the field the parser type of e, a native code
+// grammar's, embeds galop's base parser in: the base's type name
+// (`ExprBaseParser`), which a superclass embeds, or where a rule's method
+// would have that name, an alias of it that no method of the parser has
+// (see baseAlias).
+func (e env) baseField() string = uniqueField(e, e.exported() + "BaseParser")
+
+// baseFieldPath is how New<X>Parser reaches the base parser's field: by its
+// name, promoted from a superclass, or where a rule's method hides it there,
+// through the superclass's field.
+func (e env) baseFieldPath() string = e.superClass match {
+    case Some(sc) if e.baseField() != e.exported() + "BaseParser" => s"${embeddedName(sc)}.${e.exported()}BaseParser"
+    case Some(_) => e.exported() + "BaseParser"
+    case None() => e.baseField()
+}
+
+// baseAlias declares baseField's alias where it is one and the parser embeds
+// it (with no superclass), followed by a blank line; "" otherwise.
+func baseAlias(e env) string = e.superClass match {
+    case None() if e.baseField() != e.exported() + "BaseParser" =>
+        s"// ${e.baseField()} is ${e.exported()}BaseParser under a name no method of ${e.names.ParserType()} has.\ntype ${e.baseField()} = ${e.exported()}BaseParser\n\n"
+    case _ => ""
+}
+
+// uniqueField is name, or name with as many underscores appended as make it
+// no name of a method the parser type of e has (a rule's method, its Parse
+// method), as ANTLR appends one to a reserved word.
+func uniqueField(e env, name string) string =
+    if (e.rules.Exists((r) => e.names.RuleMethod(r.Name) == name || "Parse" + e.names.RuleMethod(r.Name) == name)) uniqueField(e, name + "_")
+    else name
+
+// embeddedName is the name of the field a struct embedding type t has: t's
+// name without a pointer or a package (`*pkg.Base` gives `Base`).
+func embeddedName(t string) string =
+    ArrayFromSlice(strings.Split(strings.TrimPrefix(t, "*"), ".")).LastOption().GetOrElse(t)
 
 // parserAction is the body of g's named action name for the parser (`@name`
 // or `@parser::name`), if any.
@@ -405,14 +441,14 @@ func nativeCodeFunctions(e env) string {
     val tok = s"*${e.exported()}CommonToken"
     val actions = e.parser.Codes.Filter((c) => !c.Predicate).ZipWithIndex().Map((ci) => {
         val c = ci.V1
-        s"\tcase ${ci.V2}:\n\t\t${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Body))}"
+        s"\tcase ${ci.V2}:\n\t\t${typedLocalctx(e, c.Rule, "localctx", c.Body, "\t\t").GetOrElse("")}${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Body))}"
     })
     // Before a rule's @after, ANTLR's rulePostamble sets the context's stop
     // token, which the action may read.
     val ruleActions = (name string, prefix string) => e.rules.Collect((ir) => {
         val r = e.grammarRule(ir.Index)
         r.Actions().Find(_.Name == name).Map((a) =>
-            s"\tcase ${ir.Index}:\n\t\t$prefix${strings.TrimSpace(translated(e, ir.Index, g4.RuleScope(r), e.names.Context(r.Name), a.Body))}")
+            s"\tcase ${ir.Index}:\n\t\t$prefix${typedLocalctx(e, ir.Index, "localctx", a.Body, "\t\t").GetOrElse("")}${strings.TrimSpace(translated(e, ir.Index, g4.RuleScope(r), e.names.Context(r.Name), a.Body))}")
     })
     val code = (c atn.CodeSite, text string) => strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), text))
     val tests = e.preds.ZipWithIndex().Map((pi) => s"\tcase ${pi.V2}:\n\t\treturn ${code(pi.V1.Site, pi.V1.Site.Body)}")
@@ -427,7 +463,7 @@ func nativeCodeFunctions(e env) string {
         if (decls.IsEmpty()) s"\tcase ${r.Index}:\n\t\treturn $ctor(p, parent, invoking)"
         else {
             val calls = callSites(e).Filter((c) => calleeOf(e, c.State) == r.Index).Map((c) =>
-                s"\t\tcase ${c.State}:\n\t\t\tlocalctx := parent\n\t\t\t_ = localctx\n\t\t\treturn $ctor(p, parent, invoking, ${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Args.Text))})")
+                s"\t\tcase ${c.State}:\n\t\t\t${callerLocalctx(e, c)}return $ctor(p, parent, invoking, ${strings.TrimSpace(translated(e, c.Rule, e.codeScope(c.Rule, c.Alt), e.altCtx(c.Rule, c.Alt), c.Args.Text))})")
             val zeros = decls.Map((d) => s"*new(${goType(d.Type)})").MkString(", ")
             s"\tcase ${r.Index}:\n" + (if (calls.IsEmpty()) "" else s"\t\tswitch call {\n${calls.MkString("\n")}\n\t\t}\n") +
                 s"\t\tif call == -1 && p.entry != nil {\n\t\t\treturn p.entry(parent, invoking)\n\t\t}\n\t\treturn $ctor(p, parent, invoking, $zeros)"
@@ -566,7 +602,7 @@ func ParseMETHOD(ts *@X@TokensCOMMAPARAMS) (HANDLE, error) {DEFERPARSE
 	if _, err := p.ParseMETHOD(PASS); err != nil {
 		return HANDLE{}, err
 	}
-	return HANDLE{p.Root()}, nil
+	return HANDLE{p.galopRoot()}, nil
 }
 
 // ParseMETHODWithRecovery is ParseMETHOD that recovers from syntax errors as
@@ -574,7 +610,7 @@ func ParseMETHOD(ts *@X@TokensCOMMAPARAMS) (HANDLE, error) {DEFERPARSE
 func ParseMETHODWithRecovery(ts *@X@TokensCOMMAPARAMS) (HANDLE, []@X@ParseError) {DEFERRECOVER
 	p := NewXP(ts)
 	p.METHOD(PASS)
-	return HANDLE{p.Root()}, p.Errors()
+	return HANDLE{p.galopRoot()}, p.galopErrors()
 }
 `, "METHOD", e.names.RuleMethod(r.Name), "IFACE", e.names.ContextInterface(r.Name), "XP", e.names.ParserType(),
         "RULE", r.Name, "INDEX", s"${r.Index}", "COMMA", if (params == "") "" else ", ", "PARAMS", params, "PASS", pass,

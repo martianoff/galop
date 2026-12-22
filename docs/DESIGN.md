@@ -49,11 +49,20 @@ galop's contract is "the same grammar means the same thing as in ANTLR 4":
   one literal (with at most two commands) and have no type yet. A rule with
   such a command that is not one literal defines no token, and a parser rule
   that uses its name gets warning 125. A lexer grammar numbers its
-  `tokens {}` names before its rules. Literal names (`'+'`) are written as
-  ANTLR's code generator writes them: the escapes of `n`, `r`, `t`, `b`, `f`,
-  `u` and the backslash are kept, and other escapes lose their backslash
-  (`'\''` is named `'''`). Generated code can therefore consume tokens from an
-  ANTLR-generated lexer and vice versa.
+  `tokens {}` names before its rules. Literal names (`'+'`) hold what ANTLR's
+  generated code holds (`atn.LiteralName`): the escapes of `n`, `r`, `t`,
+  `b` and `f` stay a backslash and the letter (`'\n'` is two characters),
+  `\\` is a backslash (`'\\'` is named `'\'`), a code point given as a `\u`
+  escape, or outside printable ASCII, is an escape with upper-case hex
+  digits (`'é'` and `'\u00e9'` are named `'\u00E9'`), and other escapes lose
+  their backslash (`'\''` is named `'''`). A code point past the BMP is
+  `\U0001F600` in Go and Python, and its surrogates' escapes `\uD83D\uDE00`
+  in Java and TypeScript (`atn.LiteralNameUTF16`). There galop differs:
+  ANTLR's Java and TypeScript code holds the first escape and then the low
+  surrogate itself, which no Go string can hold. `differential/literals`
+  checks the Go names against ANTLR's, and the Python and TypeScript tests
+  check theirs on the same grammar. Generated code can therefore consume
+  tokens from an ANTLR-generated lexer and vice versa.
 - **Decisions and alternative numbers** come from an ATN built the way ANTLR builds
   it (`atn/build.gala`): an optional block's alternatives and its exit share one
   decision; a loop has its own enter/exit (or repeat/exit) decision; a non-greedy
@@ -1231,7 +1240,10 @@ its outer alternative, which says what the code there resolves against.
 use the same templates (`ctx(a)` is `localctx.(*XContext)` for the nearest
 labeled alternative's context, a getter for a label, a nil-checking closure
 for a token's property), the contexts are ANTLR's generated types and the
-`@members` are ANTLR's parser's, in the same package. Two orders matter, and
+`@members` are ANTLR's parser's, in the same package. Code that names
+`localctx` itself sees it with the type ANTLR's rule function declares it
+with, the rule's context interface (`IExprContext`); in a call's arguments it
+is the caller's. Both Go flavors rebind it so, only in code that names it. Two orders matter, and
 the walk keeps both:
 
 ```mermaid
@@ -1312,8 +1324,11 @@ place of the `antlr.` package (`ExprParserRuleContext` for
   its rule methods (`p.Expr(args)`) take the rule's arguments and return
   the rule's context, as ANTLR's do; the parse recovers from syntax errors,
   and `p.Errors()` and `p.Root()` are its errors and its native tree, built
-  together with the contexts. `p.ParseExpr(args)` stops at the first syntax
-  error, once the code ANTLR runs before reporting it has run.
+  together with the contexts (`p.ExprBaseParser.Errors()` and
+  `p.ExprBaseParser.Root()` where a rule's method takes the name; see
+  [Code generation](#code-generation-codegen-golang)). `p.ParseExpr(args)`
+  stops at the first syntax error, once the code ANTLR runs before reporting
+  it has run.
   `ParseExpr(ts, args)` and `ParseExprWithRecovery(ts, args)` return the
   native tree, as for a grammar without code; the `Expr` method is new, so a
   rule whose name it shares with another entry point (`parseX` and `x`) is
@@ -1417,7 +1432,10 @@ and its constructor sets `this.BaseParser = antlr.NewBaseParser(input)`, so
 `Base` must embed `*antlr.BaseParser`. galop's `ExprParser` embeds `Base` in
 place of galop's base parser, `*ExprBaseParser` (`<X>BaseParser`, with the
 native flavor's prefix `X`), and `NewExprParser` sets `this.ExprBaseParser`,
-so `Base` embeds `*ExprBaseParser`. The superclass's methods run on the
+so `Base` embeds `*ExprBaseParser`, always by that name. Where a rule's
+method has that name too (rule `exprBaseParser`), as ANTLR's parser allows,
+it hides the promoted field, and `NewExprParser` sets
+`this.Base.ExprBaseParser` instead. The superclass's methods run on the
 parser the code sees: `p.Method()` in an action or a predicate calls them.
 They read what ANTLR's API gives on galop's types (`GetTokenStream().LT(1)`,
 `GetCurrentToken`, `GetParserRuleContext`, the contexts' getters, `GetText`).
@@ -2205,7 +2223,17 @@ A superclass often overrides `NextToken`/`nextToken` (to insert tokens, or to
 track the last token) and calls the runtime's. So in the `antlr` flavors the
 lexer leaves the token loop to the runtime, as ANTLR's does: it has no
 `NextToken`, and replaces only the simulator, the lexer's `Interpreter`
-(Go) or `_interp` (Python, TypeScript, Java). `BaseLexer.NextToken`/`Lexer.nextToken` call its
+(Go) or `_interp` (Python, TypeScript, Java). In Go the constructor sets
+`l.Interpreter`, as ANTLR's does, to the `*antlr.LexerATNSimulator` galop's
+simulator embeds, which keeps the line and column and consumes code points,
+and then `BaseLexer`'s `Interpreter` to galop's simulator. So a superclass
+that declares an `Interpreter` field of its own, as PHP's `PHPLexerBase`
+does, finds a simulator in it at the lexer's line and column, as with
+ANTLR's lexer; only matching on it differs, since its ATN has no token rules
+and the matches are `BaseLexer`'s simulator's. `differential/superclass`'s
+superclass declares such a field, records its line and column after each
+token, and hands it to `BaseLexer` when `BaseLexer`'s is nil, as PHP's does.
+`BaseLexer.NextToken`/`Lexer.nextToken` call its
 `Match`/`match` as they call ANTLR's `LexerATNSimulator`: it runs one match on
 the DFA from the input's position, runs the token's commands, actions and
 predicates on the lexer (through its methods, so a superclass's overrides of
@@ -2735,7 +2763,12 @@ flowchart LR
   strategy cancels at. A failed prediction or precedence predicate is still
   reported first (the rule's except clause reports it before the strategy's
   recover cancels), and its message lexes the whole input, which reports
-  every lexer error before it.
+  every lexer error before it. Otherwise ANTLR's stream has read only to the
+  token the parse stopped at, and its lexer reports the later errors when
+  the stream is read on (`fill()` after the exception). So the bail cuts the
+  filled stream back to that token, and the lexer hands out the rest again
+  as the stream reads on, reporting each later error as it hands out the
+  token it was made at.
 - A grammar with code in its parser rules, which the antlr flavor does not
   run, gets a subclass that is ANTLR's parser, unchanged, with the reasons in
   the module's docstring (the native flavor runs it).
@@ -2769,7 +2802,8 @@ exception with its offending state and expected tokens, offending token, and
 the parser's state and expected tokens), every context (class, start and stop
 tokens, invoking state, exception, labels, children, error nodes and made-up
 tokens), the stream's position and the number of syntax errors; and with
-`BailErrorStrategy`, the errors and the exception. It first checks every
+`BailErrorStrategy`, the errors and the exception, then the lexer's errors
+and the stream's size after filling the stream. It first checks every
 state the walk can be at against ANTLR's ATN.
 
 The parser module names no ANTLR version: it subclasses the parser of
@@ -3198,11 +3232,10 @@ its tables and runtime follow the TypeScript ones; what differs is below.
 - The tables are strings decoded when the class loads, as the lexer's are;
   the token sets are tables by token type.
 - `LITERAL_NAMES` and the token names in error messages hold literal names
-  as ANTLR's Java code holds them (`lexgen.JavaLiteralValue`): the escapes
-  of `n`, `r`, `t`, `b` and `f` kept (`'\n'` is a backslash and an `n`, as
-  ANTLR's error messages show it), `\\` a backslash, and a code point given
-  as a `\u` escape, or outside printable ASCII, as `\u` and four upper-case
-  hex digits (`'\u00E9'`). `differential/java/Literals.g4` checks them.
+  as ANTLR's Java code holds them (`atn.LiteralNameUTF16`, see "Token types"
+  under [Compatibility with ANTLR](#compatibility-with-antlr)): `'\n'` is a
+  backslash and an `n`, as ANTLR's error messages show it, and `'é'` is
+  `'\u00E9'`. `differential/java/Literals.g4` checks them.
 
 ANTLR's Java runtime reports errors and recovers as its JavaScript one does
 (a loop's sync copies the expected set, so the Python runtime's leak is not
@@ -3424,6 +3457,38 @@ silently keeps the second definition: in Go's native flavor rules `x` and
 `xWithRecovery` (both give `ParseXWithRecovery`), in its antlr flavor `x` and
 `parseX` (`ParseX`), in Python `x` and `x_with_recovery`
 (`parse_x_with_recovery`), in TypeScript `x` and `xWithRecovery`.
+
+A Go rule's method may have the name of a method of the parser's runtime,
+as in ANTLR, whose parser's rule method then shadows `BaseParser`'s: rule
+`root` gives the native parser's `Root` method, which parses the rule, and
+`errors` its `Errors`. galop's own code reads the tree and errors through
+the base's unexported `galopRoot` and `galopErrors`, which no rule's
+method, exported, can hide, so `ParseRoot` and `ParseRootWithRecovery`
+return the parser's tree and errors and run the rule once;
+`p.ExprBaseParser.Root()` is the tree for a caller. The native parser is the
+contexts' `GetParser()`, an `ExprRecognizer`, whose methods are those of
+ANTLR's `antlr.Parser`, so a rule named like another of its methods
+(`getNumberOfSyntaxErrors`) still parses. The antlr flavor's parser answers
+`GetExpectedTokens`, `IsExpectedToken`, `GetExpectedTokensWithinCurrentRule`
+and `GetNumberOfSyntaxErrors` itself (see
+[Code in parser rules](#code-in-parser-rules)), but not one a rule's method
+takes. A rule named like a method of ANTLR's `antlr.Parser`
+(`getTokenStream`) does not compile in ANTLR's Go target, nor in galop's
+code flavors.
+
+galop's parser embeds a type ANTLR's does not: the antlr flavor's ANTLR's
+`ExprParser`, a native code grammar's galop's base parser `ExprBaseParser`.
+A rule whose method has that type's name (`exprParser`, `exprBaseParser`),
+which ANTLR accepts, would clash with the embedded field, so there the
+parser embeds the type under an alias with an underscore appended, more
+while a method of the parser has the name (`type ExprBaseParser_ =
+ExprBaseParser`, and `p.ExprBaseParser_.Root()` is the tree). The type
+keeps its name, which a superclass embeds (see "A parser's superclass"
+under [Code in parser rules](#code-in-parser-rules)). `differential/rulenames`
+checks both flavors against ANTLR on rules named `root`, `errors`,
+`getNumberOfSyntaxErrors`, `getExpectedTokensWithinCurrentRule`,
+`inContext`, `getInvokingContext`, `namesParser` and `namesBaseParser`, and
+`differential/parserbase` a superclass grammar with a rule `pgBaseParser`.
 
 ### The native tree
 

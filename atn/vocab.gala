@@ -1,9 +1,12 @@
 package atn
 
 import (
+    "regexp"
+    "strconv"
     "strings"
 
     . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
 
     "github.com/martianoff/galop/g4"
 )
@@ -56,22 +59,68 @@ func (v Vocabulary) Display(t int) string =
     else v.LiteralName(t).GetOrElse(v.Name(t))
 
 // LiteralName is the literal name of type t, if it has a literal, as ANTLR's
-// generated code lists it (see LiteralName).
+// generated Go and Python code holds it (see LiteralName).
 func (v Vocabulary) LiteralName(t int) Option[string] = v.Literals.GetOption(t).FlatMap((o) => o).Map(LiteralName)
 
-// LiteralName is the literal name of literal body lit, as ANTLR's code generator
-// writes it (Target.getTargetStringLiteralFromANTLRStringLiteral): quoted, with
-// the escapes of n, r, t, b, f, u and the backslash kept, and the backslash of
-// any other escape dropped, so the body of `'\''` is named `'''`.
-func LiteralName(lit string) string {
-    val (body, _) = ArrayFromSlice(strings.Split(lit, "")).FoldLeft(("", false), (acc, c) => acc match {
-        case (s, true) if strings.Contains("nrtbfu\\", c) => (s + "\\" + c, false)
-        case (s, true) => (s + c, false)
-        case (s, false) if c == "\\" => (s, true)
-        case (s, _) => (s + c, false)
+// LiteralNameUTF16 is the literal name of type t, if it has a literal, as
+// ANTLR's generated Java and TypeScript code holds it (see LiteralNameUTF16).
+func (v Vocabulary) LiteralNameUTF16(t int) Option[string] = v.Literals.GetOption(t).FlatMap((o) => o).Map(LiteralNameUTF16)
+
+// LiteralName is the literal name of literal body lit as ANTLR's generated Go
+// and Python code holds it: the string
+// Target.getTargetStringLiteralFromANTLRStringLiteral writes with
+// escapeSpecial, read back. It is quoted; the escapes of n, r, t, b and f
+// stay a backslash and the letter; `\\` is a backslash; a code point given as
+// a `\u` escape, or outside printable ASCII, is an escape with upper-case hex
+// digits (`\u00E9`, past the BMP `\U0001F600`); and any other escape loses
+// its backslash, so the body of `'\''` is named `'''`.
+func LiteralName(lit string) string = literalName(lit, (c) =>
+    if (c > 0xFFFF) "\\U" + hexDigits(c, 8) else "\\u" + hexDigits(c, 4))
+
+// LiteralNameUTF16 is LiteralName as ANTLR's Java and TypeScript code holds
+// it: a code point past the BMP is its two surrogates' `\u` escapes
+// (`\uD83D\uDE00`), where ANTLR's code holds the first escape and then the
+// low surrogate itself, which a Go string cannot (see docs/DESIGN.md).
+func LiteralNameUTF16(lit string) string = literalName(lit, utf16Escape)
+
+// utf16Escape is code point c as `\u` escapes: one, or past the BMP one per
+// surrogate.
+func utf16Escape(c int) string =
+    if (c > 0xFFFF) utf16Escape(0xD800 + ((c - 0x10000) >> 10)) + utf16Escape(0xDC00 + ((c - 0x10000) & 0x3FF))
+    else "\\u" + hexDigits(c, 4)
+
+// hexDigits is c in upper-case hex, padded with zeros to width digits.
+func hexDigits(c int, width int) string {
+    val h = strings.ToUpper(strconv.FormatInt(int64(c), 16))
+    strings.Repeat("0", width - h.Size()) + h
+}
+
+// literalEscape matches what LiteralName rewrites in a literal's body: an
+// escape, or a code point outside printable ASCII.
+val literalEscape = regexp.MustCompile(`(?s)\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|.)|[^\x20-\x7e]`)
+
+// literalName is LiteralName with esc writing a code point as an escape.
+func literalName(lit string, esc func(int) string) string {
+    val body = literalEscape.ReplaceAllStringFunc(lit, (m) => m match {
+        case "\\\\" => "\\"
+        case _ if strings.HasPrefix(m, "\\u{") => esc(hexNumber(strings.TrimSuffix(strings.TrimPrefix(m, "\\u{"), "}")))
+        case _ if strings.HasPrefix(m, "\\u") => esc(hexNumber(strings.TrimPrefix(m, "\\u")))
+        case _ if strings.HasPrefix(m, "\\") => escaped(strings.TrimPrefix(m, "\\"), esc)
+        case _ => esc(int(ArrayFromSlice(ToRunes(m)).Head()))
     })
     s"'$body'"
 }
+
+// escaped is the name of the escape of c, which is neither a backslash nor
+// u: n, r, t, b and f keep their backslash, any other code point loses it.
+func escaped(c string, esc func(int) string) string = c match {
+    case "n" | "r" | "t" | "b" | "f" => "\\" + c
+    case _ if literalEscape.MatchString(c) => esc(int(ArrayFromSlice(ToRunes(c)).Head()))
+    case _ => c
+}
+
+// hexNumber is the number hex digits h spell.
+func hexNumber(h string) int = Try(strconv.ParseInt(h, 16, 32)).Map((v) => int(v)).GetOrElse(0)
 
 // BuildVocabulary numbers the tokens of g the way ANTLR does. A combined
 // grammar with the tokenVocab option whose lexer defines no token (no lexer

@@ -5,6 +5,45 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** in the Go target, code in parser rules that names `localctx`
+  saw it as a `ParserRuleContext`, not with the rule's context interface
+  (`IExprContext`) that ANTLR's generated rule function gives it, so code that
+  passed it where that type is wanted did not compile, in both flavors. It
+  now has ANTLR's type in actions, `@init`, `@after` and a call's arguments
+  (the caller's there). `differential/attrs` covers each.
+- **Fixed:** the Python `antlr` flavor under `BailErrorStrategy` never
+  reported the lexer's errors after the token the parse stopped at when the
+  token stream was filled afterwards: galop had lexed the whole input before
+  the parse, so `fill()` read nothing more. ANTLR's stream has read only to
+  that token, and its lexer reports the later errors as `fill()` reads on;
+  galop's now does the same. The Python differential tests fill the stream
+  after each bail and compare the lexer's errors and the stream's size.
+- **Fixed:** literal names in the Go, Python and TypeScript targets now hold
+  what ANTLR's generated code holds, in the lexers' and parsers' lists and in
+  error messages. `'\\'` was named `'\\'` where ANTLR names it `'\'`, and
+  `'é'` or `'\u00e9'` kept as written where ANTLR writes `'\u00E9'` (a code
+  point past the BMP is `'\U0001F600'` in Go and Python).
+  `differential/literals` checks the Go names against ANTLR's; the Python and
+  TypeScript tests check theirs on the same grammar.
+- **Fixed:** in the Go target's native flavor, a grammar with code and a rule
+  named `root` or `errors` did not compile, because the rule's method hid
+  the parser's `Root` or `Errors` tree accessor from galop's entry points.
+  For `root`, `ParseRootWithRecovery` also ran the rule a second time where
+  it meant to read the tree. The native parser's `ExprRecognizer` asked for a
+  `GetNumberOfSyntaxErrors` that ANTLR's `antlr.Parser` does not have. In the
+  antlr flavor, a rule named `getNumberOfSyntaxErrors` or
+  `getExpectedTokensWithinCurrentRule` declared its method twice. Each now
+  compiles and parses as in ANTLR. So does a rule whose method has the name
+  of the type the parser embeds (`exprParser` in the antlr flavor,
+  `exprBaseParser` in a native code grammar), which galop's parser then
+  embeds under an alias (`ExprBaseParser_`); a superclass still embeds
+  `*ExprBaseParser`. `differential/rulenames` checks both flavors against
+  ANTLR's Go target.
+- **Fixed:** the Go antlr flavor's lexer compiles with a superclass that
+  declares its own `Interpreter` field, as PHP's `PHPLexerBase` does for
+  ANTLR's constructor to set. As ANTLR's constructor does, the lexer's now
+  sets that field, to the ANTLR simulator its own simulator embeds (the line,
+  column and `Consume`), and runs its matches in `BaseLexer`'s.
 - **Added:** a parser's superclass in the Go target's native flavor: the
   `superClass` option of a parser or combined grammar, which the flavor
   rejected, makes the parser type embed the superclass, as ANTLR's Go target
