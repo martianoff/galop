@@ -68,7 +68,7 @@ def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng
             cmd = """
                 set -e
                 out=$(RULEDIR)/{name}_{flavor}_out
-                "$(JAVA)" -jar $(location {jar}) -Dlanguage=TypeScript -no-listener \
+                "$(JAVA)" -jar $(location {jar}) -Dlanguage=TypeScript -encoding UTF-8 -no-listener \
                     -Xexact-output-dir -o "$$out" {grammars}
                 cp {files} $(RULEDIR)/{name}/{flavor}_ts/
                 rm -rf "$$out"
@@ -132,7 +132,7 @@ def ts_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = []):
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_aflavor_out
-            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -listener -visitor \
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -encoding UTF-8 -listener -visitor \
                 -Xexact-output-dir -o "$$out" {grammars}
             $(location //cmd/galop) -Dlanguage=TypeScript -Dflavor=antlr -Xexact-output-dir -o "$$out" {grammars}
             cp {files} $(RULEDIR)/{name}/aflavor_ts/
@@ -427,7 +427,7 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -no-listener \
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -encoding UTF-8 -no-listener \
                 -Xexact-output-dir -o "$$out" $(location {grammar})
             cp "$$out"/{module}.ts $@
             rm -rf "$$out"
@@ -543,7 +543,7 @@ def ts_flavor_lexer_test(name, grammar, grammar_name, script, args = [], defines
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_antlr_out
-            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -no-listener \
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=TypeScript -encoding UTF-8 -no-listener \
                 -Xexact-output-dir -o "$$out" $(location {grammar})
             sed "s|from './{base}';|from './{base}.js';|" "$$out"/{g}.ts > $@
             rm -rf "$$out"
