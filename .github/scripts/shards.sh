@@ -13,7 +13,8 @@
 # every test under it outside the Python, TypeScript and Java areas, so a test
 # in a new package lands in one of those two rather than in no shard. Python
 # and TypeScript split by name: the tests of the antlr flavor (named *antlr*)
-# and the rest.
+# and the rest, and Python's rest again into the tests named *parser* and the
+# others.
 set -euo pipefail
 
 TESTS="tests(//...) except attr(tags, '\\bmanual\\b', //...)"
@@ -23,7 +24,8 @@ query() {
   local py="tests(//differential/python/...)" ts="tests(//differential/typescript/...)"
   case "$1" in
   differential) echo "($TESTS) intersect (tests(//differential/...) - $py - $ts - tests(//differential/java/...))" ;;
-  python) echo "($TESTS) intersect ($py - attr(name, antlr, $py))" ;;
+  python) echo "($TESTS) intersect ($py - attr(name, antlr, $py) - attr(name, parser, $py))" ;;
+  parsers-python) echo "($TESTS) intersect (attr(name, parser, $py) - attr(name, antlr, $py))" ;;
   antlr-python) echo "($TESTS) intersect attr(name, antlr, $py)" ;;
   typescript) echo "($TESTS) intersect ($ts - attr(name, antlr, $ts))" ;;
   antlr-typescript) echo "($TESTS) intersect attr(name, antlr, $ts)" ;;
@@ -33,7 +35,7 @@ query() {
   esac
 }
 
-SHARDS="core differential python antlr-python typescript antlr-typescript java"
+SHARDS="core differential python parsers-python antlr-python typescript antlr-typescript java"
 
 case "${1:-}" in
 targets)
