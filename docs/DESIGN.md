@@ -2967,9 +2967,8 @@ flowchart LR
   set when its parent finishes, the root's when the parse ends, so contexts
   of an SLL pass that fails or of an item the parse retries are dropped
   without trace. Each call site stays monomorphic. Where the SLL pass fails,
-  the input mostly has a syntax error, so the LL pass builds a tree, cheaper
-  to give up than contexts; in the rare case it is valid, the replay builds
-  the contexts from it.
+  the LL pass makes contexts too: on valid input SLL cannot parse (one
+  Quint specification in ten) that costs less than a tree and a replay.
 - **`BailErrorStrategy`**: the bail replay finds the error, and the parser's
   own strategy throws: its `recover` for a failed prediction or predicate
   (reported first, as ANTLR's rule reports it), its `recoverInline` for a
