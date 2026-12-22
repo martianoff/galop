@@ -34,9 +34,10 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `convert/` | For each test grammar and each corpus grammar with left-recursive rules: ANTLR's parser, both flavors and the converter, checked against each other (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
 | `lexdiff/` | galop's generated lexers (both flavors) against ANTLR's, token by token over the corpus; lexer benchmarks |
 | `python/` | galop's Python lexers and parsers, both flavors, against ANTLR's Python runtime (hermetic Python 3.12, `antlr4-python3-runtime` 4.13.1, and 4.7.2 for the antlr flavor on the oldest runtime it supports, the `_4_7_2` tests): the corpus and test grammars, `Commands.g4` for lexer commands, `Code.g4` for code in parser rules (what its actions see, the contexts and the errors, on `code_programs.txt` and 3,000 mutants, `code_test.py`), the GALA corpus, `bench`, the Python timing table, and `perfgate`, the Python performance gate (against `perf/python_baseline.json`) |
-| `typescript/` | galop's TypeScript lexers and parsers, both flavors, against ANTLR's TypeScript target on the `antlr4` runtime (4.13.2), with a hermetic Node.js (`rules_nodejs`) and the TypeScript compiler fetched from npm: the native flavor in `<name>_test` (`parser_test.mjs`), the antlr flavor against ANTLR's lexer, parser, listener and visitor in `<name>_antlr_test` (`antlr_parser_test.mjs`); SigNoz's filter grammar, the corpus and test grammars, the lexer grammars `Commands.g4` and `Modes.g4` (`lexer_test.mjs`, both flavors' lexers), `Neg.g4` (the known `~` set difference, see DESIGN), `Globals.g4` (tokens named like JavaScript globals) and, for the native flavor, `Code.g4` (code in parser rules: what its actions see, the contexts and the errors, on `code_programs.txt` and 3,000 mutants, `code_test.mjs`), the GALA corpus; `bench`, the TypeScript timing table, against `antlr4` and antlr4ng |
+| `typescript/` | galop's TypeScript lexers and parsers, both flavors, against ANTLR's TypeScript target on the `antlr4` runtime (4.13.2), with a hermetic Node.js (`rules_nodejs`) and the TypeScript compiler fetched from npm: the native flavor in `<name>_test` (`parser_test.mjs`), the antlr flavor against ANTLR's lexer, parser, listener and visitor in `<name>_antlr_test` (`antlr_parser_test.mjs`); SigNoz's filter grammar, the corpus and test grammars, the lexer grammars `Commands.g4` and `Modes.g4` (`lexer_test.mjs`, both flavors' lexers), `Neg.g4` (the known `~` set difference, see DESIGN), `Globals.g4` (tokens named like JavaScript globals), `Reserved.g4` (rules named like reserved words, collected by list labels) and, for the native flavor, `Code.g4` (code in parser rules: what its actions see, the contexts and the errors, on `code_programs.txt` and 3,000 mutants, `code_test.mjs`), the GALA corpus, Quint's grammar without its code on Quint's specifications and mutants of them; `bench`, the TypeScript timing table, against `antlr4` and antlr4ng, and `perfgate`, the TypeScript performance gate |
 | `java/` | galop's native Java lexers and parsers, and its antlr-flavor Java lexers and parsers, against ANTLR's Java lexers and parsers on ANTLR's Java runtime (4.13.2, from Maven), with rules_java's JDK: tokens (`TokensTest.java`, both flavors' lexers, the antlr flavor's with start and stop indexes, its constants, names and vocabulary) for the corpus and test grammars on galop-sample's sentences and mutants, the lexer grammars on their inputs and the GALA corpus; trees, the first syntax error, error recovery on every input (the recovered tree and every error) and the typed API (`ParserTest.java`) for the grammars the TypeScript parsers are checked on, the split grammars, `Globals.g4` (tokens named like the Java types the classes use, rules like `Node`'s methods), `Expected.g4` (the expected tokens the Java runtime reports after a sync that noted its state), `Literals.g4` (literal names with escapes) and the GALA corpus; the antlr flavor's lexer and parser against ANTLR's lexer, parser, listener and visitor on the same grammars and inputs (`AntlrParserTest.java`, `<grammar>_parser_antlr_test`: parse listener events and errors, every context, the walks and visits, `BailErrorStrategy`, the class's declarations), also for `JavaCodeParser.g4` behind a lexer with code and a superclass (`JavaCodeLexer.g4`); the antlr flavor's lexers of grammars with code against ANTLR's (`ActionsTest.java`); `perfgate`, the Java performance gate, both flavors |
 | `signoz/` | SigNoz's filter expressions (`exprs.json`, below), the TypeScript benchmark's input for `FilterQuery.g4` |
+| `quint/` | Quint's grammar and every Quint specification in its repository (below), and `plain/Quint.g4`, the grammar with its code stripped out at build time: the TypeScript differential tests' and performance gate's `quint` inputs |
 | `cmd/treedump` | Print each file's tree (ANTLR's `ToStringTree`) |
 | `cmd/difftest` | Compare two parsers over a corpus; exit 1 on any mismatch |
 | `cmd/bench` | Lexer and parser timings, warm and in a fresh process |
@@ -182,6 +183,22 @@ MIT): every literal that ANTLR's parse of SigNoz's `FilterQuery.g4` accepts
 without an error and that holds a comparison or function token, sorted and
 without duplicates. They are test data, not edited by hand; to refresh them,
 extract them again from a newer SigNoz.
+
+## Quint's grammar and specifications
+
+[`quint/Quint.g4`](quint/Quint.g4) and the 220 specifications under
+[`quint/specs/`](quint/specs) are verbatim copies from
+[informalsystems/quint](https://github.com/informalsystems/quint)
+(`quint/src/generated/Quint.g4`, and every `.qnt` file of the repository with
+its path, `main` at `6cd3bec2`, Apache-2.0; see
+[`quint/NOTICE.md`](quint/NOTICE.md)). Some are test fixtures with syntax
+errors, which the differential tests parse too. The grammar
+has left-recursive rules (`expr`, `type`) and code: an `@header` action, actions
+that report errors, and a rule parameter. The native TypeScript parser runs no
+code yet, so `//differential/quint:quint_plain` strips the code out at build
+time (`strip_code.mjs`) and the tests parse that grammar; its rules and
+alternatives are Quint's. To refresh the files, copy them again from a newer
+Quint.
 
 ## Plugging in a parser
 

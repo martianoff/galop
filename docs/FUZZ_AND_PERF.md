@@ -570,7 +570,19 @@ Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
   `parseQueryWithRecovery`, with the lexer's errors merged, is timed against
   ANTLR's parsers in SLL mode with ANTLR's default error strategy, which
   recover and report every error as galop's does;
-- **gala:** every third file of the GALA corpus.
+- **gala:** every third file of the GALA corpus;
+- **quint:** the Quint specifications in Quint's repository (220 files, the
+  ones without a syntax error kept), with Quint's grammar without its code (`differential/quint`, see the
+  [differential README](../differential/README.md#quints-grammar-and-specifications)).
+  Its rules `expr` and `type` are left-recursive, and its decisions meet SLL
+  conflicts that only full-context prediction settles, so the parser's speed
+  rests on the SLL first pass (see
+  [design](DESIGN.md#why-the-first-pass-is-exact)). 18 of the files fail
+  ANTLR's SLL stage, and its LL rerun dominates ANTLR's time;
+- **quint-sll:** the same files, keeping those both ANTLR runtimes parse in SLL
+  mode without an error (199), so that ANTLR's time is its SLL parse alone.
+  Without the first pass in left-recursive grammars galop took about 2.5
+  times ANTLR's SLL time here.
 
 It keeps the inputs every timed engine parses without a syntax error (for
 signoz-errors, those every engine finds an error in), writes a report in the Go gate's format, and `//differential/cmd/perfjudge` judges it
@@ -586,6 +598,11 @@ with the [rules](#the-baselines-rules) the other gates use.
   flavor runs on (on signoz-errors, with ANTLR's default error strategy). An
   input with a ratio worse than its baseline is timed again, and judged on the
   better of the two.
+- **A fixed bar for quint:** `quint/w1/warm/native-vs-fastest` and
+  `quint-sll/w1/warm/native-vs-fastest` must be at most 1, galop no slower
+  than ANTLR's SLL-then-LL route, and than ANTLR's SLL parse where it
+  succeeds, whatever the baseline's ratios, as the Go gate's
+  `flow/w1/warm/galop-vs-antlr`.
 - **Counters, within 20%:** `native/<input>/bytes-per-pass` and
   `antlrflavor/<input>/bytes-per-pass`, the bytes galop's native parser or
   antlr flavor allocates on the JavaScript heap in one warm pass (lexing included),

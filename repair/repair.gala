@@ -19,11 +19,14 @@ import (
 // whether any parse may repair (GrammarRepairable); RepairableEntries are the
 // rules (by index) that end with EOF and that no rule they call can call
 // again: a call of the entry rule inside itself is where full-context merges
-// can drop the empty context ANTLR's LL prediction ends with.
+// can drop the empty context ANTLR's LL prediction ends with. RunsCode says
+// whether the grammar runs code while parsing (an embedded action or a
+// semantic predicate).
 struct Plan(
     LeftRecursion leftrec.LeftRecursion,
     RepairableGrammar bool,
     RepairableEntries HashSet[int],
+    RunsCode bool,
 )
 
 // PlanFor works out the plan of grammar g compiled to c, once: its left
@@ -38,12 +41,23 @@ func PlanFor(g g4.Grammar, c atn.Compiled) Plan {
     val entries = rules.FoldLeft(EmptyHashSet[int](), (acc, r) =>
         if (EndsWithEOF(rules, r) && !reaches(calls, calls.Get(r.Index), r.Index, EmptyHashSet[int]())) acc.Add(r.Index)
         else acc)
-    Plan(lr, GrammarRepairable(rules, lr), entries)
+    Plan(lr, GrammarRepairable(rules, lr), entries, runsCode(rules))
 }
 
 // Repairs says whether a parse that starts at rule may repair a failed SLL
 // parse.
 func (p Plan) Repairs(rule int) bool = p.RepairableGrammar && p.RepairableEntries.Contains(rule)
+
+// SLLFirst says whether a parse that starts at rule may run an SLL first pass
+// that takes the smallest alternative left at an SLL conflict, and rerun in
+// LL mode only when that pass fails, as the Python, TypeScript and Java
+// native parsers do (their _SLL_FIRST): the entry rule is a repairable one
+// (it ends with EOF and cannot be called again from inside itself) and the
+// grammar runs no code, which a failed pass would run once more than ANTLR.
+// Left recursion does not stop it, as it stops a repair: a pass that parses
+// the whole input has built the LL tree there too (docs/DESIGN.md, "Why the
+// first pass is exact", on left recursion).
+func (p Plan) SLLFirst(rule int) bool = !p.RunsCode && p.RepairableEntries.Contains(rule)
 
 // BracketsOff says why runtime prediction must read tokens only, never a
 // bracketed group as one symbol, if it must: -Xno-brackets (noBrackets), or no

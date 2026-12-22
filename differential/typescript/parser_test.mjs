@@ -33,6 +33,10 @@
 //
 // It exits 1 on any mismatch, or when no input is valid.
 //
+// With --mutant-rounds=A-B, the sentences' mutants are made in rounds A to B,
+// round r from seed r (round 1 alone by default), so that a long run can be
+// split over tests.
+//
 // With --negated-sets, ANTLR's runtime is compared with IntervalSet.removeRange
 // corrected. The JavaScript runtime's drops the whole complement of a `~` set
 // whose first run starts at token type 1 and spans two types or more, so its
@@ -48,7 +52,10 @@ import { CharStreams, CommonTokenStream, DFA, ErrorListener, Interval, IntervalS
 
 const argv = process.argv.slice(2);
 const negatedSets = argv.includes("--negated-sets");
-const [antlrDir, galopDir, grammar, base, start, samplePath, ...files] = argv.filter((a) => a !== "--negated-sets");
+// --mutant-rounds=A-B makes rounds A to B of mutants of the sentences, round r
+// from seed r, where round 1 alone is the default.
+const [firstRound, lastRound] = (argv.find((a) => a.startsWith("--mutant-rounds="))?.split("=")[1] ?? "1-1").split("-").map(Number);
+const [antlrDir, galopDir, grammar, base, start, samplePath, ...files] = argv.filter((a) => !a.startsWith("--"));
 
 const load = async (dir, name, query = "") => import(pathToFileURL(join(dir, name + ".js")).href + query);
 const Lexer = (await load(antlrDir, grammar + "Lexer")).default;
@@ -484,7 +491,10 @@ function apiProblems(tree, root) {
 
 const sentences = samples(samplePath);
 let inputs = sentences.map((s, i) => ["sample " + i, s]);
-inputs = inputs.concat(mutants(sentences, random(1)).map((s, i) => ["mutant " + i, s]));
+for (let r = firstRound; r <= lastRound; r++) {
+  const name = r === 1 ? "mutant " : "mutant " + r + ".";
+  inputs = inputs.concat(mutants(sentences, random(r)).map((s, i) => [name + i, s]));
+}
 for (let i = 0; i + 1 < sentences.length; i += 2) {
   inputs.push(["pair " + i / 2, sentences[i] + "\n" + sentences[i + 1]]);
 }

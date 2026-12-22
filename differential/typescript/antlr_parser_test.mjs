@@ -67,7 +67,10 @@ import {
 import * as runtime from "antlr4";
 
 const argv = process.argv.slice(2);
-const [dir, grammar, base, start, samplePath, ...files] = argv.filter((a) => a !== "--negated-sets");
+// --mutant-rounds=A-B makes rounds A to B of mutants of the sentences, round r
+// from seed r, where round 1 alone is the default (as in parser_test.mjs).
+const [firstRound, lastRound] = (argv.find((a) => a.startsWith("--mutant-rounds="))?.split("=")[1] ?? "1-1").split("-").map(Number);
+const [dir, grammar, base, start, samplePath, ...files] = argv.filter((a) => !a.startsWith("--"));
 if (argv.includes("--negated-sets")) {
   // IntervalSet.removeRange corrected: it removes the interval v (its stop
   // exclusive) from each interval it overlaps.
@@ -416,7 +419,10 @@ function mutants(sentences, rnd) {
 
 const sentences = samples(samplePath);
 let inputs = sentences.map((s, i) => ["sample " + i, s]);
-inputs = inputs.concat(mutants(sentences, random(1)).map((s, i) => ["mutant " + i, s]));
+for (let r = firstRound; r <= lastRound; r++) {
+  const name = r === 1 ? "mutant " : "mutant " + r + ".";
+  inputs = inputs.concat(mutants(sentences, random(r)).map((s, i) => [name + i, s]));
+}
 for (let i = 0; i + 1 < sentences.length; i += 2) {
   inputs.push(["pair " + i / 2, sentences[i] + "\n" + sentences[i + 1]]);
 }

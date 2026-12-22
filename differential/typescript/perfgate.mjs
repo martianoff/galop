@@ -10,7 +10,9 @@
 // <start rule> <ANTLR dir> <antlr4ng dir> <galop dir> <antlr flavor dir>
 // <inputs>. The inputs are
 // those every timed engine parses without a syntax error, or, for inputs
-// "mutants:..." (see engines.mjs), those every engine finds an error in.
+// "mutants:..." (see engines.mjs), those every engine finds an error in; for
+// inputs "sll:...", only those ANTLR's parsers also parse in SLL mode without
+// an error, so that ANTLR's time is its SLL parse's alone.
 //
 // Engines: ANTLR's TypeScript parsers on the antlr4 and antlr4ng runtimes, each
 // in two stages (SLL with BailErrorStrategy, then LL where that fails), its
@@ -124,7 +126,11 @@ const baseline = JSON.parse(readFileSync(flags.baseline, "utf8"));
 const r = { counters: {}, ratios: {}, info: {} };
 
 for (let i = 0; i + 9 <= workloads.length; i += 9) {
-  const [name, grammar, base, start, antlrDir, ngDir, galopDir, flavorDir, spec] = workloads.slice(i, i + 9);
+  const [name, grammar, base, start, antlrDir, ngDir, galopDir, flavorDir, given] = workloads.slice(i, i + 9);
+  // "sll:<inputs>" keeps the inputs both ANTLR runtimes parse in SLL mode
+  // without an error, where their two stages are their SLL parse alone.
+  const sllOnly = given.startsWith("sll:");
+  const spec = sllOnly ? given.slice("sll:".length) : given;
   const withErrors = spec.startsWith("mutants:");
   let runs;
   if (withErrors) {
@@ -134,7 +140,11 @@ for (let i = 0; i + 9 <= workloads.length; i += 9) {
     const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
     runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1], antlrflavor: all[5][1] };
   }
-  const texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
+  let texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
+  if (sllOnly) {
+    const sll = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
+    texts = texts.filter((t) => sll[0][1](t) === 0 && sll[1][1](t) === 0);
+  }
   r.counters["native/" + name + "/files"] = texts.length;
 
   measureTimes(name, runs, texts, rounds, r);

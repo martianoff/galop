@@ -124,6 +124,7 @@ passes:
 | SigNoz, one 100 KB query | 564 ms | 15 ms | 348 ms | 22 ms | 6.1 ms (2.4×) | 17 ms (0.9×) |
 | CEL expressions (300 inputs, 141 KB) | 83 ms | 59 ms | 115 ms | 89 ms | 17 ms (3.5×) | 67 ms (0.9×) |
 | GALA compiler corpus (721 inputs, 1.8 MB) | 47.3 s | 1.62 s | 30.1 s | 1.56 s | 224 ms (6.9×) | 577 ms (2.8×) |
+| Quint specifications (217 inputs, 917 KB) | 16.6 s | 2.27 s | 8.13 s | 1.43 s | 62 ms (23×) | 147 ms (15×) |
 
 The `antlr` flavor's speed-ups are against `antlr4`, SLL then LL: it runs
 on that runtime. It parses with galop and then builds ANTLR's contexts with
@@ -133,6 +134,13 @@ corpus, about as fast on SigNoz's queries and CEL, and slower on SigNoz's
 short expressions. Against ANTLR as it runs by default (LL), the flavor is
 20× to 80× faster on SigNoz's inputs and the GALA corpus (ANTLR's LL parse
 of CEL is nearly as fast as its SLL one).
+
+The Quint row is Quint's grammar with its code stripped out, on every
+specification in Quint's repository; 18 of them fail ANTLR's SLL stage, and its
+LL rerun is most of ANTLR's time there. On the 199 that ANTLR's SLL stage
+parses, ANTLR's SLL parse takes about 130 ms and galop 35 ms. Before galop ran
+an SLL first pass in left-recursive grammars it took 865 ms on all 217, and
+324 ms on the 199.
 
 ANTLR's TypeScript parsers run in LL mode unless the program switches them to
 SLL, as SigNoz's front end does not: against that default, galop is 55× to
