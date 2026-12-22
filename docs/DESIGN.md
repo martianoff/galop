@@ -788,19 +788,51 @@ bounds.
 
 A start state that collects semantic predicates depends on their values,
 and no later state collects any, so the cache keys such a start state by the
-values of the predicates its closure took as well. Full-context prediction
-evaluates a predicate at once, with the input at the decision's first
-token, and a failing one stops its path, so the closure is the same for the
-same key and the same values. An entry records which predicates its closure
-took and what they evaluated to; a lookup evaluates those, and takes the
-entry where all of them agree. Where no entry agrees, the cache computes the
-start state with the values known so far; a predicate it meets with no value
+values of the predicates its closure took as well. An entry records the
+predicates its closure took, in the order it first reached them, and what
+they evaluated to; a lookup evaluates them in that order, and takes an entry
+where all of them agree. Where no entry agrees, the cache computes the start
+state with the values known so far; a predicate it meets with no value
 stops that computation, and the parser evaluates it and the computation runs
 again. The parser evaluates predicates only outside the cache's lock, since a
-predicate's code may parse with the same grammar. A lookup evaluates each
-predicate the entry took once, where ANTLR evaluates it on every path of the
+predicate's code may parse with the same grammar.
+
+Why an entry whose values agree holds the start state ANTLR computes:
+ANTLR's full-context closure (`closure` from `computeStartState`, the only
+one that collects predicates) evaluates a predicate where it reaches it, in
+`predTransition`: it seeks the input to the decision's first token and calls
+`evaluate(parser, outerContext)`, which passes `outerContext`, the context of
+the rule invocation the decision is in, to `Sempred` when the predicate
+refers to the rule's attributes or `$ctx` (it is context-dependent), and
+nil otherwise. A context-dependent predicate is collected only at depth 0,
+in the decision's own rule invocation; one met in a rule the closure entered
+or returned to is passed as true, without evaluation. A predicate that fails
+ends its path, and one that holds continues it. So the closure is a function
+of the key (decision, precedence, call stack) and of the values of the
+predicates it reaches, and of nothing else: what a predicate reads, the
+parser's fields, the input at the decision or `outerContext`, only reaches
+the closure through its value. galop's `PFXFullStart` runs at the decision's
+first token and evaluates a predicate with `sempred`, under the parser's
+current context, which is `outerContext`, so it computes the values ANTLR's
+closure would. Now take an entry whose recorded values agree with these. A
+closure under the current values runs as the recorded one did up to the
+first predicate it reaches; that predicate is the entry's first, and its
+value agrees, so the two go on alike up to the next, and so on: the closure
+reaches the entry's predicates and no other, and ends with the entry's
+configurations. Because the outer context and the input reach the key only
+through the values, the key need not hold them, and a parser whose
+predicates read its own state can share the cache with another whose
+predicates give other values. The same argument says where a lookup stops:
+where answers agrees with an entry's first n predicates, ANTLR's closure
+reaches the next, so the lookup evaluates that one, and no predicate past the
+first that disagrees, which ANTLR's closure would not reach. A lookup
+evaluates each predicate once, where ANTLR evaluates it on every path of the
 closure that meets it, so counts of evaluations differ, as they already do
-(see [Semantic predicates](#semantic-predicates)). Through 0.16.0 such start
+(see [Semantic predicates](#semantic-predicates)). `differential/preds`
+checks this on `Flip.g4`, whose predicates take other values from one
+statement to the next under the same call stack, read the input and a rule's
+argument, and guard one another, on one goroutine and on eight that share
+the cache, against ANTLR with a DFA per parse. Through 0.16.0 such start
 states were not cached. PostgreSQL's grammar (grammars-v4) checks
 `OnlyAcceptableOps()` at the end of every expression, so 64% of its
 full-context predictions on its 213 examples ran uncached. Lexing included,

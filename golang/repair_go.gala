@@ -450,8 +450,12 @@ func (g *PFXFullGen) replace() {
 
 // start is g's start state for the key (d, prec, stack), whose hash is h,
 // whose predicates have the values answers gives (see PFXPredictor), or
-// nil. need lists the predicates an entry of the key took that answers
-// has no value for. It adds nothing, so it may run under the read lock.
+// nil. An entry lists its predicates in the order its closure reached them,
+// so where answers agrees with the first n, a closure with answers' values
+// reaches the next too; need lists the first predicate of each entry that
+// answers has no value for, past those it agrees with, which are the ones
+// ANTLR's closure evaluates. It adds nothing, so it may run under the read
+// lock.
 func (g *PFXFullGen) start(h uint64, d int, prec int32, stack []int32, answers []int8) (st *PFXDFAState, need []int32) {
 	i, ok := g.starts[h]
 	for ; ok && i >= 0; i = g.startList[i].next {
@@ -462,14 +466,15 @@ func (g *PFXFullGen) start(h uint64, d int, prec int32, stack []int32, answers [
 		match := true
 		for _, code := range g.preds[e.predFrom:e.predTo] {
 			k := code >> 1
-			switch v := answers[k]; {
-			case v == 0:
-				match = false
+			if v := answers[k]; v == 0 {
 				if !slices.Contains(need, k) {
 					need = append(need, k)
 				}
-			case int32(v-1) != code&1:
 				match = false
+				break
+			} else if int32(v-1) != code&1 {
+				match = false
+				break
 			}
 		}
 		if match {
