@@ -89,7 +89,8 @@ func plainParserBody(e penv) string {
     val setKeys = setDefs.Map(_.String())
     val setNames = (s atn.IntervalSet) => s"_SET${setKeys.IndexOf(s.String())}"
     val items = e.rules.Exists((r) => itemsIn(e, r))
-    val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) itemMethod else "")
+    val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) itemMethod else "") +
+        (if (e.antlr) treeFinishers(e) else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
     val setCode = setDefs.ZipWithIndex().Map((si) => s"const _SET${si.V2} = _tset([${si.V1.Values().MkString(", ")}]);").MkString("\n")
     val ruleConsts = e.rules.Map((r) => s"export const RULE_${r.Name} = ${r.Index};").MkString("\n")
@@ -179,9 +180,15 @@ func emitRule(e penv, r atn.RuleIR, setName func(atn.IntervalSet) string) string
     val altArg = if (altLabels.NonEmpty()) "alt" else "0"
     ArrayOf(s"  _r${r.Index}($params): number {", s"    // ${r.Name}", "    const mark = this.nk;", "    const start = this.pos;", "    const labs = this.labs.length;")
         .AppendAll(locals).AppendAll(body)
-        .Append(s"    return this._finish(${r.Index}, $altArg, start, mark, labs);")
+        .Append(s"    return ${finishCall(e, r.Index, altArg)};")
         .Append("  }").MkString("\n") + "\n"
 }
+
+// finishCall finishes the node of rule: in the antlr flavor through the
+// rule's own method, which _CtxParser overrides to make the rule's context
+// (see ctxFinishers).
+func finishCall(e penv, rule int, altArg string) string =
+    if (e.antlr) s"this._fin$rule($altArg, start, mark, labs)" else s"this._finish($rule, $altArg, start, mark, labs)"
 
 // scope is what emitting a rule's steps needs: the rule, its label names
 // (a label's number is its position plus one), its alternative labels and
@@ -320,7 +327,7 @@ func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
         val altArg = if (sc.AltLabels.NonEmpty()) "alt" else "0"
         val store = left.Map((l) => ArrayOf(s"${ind}this.nodeLabel[prev] = ${sc.Labels.IndexOf(l.Name) + 1};")).GetOrElse(EmptyArray[string]())
         val setAlt = if (sc.AltLabels.NonEmpty()) ArrayOf(s"${ind}alt = ${label.Map((l) => sc.AltLabels.IndexOf(l) + 1).GetOrElse(0)};") else EmptyArray[string]()
-        ArrayOf(s"${ind}prev = this._finish(${sc.Rule}, $altArg, start, mark, labs);")
+        ArrayOf(s"${ind}prev = ${finishCall(e, sc.Rule, altArg)};")
             .AppendAll(store).Append(s"${ind}this._add(prev);").AppendAll(setAlt)
     }
     case atn.ReplaceContext(label) => ArrayOf(s"${ind}alt = ${sc.AltLabels.IndexOf(label) + 1};")

@@ -79,6 +79,7 @@ func EmitTypeScript(d DFA, grammar string, className string, channels Array[stri
     val body = if (code) tsAntlrCodeLexer(d, named, superClass, if (combined) grammar + "Lexer" else grammar) else tsLexerTemplate
     fill(
         body,
+        "@CLASSES@", classArray(m.Classes.Size()),
         "@CLASS@", className,
         "@GRAMMAR@", grammar,
         "@GRAMMARFILE@", grammar + ".g4",
@@ -86,6 +87,16 @@ func EmitTypeScript(d DFA, grammar string, className string, channels Array[stri
         "@CONSTS@", consts,
         "@NAMES@", names,
     ) + tables
+}
+
+// classArray is the typed array the lexer keeps the input classes of a
+// grammar with numClasses classes in: the narrowest that holds them. For a
+// short input it costs about what a plain array does; for a long one it
+// costs less to fill, and an Int32Array more than a byte array.
+func classArray(numClasses int) string = numClasses match {
+    case n if n <= 256 => "Uint8Array"
+    case n if n <= 65536 => "Uint16Array"
+    case _ => "Int32Array"
 }
 
 // trimNulls drops the trailing nulls of a name list, as ANTLR's lists end at
@@ -160,7 +171,9 @@ export default class @CLASS@ extends Lexer {
 @NAMES@
   // The input classes of the stream's code points, the stream they were read
   // from, and the code points they were read from (null when read through LA).
-  private _galopClasses: Int32Array = new Int32Array(0);
+  // The classes are the narrowest typed array that holds them (see
+  // classArray in emit_typescript.gala).
+  private _galopClasses: @CLASSES@ = new @CLASSES@(0);
   private _galopInput: _Input | null = null;
   private _galopData: number[] | null = null;
 
@@ -232,6 +245,7 @@ val tsNextTokenTemplate = `  /**
       this._galopClasses = direct ? _cpClasses(input.data!) : _laClasses(input);
     }
     const classes = this._galopClasses;
+    const data = this._galopData;
     const n = input.size;
     const interp = this._interp as unknown as _Sim;
     // The position is kept in locals and written to the input stream and the
@@ -271,12 +285,23 @@ val tsNextTokenTemplate = `  /**
           }
         }
         // Count lines as ANTLR's lexer does: one after each "\n".
-        for (let i = at; i < end; i++) {
-          if (this._galopCodePoint(input, i) === 10) {
-            line++;
-            column = 0;
-          } else {
-            column++;
+        if (data !== null) {
+          for (let i = at; i < end; i++) {
+            if (data[i] === 10) {
+              line++;
+              column = 0;
+            } else {
+              column++;
+            }
+          }
+        } else {
+          for (let i = at; i < end; i++) {
+            if (this._galopCodePoint(input, i) === 10) {
+              line++;
+              column = 0;
+            } else {
+              column++;
+            }
           }
         }
         if (ttype === 0) {
@@ -351,8 +376,8 @@ val tsLexerTailTemplate = `  // _galopCodePoint is the stream's code point i.
 }
 
 // _cpClasses is the input class of each code point of data, by index.
-function _cpClasses(data: readonly number[]): Int32Array {
-  const out = new Int32Array(data.length);
+function _cpClasses(data: readonly number[]): @CLASSES@ {
+  const out = new @CLASSES@(data.length);
   for (let i = 0; i < data.length; i++) {
     out[i] = _classOf(data[i]);
   }
@@ -362,9 +387,9 @@ function _cpClasses(data: readonly number[]): Int32Array {
 // _laClasses is the input class of each code point of input as its LA gives
 // it, which is what ANTLR's lexer matches; the input's position is left
 // where it was.
-function _laClasses(input: _Input): Int32Array {
+function _laClasses(input: _Input): @CLASSES@ {
   const at = input.index;
-  const out = new Int32Array(input.size);
+  const out = new @CLASSES@(input.size);
   for (let i = 0; i < input.size; i++) {
     input.seek(i);
     const c = input.LA(1);

@@ -220,7 +220,7 @@ const _TREE_METHODS = [
 
 // _Tables is what the build needs of a parser class, looked up once: each
 // rule's start state in ANTLR's ATN, and whether the class builds contexts
-// with the runtime's own methods, so that _Direct may build them without
+// with the runtime's own methods, so that _CtxParser may make them without
 // calling them.
 interface _Tables {
   readonly start: readonly number[];
@@ -338,130 +338,6 @@ function _chain(tree: Tree, node: number, rule: number): number[] {
     break;
   }
   return chain.reverse();
-}
-
-// _Direct builds ANTLR's contexts for a native tree without syntax errors,
-// for a parser without parse listeners: the contexts and their fields are
-// what _Build leaves, without calling the parser's methods for each node and
-// token. calls holds each node a rule call made's invoking state; state is
-// the parser's state after the outermost rule, if it is left-recursive.
-class _Direct {
-  readonly p: _Any;
-  readonly tables: _Tables;
-  readonly tree: Tree;
-  readonly calls: readonly number[];
-  readonly antlr: readonly _Any[];
-  readonly labels: Map<number, [number, number][]>;
-  // before is the token before the parse's first, the stop token of a node
-  // that ends before it.
-  readonly before: _Any;
-  state: number;
-
-  constructor(parser: _Any, tables: _Tables, tree: Tree, calls: readonly number[]) {
-    this.p = parser;
-    this.tables = tables;
-    this.tree = tree;
-    this.calls = calls;
-    this.antlr = tree.tokens.antlr;
-    this.labels = _labelsByNode(tree);
-    this.before = parser._input.LT(-1);
-    this.state = parser.state;
-  }
-
-  stop(node: number): _Any {
-    const i = this.tree.stop[node];
-    return i >= 0 ? this.antlr[i] : this.before;
-  }
-
-  // context is a rule's context, or its labeled alternative's, as ANTLR
-  // makes it.
-  context(rule: number, alt: number, parent: _Any, invoking: number, start: _Any): _Any {
-    const classes = _CONTEXTS[rule];
-    if (alt === 0) {
-      const ctx: _Any = new classes[0](this.p, parent, invoking);
-      ctx.start = start;
-      return ctx;
-    }
-    // What a labeled alternative's context copies from the rule's (copyFrom).
-    return new classes[alt](this.p, { parentCtx: parent, invokingState: invoking, start: start, stop: null, children: null });
-  }
-
-  kids(node: number, ctx: _Any, first: number): void {
-    const tree = this.tree;
-    const rule = tree.rule[node];
-    const labs = this.labels.get(node);
-    const list = tree.kidList;
-    for (let j = tree.kidStart[node] + first; j < tree.kidStart[node + 1]; j++) {
-      const k = list[j];
-      if (k >= 0) {
-        const child = this.build(k, ctx, this.calls[k]);
-        if (tree.nodeLabel[k] !== 0) {
-          _setLabel(this.p, ctx, rule, tree.nodeLabel[k], child);
-        }
-        continue;
-      }
-      const tok = this.antlr[-1 - k];
-      ctx.addTokenNode(tok);
-      if (labs !== undefined) {
-        for (const [t, lab] of labs) {
-          if (t === -1 - k) {
-            _setLabel(this.p, ctx, rule, lab, tok);
-          }
-        }
-      }
-    }
-  }
-
-  build(node: number, parent: _Any, invoking: number): _Any {
-    const tree = this.tree;
-    const rule = tree.rule[node];
-    if (_RECURSIVE[rule] !== 0) {
-      return this.buildRecursive(node, rule, parent, invoking);
-    }
-    const ctx = this.context(rule, tree.alt[node], parent, invoking, this.antlr[tree.start[node]]);
-    if (parent !== null) {
-      parent.addChild(ctx);
-    }
-    this.kids(node, ctx, 0);
-    ctx.stop = this.stop(node);
-    return ctx;
-  }
-
-  buildRecursive(node: number, rule: number, parent: _Any, parentState: number): _Any {
-    const tree = this.tree;
-    const chain = _chain(tree, node, rule);
-    const start = this.tables.start[rule];
-    const primary = chain[0];
-    let ctx = this.context(rule, tree.alt[primary], parent, parentState, this.antlr[tree.start[primary]]);
-    this.kids(primary, ctx, 0);
-    ctx.stop = this.stop(primary);
-    for (let i = 1; i < chain.length; i++) {
-      const n = chain[i];
-      const prev = ctx;
-      ctx = this.context(rule, tree.alt[n], parent, parentState, null);
-      const left = tree.nodeLabel[chain[i - 1]];
-      if (left !== 0) {
-        _setLabel(this.p, ctx, rule, left, prev);
-      }
-      // pushNewRecursionContext
-      prev.parentCtx = ctx;
-      prev.invokingState = start;
-      prev.stop = this.stop(chain[i - 1]);
-      ctx.start = prev.start;
-      ctx.addChild(prev);
-      this.kids(n, ctx, 1);
-    }
-    // unrollRecursionContexts
-    ctx.stop = this.stop(chain[chain.length - 1]);
-    ctx.parentCtx = parent;
-    if (parent !== null) {
-      parent.addChild(ctx);
-    }
-    // The generated code's last state: the loop's, at its last decision (its
-    // entry, or its loop back after an iteration).
-    this.state = _LOOP_STATES[rule]![chain.length > 1 ? 1 : 0];
-    return ctx;
-  }
 }
 
 // _Event is an error to report as the build reaches it: a syntax error (with
@@ -928,13 +804,71 @@ function _bail(parser: _Any, ts: Tokens, rule: number): unknown {
   return cancel;
 }
 
+// _CtxParser is the native parser making ANTLR's contexts as it parses, for
+// a parse nothing can observe (see _galopParse): each node's context when
+// the node is finished (its rule's _fin<rule> method, which the generated
+// code writes for each rule), with the contexts and tokens of its children,
+// as _Build leaves them without calling the parser's methods. A child's parent
+// and invoking state are set when its parent is finished, the root's when
+// the parse ends; a left-recursive rule's iteration takes the context before
+// it as its first child, as pushNewRecursionContext does. chained says
+// whether the last node finished, the root at the end, was such an
+// iteration.
+class _CtxParser extends _Parser {
+  readonly ctxs: _Any[] = [];
+  chained = false;
+  readonly p: _Any;
+  readonly antlr: readonly _Any[];
+  readonly startStates: readonly number[];
+  // before is the token before the parse's first, the stop token of a node
+  // that ends before it.
+  readonly before: _Any;
+
+  constructor(ts: Tokens, parser: _Any, tables: _Tables) {
+    super(ts);
+    this.p = parser;
+    this.antlr = ts.antlr;
+    this.startStates = tables.start;
+    this.before = parser._input.LT(-1);
+  }
+
+@CTXMETHODS@}
+
+// _ctxFirstPass is _firstPass with a _CtxParser for both passes. Where SLL
+// fails on valid input (in a grammar like Quint's, one input in ten), the LL
+// pass makes the contexts as directly as the SLL pass would have; where it
+// fails, they are dropped as the SLL pass's are.
+function _ctxFirstPass(tokens: Tokens, rule: number, parser: _Any, tables: _Tables): _Parser {
+  const p = new _CtxParser(tokens, parser, tables);
+  if (_SLL_FIRST[rule] === 0) {
+    p.root = _RULE_FUNCS[rule](p);
+    return p;
+  }
+  p.sll = true;
+  try {
+    p.root = _RULE_FUNCS[rule](p);
+    return p;
+  } catch (e) {
+    if (e !== _STOP) {
+      throw e;
+    }
+  }
+  const ll = new _CtxParser(tokens, parser, tables);
+  ll.root = _RULE_FUNCS[rule](ll);
+  return ll;
+}
+
 // _galopParse parses parser's token stream as rule and returns rule's
 // context, as ANTLR's rule method does.
 function _galopParse(parser: _Any, rule: number): ParserRuleContext {
   const ts = _streamTokens(parser._input);
+  const tables = _tables(parser);
+  // Where nothing can observe how the contexts are made, the parse makes them
+  // as it goes (_CtxParser); otherwise it builds a tree the replay walks.
+  const direct = ts.errors.length === 0 && tables.direct && parser._parseListeners === null && parser.buildParseTrees;
   let np: _Parser | null = null;
   try {
-    np = _firstPass(ts, rule);
+    np = direct ? _ctxFirstPass(ts, rule, parser, tables) : _firstPass(ts, rule);
   } catch (e) {
     if (e !== _STOP) {
       throw e;
@@ -943,11 +877,18 @@ function _galopParse(parser: _Any, rule: number): ParserRuleContext {
   if (np === null && parser._errHandler instanceof BailErrorStrategy) {
     throw _bail(parser, ts, rule);
   }
-  const tables = _tables(parser);
-  if (np !== null && ts.errors.length === 0 && tables.direct && parser._parseListeners === null && parser.buildParseTrees) {
-    const d = new _Direct(parser, tables, np._tree(), np.calls);
-    const ctx = d.build(np.root, parser._ctx, parser.state);
-    parser.state = _RECURSIVE[rule] !== 0 ? d.state : ctx.invokingState;
+  if (np instanceof _CtxParser) {
+    const ctx = np.ctxs[np.root];
+    const parent = parser._ctx;
+    ctx.parentCtx = parent;
+    ctx.invokingState = parser.state;
+    if (parent !== null) {
+      parent.addChild(ctx);
+    }
+    // After a left-recursive rule, the generated code's last state is its
+    // loop's, at its last decision: its entry, or its loop back after an
+    // iteration.
+    parser.state = _RECURSIVE[rule] !== 0 ? _LOOP_STATES[rule]![np.chained ? 1 : 0] : ctx.invokingState;
     // The stream is past the tokens the parse consumed, as consume leaves it.
     parser._input.seek(ts.antlr[np.pos].tokenIndex);
     return ctx;
