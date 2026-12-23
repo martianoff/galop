@@ -3,7 +3,11 @@
 # one copy of each.
 #
 #   cache.sh mark DIR         after restoring DIR: mark every restored file unused
-#   cache.sh trim DIR         before saving DIR: delete the files this run never used
+#   cache.sh trim DIR [LIST]  before saving DIR: delete the files this run never used,
+#                             and the files LIST names (paths relative to DIR)
+#   cache.sh list DIR LIST    write the files now in DIR to LIST
+#   cache.sh collect DIR OUT  hard-link into OUT the files of DIR this run has used
+#                             so far (after mark)
 #   cache.sh prune PREFIX KEY after saving KEY: delete main's caches named PREFIX
 #                             and an earlier run's id
 #
@@ -37,7 +41,22 @@ trim)
   if [ ! -e "$stamp" ]; then echo "no mark for $dir; keeping it whole"; exit 0; fi
   before=$(size "$dir")
   find "$dir" -type f ! -newer "$stamp" -delete
+  if [ -n "${3:-}" ]; then
+    (cd "$dir" && xargs -r -d '\n' rm -f -- < "$3")
+  fi
   echo "trimmed $dir from $before to $(size "$dir")"
+  ;;
+list)
+  mkdir -p "$dir"
+  (cd "$dir" && find . -type f) > "$3"
+  echo "$(wc -l < "$3") files in $dir"
+  ;;
+collect)
+  out=$3
+  rm -rf "$out"
+  mkdir -p "$out"
+  (cd "$dir" && find . -type f -newer "$stamp" -print0 | xargs -0 -r cp --parents -l -t "$out")
+  echo "collected $(size "$out") from $dir into $out"
   ;;
 prune)
   prefix=$2 key=$3
@@ -58,7 +77,7 @@ prune)
     done
   ;;
 *)
-  echo "usage: cache.sh mark DIR | trim DIR | prune PREFIX KEY" >&2
+  echo "usage: cache.sh mark DIR | trim DIR [LIST] | list DIR LIST | collect DIR OUT | prune PREFIX KEY" >&2
   exit 2
   ;;
 esac
