@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** the first parse in a process, while galop's Go parsers fill
+  their prediction caches, on grammars whose prediction makes many contexts.
+  The predictor found a singleton context through a hash table of every
+  singleton, which on such a grammar grows to megabytes and misses the
+  processor's cache on most lookups; it now finds one in a short list kept
+  with its parent context, which closure has just made. A merge with a
+  singleton no longer interns a one-entry array copy of it first, and the
+  merge cache is looked up once instead of twice. On the performance gate's
+  chain input the first pass takes about 29% less time (1,150 ms to 820 ms);
+  warm passes and the predictions are unchanged.
 - **Faster:** the Java lexers where the static DFA is large. A DFA edge now
   says whether its target accepts, so a step reads one table, and the table
   is a `short[]` when every edge fits one (half the memory); the runtime
