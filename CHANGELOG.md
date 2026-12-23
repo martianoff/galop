@@ -90,6 +90,20 @@ lists every merged pull request.
   passes its `BaseParser`, with ANTLR's state, context and current token, so
   that what the listener asks of it is ANTLR's own answer. The lexer's twin
   was fixed in 0.16.0.
+
+- **Fixed:** lexers whose static DFA stops at its state cap are no longer
+  many times slower than ANTLR's. The ATN simulator that finishes a token
+  past the static DFA's edge now fills a DFA as it goes, as ANTLR's lexer
+  does, and goes on from the static DFA's state rather than from the token's
+  start, in every target and both flavors. On grammars-v4's
+  `PlSqlLexer.g4` (2,000 case-insensitive keywords), galop's Go lexer took
+  1,614 ms on the performance gates' PL/SQL input against ANTLR's 13.8 ms;
+  it now takes a fraction of ANTLR's time, with default settings, in Go,
+  Python, TypeScript and Java. The antlr flavors of Java and TypeScript also
+  count lines from per-stream tables instead of reading each token's code
+  points again. `PlSqlLexer.g4` joins the corpus, and every performance gate
+  holds galop's lexers for it to be no slower than ANTLR's
+  (`plsql/w1/*/*-vs-antlr*`, a fixed bar of 1).
 - **Faster:** the native TypeScript, Python and Java parsers run their SLL
   first pass in grammars with left recursion too, as the Go native flavor
   does, and parse again in LL mode only where that pass fails. Before, a

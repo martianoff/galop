@@ -182,7 +182,7 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
 
 ## The performance gate: `perfgate`
 
-`bazel run //differential/cmd/perfgate` measures twelve fixed inputs:
+`bazel run //differential/cmd/perfgate` measures thirteen fixed inputs:
 
 - **corpus:** every third file of the GALA corpus (241 files);
 - **generated:** `//differential:samples`;
@@ -298,6 +298,21 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   generated parser used out of the box, in its default LL mode.
   `//differential/cypher:cypher_test` checks that the antlr flavor gives
   ANTLR's tree and errors for each query, and for each cut short.
+- **plsql:** 100 PL/SQL-like scripts of 30 lines each (seeds 1 to 100),
+  keywords of grammars-v4's `PlSqlLexer.g4` in any case, names, numbers,
+  strings, comments and operators ([`differential/plsql`](../differential/plsql)),
+  lexed only, with that grammar's lexer: about 2,500 rules, 2,000 of them
+  keywords matched in any case, and predicates in its superclass. galop's
+  static DFA for it stops at its 4,000-state cap, and most keywords are
+  finished on the runtime DFA (see
+  [DESIGN.md](DESIGN.md#lexer-lexgen)). Before the runtime DFA, galop's Go
+  lexer took 1,614 ms on this input against ANTLR's 13.8 ms. Both flavors'
+  lexers are timed against ANTLR's (`plsql/w1/*/galop-vs-antlr`, native, and
+  `plsql/w1/*/antlrflavor-vs-antlr`), and both are held to a fixed bar of 1:
+  with default settings, galop's lexer is never slower than ANTLR's. The
+  Python, TypeScript and Java gates time the same input with the same bar.
+  `//differential/plsql:plsql_test` checks that both flavors give ANTLR's
+  tokens on it and on mutants of it.
 
 ### Counters
 
@@ -541,6 +556,8 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "flow/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "gala-actions/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "plan-actions/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
+  {"pattern": "plsql/w1/*/galop-vs-antlr", "tolerance": 0, "max": 1},
+  {"pattern": "plsql/w1/*/antlrflavor-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},
   {"pattern": "generate/corpus/w1/seconds", "tolerance": 1},
   {"pattern": "generate/Keywords/w1/seconds", "tolerance": 0, "max": 30},
@@ -589,6 +606,12 @@ LL mode (see [DESIGN.md](DESIGN.md#why-a-retry-of-one-item-is-exact)). It gets o
 the native flavor's call counters, which rise about three times if the parser
 goes back to rerunning the whole file in LL mode. It is not timed: ANTLR's LL pass,
 and the antlr flavor's, over the whole file would take minutes.
+
+A sixth, **plsql**, is the Go gate's PL/SQL input, lexed only: galop's lexers,
+both flavors, against ANTLR's Python lexer for `PlSqlLexer.g4`, after a check
+that each gives ANTLR's tokens on every script. Its ratios,
+`plsql/w1/*/native-vs-antlr` and `plsql/w1/*/antlrflavor-vs-antlr`, are held to a
+fixed bar of 1, as in the Go gate.
 
 The Python gate writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against
@@ -655,7 +678,12 @@ Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
 - **quint-sll:** the same files, keeping those both ANTLR runtimes parse in SLL
   mode without an error (199), so that ANTLR's time is its SLL parse alone.
   Without the first pass in left-recursive grammars galop took about 2.5
-  times ANTLR's SLL time here.
+  times ANTLR's SLL time here;
+- **plsql:** the Go gate's PL/SQL input, lexed only: galop's lexers, both
+  flavors, against ANTLR's lexer for `PlSqlLexer.g4` on the `antlr4` runtime,
+  after a check that each gives ANTLR's tokens on every script. Its ratios,
+  `plsql/w1/warm/native-vs-antlr4` and `plsql/w1/warm/antlrflavor-vs-antlr4`,
+  are held to a fixed bar of 1, as in the Go gate.
 
 It keeps the inputs every timed engine parses without a syntax error (for
 signoz-errors, those every engine finds an error in), writes a report in the Go gate's format, and `//differential/cmd/perfjudge` judges it
@@ -736,7 +764,12 @@ recovering (`parse-signoz-errors`):
 - **gala:** every third file of the GALA corpus;
 - **signoz-errors:** 300 mutants of SigNoz's expressions (one to three
   characters inserted, removed or swapped; the TypeScript gate's), those
-  with a syntax error.
+  with a syntax error;
+- **plsql:** the Go gate's PL/SQL input, lexed by galop's antlr-flavor lexer
+  for `PlSqlLexer.g4` (the native Java flavor doesn't run grammar code yet)
+  against ANTLR's, after a check that it gives ANTLR's tokens on every
+  script. Its ratios, `plsql/w1/*/antlrflavor-vs-antlr`, are held to a fixed
+  bar of 1, as in the Go gate.
 
 It writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against
@@ -754,6 +787,11 @@ with the [rules](#the-baselines-rules) the other gates use.
   galop's, and the median of each pair's ratio. An input with a cold ratio
   worse than its baseline is timed again too, and judged on the better of the
   two.
+  An antlr-flavor lexer's warm ratio is the median of five fresh JVMs' warm
+  ratios, each measured as above: how fast its scan runs depends on how the
+  JIT compiles it, which differs from one JVM to the next (on PL/SQL, one
+  JVM's ratio ranges from about 0.65 to 0.95 around a median of 0.78), and
+  the median of five is what the bar can judge without flaking.
 - **Counters, within 20%:** `native/<input>/bytes-per-pass` (the antlr
   flavor's `antlrflavor/<input>/bytes-per-pass`), the bytes galop's
   lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's

@@ -41,6 +41,11 @@
 // for ANTLR's generated parser, is timed against that parser in its default
 // LL mode; its counters are the antlr flavor's work, its replays and its
 // allocations.
+// The thirteenth, plsql, is PL/SQL-like scripts lexed with grammars-v4's
+// PlSqlLexer.g4 (see //differential/plsql), whose 2,000 keywords make
+// galop's static DFA stop at its state limit: both of galop's lexers, with
+// the default settings, are timed against ANTLR's lexer, and must not be
+// slower.
 // For each input it records
 //
 //   - deterministic counters, each in a fresh process so the process-wide
@@ -103,6 +108,9 @@ import (
 	"github.com/martianoff/galop/differential/mutate"
 	"github.com/martianoff/galop/differential/nativegala"
 	"github.com/martianoff/galop/differential/perf"
+	"github.com/martianoff/galop/differential/plsql"
+	plsqlinput "github.com/martianoff/galop/differential/plsql/input"
+	plsqlnative "github.com/martianoff/galop/differential/plsql/native"
 )
 
 var (
@@ -120,6 +128,7 @@ var (
 	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:recovery, counters:recovery-antlr, counters:milvus, counters:milvus-antlr, counters:chain, counters:flow, counters:attrs, counters:gala-actions, counters:plan-actions, counters:cypher or time:<input>:<phase>:<workers>)")
 	inputFile   = flag.String("input_file", "", "internal, with -child: the input to measure, in galop-sample's format")
 	milvusExprs = flag.String("milvus", "", "Milvus's filter expressions, a JSON array of strings, by runfiles location or path")
+	plsqlLexer  = flag.String("plsql", "", "PlSqlLexer.g4, whose keywords plsql's input uses, by runfiles location or path")
 	galop       = flag.String("galop", "", "the galop binary, by runfiles location or path: times generating the -gen_grammars grammars")
 	genGrammars = flag.String("gen_grammars", "", "a file listing the grammars to time generating, one runfiles location or path per line")
 	genRuns     = flag.Int("gen_runs", 3, "runs per generation time (the best is kept)")
@@ -133,7 +142,7 @@ var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 // inputNames are the measured inputs. recovery is gala.g4's too, parsed
 // with error recovery by both flavors (see recoveryCounters and
 // recoveryANTLRCounters), and it has no conversion to time.
-var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow", "attrs", "gala-actions", "plan-actions", "cypher")
+var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow", "attrs", "gala-actions", "plan-actions", "cypher", "plsql")
 
 // flavors are galop's two output flavors, as the counters name them.
 var flavors = []string{"native", "antlrflavor"}
@@ -321,9 +330,13 @@ func generationAlloc(grammar string) (string, int64) {
 // (antlr-ll), not with the native flavor's reference. corpus also times the
 // antlr flavor's parse (antlrflavor), compared with ANTLR's: its first pass
 // in a fresh process builds prediction's DFA states where it predicts rather
-// than guesses, which a warm pass does not pay for.
+// than guesses, which a warm pass does not pay for. plsql is lexed only:
+// its phases are galop's native lexer, galop's antlr flavor lexer and
+// ANTLR's lexer, the reference of both.
 func timedPhases(input string) []string {
 	switch input {
+	case "plsql":
+		return []string{"native", "antlrflavor", "antlr"}
 	case "milvus":
 		return []string{"native", "antlr", "driver", "lexer"}
 	case "large", "chain":
@@ -340,10 +353,11 @@ func timedPhases(input string) []string {
 // large input is one file, which one goroutine parses whatever the count;
 // chain's ten files would leave most of 32 goroutines idle; the actions of
 // attrs, gala-actions and plan-actions write package variables, which one
-// goroutine at a time may.
+// goroutine at a time may; plsql is judged on one goroutine only, against
+// ANTLR's lexer on one.
 func timedWorkers(input string) []int {
 	switch input {
-	case "large", "chain", "attrs", "gala-actions", "plan-actions":
+	case "large", "chain", "attrs", "gala-actions", "plan-actions", "plsql":
 		return []int{1}
 	}
 	return []int{1, 32}
@@ -377,11 +391,6 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 			key := fmt.Sprintf("%s/w%d/%s/", name, workers, phase)
 			r.Info[key+"warm-ms"], r.Info[key+"first-ms"], r.Info[key+"gap-ms"] = w, f, f-w
 		}
-		// The lexer's warm time is the floor every parse pays; its first pass
-		// is too short to time well, so both of galop's times are compared
-		// with the warm one: the warm time round by round, as with ANTLR,
-		// the first pass with the median.
-		lexer := median(warmMS["lexer"])
 		for when, ms := range map[string]map[string][]float64{"warm": warmMS, "first": firstMS} {
 			key := fmt.Sprintf("%s/w%d/%s/", name, workers, when)
 			for _, ref := range timed {
@@ -400,10 +409,18 @@ func measureTimes(r perf.Report, srcs []string, name, file string) {
 					r.Ratios[key+"galop-vs-"+ref] = medianRatio(ms["native"], ms[ref])
 				}
 			}
-			if when == "warm" {
+			switch {
+			case !slices.Contains(timed, "lexer"):
+				// A lexer workload: the antlr flavor against ANTLR too.
+				r.Ratios[key+"antlrflavor-vs-antlr"] = medianRatio(ms["antlrflavor"], ms["antlr"])
+			case when == "warm":
+				// The lexer's warm time is the floor every parse pays; its
+				// first pass is too short to time well, so both of galop's
+				// times are compared with the warm one: the warm time round
+				// by round, as with ANTLR, the first pass with the median.
 				r.Ratios[key+"galop-vs-lexer"] = medianRatio(ms["native"], warmMS["lexer"])
-			} else {
-				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / lexer
+			default:
+				r.Ratios[key+"galop-vs-lexer"] = median(ms["native"]) / median(warmMS["lexer"])
 			}
 		}
 	}
@@ -482,6 +499,12 @@ func phasesOf(input string) map[string]func(string) {
 			"driver": func(q string) { milvus.Driver(q) },
 			"lexer":  milvus.Lex,
 		}
+	case "plsql":
+		return map[string]func(string){
+			"native":      func(src string) { plsqlnative.PlSqlLex(src) },
+			"antlrflavor": func(src string) { lexAll(plsql.NewPlSqlGalopLexer(antlr.NewInputStream(src))) },
+			"antlr":       func(src string) { lexAll(plsql.NewPlSqlLexer(antlr.NewInputStream(src))) },
+		}
 	case "chain":
 		return map[string]func(string){
 			"native": func(src string) { chain.ParseProg(chain.ChainLex(src)) },
@@ -543,6 +566,14 @@ func phasesOf(input string) map[string]func(string) {
 		"antlr":       func(src string) { gala.Lenient(gala.Tokens(src)) },
 		"antlrflavor": func(src string) { antlrgala.ParseGalopTokens(gala.GalopTokens(src)) },
 		"lexer":       func(src string) { nativegala.Tokens(src) },
+	}
+}
+
+// lexAll runs an ANTLR lexer, or galop's antlr flavor lexer, to EOF, as a
+// token stream reads it, with no error listener.
+func lexAll(l antlr.Lexer) {
+	l.RemoveErrorListeners()
+	for l.NextToken().GetTokenType() != antlr.TokenEOF {
 	}
 }
 
@@ -899,7 +930,8 @@ func median(xs []float64) float64 {
 	return s[len(s)/2]
 }
 
-// loadInputs reads the inputs, and makes chain's, flow's, attrs's and cypher's;
+// loadInputs reads the inputs, and makes chain's, flow's, attrs's, cypher's and
+// plsql's;
 // gala-actions is the corpus subset and plan-actions Milvus's expressions. The corpus subset and the mutants are
 // fixed by -every, -mutants and the mutator's seed, so every run measures the
 // same text.
@@ -926,7 +958,12 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs}
+	grammar, err := os.ReadFile(corpus.Locate(*plsqlLexer))
+	if err != nil {
+		return nil, err
+	}
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs,
+		"plsql": plsqlinput.Input(plsqlinput.Keywords(string(grammar)), plsqlinput.Files, plsqlinput.Lines)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
 			return nil, fmt.Errorf("input %s is empty: check -every and -mutants", in)

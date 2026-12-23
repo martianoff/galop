@@ -20,6 +20,7 @@ Each file's license and copyright notice, as its license requires, is in
 | `OmegaConfGrammarLexer.g4`, `OmegaConfGrammarParser.g4` | [omry/omegaconf](https://github.com/omry/omegaconf) `omegaconf/grammar/OmegaConfGrammarLexer.g4`, `omegaconf/grammar/OmegaConfGrammarParser.g4` | `master` at `3ea73190` | BSD-3-Clause |
 | `lolcode.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `esolang/lolcode/lolcode.g4` | `master` at `11fff9da` | BSD-3-Clause |
 | `SQLiteLexer.g4`, `SQLiteParser.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `sql/sqlite/SQLiteLexer.g4`, `sql/sqlite/SQLiteParser.g4` | `master` at `11fff9da` | MIT |
+| `PlSqlLexer.g4` | [antlr/grammars-v4](https://github.com/antlr/grammars-v4) `sql/plsql/PlSqlLexer.g4` | `master` at `ba9068e7` | Apache-2.0 |
 | `Cypher.g4` | [openCypher](https://opencypher.org) M19 release artifact, `https://s3.amazonaws.com/artifacts.opencypher.org/M19/Cypher.g4` | M19 | Apache-2.0 |
 
 `.gitattributes` stores every grammar with LF line endings; `grulev3.g4` has CRLF
@@ -48,6 +49,16 @@ any case; `SQLiteParser.g4` takes its tokens from it (`tokenVocab`).
 ANTLR's on SQL statements written in mixed case (`sqlite_inputs.txt`) and
 mutants of them, and `//differential/python` and `//differential/typescript`
 check the Python and TypeScript lexers on the same inputs.
+
+`PlSqlLexer.g4` is a large lexer grammar: about 2,500 rules, 2,000 of them
+keywords, `caseInsensitive`, and a `superClass` whose two predicates its
+rules call. Its static DFA stops at galop's state limit, so most of its
+tokens are matched on the ATN, through the lexer's runtime DFA.
+`//differential/plsql` checks galop's Go lexers of it against ANTLR's on
+PL/SQL-like scripts (`differential/plsql/input`) and mutants of them, and
+the perf gates of all four targets time its lexers against ANTLR's on those
+scripts. The Go and Python builds rewrite the predicates' `this.` for their
+language, as grammars-v4's builds do; the file itself is as upstream has it.
 
 `Cypher.g4` is the openCypher query language. Its whitespace is a token (`SP`)
 the rules name, and many of its decisions need lookahead past a whole

@@ -528,13 +528,14 @@ def _match(classes, i, n, mode, lexer):
     best = s if acc[s] else -1
     end = i
     while i < n:
-        s = edges[s][classes[i]]
-        if s <= _NODE_EDGE:
-            s = _resolve(lexer, s, i + 1)
-        if s < 0:
-            if s == _DYNAMIC:
-                return _match_atn(classes, start, n, mode, lexer)
+        t = edges[s][classes[i]]
+        if t <= _NODE_EDGE:
+            t = _resolve(lexer, t, i + 1)
+        if t < 0:
+            if t == _DYNAMIC:
+                return _resume(classes, start, n, mode, lexer, s, i, best, end)
             break
+        s = t
         i += 1
         if acc[s]:
             best = s
@@ -557,14 +558,20 @@ def _match(classes, i, n, mode, lexer):
                     best = s
                     end = i
                     break
+    return _found(classes, start, n, mode, lexer, i, best, end)
+
+
+def _found(classes, start, n, mode, lexer, stop, best, end):
+    """What _match returns for DFA state best, which ends at end, of a scan
+    from start that stopped at index stop."""
     if best < 0:
-        return -1, 0, -1, i, (), ()
+        return -1, 0, -1, stop, (), ()
     code = _ACC_CODE[best]
     if code < 0:
         # A token whose embedded actions run before its end is matched again
         # on the ATN, which notes where they were met.
         return _match_atn(classes, start, n, mode, lexer)
-    return end, acc[best], _ACC_CHANNEL[best], i, _MODE_OPS[_ACC_MODES[best]], _CODE_LISTS[code - 1] if code else ()
+    return end, _ACC_TYPE[best], _ACC_CHANNEL[best], stop, _MODE_OPS[_ACC_MODES[best]], _CODE_LISTS[code - 1] if code else ()
 `
 
 // pyCodeNoSimTemplate stands in for the simulator when no token needs it.
@@ -574,14 +581,20 @@ def _match_atn(classes, i, n, mode, lexer):
     """Never called: this DFA has no dynamic edges, and no embedded action
     runs before its token's end."""
     raise RuntimeError("galop: dynamic DFA edge without an ATN")
+
+
+def _resume(classes, start, n, mode, lexer, s, i, best, end):
+    """Never called: this DFA has no dynamic edges."""
+    raise RuntimeError("galop: dynamic DFA edge without an ATN")
 `
 
 // pyCodeSimTemplate is pySimTemplate for a lexer that runs grammar code: its
 // closure evaluates predicates (kind 4) and notes where embedded actions
 // were met, for LexerIndexedCustomAction. An action list is (id, offset,
-// earlier ones) or None; env is (lexer, index, offset): the lexer that
-// evaluates predicates with the input at index, offset code points past the
-// match's start.
+// earlier ones) or None; env is [lexer, index, offset, uncached]: the lexer
+// that evaluates predicates with the input at index, offset code points past
+// the match's start, and whether the closure evaluated a predicate or noted
+// an embedded action's offset (see _DState).
 val pyCodeSimTemplate = `
 
 def _moved(c, target, stack, acts):
@@ -617,9 +630,14 @@ def _closure(configs, seen, c, reached, env, eof=False):
             acts = c[4]
             if c[3] is None:
                 for a in _ACT_LISTS[arg]:
-                    acts = (a, env[2] if _ACT_CUSTOM[a] else -1, acts)
+                    if _ACT_CUSTOM[a]:
+                        acts = (a, env[2], acts)
+                        env[3] = env[3] or env[2] > 0
+                    else:
+                        acts = (a, -1, acts)
             reached = _closure(configs, seen, _moved(c, target, c[3], acts), reached, env, eof)
         elif kind == 4:
+            env[3] = True
             if env[0]._galop_pred(arg, env[1]):
                 reached = _closure(configs, seen, _moved(c, target, c[3], c[4]), reached, env, eof)
         elif kind == 2 and eof and _EOF_CLASS in _SETS[arg]:
@@ -675,43 +693,149 @@ def _accept(configs):
     return None
 
 
-def _match_atn(classes, i, n, mode, lexer):
-    """Matches one token on the ATN in lexer mode mode, with no limit on
-    rule-call depth: ANTLR's execATN without a DFA cache, with lexer
-    evaluating predicates. It returns what _match returns."""
-    start = i
-    configs = []
-    seen = set()
-    env = (lexer, i, 0)
-    for alt, target in enumerate(_MODE_TARGETS[mode], 1):
-        _closure(configs, seen, (target, alt, False, None, None), False, env)
-    end, ttype, channel, ops, acts = -1, 0, -1, (), ()
-    accepted = _accept(configs)
-    if accepted is not None:
-        end = i
-        ttype, channel, ops, acts = accepted
+class _DState:
+    """A state of the DFA the simulator fills in as the input meets it, as
+    ANTLR's LexerATNSimulator caches its DFA: a configuration list, what it
+    accepts (see _accept), and its edges by input class, each computed the
+    first time a match takes it. A predicate's outcome or an embedded
+    action's offset depends on the input, so an edge whose closure met one is
+    not kept, as ANTLR keeps none; the state it leads to is. The states are
+    shared by every lexer."""
+
+    __slots__ = ("configs", "accepted", "edges")
+
+    def __init__(self, configs):
+        self.configs = configs
+        self.accepted = _accept(configs)
+        self.edges = {}
+
+
+# _DSTOP is the state no configuration reaches: the match stops there.
+_DSTOP = _DState(())
+
+# _DSTATES are the states made so far, by their configurations, _DSTARTS
+# each lexer mode's start state, once made, and _DFROM_STATIC, by static DFA
+# state, the state of its configurations, once a match has needed it (see
+# _resume).
+_DSTATES = {}
+_DSTARTS = {}
+_DFROM_STATIC = {}
+
+
+def _dstate(configs):
+    """The state of configs, made the first time."""
+    if not configs:
+        return _DSTOP
+    key = tuple(configs)
+    d = _DSTATES.get(key)
+    if d is None:
+        d = _DSTATES[key] = _DState(key)
+    return d
+
+
+def _dmiss(d, k, env):
+    """The state after a code point of class k, the closure in env, where d
+    has no edge for k yet."""
+    t = _dstate(_reach(d.configs, k, env))
+    if not env[3]:
+        d.edges[k] = t
+    return t
+
+
+def _dstart(mode, lexer, i):
+    """Lexer mode mode's start state in the DFA the simulator fills in, for a
+    match from index i."""
+    d = _DSTARTS.get(mode)
+    if d is None:
+        configs = []
+        seen = set()
+        env = [lexer, i, 0, False]
+        for alt, target in enumerate(_MODE_TARGETS[mode], 1):
+            _closure(configs, seen, (target, alt, False, None, None), False, env)
+        d = _dstate(configs)
+        if not env[3]:
+            _DSTARTS[mode] = d
+    return d
+
+
+def _custom(configs):
+    """Whether a configuration's actions include an embedded one."""
+    for c in configs:
+        a = c[4]
+        while a is not None:
+            if _ACT_CUSTOM[a[0]]:
+                return True
+            a = a[2]
+    return False
+
+
+def _resume(classes, start, n, mode, lexer, s, i, best, end):
+    """Goes on with a match that the static DFA took from start to index i,
+    where it is in state s, at a dynamic edge, with best the static match so
+    far (-1 for none) and end where it ends. It goes on in the state of the
+    simulator's DFA with s's configurations (a static state is the
+    configuration list it was built from, as a state of the simulator's DFA
+    is), rather than matching again from start: the first match to leave s
+    finds that state by matching start to i, and keeps it in _DFROM_STATIC,
+    unless its configurations hold an embedded action, whose offset from the
+    match's start is not s's. It returns what _match returns."""
+    d = _DFROM_STATIC.get(s)
+    if d is None:
+        d = _dstart(mode, lexer, start)
+        for j in range(start, i):
+            k = classes[j]
+            d = d.edges.get(k) or _dmiss(d, k, [lexer, j + 1, j + 1 - start, False])
+        if not _custom(d.configs):
+            _DFROM_STATIC[s] = d
+    last = None
     while i < n:
-        reach = _reach(configs, classes[i], (lexer, i + 1, i + 1 - start))
-        if not reach:
+        k = classes[i]
+        d = d.edges.get(k) or _dmiss(d, k, [lexer, i + 1, i + 1 - start, False])
+        if d is _DSTOP:
             break
         i += 1
-        configs = reach
-        accepted = _accept(configs)
-        if accepted is not None:
+        if d.accepted is not None:
+            last = d.accepted
             end = i
-            ttype, channel, ops, acts = accepted
+    else:
+        if _EOF_CLASS >= 0:
+            # The end-of-input steps, from the start.
+            return _match_atn(classes, start, n, mode, lexer)
+    if last is None:
+        return _found(classes, start, n, mode, lexer, i, best, end)
+    ttype, channel, ops, acts = last
+    return end, ttype, channel, i, ops, acts
+
+
+def _match_atn(classes, i, n, mode, lexer):
+    """Matches one token on the ATN in lexer mode mode, with no limit on
+    rule-call depth: ANTLR's execATN, on the DFA it fills in, with lexer
+    evaluating predicates. It returns what _match returns."""
+    start = i
+    d = _dstart(mode, lexer, i)
+    end, ttype, channel, ops, acts = -1, 0, -1, (), ()
+    if d.accepted is not None:
+        end = i
+        ttype, channel, ops, acts = d.accepted
+    while i < n:
+        k = classes[i]
+        d = d.edges.get(k) or _dmiss(d, k, [lexer, i + 1, i + 1 - start, False])
+        if d is _DSTOP:
+            break
+        i += 1
+        if d.accepted is not None:
+            end = i
+            ttype, channel, ops, acts = d.accepted
     else:
         # The end-of-input step, as in _match.
         if _EOF_CLASS >= 0:
             for _ in range(len(_STATE_FLAGS) + 1):
-                reach = _reach(configs, _EOF_CLASS, (lexer, i, i - start))
-                if not reach:
+                d = d.edges.get(_EOF_CLASS) or _dmiss(d, _EOF_CLASS, [lexer, i, i - start, False])
+                if d is _DSTOP:
                     break
-                configs = reach
-                accepted = _accept(configs)
-                if accepted is not None:
+                if d.accepted is not None:
                     end = i
-                    ttype, channel, ops, acts = accepted
+                    ttype, channel, ops, acts = d.accepted
                     break
     return end, ttype, channel, i, ops, acts
 `

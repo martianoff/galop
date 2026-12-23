@@ -12,7 +12,11 @@
 // those every timed engine parses without a syntax error, or, for inputs
 // "mutants:..." (see engines.mjs), those every engine finds an error in; for
 // inputs "sll:...", only those ANTLR's parsers also parse in SLL mode without
-// an error, so that ANTLR's time is its SLL parse's alone.
+// an error, so that ANTLR's time is its SLL parse's alone. A lexer workload,
+// whose start rule is "-", is lexed only, every input, by ANTLR's lexer on
+// the antlr4 runtime and galop's two (lexerEngines); before it is timed,
+// galop's lexers must give ANTLR's tokens on every input. Its native base
+// and antlr4ng directory are "-".
 //
 // Engines: ANTLR's TypeScript parsers on the antlr4 and antlr4ng runtimes, each
 // in two stages (SLL with BailErrorStrategy, then LL where that fails), its
@@ -28,6 +32,8 @@
 //   than the baseline is timed again, and judged on the better of the two.
 // - Ratio, "<name>/w1/warm/antlrflavor-vs-antlr4": the same for the antlr
 //   flavor, over ANTLR's on the antlr4 runtime the flavor runs on.
+// - Ratio, "<name>/w1/warm/native-vs-antlr4", for a lexer workload: galop's
+//   native lexer over ANTLR's on the antlr4 runtime, as above.
 // - Counter, "<flavor>/<name>/bytes-per-pass": the bytes galop's native
 //   parser (native) or antlr flavor (antlrflavor) allocates on the JavaScript
 //   heap in one warm pass, the median of seven (V8's heap statistics around
@@ -39,7 +45,7 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import v8 from "node:v8";
-import { engines, inputsOf, recoveringEngines } from "./engines.mjs";
+import { engines, inputsOf, lexerEngines, recoveringEngines } from "./engines.mjs";
 
 const SAMPLE_MS = 50;
 const ALLOC_SAMPLES = 7;
@@ -86,7 +92,11 @@ function warm(runs, texts, rounds) {
 // measureTimes adds workload name's ratios and times to report r.
 function measureTimes(name, runs, texts, rounds, r) {
   const t = warm(runs, texts, rounds);
-  r.ratios[name + "/w1/warm/native-vs-fastest"] = median(t.native.map((g, k) => g / Math.min(t.antlr4[k], t.antlr4ng[k])));
+  if (t.antlr4ng) {
+    r.ratios[name + "/w1/warm/native-vs-fastest"] = median(t.native.map((g, k) => g / Math.min(t.antlr4[k], t.antlr4ng[k])));
+  } else {
+    r.ratios[name + "/w1/warm/native-vs-antlr4"] = median(t.native.map((g, k) => g / t.antlr4[k]));
+  }
   r.ratios[name + "/w1/warm/antlrflavor-vs-antlr4"] = median(t.antlrflavor.map((g, k) => g / t.antlr4[k]));
   for (const [n, ts] of Object.entries(t)) {
     r.info[name + "/w1/warm/" + n + "-ms"] = median(ts);
@@ -133,14 +143,26 @@ for (let i = 0; i + 9 <= workloads.length; i += 9) {
   const spec = sllOnly ? given.slice("sll:".length) : given;
   const withErrors = spec.startsWith("mutants:");
   let runs;
-  if (withErrors) {
+  let texts;
+  if (start === "-") {
+    runs = await lexerEngines(grammar, antlrDir, galopDir, flavorDir);
+    texts = inputsOf(spec);
+    for (const t of texts) {
+      const want = runs.antlr4(t).join(" ");
+      for (const flavor of ["native", "antlrflavor"]) {
+        if (runs[flavor](t).join(" ") !== want) {
+          throw new Error("galop's " + flavor + " lexer differs from ANTLR's on " + JSON.stringify(t));
+        }
+      }
+    }
+  } else if (withErrors) {
     const all = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
     runs = { antlr4: all[0][1], antlr4ng: all[1][1], native: all[2][1], antlrflavor: all[3][1] };
   } else {
     const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
     runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1], antlrflavor: all[5][1] };
   }
-  let texts = inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
+  texts ??= inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
   if (sllOnly) {
     const sll = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
     texts = texts.filter((t) => sll[0][1](t) === 0 && sll[1][1](t) === 0);
@@ -148,7 +170,7 @@ for (let i = 0; i + 9 <= workloads.length; i += 9) {
   r.counters["native/" + name + "/files"] = texts.length;
 
   measureTimes(name, runs, texts, rounds, r);
-  const keys = [name + "/w1/warm/native-vs-fastest", name + "/w1/warm/antlrflavor-vs-antlr4"];
+  const keys = Object.keys(r.ratios).filter((key) => key.startsWith(name + "/w1/"));
   if (keys.some((key) => r.ratios[key] > (baseline.ratios?.[key] ?? Infinity))) {
     const again = { ratios: {}, info: {} };
     measureTimes(name, runs, texts, rounds, again);

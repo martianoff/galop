@@ -329,7 +329,13 @@ func @P@Match(data string, from @P@Pos, mode int, r *@P@Result, l *@L@) {
 		}
 		if next < 0 {
 			if next == @P@Dynamic {
-				*r = @P@MatchATN(data, from, mode, l)
+				r.accepted, r.ttype, r.channel, r.end = accepted, ttype, channel, end
+				r.ops = @P@ModeOps[@P@AccModes[best]]
+				r.acts = nil
+				if k := @P@AccCode[best]; accepted && k > 0 {
+					r.acts = @P@CodeLists[k-1]
+				}
+				@P@Resume(data, from, @P@Pos{index, off, line, colBase}, mode, s, best, r, l)
 				r.invalid = r.invalid || invalid
 				return
 			}
@@ -389,9 +395,13 @@ val goCodeEOFStep = `	for step := 0; off >= len(data) && step < len(@P@AccType);
 
 // goCodeNoSimTemplate stands in for the simulator when no token needs it.
 val goCodeNoSimTemplate = `
-// @P@MatchATN is never called: this DFA has no dynamic edges, and no
-// embedded action runs before its token's end.
+// @P@MatchATN and @P@Resume are never called: this DFA has no dynamic
+// edges, and no embedded action runs before its token's end.
 func @P@MatchATN(data string, from @P@Pos, mode int, l *@L@) @P@Result {
+	panic("galop: dynamic DFA edge without an ATN")
+}
+
+func @P@Resume(data string, from, at @P@Pos, mode, s, best int, r *@P@Result, l *@L@) {
 	panic("galop: dynamic DFA edge without an ATN")
 }
 `
@@ -434,6 +444,9 @@ type @P@Set struct {
 	configs []@P@Config
 	seen    map[string]bool
 	key     []byte
+	// all is the keys of configs, in order, each ended by -2: the set's key
+	// in @P@DStates.
+	all []byte
 	// eof is set on the end-of-input step, whose closure takes EOF
 	// transitions too (ANTLR's treatEofAsEpsilon).
 	eof bool
@@ -442,6 +455,10 @@ type @P@Set struct {
 	l         *@L@
 	from, pos @P@Pos
 	at        int32
+	// uncached is set when the closure evaluated a predicate or noted an
+	// embedded action's offset: the set then depends on more than the
+	// configurations it came from, and no DFA edge may lead to it.
+	uncached bool
 }
 
 func @P@AppendInt(b []byte, v int32) []byte {
@@ -468,6 +485,7 @@ func (s *@P@Set) add(c @P@Config) {
 	if !s.seen[string(k)] {
 		s.seen[string(k)] = true
 		s.configs = append(s.configs, c)
+		s.all = @P@AppendInt(append(s.all, k...), -2)
 	}
 }
 
@@ -503,12 +521,14 @@ func (s *@P@Set) closure(c @P@Config, reached bool) bool {
 					at := int32(-1)
 					if @P@ActCustom[id] {
 						at = s.at
+						s.uncached = s.uncached || at > 0
 					}
 					acts = &@P@Acts{id, at, acts}
 				}
 			}
 			reached = s.closure(@P@Moved(c, t.target, c.stack, acts), reached)
 		case 4:
+			s.uncached = true
 			if s.l.galopPred(int(t.arg), s.from, s.pos) {
 				reached = s.closure(@P@Moved(c, t.target, c.stack, c.acts), reached)
 			}
@@ -583,32 +603,162 @@ func @P@Accept(configs []@P@Config) (ok bool, ttype, channel int32, ops, acts []
 	return false, 0, 0, nil, nil
 }
 
+// @P@DState is a state of the DFA the simulator fills in as the input meets
+// it, as ANTLR's LexerATNSimulator caches its DFA: a configuration set, what
+// it accepts (see @P@Accept), and its edges by input class, each computed the
+// first time a match takes it. A predicate's outcome or an embedded action's
+// offset depends on the input, so an edge whose closure met one is not kept,
+// as ANTLR keeps none; the state it leads to is. The states are shared by
+// every lexer, so lexers on several goroutines fill in one DFA: edges are
+// atomic, and a new state is made under @P@DMu.
+type @P@DState struct {
+	configs        []@P@Config
+	accepted       bool
+	ttype, channel int32
+	ops, acts      []int32
+	// custom is whether a configuration's actions include an embedded one.
+	custom bool
+	next   []atomic.Pointer[@P@DState]
+}
+
+// @P@DStop is the state no configuration reaches: the match stops there.
+var @P@DStop = &@P@DState{}
+
+var (
+	@P@DMu sync.Mutex
+	// @P@DStates are the states made so far, by their configurations' keys.
+	@P@DStates = map[string]*@P@DState{}
+	// @P@DStarts are each lexer mode's start state, once made.
+	@P@DStarts = make([]atomic.Pointer[@P@DState], len(@P@ModeTargetStart)-1)
+	// @P@FromStatic are, by static DFA state, the state of its
+	// configurations, once a match has needed it (see @P@Resume).
+	@P@FromStatic = make([]atomic.Pointer[@P@DState], len(@P@AccType))
+)
+
+// @P@DIntern is the state of s's configurations, made the first time.
+func @P@DIntern(s *@P@Set) *@P@DState {
+	if len(s.configs) == 0 {
+		return @P@DStop
+	}
+	@P@DMu.Lock()
+	defer @P@DMu.Unlock()
+	if d := @P@DStates[string(s.all)]; d != nil {
+		return d
+	}
+	d := &@P@DState{configs: s.configs, next: make([]atomic.Pointer[@P@DState], @P@NumClasses)}
+	d.accepted, d.ttype, d.channel, d.ops, d.acts = @P@Accept(s.configs)
+	for _, c := range s.configs {
+		for a := c.acts; a != nil && !d.custom; a = a.prev {
+			d.custom = @P@ActCustom[a.id]
+		}
+	}
+	@P@DStates[string(s.all)] = d
+	return d
+}
+
+// @P@DStart is the start state of lexer mode mode, for the match l runs
+// from from: the closure of the mode's token rules.
+func @P@DStart(mode int, l *@L@, from @P@Pos) *@P@DState {
+	if d := @P@DStarts[mode].Load(); d != nil {
+		return d
+	}
+	s := @P@NewSet(l, from, from)
+	for i, target := range @P@ModeTargets[@P@ModeTargetStart[mode]:@P@ModeTargetStart[mode+1]] {
+		s.closure(@P@Config{state: target, alt: int32(i + 1)}, false)
+	}
+	d := @P@DIntern(s)
+	if !s.uncached {
+		@P@DStarts[mode].Store(d)
+	}
+	return d
+}
+
+// step is the state after a code point of class class, which leaves the
+// input at pos in the match l runs from from.
+func (d *@P@DState) step(class int, l *@L@, from, pos @P@Pos) *@P@DState {
+	if t := d.next[class].Load(); t != nil {
+		return t
+	}
+	s := @P@Reach(d.configs, class, l, from, pos)
+	t := @P@DIntern(s)
+	if !s.uncached {
+		d.next[class].Store(t)
+	}
+	return t
+}
+
+// @P@Resume goes on with a match from from in lexer mode mode that the
+// static DFA took to at, where it is in state s, at a dynamic edge; r holds
+// the static match so far, of state best. It goes on in the state of the
+// simulator's DFA with s's configurations (a static state is the
+// configuration list it was built from, as a state of the simulator's DFA
+// is), rather than matching again from from: the first match to leave s
+// finds that state by matching from to at, and keeps it in @P@FromStatic,
+// unless its configurations hold an embedded action, whose offset from the
+// match's start is not s's. It leaves in r what @P@Match leaves, but for the
+// invalid bytes before at.
+func @P@Resume(data string, from, at @P@Pos, mode, s, best int, r *@P@Result, l *@L@) {
+	d := @P@FromStatic[s].Load()
+	if d == nil {
+		d = @P@DStart(mode, l, from)
+		for p := from; p.off < at.off; {
+			c, size := @P@At(data, p.off)
+			next := p.advance(c, size)
+			d = d.step(@P@Class(c), l, from, next)
+			p = next
+		}
+		if !d.custom {
+			@P@FromStatic[s].Store(d)
+		}
+	}
+	r.invalid = false
+	resumed := false
+	for at.off < len(data) {
+		c, size := @P@At(data, at.off)
+		r.invalid = r.invalid || c == utf8.RuneError && size == 1
+		next := at.advance(c, size)
+		d = d.step(@P@Class(c), l, from, next)
+		if d == @P@DStop {
+			break
+		}
+		at = next
+		if d.accepted {
+			resumed = true
+			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, d.ttype, d.channel, at, d.ops, d.acts
+		}
+	}
+	// At the end of the input, the end-of-input steps are taken from the
+	// start; so is a static match whose embedded actions run before its end.
+	if @RESUMEEOF@!resumed && r.accepted && @P@AccCode[best] < 0 {
+		invalid := r.invalid
+		*r = @P@MatchATN(data, from, mode, l)
+		r.invalid = r.invalid || invalid
+		return
+	}
+	r.stop = at
+}
+
 // @P@MatchATN matches one token on the ATN in lexer mode mode, with no
-// limit on rule-call depth: ANTLR's execATN without a DFA cache, with l
+// limit on rule-call depth: ANTLR's execATN, on the DFA it fills in, with l
 // evaluating predicates.
 func @P@MatchATN(data string, from @P@Pos, mode int, l *@L@) @P@Result {
 	var r @P@Result
-	start := @P@NewSet(l, from, from)
-	for i, target := range @P@ModeTargets[@P@ModeTargetStart[mode]:@P@ModeTargetStart[mode+1]] {
-		start.closure(@P@Config{state: target, alt: int32(i + 1)}, false)
-	}
-	configs := start.configs
+	d := @P@DStart(mode, l, from)
 	at := from
-	if ok, t, ch, ops, acts := @P@Accept(configs); ok {
-		r = @P@Result{accepted: true, ttype: t, channel: ch, end: at, ops: ops, acts: acts}
+	if d.accepted {
+		r = @P@Result{accepted: true, ttype: d.ttype, channel: d.channel, end: at, ops: d.ops, acts: d.acts}
 	}
 	for at.off < len(data) {
 		c, size := @P@At(data, at.off)
 		r.invalid = r.invalid || c == utf8.RuneError && size == 1
 		next := at.advance(c, size)
-		reach := @P@Reach(configs, @P@Class(c), l, from, next).configs
-		if len(reach) == 0 {
+		d = d.step(@P@Class(c), l, from, next)
+		if d == @P@DStop {
 			break
 		}
 		at = next
-		configs = reach
-		if ok, t, ch, ops, acts := @P@Accept(configs); ok {
-			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, t, ch, at, ops, acts
+		if d.accepted {
+			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, d.ttype, d.channel, at, d.ops, d.acts
 		}
 	}
 @SIMEOFSTEP@	r.stop = at
@@ -618,13 +768,12 @@ func @P@MatchATN(data string, from @P@Pos, mode int, l *@L@) @P@Result {
 
 // goCodeSimEOFStep is goSimEOFStep for goCodeSimTemplate.
 val goCodeSimEOFStep = `	for step := 0; at.off >= len(data) && step < len(@P@StateFlags)+1; step++ {
-		reach := @P@Reach(configs, @P@EOFClass, l, from, at).configs
-		if len(reach) == 0 {
+		d = d.step(@P@EOFClass, l, from, at)
+		if d == @P@DStop {
 			break
 		}
-		configs = reach
-		if ok, t, ch, ops, acts := @P@Accept(configs); ok {
-			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, t, ch, at, ops, acts
+		if d.accepted {
+			r.accepted, r.ttype, r.channel, r.end, r.ops, r.acts = true, d.ttype, d.channel, at, d.ops, d.acts
 			break
 		}
 	}
@@ -644,6 +793,7 @@ func goCodeSim(d DFA, prefix string, lexerType string) string = if (!d.NeedsATN(
         "@L@", lexerType,
         "@SIMEOF@", if (eof) fill(goSimEOF, "@P@", prefix) else "",
         "@SIMEOFSTEP@", if (eof) fill(goCodeSimEOFStep, "@P@", prefix) else "",
+        "@RESUMEEOF@", if (eof) "at.off >= len(data) || " else "",
         "@REACHEOF@\n", if (eof) s"\ts.eof = class == ${prefix}EOFClass\n" else "",
     )
 }

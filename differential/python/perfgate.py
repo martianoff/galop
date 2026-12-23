@@ -5,8 +5,14 @@ the rules of the Go gate (see docs/FUZZ_AND_PERF.md).
 Usage: perfgate.py [flags] <workload>..., each workload five arguments: <name>
 <grammar name> <native base> <start rule> <inputs>, where inputs is
 "samples:<galop-sample file>", "corpus:<manifest>:<every>" (every Nth file of
-a corpus manifest) or "large:<manifest>:<every>". The inputs are those ANTLR's
-parser in SLL mode reads without a syntax error. A large workload is one file:
+a corpus manifest), "large:<manifest>:<every>" or "json:<file>" (a JSON
+array of strings). The inputs are those ANTLR's parser in SLL mode reads
+without a syntax error. A lexer workload, whose start rule is "-", only lexes,
+every input: its grammar name is the package of its ANTLR and antlr flavor
+lexers and the grammar's name (differential.python.plsql.PlSql), its native
+base the native lexer's module without "_lexer", and its ratios are galop's
+lexers' time over ANTLR's lexer's ("<flavor>-vs-antlr"). Before it is timed,
+both of galop's lexers must give ANTLR's tokens on every input. A large workload is one file:
 a package clause, then the top-level declarations of every Nth corpus file, in
 order (about 400 KB of GALA). Its first pass fails in some of them, as they do
 in their own files, and the native parser retries those items on their own
@@ -42,7 +48,7 @@ import sys
 import tempfile
 import time
 
-from antlr4 import CommonTokenStream, InputStream
+from antlr4 import CommonTokenStream, InputStream, Token
 from antlr4.atn.PredictionMode import PredictionMode
 from python.runfiles import runfiles
 
@@ -52,16 +58,43 @@ FLAVORS = ("antlrflavor", "native")
 SAMPLE_SECONDS = 0.05
 
 
+def generated(grammar, suffix, kind):
+    """ANTLR's or galop's (suffix "Galop") generated class of kind (Lexer or
+    Parser) for grammar, a name with its package, if any, before it."""
+    package, _, name = grammar.rpartition(".")
+    module = importlib.import_module((package + "." if package else "") + name + suffix + kind)
+    return getattr(module, name + suffix + kind)
+
+
 def engine(name, grammar, base, start):
-    """A function that lexes and parses one input with engine name."""
+    """A function that lexes and parses one input with engine name; for a
+    lexer workload (start "-"), that lexes it and returns its tokens' types."""
     mod = importlib.import_module
+    suffix = "Galop" if name == "antlrflavor" else ""
+    if start == "-":
+        if name == "native":
+            lex = mod(base + "_lexer").lex
+            return lambda text: lex(text).types
+        lexer = generated(grammar, suffix, "Lexer")
+
+        def run_lexer(text):
+            lx = lexer(InputStream(text))
+            lx.removeErrorListeners()
+            types = []
+            while True:
+                t = lx.nextToken()
+                if t.channel == 0:
+                    types.append(t.type)
+                if t.type == Token.EOF:
+                    return types
+
+        return run_lexer
     if name == "native":
         lex = mod(base + "_lexer").lex
         parse = getattr(mod(base + "_parser"), "parse_" + start)
         return lambda text: parse(lex(text))
-    suffix = "Galop" if name == "antlrflavor" else ""
-    lexer = getattr(mod(grammar + suffix + "Lexer"), grammar + suffix + "Lexer")
-    parser = getattr(mod(grammar + suffix + "Parser"), grammar + suffix + "Parser")
+    lexer = generated(grammar, suffix, "Lexer")
+    parser = generated(grammar, suffix, "Parser")
     method = start + "_" if hasattr(parser, start + "_") else start
 
     def run(text):
@@ -144,10 +177,11 @@ def warm(runs, texts, rounds):
     return out
 
 
-def ratios(times, prefix, r):
-    """Adds galop's ratios over ANTLR's from per-round times to report r."""
+def ratios(times, prefix, r, ref="sll"):
+    """Adds galop's ratios over ANTLR's from per-round times to report r,
+    named for ANTLR's side, ref ("antlr" for a lexer workload)."""
     for flavor in FLAVORS:
-        r["ratios"][prefix + "/" + flavor + "-vs-sll"] = statistics.median(
+        r["ratios"][prefix + "/" + flavor + "-vs-" + ref] = statistics.median(
             g / a for g, a in zip(times[flavor], times["sll"]))
     for name, ts in times.items():
         r["info"][prefix + "/" + name + "-ms"] = statistics.median(ts) * 1000
@@ -156,13 +190,14 @@ def ratios(times, prefix, r):
 def measure_times(w, texts, path, args, r):
     """Times workload w's warm and first passes into report r."""
     name, grammar, base, start = w
+    ref = "antlr" if start == "-" else "sll"
     runs = {e: engine(e, grammar, base, start) for e in ("sll",) + FLAVORS}
-    ratios(warm(runs, texts, args.passes), name + "/w1/warm", r)
+    ratios(warm(runs, texts, args.passes), name + "/w1/warm", r, ref)
     first = {e: [] for e in runs}
     for _ in range(args.runs):
         for e in runs:
             first[e].append(float(spawn(["time", e, grammar, base, start, path])))
-    ratios(first, name + "/w1/first", r)
+    ratios(first, name + "/w1/first", r, ref)
 
 
 def large(base, start, texts):
@@ -185,7 +220,13 @@ def large(base, start, texts):
 
 def load_inputs(rf, spec, grammar, base, start):
     kind, _, rest = spec.partition(":")
-    if kind == "samples":
+    if kind == "json":
+        with open(rf.Rlocation(rest), encoding="utf-8") as f:
+            texts = json.load(f)
+        if start == "-":
+            check_lexers(grammar, base, texts)
+            return texts
+    elif kind == "samples":
         texts = samples(rf.Rlocation(rest))
     else:
         manifest, every = rest.rsplit(":", 1)
@@ -199,6 +240,17 @@ def load_inputs(rf, spec, grammar, base, start):
             return large(base, start, texts)
     sll = engine("sll", grammar, base, start)
     return [t for t in texts if sll(t) == 0]
+
+
+def check_lexers(grammar, base, texts):
+    """Fails unless both of galop's lexers give ANTLR's lexer's token types
+    on every one of texts."""
+    want = engine("sll", grammar, base, "-")
+    for flavor in FLAVORS:
+        got = engine(flavor, grammar, base, "-")
+        for t in texts:
+            if list(got(t)) != want(t):
+                raise SystemExit("perfgate: galop's %s lexer differs from ANTLR's on %r" % (flavor, t))
 
 
 def main(argv):

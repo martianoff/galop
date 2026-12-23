@@ -714,21 +714,28 @@ function _match(classes: ArrayLike<number>, i: number, n: number, mode: number):
       }
       break;
     }
-    s = edges[s * _NUM_CLASSES + classes[i]];
-    if (s < 0) {
-      if (s === _DYNAMIC) {
-        _matchATN(classes, start, n, mode);
+    const t = edges[s * _NUM_CLASSES + classes[i]];
+    if (t < 0) {
+      if (t === _DYNAMIC) {
+        _resume(classes, start, n, mode, s, i, best, end);
         return;
       }
       break;
     }
+    s = t;
     i++;
     if (acc[s] !== 0) {
       best = s;
       end = i;
     }
   }
-  _mStop = i;
+  _found(i, best, end);
+}
+
+// _found leaves in _mEnd, _mType, _mChannel, _mStop and _mOps the match of
+// DFA state best, which ends at end, of a scan that stopped at index stop.
+function _found(stop: number, best: number, end: number): void {
+  _mStop = stop;
   if (best < 0) {
     _mEnd = -1;
     _mType = 0;
@@ -737,7 +744,7 @@ function _match(classes: ArrayLike<number>, i: number, n: number, mode: number):
     return;
   }
   _mEnd = end;
-  _mType = acc[best];
+  _mType = _ACC_TYPE[best];
   _mChannel = _ACC_CHANNEL[best];
   _mOps = _MODE_OPS[_ACC_MODES[best]];
 }
@@ -745,8 +752,12 @@ function _match(classes: ArrayLike<number>, i: number, n: number, mode: number):
 
 // tsNoSimTemplate stands in for the simulator when the DFA has no dynamic edge.
 val tsNoSimTemplate = `
-// _matchATN is never called: this DFA has no dynamic edges.
+// _matchATN and _resume are never called: this DFA has no dynamic edges.
 function _matchATN(_classes: ArrayLike<number>, _i: number, _n: number, _mode: number): void {
+  throw new Error("galop: dynamic DFA edge without an ATN");
+}
+
+function _resume(_classes: ArrayLike<number>, _start: number, _n: number, _mode: number, _s: number, _i: number, _best: number, _end: number): void {
   throw new Error("galop: dynamic DFA edge without an ATN");
 }
 `
@@ -895,67 +906,173 @@ function _accept(configs: _Config[]): boolean {
   return false;
 }
 
-// _matchATN matches one token on the ATN in lexer mode mode, with no limit
-// on rule-call depth: ANTLR's execATN without a DFA cache. It leaves what
-// _match leaves.
-function _matchATN(classes: ArrayLike<number>, i: number, n: number, mode: number): void {
-  let configs: _Config[] = [];
-  const seen = new Set<string>();
-  _MODE_TARGETS[mode].forEach((target, k) => {
-    _closure(configs, seen, { state: target, alt: k + 1, nonGreedy: false, stack: null, acts: null }, false, false);
-  });
-  _mEnd = -1;
-  _mType = 0;
-  _mChannel = -1;
-  _mOps = _MODE_OPS[0];
-  let type = 0;
-  let channel = -1;
-  let ops: readonly number[] = _MODE_OPS[0];
-  if (_accept(configs)) {
-    _mEnd = i;
-    type = _mType;
-    channel = _mChannel;
-    ops = _mOps;
+// _DState is a state of the DFA the simulator fills in as the input meets
+// it, as ANTLR's LexerATNSimulator caches its DFA: a configuration list,
+// what it accepts (see _accept), and its edges by input class, each computed
+// the first time a match takes it. The states are shared by every lexer.
+class _DState {
+  readonly accepts: boolean;
+  readonly type: number = 0;
+  readonly channel: number = -1;
+  readonly ops: readonly number[] = _MODE_OPS[0];
+  readonly next: (_DState | undefined)[] = new Array<_DState | undefined>(_NUM_CLASSES);
+
+  constructor(readonly configs: _Config[]) {
+    this.accepts = _accept(configs);
+    if (this.accepts) {
+      this.type = _mType;
+      this.channel = _mChannel;
+      this.ops = _mOps;
+    }
   }
-  let end = _mEnd;
+}
+
+// _DSTOP is the state no configuration reaches: the match stops there.
+const _DSTOP = new _DState([]);
+
+// _DSTATES are the states made so far, by their configurations' keys,
+// _DSTARTS each lexer mode's start state, once made, and _DFROM_STATIC, by
+// static DFA state, the state of its configurations, once a match has
+// needed it (see _resume).
+const _DSTATES = new Map<string, _DState>();
+const _DSTARTS: (_DState | undefined)[] = [];
+const _DFROM_STATIC: (_DState | undefined)[] = [];
+
+// _dstate is the state of configs, made the first time.
+function _dstate(configs: _Config[]): _DState {
+  if (configs.length === 0) {
+    return _DSTOP;
+  }
+  const key = configs.map(_configKey).join("|");
+  let d = _DSTATES.get(key);
+  if (d === undefined) {
+    d = new _DState(configs);
+    _DSTATES.set(key, d);
+  }
+  return d;
+}
+
+// _dmiss is the state after a code point of class k, where d has no edge for
+// k yet.
+function _dmiss(d: _DState, k: number): _DState {
+  const t = _dstate(_reach(d.configs, k));
+  d.next[k] = t;
+  return t;
+}
+
+// _dstart is lexer mode mode's start state in the DFA the simulator fills
+// in.
+function _dstart(mode: number): _DState {
+  let d = _DSTARTS[mode];
+  if (d === undefined) {
+    const configs: _Config[] = [];
+    const seen = new Set<string>();
+    _MODE_TARGETS[mode].forEach((target, k) => {
+      _closure(configs, seen, { state: target, alt: k + 1, nonGreedy: false, stack: null, acts: null }, false, false);
+    });
+    d = _dstate(configs);
+    _DSTARTS[mode] = d;
+  }
+  return d;
+}
+
+// _resume goes on with a match that the static DFA took from start to index
+// i, where it is in state s, at a dynamic edge, with best the static match
+// so far (-1 for none) and end where it ends. It goes on in the state of the
+// simulator's DFA with s's configurations (a static state is the
+// configuration list it was built from, as a state of the simulator's DFA
+// is), rather than matching again from start: the first match to leave s
+// finds that state by matching start to i, and keeps it in _DFROM_STATIC. It
+// leaves what _match leaves.
+function _resume(classes: ArrayLike<number>, start: number, n: number, mode: number, s: number, i: number, best: number, end: number): void {
+  let d = _DFROM_STATIC[s];
+  if (d === undefined) {
+    d = _dstart(mode);
+    for (let j = start; j < i; j++) {
+      const k = classes[j];
+      d = d.next[k] ?? _dmiss(d, k);
+    }
+    _DFROM_STATIC[s] = d;
+  }
+  let last: _DState | null = null;
+  for (;;) {
+    if (i >= n) {
+      if (_EOF_CLASS >= 0) {
+        // The end-of-input steps, from the start.
+        _matchATN(classes, start, n, mode);
+        return;
+      }
+      break;
+    }
+    const k = classes[i];
+    d = d.next[k] ?? _dmiss(d, k);
+    if (d === _DSTOP) {
+      break;
+    }
+    i++;
+    if (d.accepts) {
+      last = d;
+      end = i;
+    }
+  }
+  if (last === null) {
+    _found(i, best, end);
+    return;
+  }
+  _mStop = i;
+  _mEnd = end;
+  _mType = last.type;
+  _mChannel = last.channel;
+  _mOps = last.ops;
+}
+
+// _matchATN matches one token on the ATN in lexer mode mode, with no limit
+// on rule-call depth: ANTLR's execATN, on the DFA it fills in. It leaves
+// what _match leaves.
+function _matchATN(classes: ArrayLike<number>, i: number, n: number, mode: number): void {
+  let d = _dstart(mode);
+  let best: _DState | null = d.accepts ? d : null;
+  let end = i;
   for (;;) {
     if (i >= n) {
       // The end-of-input step, as in _match.
       if (_EOF_CLASS >= 0) {
         for (let k = 0; k <= _STATE_FLAGS.length; k++) {
-          const reach = _reach(configs, _EOF_CLASS);
-          if (reach.length === 0) {
+          d = d.next[_EOF_CLASS] ?? _dmiss(d, _EOF_CLASS);
+          if (d === _DSTOP) {
             break;
           }
-          configs = reach;
-          if (_accept(configs)) {
+          if (d.accepts) {
+            best = d;
             end = i;
-            type = _mType;
-            channel = _mChannel;
-            ops = _mOps;
             break;
           }
         }
       }
       break;
     }
-    const reach = _reach(configs, classes[i]);
-    if (reach.length === 0) {
+    const k = classes[i];
+    d = d.next[k] ?? _dmiss(d, k);
+    if (d === _DSTOP) {
       break;
     }
     i++;
-    configs = reach;
-    if (_accept(configs)) {
+    if (d.accepts) {
+      best = d;
       end = i;
-      type = _mType;
-      channel = _mChannel;
-      ops = _mOps;
     }
   }
-  _mEnd = end;
-  _mType = type;
-  _mChannel = channel;
-  _mOps = ops;
   _mStop = i;
+  if (best === null) {
+    _mEnd = -1;
+    _mType = 0;
+    _mChannel = -1;
+    _mOps = _MODE_OPS[0];
+    return;
+  }
+  _mEnd = end;
+  _mType = best.type;
+  _mChannel = best.channel;
+  _mOps = best.ops;
 }
 `

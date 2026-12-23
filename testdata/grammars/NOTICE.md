@@ -226,6 +226,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SO
 `SQLiteParser.g4`: the same license text, with the copyright line
 `Copyright (c) 2014 by Bart Kiers`.
 
+## `PlSqlLexer.g4`, from [antlr/grammars-v4](https://github.com/antlr/grammars-v4)
+
+Apache License, Version 2.0 (its full text is galop's [LICENSE](../../LICENSE)),
+as the file states at its top, which it keeps with its copyright lines:
+
+```
+Copyright (c) 2009-2011 Alexandre Porcelli <alexandre.porcelli@gmail.com>
+Copyright (c) 2015-2019 Ivan Kochurkin (KvanTTT, kvanttt@gmail.com, Positive Technologies).
+Copyright (c) 2017 Mark Adams <madams51703@gmail.com>
+```
+
+The repository has no NOTICE file for it.
+
 ## `Cypher.g4`, from [openCypher](https://opencypher.org)
 
 Apache License, Version 2.0 (its full text is galop's [LICENSE](../../LICENSE)).
