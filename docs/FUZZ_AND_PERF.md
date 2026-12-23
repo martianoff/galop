@@ -620,7 +620,15 @@ flavors, against ANTLR's Python runtime (hermetic Python 3.12,
 
 - **gala:** every third file of the GALA corpus;
 - **plan, grule, cel:** the galop-sample sentences of Milvus's `Plan.g4`, Grule's
-  `grulev3.g4` and `CEL.g4`.
+  `grulev3.g4` and `CEL.g4`, checked in as
+  `differential/perf/python_{plan,grule,cel}_samples.txt`: what main's
+  galop-sample wrote with the flags of the Python diff tests' sample sets. They
+  are pinned for the reason the Go gate's generated input is (see
+  [the performance gate](#the-performance-gate-perfgate)): galop-sample walks
+  galop's ATN, so a fix to how galop builds the ATN changes the sentences.
+  The tail-call fix wrote different cel and grule sentences, and their call
+  counters moved while the parsers did the same work on main's sentences. The
+  diff tests still read the generated sets. Regenerate a file only together with `python_baseline.json`.
 
 It keeps the inputs ANTLR's parser in SLL mode reads without a syntax error. The
 reference is ANTLR in SLL mode, its fastest: the speed-ups galop claims are against it.
