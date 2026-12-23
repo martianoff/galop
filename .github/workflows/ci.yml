@@ -149,15 +149,6 @@ jobs:
         timeout-minutes: 52
         run: |
           echo "common --disk_cache=$HOME/.cache/bazel-disk --experimental_disk_cache_gc_max_size=2G" >> ~/.bazelrc
-          # The shards' caches are trimmed to the files this run used. A cache hit
-          # without the bytes (Bazel's default) uses an action's result but not its
-          # outputs, so the trim kept the result and dropped the outputs, and a later
-          # action that needed one failed ("Lost inputs no longer available
-          # remotely": differential/corpus/corpus.x for the performance gate's
-          # perfjudge, on most runs) and rebuilt everything it could not find, which
-          # ran the Python gate past its budget. Downloading every output reads it,
-          # so the trim keeps it; an entry already without its outputs is rebuilt once.
-          echo "build --remote_download_outputs=all" >> ~/.bazelrc
           # Go compiles of the largest packages (analysis, golang, guess) peak at 7-9 GB
           # each (gala#872), and two at once exhaust the runner, which then kills
           # Bazel. rules_go doesn't pass --action_env or GOGC to its compiles,
@@ -326,7 +317,13 @@ jobs:
 
       - name: Performance gate
         run: |
-          echo "common --disk_cache=$HOME/.cache/bazel-disk --experimental_disk_cache_gc_max_size=2G" >> ~/.bazelrc
+          # No disk cache garbage collection here: this job saves no cache, and
+          # Bazel collects when its server has been idle for 5 minutes, which it
+          # is while a gate measures. The collection shrank the restored cache to
+          # 2G under the server's feet, and the next gate's build then failed with
+          # "Lost inputs no longer available remotely" and rebuilt from a cold
+          # cache, past the Python gate's budget.
+          echo "common --disk_cache=$HOME/.cache/bazel-disk" >> ~/.bazelrc
           set +e
           # The largest packages compile one at a time, as in the bazel job.
           timeout "$PERF_BUDGET" bash -c '
