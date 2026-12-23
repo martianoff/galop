@@ -1093,14 +1093,20 @@ var genTargets = [][]string{
 // fixed bar. The others are the corpus grammars, also judged by their total
 // ("generate/corpus/w1/seconds"): most take a fraction of a second, too
 // short to judge one by one against a baseline.
-var guards = map[string]bool{"Keywords.g4": true, "Letters.g4": true, "Nested.g4": true, "Shell.g4": true, "Stacks.g4": true}
+var guards = map[string]bool{"Keywords.g4": true, "Letters.g4": true, "Nested.g4": true, "PostgreSQLLexer.g4": true, "PostgreSQLParser.g4": true, "Shell.g4": true, "Stacks.g4": true}
+
+// timedOnce are the guard grammars timed by one run per target, not the best
+// of -gen_runs: PostgreSQL's take about a minute each, and their baselines
+// are judged within twice the time, so the best of three would only add
+// minutes to the gate.
+var timedOnce = map[string]bool{"PostgreSQLLexer.g4": true, "PostgreSQLParser.g4": true}
 
 // tokenVocab finds the tokenVocab option of a parser grammar.
 var tokenVocab = regexp.MustCompile(`tokenVocab\s*=\s*(\w+)`)
 
 // measureGeneration times galop generating each of grammars for every target
-// and flavor, keeping the best of -gen_runs runs of each and summing them per
-// grammar. The grammars are copied into one directory, which is also -lib (for
+// and flavor, keeping the best of -gen_runs runs of each (one run for the
+// timedOnce grammars) and summing them per grammar. The grammars are copied into one directory, which is also -lib (for
 // the grammars one imports) and the output directory. A parser grammar whose
 // tokenVocab names one of them is generated with that lexer grammar on the
 // same command line, as galop takes it.
@@ -1128,7 +1134,11 @@ func measureGeneration(r perf.Report, grammars []string) {
 		total := 0.0
 		for _, opts := range genTargets {
 			best := 0.0
-			for i := 0; i < *genRuns; i++ {
+			runs := *genRuns
+			if timedOnce[name] {
+				runs = 1
+			}
+			for i := 0; i < runs; i++ {
 				args := append(slices.Concat(opts, []string{"-lib", dir, "-o", dir}), files...)
 				cmd := exec.Command(bin, args...)
 				cmd.Dir = dir

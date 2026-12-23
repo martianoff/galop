@@ -449,9 +449,10 @@ ANTLR's recovered one where it does not). It is only reported.
 ### Generation time
 
 A grammar galop takes minutes to generate is a regression too, so the gate times galop
-generating every corpus grammar and five guard grammars, for both targets and both
+generating every corpus grammar and the guard grammars, for both targets and both
 flavors (`-Dflavor=native` and `-Dflavor=antlr`, in Go and in Python): the best of
-three runs of each, summed per grammar as `generate/<grammar>/w1/seconds` and over
+three runs of each (one run of each for PostgreSQL's two files: the parser takes
+tens of seconds per target), summed per grammar as `generate/<grammar>/w1/seconds` and over
 the corpus grammars as `generate/corpus/w1/seconds`. A parser grammar with a
 `tokenVocab` is generated with its lexer grammar, as galop takes them.
 
@@ -459,17 +460,19 @@ Most corpus grammars generate in a fraction of a second on the CI runner, too sh
 judge one by one against a baseline, so the baseline's rules judge:
 - the corpus total within twice its baseline (about 23 s on the runner);
 - each guard grammar by a fixed bar, far below its time before the fix and far above
-  its time now;
-- every grammar by a fixed bar of 40 seconds.
+  its time now, except PostgreSQL's, each judged within twice its baseline (the median
+  of three CI runs);
+- every other grammar by a fixed bar of 40 seconds.
 
 The guard grammars in [`differential/perf/grammars`](../differential/perf/grammars)
-reproduce five generation times galop once regressed on:
+reproduce six generation times galop once regressed on:
 
 | Grammar | Shape | Before the fix | Now (all four targets) | Bar |
 |---|---|---:|---:|---:|
 | `Keywords.g4` | statements whose optional clauses hold statement lists, and a word that is any of 800 keywords, like COBOL's: after each word the lookahead meets as many configuration sets as there are keywords, though they all decide alike | 22 s for one target | about 4 s | 30 s |
 | `Letters.g4` | rules made of hundreds of single-range alternatives (Unicode letters and digits, written by `letters.py`) | 13 s for one target | under 1 s | 5 s |
 | `Nested.g4` | a recursive fragment that several tokens reach through another fragment | 36 s for one target | about 3 to 4 s | 20 s |
+| `PostgreSQLParser.g4` (with `PostgreSQLLexer.g4`) | PostgreSQL's grammar with its code in Go and a parser superclass, a copy (see the directory's [README](../differential/perf/grammars/README.md)): 719 parser rules, 619 lexer rules. The native flavor's code-grammar emitter worked out the rule calls with arguments and the implicit labels again for every context type, each time over every ATN state | 22 to 30 minutes for one target (Go native) | about 70 to 115 s on the CI runner (lexer alone about 3 to 5 s) | twice the baseline: 175 s (lexer 7.5 s) |
 | `Shell.g4` | shell words of strings and substitutions that nest in each other, and line continuations that may hold comments, like earthly's: the lexer DFA keeps every reading of `$(`, `\` and `#` open, and its states multiply with each character at any rule-call depth | never finished (stopped at 60 s for one target) | about 3 s | 20 s |
 | `Stacks.g4` | an expression of many precedence levels whose factors start with chunks, chunks that hold whole expressions and follow each other: lookahead meets each rule under a great many call stacks, like HyperTalk's | 25 s and 7 GB of memory for one target | about 10 s | 40 s |
 

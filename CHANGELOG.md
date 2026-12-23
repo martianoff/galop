@@ -13,6 +13,14 @@ lists every merged pull request.
   as the ATN gained ANTLR's state numbers (#168) and the outer alternative of
   each state (#174); it now allocates 398 MB. The generated code is unchanged,
   byte for byte.
+- **Faster:** generating the Go parser of a large grammar with code. The
+  native flavor worked out where the code reads the parse (the rule calls
+  with arguments and the implicit labels) again for every context type,
+  each time over every ATN state: PostgreSQL's grammar (719 parser rules,
+  its code in Go, a parser superclass) took 22 minutes to generate on a
+  loaded machine, and now takes under a minute, the same output byte for
+  byte. The generation-time gate times that grammar now, as a guard
+  (`differential/perf/grammars`).
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that
