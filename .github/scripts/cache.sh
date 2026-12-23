@@ -5,7 +5,8 @@
 #   cache.sh mark DIR         after restoring DIR: mark every restored file unused
 #   cache.sh trim DIR [LIST]  before saving DIR: delete the files this run never used,
 #                             and the files LIST names (paths relative to DIR)
-#   cache.sh list DIR LIST    write the files now in DIR to LIST
+#   cache.sh adopt SRC DIR LIST  hard-link the files of SRC into DIR, and write
+#                             them to LIST (paths relative to DIR)
 #   cache.sh collect DIR OUT  hard-link into OUT the files of DIR this run has used
 #                             so far (after mark)
 #   cache.sh prune PREFIX KEY after saving KEY: delete main's caches named PREFIX
@@ -46,10 +47,15 @@ trim)
   fi
   echo "trimmed $dir from $before to $(size "$dir")"
   ;;
-list)
-  mkdir -p "$dir"
-  (cd "$dir" && find . -type f) > "$3"
-  echo "$(wc -l < "$3") files in $dir"
+adopt)
+  # A cache is restored only to the path it was saved from (the path is part
+  # of its version), so the generator's cache comes back in a directory of
+  # its own and is linked into the disk cache from there.
+  src=$dir dir=$3 list=$4
+  mkdir -p "$src" "$dir"
+  (cd "$src" && find . -type f) > "$list"
+  cp -al "$src/." "$dir/"
+  echo "linked $(wc -l < "$list") files of $src into $dir"
   ;;
 collect)
   out=$3
@@ -77,7 +83,7 @@ prune)
     done
   ;;
 *)
-  echo "usage: cache.sh mark DIR | trim DIR [LIST] | list DIR LIST | collect DIR OUT | prune PREFIX KEY" >&2
+  echo "usage: cache.sh mark DIR | trim DIR [LIST] | adopt SRC DIR LIST | collect DIR OUT | prune PREFIX KEY" >&2
   exit 2
   ;;
 esac
