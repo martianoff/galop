@@ -502,7 +502,9 @@ the others, so `-times=false` measures it too, and the baseline's rules give it 
 
 A cold cache never turns a pull request red. The gate's build and measurement run
 under a time budget (25 minutes), and when they run past it the job
-skips the gate with a notice and passes.
+skips the gate with a warning and passes. The gate starts from the caches of
+the `bazel test` shards, which build its binaries, so a skip means the run's
+change itself rebuilt them (a change to the generator, for example).
 
 The gate writes its tables to the job summary and its numbers to the `perf` artifact
 (`perf.json`).

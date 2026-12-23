@@ -4,67 +4,73 @@
 # (a change to the generator, which every differential test depends on) fits
 # the job's limit.
 #
-#   shards.sh targets SHARD   the labels of the tests SHARD runs
-#   shards.sh check           fail unless every test `bazel test //...` runs is
-#                             in exactly one shard
+#   shards.sh targets SHARD   the labels SHARD builds and tests
+#   shards.sh check           fail unless every target `bazel test //...`
+#                             builds is in exactly one shard
 #
-# A shard is a query over the tests `bazel test //...` runs (those not tagged
-# manual). Core takes every test outside //differential, and differential
-# every test under it outside the Python, TypeScript and Java areas, so a test
-# in a new package lands in one of those two rather than in no shard. Python
-# and TypeScript split by name: the tests of the antlr flavor (named *antlr*)
-# and the rest, and Python's rest again into the tests named *parser* and the
-# others.
+# `bazel test //...` builds every target not tagged manual, tests or not, and
+# runs the tests among them; a shard is a query over those targets. Core
+# takes every target outside //differential, and differential every target
+# under it outside //differential/diff and the Python, TypeScript and Java
+# areas (each a shard of its own), so a target in a new package lands in one
+# of those two rather than in no shard. Python's tests
+# split by name: the antlr flavor's (named *antlr*), the other tests named
+# *parser*, and the rest, with the area's targets that are not tests (the
+# performance gate's among them). TypeScript's split in two: the tests not
+# named *antlr*, and the rest of the area.
 set -euo pipefail
 
-TESTS="tests(//...) except attr(tags, '\\bmanual\\b', //...)"
+ALL="//... except attr(tags, '\\bmanual\\b', //...)"
 
-# query SHARD: the shard's tests, as a query expression.
+# query SHARD: the shard's targets, as a query expression.
 query() {
-  local py="tests(//differential/python/...)" ts="tests(//differential/typescript/...)"
+  local py="//differential/python/..." ts="//differential/typescript/..." java="//differential/java/..." diff="//differential/diff/..."
+  local pyantlr="attr(name, antlr, tests($py))" pyparser="attr(name, parser, tests($py))"
+  local tsnative="(tests($ts) - attr(name, antlr, tests($ts)))"
   case "$1" in
-  differential) echo "($TESTS) intersect (tests(//differential/...) - $py - $ts - tests(//differential/java/...))" ;;
-  python) echo "($TESTS) intersect ($py - attr(name, antlr, $py) - attr(name, parser, $py))" ;;
-  parsers-python) echo "($TESTS) intersect (attr(name, parser, $py) - attr(name, antlr, $py))" ;;
-  antlr-python) echo "($TESTS) intersect attr(name, antlr, $py)" ;;
-  typescript) echo "($TESTS) intersect ($ts - attr(name, antlr, $ts))" ;;
-  antlr-typescript) echo "($TESTS) intersect attr(name, antlr, $ts)" ;;
-  java) echo "($TESTS) intersect tests(//differential/java/...)" ;;
-  core) echo "($TESTS) - tests(//differential/...)" ;;
+  core) echo "($ALL) - //differential/..." ;;
+  differential) echo "($ALL) intersect (//differential/... - $diff - $py - $ts - $java)" ;;
+  diff) echo "($ALL) intersect $diff" ;;
+  python) echo "($ALL) intersect ($py - $pyantlr - $pyparser)" ;;
+  parsers-python) echo "($ALL) intersect ($pyparser - $pyantlr)" ;;
+  antlr-python) echo "($ALL) intersect $pyantlr" ;;
+  typescript) echo "($ALL) intersect $tsnative" ;;
+  antlr-typescript) echo "($ALL) intersect ($ts - $tsnative)" ;;
+  java) echo "($ALL) intersect $java" ;;
   *) echo "unknown shard $1" >&2; exit 2 ;;
   esac
 }
 
-SHARDS="core differential python parsers-python antlr-python typescript antlr-typescript java"
+SHARDS="core differential diff python parsers-python antlr-python typescript antlr-typescript java"
 
 case "${1:-}" in
 targets)
   labels=$(bazel query "$(query "$2")")
-  if [ -z "$labels" ]; then echo "shard $2 has no tests" >&2; exit 1; fi
+  if [ -z "$labels" ]; then echo "shard $2 has no targets" >&2; exit 1; fi
   echo "$labels"
   ;;
 check)
   dir=$(mktemp -d)
-  bazel query "$TESTS" | sort > "$dir/all"
+  bazel query "$ALL" | sort > "$dir/all"
   : > "$dir/union"
   for s in $SHARDS; do
     bazel query "$(query "$s")" | sort > "$dir/$s"
-    echo "$s: $(wc -l < "$dir/$s") tests"
+    echo "$s: $(wc -l < "$dir/$s") targets, $(bazel query "tests($(query "$s"))" | wc -l) tests"
     cat "$dir/$s" >> "$dir/union"
   done
   sort "$dir/union" > "$dir/sorted"
   status=0
   if ! diff <(sort -u "$dir/sorted") "$dir/all" > "$dir/diff"; then
-    echo "::error::the shards' tests are not the tests bazel test //... runs:"
+    echo "::error::the shards' targets are not the targets bazel test //... builds:"
     cat "$dir/diff"
     status=1
   fi
   if [ -n "$(uniq -d "$dir/sorted")" ]; then
-    echo "::error::tests in more than one shard:"
+    echo "::error::targets in more than one shard:"
     uniq -d "$dir/sorted"
     status=1
   fi
-  echo "all: $(wc -l < "$dir/all") tests"
+  echo "all: $(wc -l < "$dir/all") targets, $(bazel query "tests($ALL)" | wc -l) tests"
   exit "$status"
   ;;
 *)
