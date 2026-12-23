@@ -48,7 +48,12 @@ type PFXCtxPool struct {
 	length   []int32
 	rets     []int32
 	parents  []int32
+	// next chains an array to the next with its hash (see intern), and a
+	// singleton to the next singleton of its parent, whose first is the
+	// parent's child (see singleton); child is -1 for a context with no
+	// singletons. Singletons with a nil parent are found in singles.
 	next     []int32
+	child    []int32
 	heads    PFXMap
 	singles  PFXMap
 	merges   PFXMap
@@ -78,6 +83,7 @@ func (cp *PFXCtxPool) reset(wildcard bool) {
 	cp.rets = append(cp.rets[:0], PFXEmptyReturn)
 	cp.parents = append(cp.parents[:0], -1)
 	cp.next = append(cp.next[:0], -1)
+	cp.child = append(cp.child[:0], -1)
 	cp.heads.reset()
 	cp.singles.reset()
 	cp.merges.reset()
@@ -126,6 +132,16 @@ func (cp *PFXCtxPool) keep(list []PFXConfig) {
 			}
 		}
 	}
+	// Take the step's singletons off their parents' lists. Each was its
+	// list's head when it was added, so taking them off newest first gives
+	// every list back as it was before the step.
+	for id := n - 1; id >= mark; id-- {
+		if cp.kind[id] == PFXCtxSingleton {
+			if p := cp.parents[cp.start[id]]; p >= 0 {
+				cp.child[p] = cp.next[id]
+			}
+		}
+	}
 	// Move the kept contexts down over the dropped ones, in order: each
 	// lands at or below where it was.
 	to, at := mark, cp.start[mark]
@@ -143,9 +159,15 @@ func (cp *PFXCtxPool) keep(list []PFXConfig) {
 			cp.rets[at+i], cp.parents[at+i] = cp.rets[from+i], p
 		}
 		cp.kind[to], cp.start[to], cp.length[to] = cp.kind[id], at, size
+		cp.child[to] = -1
 		if cp.kind[to] == PFXCtxSingleton {
-			cp.next[to] = -1
-			cp.singles.set(uint64(uint32(cp.rets[at]))<<32|uint64(uint32(cp.parents[at])), to)
+			if p := cp.parents[at]; p >= 0 {
+				cp.next[to] = cp.child[p]
+				cp.child[p] = to
+			} else {
+				cp.next[to] = -1
+				cp.singles.set(uint64(uint32(cp.rets[at]))<<32|uint64(uint32(p)), to)
+			}
 		} else {
 			h := PFXCtxHash(cp.kind[to], cp.rets[at:at+size], cp.parents[at:at+size])
 			head, found := cp.heads.get(h)
@@ -158,7 +180,7 @@ func (cp *PFXCtxPool) keep(list []PFXConfig) {
 		to++
 		at += size
 	}
-	cp.kind, cp.start, cp.length, cp.next = cp.kind[:to], cp.start[:to], cp.length[:to], cp.next[:to]
+	cp.kind, cp.start, cp.length, cp.next, cp.child = cp.kind[:to], cp.start[:to], cp.length[:to], cp.next[:to], cp.child[:to]
 	cp.rets, cp.parents = cp.rets[:at], cp.parents[:at]
 	for i := range list {
 		if c := list[i].ctx; c >= mark {
@@ -228,6 +250,7 @@ func (cp *PFXCtxPool) intern(kind uint8, rets, parents []int32) int32 {
 	cp.rets = append(cp.rets, rets...)
 	cp.parents = append(cp.parents, parents...)
 	cp.next = append(cp.next, head)
+	cp.child = append(cp.child, -1)
 	heads.set(h, id)
 	return id
 }
@@ -238,6 +261,27 @@ func (cp *PFXCtxPool) intern(kind uint8, rets, parents []int32) int32 {
 func (cp *PFXCtxPool) singleton(parent, ret int32) int32 {
 	if ret == PFXEmptyReturn && parent < 0 {
 		return 0
+	}
+	if parent >= 0 {
+		// A parent's singletons are a list from child[parent] through
+		// next. Closure makes a context's singletons soon after the
+		// context, so the list is still in the processor's cache, where a
+		// hash table of every singleton would miss it on most lookups.
+		for id := cp.child[parent]; id >= 0; id = cp.next[id] {
+			if cp.rets[cp.start[id]] == ret {
+				return id
+			}
+		}
+		id := int32(len(cp.kind))
+		cp.kind = append(cp.kind, PFXCtxSingleton)
+		cp.start = append(cp.start, int32(len(cp.rets)))
+		cp.length = append(cp.length, 1)
+		cp.rets = append(cp.rets, ret)
+		cp.parents = append(cp.parents, parent)
+		cp.next = append(cp.next, cp.child[parent])
+		cp.child = append(cp.child, -1)
+		cp.child[parent] = id
+		return id
 	}
 	k := uint64(uint32(ret))<<32 | uint64(uint32(parent))
 	if id, ok := cp.singles.get(k); ok {
@@ -257,6 +301,7 @@ func (cp *PFXCtxPool) singleton(parent, ret int32) int32 {
 	cp.rets = append(cp.rets, ret)
 	cp.parents = append(cp.parents, parent)
 	cp.next = append(cp.next, -1)
+	cp.child = append(cp.child, -1)
 	singles.set(k, id)
 	return id
 }
@@ -286,11 +331,10 @@ func (cp *PFXCtxPool) toArray(c int32) int32 {
 
 func PFXMergeKey(a, b int32) uint64 { return uint64(uint32(a))<<32 | uint64(uint32(b)) }
 
+// cached is the merge of a and b the step has made, in either order (ANTLR's
+// merge cache looks both up): the key takes the smaller id first.
 func (cp *PFXCtxPool) cached(a, b int32) (int32, bool) {
-	if r, ok := cp.merges.get(PFXMergeKey(a, b)); ok {
-		return r, true
-	}
-	return cp.merges.get(PFXMergeKey(b, a))
+	return cp.merges.get(PFXMergeKey(min(a, b), max(a, b)))
 }
 
 // merge is ANTLR's merge(a, b, rootIsWildcard, mergeCache).
@@ -309,7 +353,16 @@ func (cp *PFXCtxPool) merge(a, b int32) int32 {
 			return b
 		}
 	}
-	return cp.mergeArrays(cp.toArray(a), cp.toArray(b))
+	// mergeArrays reads a singleton as the array of its one entry, which
+	// is what toArray would intern for it; only EMPTY, an array with no
+	// entries, needs converting.
+	if cp.kind[a] == PFXCtxEmpty {
+		a = cp.toArray(a)
+	}
+	if cp.kind[b] == PFXCtxEmpty {
+		b = cp.toArray(b)
+	}
+	return cp.mergeArrays(a, b)
 }
 
 func (cp *PFXCtxPool) mergeSingletons(a, b int32) int32 {
@@ -336,7 +389,7 @@ func (cp *PFXCtxPool) mergeSingletons(a, b int32) int32 {
 	} else {
 		r = cp.intern(PFXCtxArray, []int32{br, ar}, []int32{bp, ap})
 	}
-	cp.merges.set(PFXMergeKey(a, b), r)
+	cp.merges.set(PFXMergeKey(min(a, b), max(a, b)), r)
 	return r
 }
 
@@ -385,7 +438,7 @@ func (cp *PFXCtxPool) mergeArrays(a, b int32) int32 {
 	} else {
 		r = cp.intern(PFXCtxArray, rets, parents)
 	}
-	cp.merges.set(PFXMergeKey(a, b), r)
+	cp.merges.set(PFXMergeKey(min(a, b), max(a, b)), r)
 	return r
 }
 
