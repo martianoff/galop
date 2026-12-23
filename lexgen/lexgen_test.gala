@@ -346,3 +346,25 @@ func TestEOFInLexerRules(t T) T {
     val t5 = Eq(t4, lexed("!"), "END:! EOF")
     Eq(t5, lexed("! b"), "[1:0 token recognition error at: '! '] ID:b EOF")
 }
+
+func TestJavaEdgesHoldWhetherTheTargetAccepts(t T) T {
+    val d = dfaOf("lexer grammar K;\nID : [a-z]+ ;\nWS : ' ' -> skip ;\n")
+    val raw = d.Edges.FlatMap((row) => row)
+    val accepts = codeAccepts(d)
+    val want = raw.Map((e) => if (e >= 0) 2 * e + (if (accepts.Get(e).V1 != TypeInvalid) 1 else 0) else e)
+    val t1 = Eq(t, javaEdges(d).MkString(","), want.MkString(","))
+    // The start state goes somewhere that accepts, so some edge is odd.
+    IsTrue(t1, javaEdges(d).Exists((e) => e >= 0 && e % 2 == 1))
+}
+
+func TestJavaEdgeKindIsShortWhenEveryEdgeFits(t T) T {
+    val t1 = Eq(t, javaEdgeKind(ArrayOf(-32768, -5, -1, 0, 7999, 32767)), "short")
+    val t2 = Eq(t1, javaEdgeKind(ArrayOf(0, 32768)), "int")
+    Eq(t2, javaEdgeKind(ArrayOf(-32769, 1)), "int")
+}
+
+func TestEmitJavaKeepsEdgesInShorts(t T) T {
+    val src = EmitNativeJava(dfaOf("lexer grammar K;\nID : [a-z]+ ;\n"), "K", EmptyArray[string](), "", "KLexer")
+    val t1 = IsTrue(t, strings.Contains(src, "  private static final short[] _EDGES = _shorts(new String[] {"))
+    IsTrue(t1, strings.Contains(src, "      short[] edges = _EDGES;\n"))
+}

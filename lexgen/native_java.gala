@@ -198,8 +198,7 @@ func javaTables(d DFA, code bool = false) string {
         JavaInts("_ASCII", ascii, "is the class of each ASCII code point."),
         JavaInts("_RANGE_LO", high.Map(_.Lo), "holds the first code point of each run of one class above ASCII."),
         JavaInts("_RANGE_CLASS", high.Map(_.Class), "is the class of each run in _RANGE_LO."),
-        JavaInts("_EDGES", d.Edges.FlatMap((row) => row),
-            s"is the DFA, ${d.States.Size()} states by $numClasses classes: _EDGES[s * _NUM_CLASSES + c]\n// is the next state, -1 to stop, or _DYNAMIC."),
+        javaEdgeTable(d),
         JavaInts("_ACC_TYPE", accepts.Map(_.V1), "is the token type each DFA state accepts (0: none); skip and more\n// are ANTLR's Lexer.SKIP and Lexer.MORE."),
         JavaInts("_ACC_CHANNEL", accepts.Map(_.V2), "is the channel each accepting state sets, or -1."),
         JavaInts("_MODE_STARTS", d.Starts, "is each lexer mode's start state."),
@@ -208,6 +207,33 @@ func javaTables(d DFA, code bool = false) string {
     )
     val withATN = if (code) d.NeedsATN() else d.HasDynamicEdges()
     tables.MkString("\n") + (if (withATN) javaATNTables(m) else "") + (if (code) "\n" + javaCodeTables(d) else "")
+}
+
+// javaEdges is the DFA's edges as _EDGES holds them: a state t as t * 2,
+// plus 1 when t accepts, so that a step learns whether it accepts with where
+// it goes, from one table; -1, _DYNAMIC and predicate nodes, all negative, as
+// they are.
+func javaEdges(d DFA) Array[int] {
+    val accepts = codeAccepts(d)
+    return d.Edges.FlatMap((row) => row).Map((t) => if (t >= 0) 2 * t + (if (accepts.Get(t).V1 != TypeInvalid) 1 else 0) else t)
+}
+
+// javaEdgeType is the Java type _EDGES holds javaEdges in (see
+// javaEdgeKind).
+func javaEdgeType(d DFA) string = javaEdgeKind(javaEdges(d))
+
+// javaEdgeKind is the Java type a table of edges is held in: short when
+// every edge fits one, which halves the table a scan reads, else int.
+func javaEdgeKind(edges Array[int]) string =
+    if (edges.ForAll((e) => e >= -32768 && e <= 32767)) "short" else "int"
+
+// javaEdgeTable renders _EDGES (see javaEdges and javaEdgeType).
+func javaEdgeTable(d DFA) string {
+    val kind = javaEdgeType(d)
+    return s"  // _EDGES is the DFA, ${d.States.Size()} states by ${d.Model.Classes.Size()} classes: _EDGES[s * _NUM_CLASSES + c]\n" +
+        "  // is the next state t as t * 2, plus 1 when t accepts; -1 to stop,\n" +
+        "  // _DYNAMIC, or in a lexer with code a predicate decision (_NODE_EDGE).\n" +
+        s"  private static final $kind[] _EDGES = _${kind}s(${javaChunks(JavaEncode(javaEdges(d)))});\n"
 }
 
 // javaATNTables renders the lexer ATN for the runtime simulator.
@@ -765,10 +791,9 @@ val javaHelpersTemplate = `  // _classOf is the input class of code point c.
 val javaMatchTemplate = `    void match(int i, int mode) {
       int start = i;
       int[] classes = this.classes;
-      int[] edges = _EDGES;
-      int[] acc = _ACC_TYPE;
+      @EDGES@[] edges = _EDGES;
       int s = _MODE_STARTS[mode];
-      int best = acc[s] != 0 ? s : -1;
+      int best = _ACC_TYPE[s] != 0 ? s : -1;
       int end = i;
       for (;;) {
         if (i >= n) {
@@ -777,16 +802,17 @@ val javaMatchTemplate = `    void match(int i, int mode) {
           // that do not accept would make ANTLR's lexer loop forever; this
           // stops it.
           if (_EOF_CLASS >= 0) {
-            for (int k = 0; k < acc.length; k++) {
-              s = edges[s * _NUM_CLASSES + _EOF_CLASS];
-              if (s < 0) {
-                if (s == _DYNAMIC) {
+            for (int k = 0; k < _ACC_TYPE.length; k++) {
+              int e = edges[s * _NUM_CLASSES + _EOF_CLASS];
+              if (e < 0) {
+                if (e == _DYNAMIC) {
                   matchATN(start, mode);
                   return;
                 }
                 break;
               }
-              if (acc[s] != 0) {
+              s = e >> 1;
+              if ((e & 1) != 0) {
                 best = s;
                 end = i;
                 break;
@@ -795,17 +821,19 @@ val javaMatchTemplate = `    void match(int i, int mode) {
           }
           break;
         }
-        int t = edges[s * _NUM_CLASSES + classes[i]];
-        if (t < 0) {
-          if (t == _DYNAMIC) {
+        // An edge is the next state times 2, plus 1 when it accepts (see
+        // _EDGES).
+        int e = edges[s * _NUM_CLASSES + classes[i]];
+        if (e < 0) {
+          if (e == _DYNAMIC) {
             resume(start, mode, s, i, best, end);
             return;
           }
           break;
         }
-        s = t;
+        s = e >> 1;
         i++;
-        if (acc[s] != 0) {
+        if ((e & 1) != 0) {
           best = s;
           end = i;
         }
@@ -832,7 +860,8 @@ val javaMatchTemplate = `    void match(int i, int mode) {
 @SIM@`
 
 // javaMatch is javaMatchTemplate for DFA d.
-func javaMatch(d DFA) string = fill(javaMatchTemplate, "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate)
+func javaMatch(d DFA) string = fill(fill(javaMatchTemplate, "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate, "@EDGES@", javaEdgeType(d)),
+    "@FLAT@", javaFlatTemplate, "@FLATSTATICS@", javaFlatStatics)
 
 // javaNoSimTemplate stands in for the simulator when the DFA has no dynamic
 // edge.
@@ -886,7 +915,11 @@ val javaSimTemplate = `
         }
         _DState.FROM_STATIC[s] = d;
       }
-      _DState last = null;
+      // The walk reads the flat edge table (see _Flat), and steps on the ATN
+      // only where an edge is not there yet.
+      int id = d.id;
+      int lastId = -1;
+      int[] next = _DState.flat.next;
       for (;;) {
         if (i >= n) {
           if (_EOF_CLASS >= 0) {
@@ -896,20 +929,28 @@ val javaSimTemplate = `
           }
           break;
         }
-        d = step(d, classes[i]);
-        if (d == _DState.STOP) {
+        int k = classes[i];
+        int x = id * _NUM_CLASSES + k;
+        int e = x < next.length ? next[x] : 0;
+        if (e == 0) {
+          e = _Flat.edge(step(_DState.byId(id), k));
+          next = _DState.flat.next;
+        }
+        id = (e >> 1) - 1;
+        if (id == _DState.STOP.id) {
           break;
         }
         i++;
-        if (d.accepts) {
-          last = d;
+        if ((e & 1) != 0) {
+          lastId = id;
           end = i;
         }
       }
-      if (last == null) {
+      if (lastId < 0) {
         found(i, best, end);
         return;
       }
+      _DState last = _DState.byId(lastId);
       mStop = i;
       mEnd = end;
       mType = last.type;
@@ -968,21 +1009,25 @@ val javaSimTemplate = `
 
     // step is the state after a code point of class k.
     _DState step(_DState d, int k) {
-      _DState t = d.next[k];
-      if (t == null) {
-        t = dstate(_reach(d.configs, k));
-        d.next[k] = t;
+      int x = d.id * _NUM_CLASSES + k;
+      int[] next = _DState.flat.next;
+      int e = x < next.length ? next[x] : 0;
+      if (e != 0) {
+        return _DState.byId((e >> 1) - 1);
       }
+      _DState t = dstate(_reach(d.configs, k));
+      _DState.flat.next[x] = _Flat.edge(t);
       return t;
     }
+@FLAT@
 
     // _DState is a state of the DFA the simulator fills in as the input meets
     // it, as ANTLR's LexerATNSimulator caches its DFA: a configuration list,
-    // what it accepts (see accept), and its edges by input class, each
-    // computed the first time a match takes it. The states are shared by
-    // every lexer, as ANTLR shares its DFA: a state is made under the lock of
-    // STATES, and a match reads and sets edges without one, as ANTLR's does
-    // (a state's fields are final).
+    // what it accepts (see accept), and an id, which indexes its edges by
+    // input class in the flat table (see _Flat), each computed the first time
+    // a match takes it. The states are shared by every lexer, as ANTLR shares
+    // its DFA: a state is made under the lock of STATES, and a match reads and
+    // sets edges without one, as ANTLR's does (a state's fields are final).
     static final class _DState {
       // STOP is the state no configuration reaches: the match stops there.
       static final _DState STOP = new _DState(new ArrayList<>(), false, 0, -1, _MODE_OPS[0]);
@@ -993,13 +1038,13 @@ val javaSimTemplate = `
       static final java.util.HashMap<List<_Config>, _DState> STATES = new java.util.HashMap<>();
       static final _DState[] STARTS = new _DState[_MODE_TARGETS.length];
       static final _DState[] FROM_STATIC = new _DState[_ACC_TYPE.length];
-
+@FLATSTATICS@
       final List<_Config> configs;
       final boolean accepts;
       final int type;
       final int channel;
       final int[] ops;
-      final _DState[] next = new _DState[_NUM_CLASSES];
+      final int id;
 
       _DState(List<_Config> configs, boolean accepts, int type, int channel, int[] ops) {
         this.configs = configs;
@@ -1007,6 +1052,7 @@ val javaSimTemplate = `
         this.type = type;
         this.channel = channel;
         this.ops = ops;
+        this.id = count++;
       }
     }
 
@@ -1021,6 +1067,7 @@ val javaSimTemplate = `
           boolean accepts = accept(configs);
           d = new _DState(configs, accepts, mType, mChannel, mOps);
           _DState.STATES.put(configs, d);
+          _Flat.add(d);
         }
         return d;
       }
@@ -1061,6 +1108,70 @@ val javaSimTemplate = `
       }
       return false;
     }
+`
+
+// javaFlatTemplate is the flat edge table of the simulator's DFA, which
+// javaSimTemplate and javaCodeSimTemplate share.
+val javaFlatTemplate = `
+    // _Flat is the simulator's DFA's edges, flat: next[id * _NUM_CLASSES + k]
+    // is the edge of the state with id id on class k, 0 when no match has
+    // taken it yet, else the target's id plus 1, times 2, plus 1 when the
+    // target accepts (see edge); and states, its states by id. A match walks
+    // it without the states' objects. It is replaced, twice as large, when a
+    // state is made past its end, under the lock of STATES, and published
+    // through _DState.flat; an edge set in the table it replaced may be lost,
+    // and is then computed again.
+    static final class _Flat {
+      final int[] next;
+      final _DState[] states;
+
+      _Flat(int capacity) {
+        next = new int[capacity * _NUM_CLASSES];
+        states = new _DState[capacity];
+      }
+
+      // edge is the entry of an edge to t.
+      static int edge(_DState t) {
+        return (t.id + 1) * 2 + (t.accepts ? 1 : 0);
+      }
+
+      // add puts d, a state just made, in the table, under the lock of STATES.
+      static void add(_DState d) {
+        _Flat f = _DState.flat;
+        if (d.id >= f.states.length) {
+          _Flat g = new _Flat(2 * f.states.length);
+          System.arraycopy(f.next, 0, g.next, 0, f.next.length);
+          System.arraycopy(f.states, 0, g.states, 0, f.states.length);
+          f = g;
+        }
+        f.states[d.id] = d;
+        _DState.flat = f;
+      }
+    }
+`
+
+// javaFlatStatics are _DState's statics for the flat table (see
+// javaFlatTemplate): count, the states made so far, which numbers them, and
+// flat, the table, which holds STOP from the start.
+val javaFlatStatics = `      static int count;
+      static volatile _Flat flat = new _Flat(64);
+
+      static {
+        flat.states[STOP.id] = STOP;
+      }
+
+      // byId is the state with id id. A state's slot is set before any edge
+      // to it, under the lock of STATES; a match that sees the edge before the
+      // slot reads it again under the lock.
+      static _DState byId(int id) {
+        _DState d = flat.states[id];
+        if (d == null) {
+          synchronized (STATES) {
+            d = flat.states[id];
+          }
+        }
+        return d;
+      }
 `
 
 // javaSimHelpers are the simulator's types and functions outside the
@@ -1238,15 +1349,7 @@ val JavaDecoders = `  // _ints decodes a table JavaEncode wrote: numbers in digi
   // lowest first, from '0' with the backslash left out; a digit from 32 up is
   // followed by more. Each number is zigzag-encoded.
   private static int[] _ints(String[] chunks) {
-    int count = 0;
-    for (String s : chunks) {
-      for (int i = 0; i < s.length(); i++) {
-        if (_digit(s.charAt(i)) < 32) {
-          count++;
-        }
-      }
-    }
-    int[] out = new int[count];
+    int[] out = new int[_count(chunks)];
     int k = 0;
     int z = 0;
     int shift = 0;
@@ -1265,6 +1368,42 @@ val JavaDecoders = `  // _ints decodes a table JavaEncode wrote: numbers in digi
       }
     }
     return out;
+  }
+
+  // _shorts is _ints for a table whose numbers each fit a short.
+  private static short[] _shorts(String[] chunks) {
+    short[] out = new short[_count(chunks)];
+    int k = 0;
+    int z = 0;
+    int shift = 0;
+    for (String s : chunks) {
+      for (int i = 0; i < s.length(); i++) {
+        int d = _digit(s.charAt(i));
+        if (d >= 32) {
+          z |= (d - 32) << shift;
+          shift += 5;
+        } else {
+          z |= d << shift;
+          out[k++] = (short) ((z >>> 1) ^ -(z & 1));
+          z = 0;
+          shift = 0;
+        }
+      }
+    }
+    return out;
+  }
+
+  // _count is how many numbers chunks hold: one per digit below 32.
+  private static int _count(String[] chunks) {
+    int count = 0;
+    for (String s : chunks) {
+      for (int i = 0; i < s.length(); i++) {
+        if (_digit(s.charAt(i)) < 32) {
+          count++;
+        }
+      }
+    }
+    return count;
   }
 
   private static int _digit(char c) {
