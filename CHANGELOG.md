@@ -66,8 +66,9 @@ lists every merged pull request.
   alternative at `list` with ANTLR, and was only an extraneous `$e` with
   galop. `differential/tails` checks it. The Go performance gate's
   prediction counters rose with the return states ANTLR has (the antlr
-  flavor's SLL states on the corpus, large and generated inputs, and the
-  chain input's contexts), and their baselines were raised to match, a
+  flavor's SLL states on the corpus, large and generated inputs, its
+  full-context states on the generated input, and the chain input's
+  contexts), and their baselines were raised to match, a
   documented correctness exception; no tolerance or ratio bar changed.
 - **Fixed:** the Go antlr flavor's rule methods panicked (index out of
   range) on input whose first token fails a left-recursive rule's first
