@@ -1537,8 +1537,49 @@ in the module (`python/code_runtime.gala`) that mirrors the parts of
 The walk, prediction and error recovery are those of grammars without code,
 the same templates with lines marked for code grammars only (`/*P*/`) or
 for the others (`/*p*/`), so that a grammar without code gets the module it
-got before. A grammar with code has no rule functions, decisions or first
-pass. **Rejected:** the superClass and contextSuperClass options (the
+got before. The walk predicts in LL mode, as ANTLR's default mode does, but
+for a parse that may take an SLL pass first (`sllCode` in
+`typescript/code_emit.gala`), which is exact: its tree and errors are LL
+mode's, and the code runs as in ANTLR's LL parse, each action once, in
+order. A parse may take one where its entry rule ends with EOF and cannot
+be called inside itself, as a parse of a grammar without code does (see
+[Why the first pass is exact](#why-the-first-pass-is-exact)), and its
+tokens have no lexer error (where the lexer's errors are reported depends
+on how far the parse reads, which SLL prediction does not decide as LL
+prediction does):
+
+- **Only predicates.** In a grammar whose only code is semantic
+  predicates (no action, argument, return value, local, `@init` or
+  `@after`), the walk runs in SLL mode first, to its first syntax error,
+  and where it meets one, in LL mode from the start; as in the Go target's
+  walk (see [An SLL pass first](#semantic-predicates)), only predicates run
+  twice, as ANTLR's prediction may run them, and nothing the pass runs
+  changes what they read.
+- **No predicates.** In a grammar with code but no semantic predicate
+  (Quint's, whose actions report errors), the code cannot change what the
+  walk predicts: prediction reads the tokens, the call stack and the
+  precedence, which the code cannot change (`_input` reads the tokens and
+  cannot move in them, `_ctx` and `state` are read-only), and no predicate
+  reads what the code does. So the module also has the rule functions of
+  a grammar without code, in which an action is nothing, and they parse
+  the tokens in SLL mode first, without the code. Where they parse the
+  whole input, SLL mode gave the LL answer at every decision (see [Why the
+  first pass is exact](#why-the-first-pass-is-exact)), and the walk runs
+  once, with the code, taking the same SLL answers: the same alternatives
+  as LL mode, so the same contexts and the same code, in the same order.
+  Where they fail, the walk runs in LL mode, as before; no code has run.
+  The code may still report errors (`notifyErrorListeners`); an error's
+  `read`, how far ANTLR's LL parse had read, counts the tokens the
+  full-context predictions the walk skipped would have read, which it makes
+  then, for the SLL conflicts met before; the tree's `read` is -1, as
+  where no lexer error needs it. A thrown exception, from the code or the
+  input, leaves the walk at the same place as in LL mode.
+
+A grammar with both actions and predicates parses in LL mode alone: an
+action may change what a predicate reads, so an SLL pass that failed would
+have run code the LL walk runs again. On Quint's 220 specifications, the
+grammar with its code parses in 0.27 s instead of 0.82 s, and ANTLR's
+SLL-then-LL route in 2.0 s. **Rejected:** the superClass and contextSuperClass options (the
 classes they name extend ANTLR's `Parser` and `ParserRuleContext`), the
 TokenLabelType option, arguments of a left-recursive rule (for which
 ANTLR's Python3 target writes a method that does not compile), and a rule
@@ -1604,8 +1645,49 @@ parts of ANTLR's `antlr4` package the code reads:
 The walk, prediction and error recovery are those of grammars without code,
 the same template with lines marked for code grammars only (`/*P*/`) or
 for the others (`/*p*/`), so that a grammar without code gets the module it
-got before. A grammar with code has no rule functions, decisions or first
-pass. **Rejected:** the superClass and contextSuperClass options (the
+got before. The walk predicts in LL mode, as ANTLR's default mode does, but
+for a parse that may take an SLL pass first (`sllCode` in
+`typescript/code_emit.gala`), which is exact: its tree and errors are LL
+mode's, and the code runs as in ANTLR's LL parse, each action once, in
+order. A parse may take one where its entry rule ends with EOF and cannot
+be called inside itself, as a parse of a grammar without code does (see
+[Why the first pass is exact](#why-the-first-pass-is-exact)), and its
+tokens have no lexer error (where the lexer's errors are reported depends
+on how far the parse reads, which SLL prediction does not decide as LL
+prediction does):
+
+- **Only predicates.** In a grammar whose only code is semantic
+  predicates (no action, argument, return value, local, `@init` or
+  `@after`), the walk runs in SLL mode first, to its first syntax error,
+  and where it meets one, in LL mode from the start; as in the Go target's
+  walk (see [An SLL pass first](#semantic-predicates)), only predicates run
+  twice, as ANTLR's prediction may run them, and nothing the pass runs
+  changes what they read.
+- **No predicates.** In a grammar with code but no semantic predicate
+  (Quint's, whose actions report errors), the code cannot change what the
+  walk predicts: prediction reads the tokens, the call stack and the
+  precedence, which the code cannot change (`_input` reads the tokens and
+  cannot move in them, `_ctx` and `state` are read-only), and no predicate
+  reads what the code does. So the module also has the rule functions of
+  a grammar without code, in which an action is nothing, and they parse
+  the tokens in SLL mode first, without the code. Where they parse the
+  whole input, SLL mode gave the LL answer at every decision (see [Why the
+  first pass is exact](#why-the-first-pass-is-exact)), and the walk runs
+  once, with the code, taking the same SLL answers: the same alternatives
+  as LL mode, so the same contexts and the same code, in the same order.
+  Where they fail, the walk runs in LL mode, as before; no code has run.
+  The code may still report errors (`notifyErrorListeners`); an error's
+  `read`, how far ANTLR's LL parse had read, counts the tokens the
+  full-context predictions the walk skipped would have read, which it makes
+  then, for the SLL conflicts met before; the tree's `read` is -1, as
+  where no lexer error needs it. A thrown exception, from the code or the
+  input, leaves the walk at the same place as in LL mode.
+
+A grammar with both actions and predicates parses in LL mode alone: an
+action may change what a predicate reads, so an SLL pass that failed would
+have run code the LL walk runs again. On Quint's 220 specifications, the
+grammar with its code parses in 0.27 s instead of 0.82 s, and ANTLR's
+SLL-then-LL route in 2.0 s. **Rejected:** the superClass and contextSuperClass options (the
 classes they name extend ANTLR's `Parser` and `ParserRuleContext`), the
 TokenLabelType option, arguments of a left-recursive rule (ANTLR's
 recursion contexts get none), a rule or alternative whose context class
@@ -1718,7 +1800,10 @@ flavor takes it where it can:
 - the antlr flavor's walk (see [Code in parser rules](#code-in-parser-rules)),
   in a grammar with no action, attribute declaration, `@init` or `@after`
   action, or rule call arguments: a pass that failed would have run that
-  code, and the LL walk would run it again.
+  code, and the LL walk would run it again;
+- the native TypeScript parser's walk, on the same terms (see [Running it
+  (TypeScript)](#code-in-parser-rules)), and, in a grammar with code but no
+  predicate, after the code-free rule functions' SLL pass.
 
 The pass stops at an SLL conflict where the SLL stage of ANTLR's default
 mode stops, which with predicates is sometimes earlier than ANTLR's SLL

@@ -8,7 +8,9 @@
 // [--update=<path>] [--enforce=true] [--passes=N] <workload>..., each workload
 // nine arguments, as bench.mjs takes them: <name> <grammar name> <native base>
 // <start rule> <ANTLR dir> <antlr4ng dir> <galop dir> <antlr flavor dir>
-// <inputs>. The inputs are
+// <inputs>, the antlr flavor dir "-" where the antlr flavor is ANTLR's own
+// parser (a grammar with code in its parser rules), which is not timed. The
+// inputs are
 // those every timed engine parses without a syntax error, or, for inputs
 // "mutants:..." (see engines.mjs), those every engine finds an error in; for
 // inputs "sll:...", only those ANTLR's parsers also parse in SLL mode without
@@ -97,7 +99,9 @@ function measureTimes(name, runs, texts, rounds, r) {
   } else {
     r.ratios[name + "/w1/warm/native-vs-antlr4"] = median(t.native.map((g, k) => g / t.antlr4[k]));
   }
-  r.ratios[name + "/w1/warm/antlrflavor-vs-antlr4"] = median(t.antlrflavor.map((g, k) => g / t.antlr4[k]));
+  if (t.antlrflavor) {
+    r.ratios[name + "/w1/warm/antlrflavor-vs-antlr4"] = median(t.antlrflavor.map((g, k) => g / t.antlr4[k]));
+  }
   for (const [n, ts] of Object.entries(t)) {
     r.info[name + "/w1/warm/" + n + "-ms"] = median(ts);
   }
@@ -162,6 +166,9 @@ for (let i = 0; i + 9 <= workloads.length; i += 9) {
     const all = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
     runs = { antlr4: all[1][1], antlr4ng: all[3][1], native: all[4][1], antlrflavor: all[5][1] };
   }
+  if (runs.antlrflavor === null) {
+    delete runs.antlrflavor;
+  }
   texts ??= inputsOf(spec).filter((t) => Object.values(runs).every((run) => (run(t) > 0) === withErrors));
   if (sllOnly) {
     const sll = await recoveringEngines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
@@ -180,7 +187,7 @@ for (let i = 0; i + 9 <= workloads.length; i += 9) {
     r.info[name + "/timed-again"] = 1;
   }
 
-  for (const flavor of ["native", "antlrflavor"]) {
+  for (const flavor of ["native", "antlrflavor"].filter((f) => f in runs)) {
     const bytes = [];
     for (let k = 0; k < ALLOC_SAMPLES; k++) {
       bytes.push(allocated(() => pass(runs[flavor], texts)));

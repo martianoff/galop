@@ -582,3 +582,22 @@ func TestCodeModuleUsesOnlyItsGlobals(t T) T {
         .Filter((w) => jsGlobals.Contains(w)).Distinct().Sorted()
     Eq(t1, used.Filter((w) => !lexgen.TsGlobals.Contains(w)), EmptyArray[string]())
 }
+
+// TestCodeParserSLLPass checks how a parse of a code grammar may take an SLL
+// pass (_SLL_CODE, see sllCode): with only predicates for code, the walk in
+// SLL mode first (1); with code but no predicate, the code-free rule
+// functions first (2), which only such a grammar's module has, and in which
+// an action is nothing; with both, or where the entry rule does not end with
+// EOF, the walk in LL mode alone (0).
+func TestCodeParserSLLPass(t T) T = RunCases(t, (sub, src, want) => {
+    val code = fileOf(src, "c_parser.ts")
+    val t1 = IsTrue(sub, strings.Contains(code, "const _SLL_CODE = new Int32Array([\n  " + want + ", 0,\n]);\n"))
+    val t2 = Eq(t1, strings.Contains(code, "function _sllParses("), want == "2")
+    IsFalse(t2, strings.Contains(code, "code runs in the recovering walk"))
+},
+    Case[string, string](Name = "predicates", Input = "grammar C;\ns : e EOF ;\ne : {this.ok()}? ID | ID ID ;\nID : [a-z]+ ;\n", Expected = "1"),
+    Case[string, string](Name = "actions", Input = "grammar C;\ns : e EOF ;\ne : e '+' e {console.log(1);} | ID ;\nID : [a-z]+ ;\n", Expected = "2"),
+    Case[string, string](Name = "arguments", Input = "grammar C;\ns : e[1] EOF ;\ne[n: number] : ID ;\nID : [a-z]+ ;\n", Expected = "2"),
+    Case[string, string](Name = "actions and predicates", Input = "grammar C;\ns : e EOF ;\ne : {this.ok()}? ID {console.log(1);} | ID ID ;\nID : [a-z]+ ;\n", Expected = "0"),
+    Case[string, string](Name = "no EOF", Input = "grammar C;\ns : e ;\ne : ID {console.log(1);} ;\nID : [a-z]+ ;\n", Expected = "0"),
+)

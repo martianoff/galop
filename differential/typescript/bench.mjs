@@ -6,7 +6,10 @@
 // Usage: node bench.mjs <workload>... where each workload is nine arguments:
 // <label> <grammar name> <native base> <start rule> <ANTLR dir> <antlr4ng dir>
 // <galop dir> <antlr flavor dir> <inputs>. The directories hold the compiled
-// lexers and parsers (see parser_test.mjs and antlr_parser_test.mjs).
+// lexers and parsers (see parser_test.mjs and antlr_parser_test.mjs); the
+// antlr flavor dir is "-" where the antlr flavor is ANTLR's own parser (a
+// grammar with code in its parser rules), which is not timed (its cell is
+// "—").
 // <inputs> is one of
 //
 //   samples:<file>          the sentences of a galop-sample file
@@ -43,7 +46,7 @@ async function workload(label, grammar, base, start, antlrDir, ngDir, galopDir, 
   const all = inputsOf(spec);
   const runs = await engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
   // The first pass, which also keeps the inputs every engine accepts.
-  const texts = all.filter((t) => runs.every(([, run]) => run(t) === 0));
+  const texts = all.filter((t) => runs.every(([, run]) => run === null || run(t) === 0));
   const pass = (run) => {
     const t0 = performance.now();
     for (const t of texts) {
@@ -52,6 +55,9 @@ async function workload(label, grammar, base, start, antlrDir, ngDir, galopDir, 
     return performance.now() - t0;
   };
   const times = runs.map(([name, run]) => {
+    if (run === null) {
+      return [name, null];
+    }
     let spent = 0;
     while (spent < WARM_MS) {
       spent += pass(run);
@@ -96,7 +102,7 @@ for (const r of rows) {
   const antlrBest = Math.min(...antlr.map(([, t]) => t));
   // The antlr flavor runs on the antlr4 runtime: against ANTLR's there.
   const antlr4Best = Math.min(...antlr.filter(([n]) => n.startsWith("antlr4,") || n.startsWith("antlr4 ")).map(([, t]) => t));
-  const cells = r.times.map(([n, t]) => n === "galop, antlr flavor" ? fmt(t) + " (" + (antlr4Best / t).toFixed(1) + "×)" :
+  const cells = r.times.map(([n, t]) => t === null ? "—" : n === "galop, antlr flavor" ? fmt(t) + " (" + (antlr4Best / t).toFixed(1) + "×)" :
     n.startsWith("galop") ? fmt(t) + " (" + (antlrBest / t).toFixed(1) + "×)" : fmt(t));
   console.log("| " + r.label + " (" + r.count + " inputs, " + size(r.bytes) + ") | " + cells.join(" | ") + " |");
   if (r.dropped > 0) {

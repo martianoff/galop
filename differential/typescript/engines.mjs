@@ -127,7 +127,9 @@ const CounterNg = counting(ng.BaseErrorListener);
  * in two stages (SLL with BailErrorStrategy, then LL where that fails); then
  * galop's native parser and its antlr flavor (with ANTLR's lexer and parser
  * API, as a project that uses ANTLR's parser calls it), whose names start
- * with "galop".
+ * with "galop". With flavorDir "-", for a grammar whose antlr flavor is
+ * ANTLR's own parser (a grammar with code in its parser rules), the antlr
+ * flavor's run is null.
  */
 export async function engines(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) {
   const e = await runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir);
@@ -198,8 +200,9 @@ async function runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) 
   const native = await load(galopDir, base + "_lexer");
   const parser = await load(galopDir, base + "_parser");
   const parse = parser["parse" + start[0].toUpperCase() + start.slice(1)];
-  const FlavorLexer = (await load(flavorDir, grammar + "GalopLexer")).default;
-  const FlavorParser = (await load(flavorDir, grammar + "GalopParser")).default;
+  const withFlavor = flavorDir !== "-";
+  const FlavorLexer = withFlavor ? (await load(flavorDir, grammar + "GalopLexer")).default : null;
+  const FlavorParser = withFlavor ? (await load(flavorDir, grammar + "GalopParser")).default : null;
   const rule = (p) => (typeof p[start] === "function" ? p[start]() : p[start + "_"]());
 
   // Each engine returns its count of syntax errors. In two stages, the
@@ -301,6 +304,6 @@ async function runs(grammar, base, start, antlrDir, ngDir, galopDir, flavorDir) 
     twoStageNg,
     runGalop,
     recoverGalop,
-    flavor,
+    flavor: withFlavor ? flavor : null,
   };
 }

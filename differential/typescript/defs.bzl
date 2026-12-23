@@ -33,7 +33,7 @@ def _compile(name, srcs, outs, flags):
         tools = [_NODE, _TSC, "@npm_typescript//:files"],
     )
 
-def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng = False):
+def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng = False, decls = []):
     """Generates and compiles ANTLR's TypeScript lexer and parser and galop's.
 
     <name>_antlr_js: ANTLR 4.13.1's, for the antlr4 runtime, in <name>/antlr/;
@@ -52,8 +52,19 @@ def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng
       lexer: the lexer grammar a parser grammar's tokenVocab option names.
       imports: the grammars the grammar imports, next to it.
       antlr4ng: whether to generate antlr4ng's parsers too.
+      decls: TypeScript declaration files (.d.ts) of modules the grammar's
+        code imports from beside the parsers' directories (`../quintError`),
+        copied to <name>/ for the compiler.
     """
     grammars = [grammar] + ([lexer] if lexer else [])
+    if decls:
+        native.genrule(
+            name = name + "_decls",
+            srcs = decls,
+            outs = [name + "/" + d.rsplit(":", 1)[-1].rsplit("/", 1)[-1] for d in decls],
+            cmd = "cp $(SRCS) $(RULEDIR)/" + name + "/",
+        )
+    beside = [":" + name + "_decls"] if decls else []
     locations = " ".join(["$(location " + g + ")" for g in grammars])
     base = grammar_name.lower()
     antlr_ts = [grammar_name + f + ".ts" for f in ["Lexer", "Parser"]]
@@ -84,7 +95,7 @@ def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng
         )
         _compile(
             name + "_" + flavor + "_js",
-            [":" + name + "_" + flavor + "_ts"],
+            [":" + name + "_" + flavor + "_ts"] + beside,
             [name + "/" + flavor + "/" + f.replace(".ts", ".js") for f in antlr_ts],
             _ANTLR_TSC,
         )
@@ -100,7 +111,7 @@ def ts_parsers(name, grammar, grammar_name, lexer = None, imports = [], antlr4ng
     )
     _compile(
         name + "_galop_js",
-        [":" + name + "_galop_ts"],
+        [":" + name + "_galop_ts"] + beside,
         [name + "/galop/" + f.replace(".ts", ".js") for f in galop_ts],
         _GALOP_TSC,
     )
@@ -354,7 +365,7 @@ def ts_port_test(name, parsers, grammar_name, port, samples):
         deps = ["@rules_python//python/runfiles"],
     )
 
-def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000):
+def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None):
     """Checks galop's native TypeScript parser of a grammar with code against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
@@ -368,20 +379,34 @@ def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
       grammar_name: the name the grammar declares.
       start: the entry rule.
       args: the entry rule's arguments, a JSON array.
-      programs: a file of programs, one a line.
-      mutants: how many mutants of the programs to parse too.
+      programs: a file of programs, one a line, or with samples, a
+        galop-sample file of them.
+      mutants: how many mutants of the programs to parse too, or "A-B" for
+        mutants A to B-1 alone (see code_test.mjs).
+      samples: whether programs is a galop-sample file.
+      decls: declarations of the modules the grammar's code imports (see
+        ts_parsers).
+      modules: those modules, compiled, as {path in node_run.py's directory:
+        label}.
+      size: the test's size.
+      parsers: the prefix of a ts_parsers of the grammar to use, made by
+        another ts_code_test, rather than making one.
     """
-    ts_parsers(name, grammar, grammar_name)
-    files, data = _files(name, grammar_name, False)
+    if parsers == None:
+        ts_parsers(name, grammar, grammar_name, decls = decls)
+    files, data = _files(parsers or name, grammar_name, False)
+    for dest, label in modules.items():
+        files += ["--file", dest + "=$(rlocationpath " + label + ")"]
+        data.append(label)
     py_test(
         name = name + "_test",
-        size = "medium",
+        size = size,
         srcs = ["node_run.py"],
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
                ["--file", "code_test.mjs=$(rlocationpath :code_test.mjs)", "--",
                 "code_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start, "'" + args + "'",
-                "rloc:$(rlocationpath " + programs + ")", str(mutants)],
+                ("samples:" if samples else "") + "rloc:$(rlocationpath " + programs + ")", str(mutants)],
         data = data + [
             _NODE,
             ":code_test.mjs",
@@ -716,17 +741,19 @@ def ts_lexers(name, grammar, grammar_name, base, native_base):
             tools = [_NODE, _TSC, "@npm_typescript//:files", "@npm_antlr4//:files", "@npm_antlr4//:package.json"],
         )
 
-def ts_bench(name, workloads):
+def ts_bench(name, workloads, modules = {}):
     """`bazel run :<name>` times galop's TypeScript parsers (bench.mjs).
 
     Args:
       name: the binary's name.
       workloads: (label, ts_parsers name, grammar name, start rule, inputs)
         tuples; see _workloads.
+      modules: modules the parsers' code imports, as {path in node_run.py's
+        directory: label}.
     """
-    _node_binary(name, "bench.mjs", [], [], workloads)
+    _node_binary(name, "bench.mjs", [], [], workloads, modules)
 
-def ts_perfgate(name, baseline, workloads):
+def ts_perfgate(name, baseline, workloads, modules = {}):
     """`bazel run :<name>` is the TypeScript performance gate (perfgate.mjs).
 
     Args:
@@ -736,6 +763,7 @@ def ts_perfgate(name, baseline, workloads):
         tuples; see _workloads. A lexer workload's start rule is "-": its
         second element is a ts_lexers name, its grammar name the lexer
         grammar's, and it is lexed only.
+      modules: see ts_bench.
     """
     _node_binary(
         name,
@@ -746,9 +774,10 @@ def ts_perfgate(name, baseline, workloads):
         ],
         ["//differential/cmd/perfjudge", baseline],
         workloads,
+        modules,
     )
 
-def _node_binary(name, script, script_args, script_data, workloads):
+def _node_binary(name, script, script_args, script_data, workloads, modules):
     """A py_binary that runs script with node_run.py over workloads."""
     args = ["$(rlocationpath " + _NODE + ")"] + _package("antlr4", "@npm_antlr4") + _package("antlr4ng", "@npm_antlr4ng")
     data = [
@@ -761,6 +790,9 @@ def _node_binary(name, script, script_args, script_data, workloads):
         "@npm_antlr4ng//:package.json",
     ] + script_data
     run, more_args, more_data = _workloads(workloads)
+    for dest, label in modules.items():
+        more_args += ["--file", dest + "=$(rlocationpath " + label + ")"]
+        more_data.append(label)
     for d in more_data:
         if d not in data:
             data.append(d)
@@ -790,7 +822,10 @@ def _workloads(workloads):
     "manifest:<corpus_manifest label>" (every file it lists),
     "nth:<n>:<corpus_manifest label>" (every nth) or "mutants:<n>:<inputs>"
     (n inputs with syntax errors made from those inputs; see engines.mjs);
-    "sll:<inputs>" for perfgate.mjs keeps those ANTLR parses in SLL mode.
+    "sll:<inputs>" for perfgate.mjs keeps those ANTLR parses in SLL mode;
+    "native:<inputs>", for a grammar whose antlr flavor is ANTLR's own parser
+    (one with code in its parser rules), times no antlr flavor, and its
+    ts_parsers needs no ts_antlr_flavor.
     """
     args = []
     data = []
@@ -808,18 +843,22 @@ def _workloads(workloads):
                 data.append(target)
             run += ["'" + label + "'", grammar_name, "-", start, "dir:" + parsers + "/antlr", "-", "dir:" + parsers + "/galop", "dir:" + parsers + "/aflavor", spec + "$(rlocationpath " + target + ")"]
             continue
+        flavor = not inputs.startswith("native:")
+        if not flavor:
+            inputs = inputs[len("native:"):]
         if parsers not in seen:
             seen[parsers] = True
             files, more = _files(parsers, grammar_name, True, parsers + "/")
             args += files
             data += more
-            files, more = _antlr_flavor_files(parsers, grammar_name, parsers + "/aflavor/")
-            args += files
-            data += more
+            if flavor:
+                files, more = _antlr_flavor_files(parsers, grammar_name, parsers + "/aflavor/")
+                args += files
+                data += more
         spec, target = _inputs(inputs)
         if target not in data:
             data.append(target)
-        run += ["'" + label + "'", grammar_name, grammar_name.lower(), start, "dir:" + parsers + "/antlr", "dir:" + parsers + "/antlr4ng", "dir:" + parsers + "/galop", "dir:" + parsers + "/aflavor", spec + "$(rlocationpath " + target + ")"]
+        run += ["'" + label + "'", grammar_name, grammar_name.lower(), start, "dir:" + parsers + "/antlr", "dir:" + parsers + "/antlr4ng", "dir:" + parsers + "/galop", "dir:" + parsers + "/aflavor" if flavor else "-", spec + "$(rlocationpath " + target + ")"]
     return run, args, data
 
 def _lexer_files(name, grammar_name):

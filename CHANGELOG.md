@@ -133,6 +133,21 @@ lists every merged pull request.
   points again. `PlSqlLexer.g4` joins the corpus, and every performance gate
   holds galop's lexers for it to be no slower than ANTLR's
   (`plsql/w1/*/*-vs-antlr*`, a fixed bar of 1).
+
+- **Faster:** the native TypeScript parser of a grammar with code takes an
+  SLL pass first where that is exact, as a grammar without code does: with
+  only predicates for code, the walk runs in SLL mode first and again in LL
+  mode where that fails (only predicates run twice, as ANTLR's prediction
+  may run them); with code but no predicate, which then cannot change what
+  the parse predicts, the code-free rule functions parse in SLL mode first,
+  and where they parse the input, the walk runs once with the code, taking
+  the same answers. The trees, the errors and the code's effects are LL
+  mode's, each action run once, in order. Quint's grammar with its code
+  parses Quint's 220 specifications in 0.27 s instead of 0.82 s, against
+  2.0 s for ANTLR's SLL-then-LL route; the TypeScript performance gate
+  measures it (`quint-code`), with a fixed bar of at most ANTLR's time, and
+  `differential/typescript/TsPreds.g4` and Quint's grammar check both routes
+  against ANTLR (see [design](docs/DESIGN.md#code-in-parser-rules)).
 - **Faster:** the native TypeScript, Python and Java parsers run their SLL
   first pass in grammars with left recursion too, as the Go native flavor
   does, and parse again in LL mode only where that pass fails. Before, a
