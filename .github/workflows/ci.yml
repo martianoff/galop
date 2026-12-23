@@ -238,12 +238,14 @@ jobs:
   # its numbers as an artifact; with PERF_ENFORCE "true" a regression fails
   # the job. A cold cache must never turn a pull request red: the build and
   # the measurement run under a time budget, and running out of it skips the
-  # gate with a warning instead of failing.
+  # gate with a warning instead of failing; on pushes to main a skipped gate
+  # fails the job.
   perf:
     name: performance gate
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 55
-    env:
+    env: &perf-env
       PERF_ENFORCE: "true"
       # Seconds for the build and the measurement of each gate, inside the
       # job limit.
@@ -251,7 +253,7 @@ jobs:
       PY_PERF_BUDGET: 900
       TS_PERF_BUDGET: 600
       JAVA_PERF_BUDGET: 600
-    steps:
+    steps: &perf-steps
       # The runner's root disk has about 14 GB free, and Bazel's output base for
       # these builds outgrows it ("no space left on device"). Drop preinstalled
       # SDKs galop never uses (.NET, GHC, CodeQL, Swift) first. Not Android:
@@ -332,6 +334,7 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::Performance gate skipped: the build and measurement ran past ${PERF_BUDGET}s (a cold cache)."
+            echo "Performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
@@ -345,6 +348,7 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::Python performance gate skipped: the build and measurement ran past ${PY_PERF_BUDGET}s (a cold cache)."
+            echo "Python performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
@@ -358,6 +362,7 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::TypeScript performance gate skipped: the build and measurement ran past ${TS_PERF_BUDGET}s (a cold cache)."
+            echo "TypeScript performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
@@ -371,9 +376,23 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::Java performance gate skipped: the build and measurement ran past ${JAVA_PERF_BUDGET}s (a cold cache)."
+            echo "Java performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
+
+      # On main the gates run after the bazel job's shards and start from the
+      # caches those shards saved in the same run, which hold the gates'
+      # binaries, so a gate that runs out of its budget there is not a cold
+      # cache to wait out: the run goes red. Pull requests still pass with
+      # the warning (a change to the generator rebuilds everything).
+      - name: No gate skipped on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -s "$RUNNER_TEMP/skipped" ]; then
+            echo "::error::skipped on main: $(paste -sd, "$RUNNER_TEMP/skipped")"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -385,6 +404,21 @@ jobs:
             ${{ runner.temp }}/perf-typescript.json
             ${{ runner.temp }}/perf-java.json
           if-no-files-found: ignore
+
+  # The same gates on pushes to main, after the bazel job's shards: they
+  # restore the caches the shards of this run saved, so a change that
+  # rebuilds the generator does not leave the gates a cold cache (and the
+  # last step, which fails the job when a gate skips, a false failure). It
+  # runs even when a shard fails, to keep the numbers. Its steps and env are
+  # the perf job's (YAML anchors).
+  perf-main:
+    name: performance gate
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: bazel
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env: *perf-env
+    steps: *perf-steps
 
   # Whether a pull request changes anything besides documentation. Pull
   # requests that only touch Markdown skip the fuzz runs.
