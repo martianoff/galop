@@ -101,6 +101,21 @@ jobs:
           bazelisk-cache: true
           repository-cache: true
 
+      # The generator's part of Bazel's disk cache (the build of //analysis,
+      # //golang and //guess, which every shard starts with), saved once by
+      # the core shard and restored first by every job that builds with
+      # Bazel. Its files are listed so that no shard saves them again: they
+      # were about half of the nine shards' caches, and with them the
+      # caches outgrew the repository's 10 GB quota.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-generator-${{ github.run_id }}
+          restore-keys: bazel-disk-generator-
+
+      - name: List the generator's cache entries
+        run: .github/scripts/cache.sh list ~/.cache/bazel-disk "$RUNNER_TEMP/generator-files"
+
       # Bazel's disk cache, one per shard (no shard's name begins with
       # another's and a dash, so a shard's restore key finds only its own). setup-bazel's own disk cache keeps
       # the first copy of a key forever, so it went stale; this one gets a
@@ -137,10 +152,11 @@ jobs:
           # Bazel. rules_go doesn't pass --action_env or GOGC to its compiles,
           # so build those packages (and, in core, their tests) one action at a
           # time first. Every shard needs them: they are the generator.
+          bazel build //analysis //golang //guess --jobs=1
           if [ "${{ matrix.shard }}" = core ]; then
+            # What the generator's build used is the generator's cache.
+            .github/scripts/cache.sh collect ~/.cache/bazel-disk ~/.cache/bazel-generator
             bazel build //analysis:all //golang:all //guess:all --jobs=1
-          else
-            bazel build //analysis //golang //guess --jobs=1
           fi
           # The shard's targets, tests or not, as bazel test //... builds them
           # all. A failure here must stop the step: bazel test without targets
@@ -156,9 +172,11 @@ jobs:
           bazel run //:gazelle
           git diff --exit-code -- '*.bazel'
 
+      # The generator's cache holds the files the restored generator cache
+      # brought, so the shard's cache drops them.
       - name: Drop cache entries this run did not use
         if: always()
-        run: .github/scripts/cache.sh trim ~/.cache/bazel-disk
+        run: .github/scripts/cache.sh trim ~/.cache/bazel-disk "$RUNNER_TEMP/generator-files"
 
       - uses: actions/cache/save@v4
         id: save
@@ -166,6 +184,20 @@ jobs:
         with:
           path: ~/.cache/bazel-disk
           key: bazel-disk-${{ matrix.shard }}-${{ github.run_id }}
+
+      # Saved only when the generator's build finished and was collected.
+      - name: Has the generator's cache
+        id: generator
+        if: always() && matrix.shard == 'core'
+        run: |
+          if [ -d ~/.cache/bazel-generator ]; then echo collected=true >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/cache/save@v4
+        id: save-generator
+        if: always() && github.ref == 'refs/heads/main' && steps.generator.outputs.collected == 'true'
+        with:
+          path: ~/.cache/bazel-generator
+          key: bazel-disk-generator-${{ github.run_id }}
 
       - name: Delete main's older Bazel caches
         if: always() && steps.save.outcome == 'success'
@@ -176,6 +208,9 @@ jobs:
           # The unsharded job's cache (bazel-disk-ID), from before the shards.
           if [ "${{ matrix.shard }}" = core ]; then
             .github/scripts/cache.sh prune bazel-disk- bazel-disk-core-${{ github.run_id }}
+          fi
+          if [ "${{ steps.save-generator.outcome }}" = success ]; then
+            .github/scripts/cache.sh prune bazel-disk-generator- bazel-disk-generator-${{ github.run_id }}
           fi
 
   # One check named as the unsharded job was, which passes only when every
@@ -231,8 +266,13 @@ jobs:
           repository-cache: true
 
       # The gates build what the bazel job's shards build, so they start from
-      # those shards' caches, restored one over another (their common part,
-      # the generator, is the same files).
+      # the generator's cache and those shards' caches, restored one over
+      # another.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-generator-${{ github.run_id }}
+          restore-keys: bazel-disk-generator-
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/bazel-disk
@@ -404,7 +444,12 @@ jobs:
           bazelisk-cache: true
           repository-cache: true
 
-      # What the diff shard of the bazel job builds.
+      # What the diff shard of the bazel job builds, and the generator.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-generator-${{ github.run_id }}
+          restore-keys: bazel-disk-generator-
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/bazel-disk
@@ -443,7 +488,12 @@ jobs:
           bazelisk-cache: true
           repository-cache: true
 
-      # What the differential shard of the bazel job builds.
+      # What the differential shard of the bazel job builds, and the generator.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-generator-${{ github.run_id }}
+          restore-keys: bazel-disk-generator-
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/bazel-disk
