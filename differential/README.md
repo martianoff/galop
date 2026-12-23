@@ -171,11 +171,12 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   as the antlr flavor, on 5,000 mutants. On
   [`preds/Flip.g4`](preds/Flip.g4), whose full-context predictions meet
   predicates that change value from one statement to the next under the same
-  call stack, it checks the antlr flavor's tree and errors on 4,000 programs
-  in one process, and on 800 that eight goroutines at once each parse in
-  their own order, sharing the full-context cache, against ANTLR with a DFA per parse, and that a
-  predicate guarded by another runs unguarded only where ANTLR's does
-  (`-flip_inputs` sets the count). `BenchmarkANTLR` and `BenchmarkGalop`
+  call stack, it checks the antlr flavor's tree and errors against ANTLR
+  with a DFA per parse: on 4,000 programs in one process, on 1,000 with the
+  full-context cache bounded to four states, and on 800 that eight
+  goroutines at once each parse in their own order, sharing the cache; and
+  that a predicate guarded by another runs unguarded only at decisions where
+  ANTLR's does (`-flip_inputs` sets the count). `BenchmarkANTLR` and `BenchmarkGalop`
   time the antlr flavor and ANTLR.
 - `//differential/lexcode:lexcode_test` checks the native flavor on
   [`lexcode/LexCode.g4`](lexcode/LexCode.g4), whose lexer actions change

@@ -778,18 +778,22 @@ type PFXPredictor struct {
 	alt1       PFXMap
 	// In a grammar with semantic predicates, busySem is the closure's busy
 	// set (see visit), and parser evaluates predicates in full-context
-	// prediction (see predicate). Without a parser, as when the full-context
-	// cache computes a start state, the predicates' values come from answers
-	// (indexed by predicate: 0 unknown, 1 false, 2 true); used lists those
-	// the closure took, as k*2+value, in the order it first reached them,
-	// asks those it met with no value, and met says it met one. A parser's
-	// own predictor keeps answers only as scratch for PFXFullStart.
-	busySem map[PFXBusySem]struct{}
-	parser  *PARSER
-	answers []int8
-	used    []int32
-	asks    []int32
-	met     bool
+	// prediction (see predicate). answers holds predicates' values (indexed
+	// by predicate: 0 unknown, 1 false, 2 true). Without a parser, as when
+	// the full-context cache computes a start state, they come from answers;
+	// used lists those the closure took, as k*2+value, in the order it first
+	// reached them, asks those it met with no value, and met says it met one.
+	// With a parser, a predicate answers has a value for is not evaluated
+	// again, and one it has none for is evaluated and recorded there.
+	// answerStack is where a parser's own predictor keeps the values of each
+	// full-context prediction in progress (see predictLL).
+	busySem     map[PFXBusySem]struct{}
+	parser      *PARSER
+	answers     []int8
+	answerStack []int8
+	used        []int32
+	asks        []int32
+	met         bool
 }
 
 // PFXBusySem is a key of the busy set in a grammar with semantic
@@ -962,7 +966,7 @@ func (pr *PFXPredictor) predicate(c PFXConfig, k int32, out *PFXConfigSet, eofAs
 				if !pr.answer(k) {
 					return
 				}
-			} else if !pr.parser.sempred(k) {
+			} else if !pr.evaluate(k) {
 				return
 			}
 		} else {
@@ -970,6 +974,22 @@ func (pr *PFXPredictor) predicate(c PFXConfig, k int32, out *PFXConfigSet, eofAs
 		}
 	}
 	pr.closure(c, out, eofAsEpsilon, depth)
+}
+
+// evaluate is the value of predicate k, from pr.answers where it has one,
+// and otherwise from the parser, recorded in pr.answers.
+func (pr *PFXPredictor) evaluate(k int32) bool {
+	answers := pr.answers
+	if answers == nil {
+		return pr.parser.sempred(k)
+	}
+	if answers[k] == 0 {
+		answers[k] = 1
+		if pr.parser.sempred(k) {
+			answers[k] = 2
+		}
+	}
+	return answers[k] == 2
 }
 
 // answer is the value of predicate k from pr.answers, for the full-context

@@ -19,14 +19,24 @@ func (e *errorList) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg
 	e.msgs = append(e.msgs, fmt.Sprintf("%d:%d %s", line, column, msg))
 }
 
-// antlrParse parses src with ANTLR's parser as it comes, in LL mode: the
-// tree and every syntax error.
+// antlrParse parses src with ANTLR's parser in LL mode, as a fresh process
+// would, with a DFA of its own: the tree and every syntax error. ANTLR's
+// DFA outlives a parse, so its tree for an input can depend on the parses
+// before it, which galop matches only in a fresh process (see docs/DESIGN.md,
+// "Reporting syntax errors as ANTLR does"); one of the mutants meets that
+// once the test runs past 8,000 of them.
 func antlrParse(src string) (string, []string) {
 	errs := &errorList{DefaultErrorListener: antlr.NewDefaultErrorListener()}
 	lexer := NewFlowLexer(antlr.NewInputStream(src))
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(errs)
 	p := NewFlowParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
+	atn := p.GetATN()
+	dfa := make([]*antlr.DFA, len(atn.DecisionToState))
+	for i, ds := range atn.DecisionToState {
+		dfa[i] = antlr.NewDFA(ds, i)
+	}
+	p.Interpreter = antlr.NewParserATNSimulator(p, atn, dfa, antlr.NewPredictionContextCache())
 	p.RemoveErrorListeners()
 	p.AddErrorListener(errs)
 	return p.Program().ToStringTree(nil, p), errs.msgs

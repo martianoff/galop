@@ -2,9 +2,9 @@
 // while full-context prediction meets them under the same call stack (see
 // flip_test.go): galop's full-context cache keys such start states by the
 // predicates' values. They read the parser's tokens and its rules'
-// arguments, and one runs only past another; the only package state counts
-// the times that one ran unguarded, so parsers on several goroutines at once
-// each see their own values.
+// arguments, and one runs only past another; the only package state records
+// where that one ran unguarded, so parsers on several goroutines at once each
+// see their own values.
 grammar Flip;
 
 @parser::header {
@@ -21,14 +21,15 @@ func (p *FlipParser) la(i int) string {
 	return t.GetText()
 }
 
-// Unguarded counts the times cg2's predicate ran where cg's, which guards
-// it, fails: ANTLR's full-context closure reaches cg2's only past cg's.
-var Unguarded atomic.Int64
+// Unguarded has bit i set where cg2's predicate ran at token i, below 64,
+// while cg's, which guards it, failed: ANTLR's full-context closure reaches
+// cg2's only past cg's.
+var Unguarded atomic.Uint64
 
-// guarded is cg2's predicate, counting the times it runs unguarded.
+// guarded is cg2's predicate, recording where it runs unguarded.
 func (p *FlipParser) guarded() bool {
-	if p.la(1) != "a" {
-		Unguarded.Add(1)
+	if t := p.GetTokenStream().LT(1); t != nil && t.GetText() != "a" && t.GetTokenIndex() < 64 {
+		Unguarded.Or(1 << t.GetTokenIndex())
 	}
 	return true
 }

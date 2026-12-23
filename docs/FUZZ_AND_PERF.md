@@ -251,7 +251,8 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   [DESIGN.md](DESIGN.md#semantic-predicates)). ANTLR's side is ANTLR's
   fastest route: SLL prediction, and LL again only after an SLL error.
   `//differential/flow:flow_test` checks that galop builds ANTLR's tree and
-  reports ANTLR's errors on each program and on 3,000 mutants.
+  reports ANTLR's errors on each program and on 3,000 mutants, against
+  ANTLR with a DFA per parse.
 - **attrs:** 40 programs of 200 top-level statements each (about 180 KB,
   seeds 1 to 40) in `Attrs.g4`
   ([`differential/attrs/workload`](../differential/attrs/workload)), whose

@@ -776,8 +776,8 @@ walking cached edges no lock; new states are built under the write lock.
 
 The cache is bounded as the SLL DFA cache is (see "The SLL DFA cache is
 bounded" below, with the parsers' concurrency): once its generation holds
-32,768 states, 2^20 contexts, 2^21 configurations or 2^21 frames of start
-keys' stacks, it starts over with an
+32,768 states, 2^20 contexts, 2^21 configurations or 2^21 start entries,
+frames of their stacks and values of their predicates together, it starts over with an
 empty one, and a prediction walking the old generation finishes uncached where
 it would need a new state. Stopping growth instead, as it once did, kept its
 first inputs' states for good, and every later prediction it lacked ran
@@ -795,7 +795,14 @@ where all of them agree. Where no entry agrees, the cache computes the start
 state with the values known so far; a predicate it meets with no value
 stops that computation, and the parser evaluates it and the computation runs
 again. The parser evaluates predicates only outside the cache's lock, since a
-predicate's code may parse with the same grammar.
+predicate's code may parse with the same grammar on another parser. The values
+a prediction evaluated live on the parser's stack of them for that prediction:
+where its walk falls back to an uncached one (the generation was replaced, or
+an edge's state passed a bound), that one evaluates none of them again, and a
+prediction a predicate's code runs on the same parser keeps its own. Each
+generation counts its entries and their predicates' values against the
+frames bound, so start states that differ only in values can't grow it
+unbounded even under an empty stack.
 
 Why an entry whose values agree holds the start state ANTLR computes:
 ANTLR's full-context closure (`closure` from `computeStartState`, the only
@@ -825,14 +832,16 @@ predicates read its own state can share the cache with another whose
 predicates give other values. The same argument says where a lookup stops:
 where answers agrees with an entry's first n predicates, ANTLR's closure
 reaches the next, so the lookup evaluates that one, and no predicate past the
-first that disagrees, which ANTLR's closure would not reach. A lookup
-evaluates each predicate once, where ANTLR evaluates it on every path of the
-closure that meets it, so counts of evaluations differ, as they already do
+first that disagrees, which ANTLR's closure would not reach. A prediction
+evaluates each predicate once, in its lookup or in a walk that falls back
+uncached, where ANTLR evaluates it on every path of the closure that meets
+it, so counts of evaluations differ, as they already do
 (see [Semantic predicates](#semantic-predicates)). `differential/preds`
 checks this on `Flip.g4`, whose predicates take other values from one
 statement to the next under the same call stack, read the input and a rule's
-argument, and guard one another, on one goroutine and on eight that share
-the cache, against ANTLR with a DFA per parse. Through 0.16.0 such start
+argument, and guard one another, on one goroutine, with the cache bounded to
+four states, and on eight goroutines that share the cache, against ANTLR with
+a DFA per parse. Through 0.16.0 such start
 states were not cached. PostgreSQL's grammar (grammars-v4) checks
 `OnlyAcceptableOps()` at the end of every expression, so 64% of its
 full-context predictions on its 213 examples ran uncached. Lexing included,
@@ -1920,7 +1929,9 @@ errors on the project's 167 test inputs and 835 mutants of them.
 dataflow language whose predicates decide calls and names, where the SLL
 pass settles the parse: the tree, every syntax error and the first, on the
 performance gate's 40 programs, which the pass settles alone, and on 3,000
-mutants, most of which it leaves to LL mode.
+mutants, most of which it leaves to LL mode. ANTLR parses each with a DFA of
+its own, as in a fresh process: past 8,000 mutants, ANTLR Go's shared DFA
+gives one a tree that depends on the parses before it.
 
 ## Lexer (`lexgen`)
 
