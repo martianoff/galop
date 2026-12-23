@@ -74,9 +74,12 @@ val javaAntlrSimulatorTemplate = `  /**
    */
   private static final class _GalopSimulator extends LexerATNSimulator {
     private final @CLASS@ lexer;
-    // Where the stream's lines are: for each index i of it, through its
-    // size, how many "\n" come before i and the index of the last one (-1
-    // for none); and the stream and size they were read from.
+    // The stream's text, when the simulator reads it from that (see
+    // _galopText), else null and where the stream's lines are: for each index
+    // i of it, through its size, how many "\n" come before i and the index
+    // of the last one (-1 for none); and the stream and size they were read
+    // from.
+    private String text;
     private int[] nls = new int[1];
     private int[] lastNl = {-1};
     private CharStream input;
@@ -204,6 +207,19 @@ val javaAntlrSimulatorTemplate = `  /**
     // the given line and column, counting lines as ANTLR's lexer does: one
     // after each "\n".
     private void lineAt(int at, int line, int column, int to) {
+      if (text != null) {
+        for (int j = at; j < to; j++) {
+          if (text.charAt(j) == '\n') {
+            line++;
+            column = 0;
+          } else {
+            column++;
+          }
+        }
+        this.line = line;
+        charPositionInLine = column;
+        return;
+      }
       int ln = lastNl[to];
       if (ln >= at) {
         this.line = line + nls[to] - nls[at];
@@ -214,12 +230,24 @@ val javaAntlrSimulatorTemplate = `  /**
       }
     }
 
-    // read reads input's code points through LA, which is what ANTLR's lexer
-    // matches, into their input classes and where its lines are; the
-    // stream's position is left where it was.
+    // read reads input's code points into their input classes: from its
+    // text, when _galopText gives it, else through LA, which is what ANTLR's
+    // lexer matches, with where its lines are. The stream's position is left
+    // where it was.
     private void read(CharStream input) {
-      int at = input.index();
       int size = input.size();
+      this.input = input;
+      this.size = size;
+      text = _galopText(input, size);
+      if (text != null) {
+        int[] classes = new int[size];
+        for (int i = 0; i < size; i++) {
+          classes[i] = _classOf(text.charAt(i));
+        }
+        scanner = new _Scanner(classes, this);
+        return;
+      }
+      int at = input.index();
       int[] classes = new int[size];
       int[] nls = new int[size + 1];
       int[] lastNl = new int[size + 1];
@@ -239,8 +267,6 @@ val javaAntlrSimulatorTemplate = `  /**
       nls[size] = count;
       lastNl[size] = last;
       input.seek(at);
-      this.input = input;
-      this.size = size;
       this.nls = nls;
       this.lastNl = lastNl;
       scanner = new _Scanner(classes, this);
@@ -264,14 +290,21 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
       return e;
     }
 
+    // resolveEdge is resolve for an edge of _EDGES, a predicate decision: it
+    // returns the state it leads to as _EDGES holds a state (t * 2, plus 1
+    // when t accepts), or -1 or _DYNAMIC.
+    int resolveEdge(int e, int at) {
+      int t = resolve(e, at);
+      return t < 0 ? t : 2 * t + (_ACC_TYPE[t] != 0 ? 1 : 0);
+    }
+
     // match runs the DFA from index i in lexer mode mode: ANTLR's
     // LexerATNSimulator.execATN, with the simulator evaluating predicates.
     // It leaves its result in mEnd, mType, mChannel, mStop, mOps and mActs.
     void match(int i, int mode) {
       int start = i;
       int[] classes = this.classes;
-      int[] edges = _EDGES;
-      int[] acc = _ACC_TYPE;
+      @EDGES@[] edges = _EDGES;
       int s = resolve(_MODE_STARTS[mode], i);
       if (s < 0) {
         if (s == _DYNAMIC) {
@@ -286,7 +319,7 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
         mActs = _NO_ACTS;
         return;
       }
-      int best = acc[s] != 0 ? s : -1;
+      int best = _ACC_TYPE[s] != 0 ? s : -1;
       int end = i;
       for (;;) {
         if (i >= n) {
@@ -295,19 +328,20 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
           // that do not accept would make ANTLR's lexer loop forever; this
           // stops it.
           if (_EOF_CLASS >= 0) {
-            for (int k = 0; k < acc.length; k++) {
-              s = edges[s * _NUM_CLASSES + _EOF_CLASS];
-              if (s <= _NODE_EDGE) {
-                s = resolve(s, i);
+            for (int k = 0; k < _ACC_TYPE.length; k++) {
+              int e = edges[s * _NUM_CLASSES + _EOF_CLASS];
+              if (e <= _NODE_EDGE) {
+                e = resolveEdge(e, i);
               }
-              if (s < 0) {
-                if (s == _DYNAMIC) {
+              if (e < 0) {
+                if (e == _DYNAMIC) {
                   matchATN(start, mode);
                   return;
                 }
                 break;
               }
-              if (acc[s] != 0) {
+              s = e >> 1;
+              if ((e & 1) != 0) {
                 best = s;
                 end = i;
                 break;
@@ -316,20 +350,24 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
           }
           break;
         }
-        int t = edges[s * _NUM_CLASSES + classes[i]];
-        if (t <= _NODE_EDGE) {
-          t = resolve(t, i + 1);
-        }
-        if (t < 0) {
-          if (t == _DYNAMIC) {
-            resume(start, mode, s, i, best, end);
-            return;
+        // An edge is the next state times 2, plus 1 when it accepts (see
+        // _EDGES).
+        int e = edges[s * _NUM_CLASSES + classes[i]];
+        if (e < 0) {
+          if (e <= _NODE_EDGE) {
+            e = resolveEdge(e, i + 1);
           }
-          break;
+          if (e < 0) {
+            if (e == _DYNAMIC) {
+              resume(start, mode, s, i, best, end);
+              return;
+            }
+            break;
+          }
         }
-        s = t;
+        s = e >> 1;
         i++;
-        if (acc[s] != 0) {
+        if ((e & 1) != 0) {
           best = s;
           end = i;
         }
@@ -367,7 +405,9 @@ val javaCodeMatchTemplate = `    // resolve follows e, a DFA edge or a mode's st
 @SIM@`
 
 // javaCodeMatch is javaCodeMatchTemplate for DFA d.
-func javaCodeMatch(d DFA) string = fill(javaCodeMatchTemplate, "@SIM@", if (d.NeedsATN()) javaCodeSimTemplate else javaCodeNoSimTemplate)
+func javaCodeMatch(d DFA) string =
+    fill(fill(javaCodeMatchTemplate, "@SIM@", if (d.NeedsATN()) javaCodeSimTemplate else javaCodeNoSimTemplate, "@EDGES@", javaEdgeType(d)),
+        "@FLAT@", javaFlatTemplate, "@FLATSTATICS@", javaFlatStatics)
 
 // javaCodeNoSimTemplate stands in for the simulator when no token needs it.
 val javaCodeNoSimTemplate = `
@@ -428,7 +468,11 @@ val javaCodeSimTemplate = `
           _DState.FROM_STATIC[s] = d;
         }
       }
-      _DState last = null;
+      // The walk reads the flat edge table (see _Flat), and steps on the ATN
+      // only where an edge is not there yet.
+      int id = d.id;
+      int lastId = -1;
+      int[] next = _DState.flat.next;
       for (;;) {
         if (i >= n) {
           if (_EOF_CLASS >= 0) {
@@ -438,20 +482,28 @@ val javaCodeSimTemplate = `
           }
           break;
         }
-        d = step(d, classes[i], i + 1, i + 1 - start);
-        if (d == _DState.STOP) {
+        int k = classes[i];
+        int x = id * _NUM_CLASSES + k;
+        int e = x < next.length ? next[x] : 0;
+        if (e == 0) {
+          e = _Flat.edge(step(_DState.byId(id), k, i + 1, i + 1 - start));
+          next = _DState.flat.next;
+        }
+        id = (e >> 1) - 1;
+        if (id == _DState.STOP.id) {
           break;
         }
         i++;
-        if (d.accepts) {
-          last = d;
+        if ((e & 1) != 0) {
+          lastId = id;
           end = i;
         }
       }
-      if (last == null) {
+      if (lastId < 0) {
         found(start, mode, i, best, end);
         return;
       }
+      _DState last = _DState.byId(lastId);
       mStop = i;
       mEnd = end;
       mType = last.type;
@@ -515,21 +567,25 @@ val javaCodeSimTemplate = `
     // step is the state after a code point of class k, which leaves the input
     // at pos, off code points past the match's start.
     _DState step(_DState d, int k, int pos, int off) {
-      _DState t = d.next[k];
-      if (t == null) {
-        sim.uncached = false;
-        t = dstate(_reach(d.configs, k, sim, pos, off));
-        if (!sim.uncached) {
-          d.next[k] = t;
-        }
+      int x = d.id * _NUM_CLASSES + k;
+      int[] next = _DState.flat.next;
+      int e = x < next.length ? next[x] : 0;
+      if (e != 0) {
+        return _DState.byId((e >> 1) - 1);
+      }
+      sim.uncached = false;
+      _DState t = dstate(_reach(d.configs, k, sim, pos, off));
+      if (!sim.uncached) {
+        _DState.flat.next[x] = _Flat.edge(t);
       }
       return t;
     }
-
+@FLAT@
     // _DState is a state of the DFA the simulator fills in as the input meets
     // it, as ANTLR's LexerATNSimulator caches its DFA: a configuration list,
-    // what it accepts (see accept), and its edges by input class, each
-    // computed the first time a match takes it. A predicate's outcome or an
+    // what it accepts (see accept), and an id, which indexes its edges by
+    // input class in the flat table (see _Flat), each computed the first time
+    // a match takes it. A predicate's outcome or an
     // embedded action's offset depends on the input, so an edge whose closure
     // met one is not kept, as ANTLR keeps none; the state it leads to is. The
     // states are shared by every lexer, as ANTLR shares its DFA: a state is
@@ -545,7 +601,7 @@ val javaCodeSimTemplate = `
       static final java.util.HashMap<List<_Config>, _DState> STATES = new java.util.HashMap<>();
       static final _DState[] STARTS = new _DState[_MODE_TARGETS.length];
       static final _DState[] FROM_STATIC = new _DState[_ACC_TYPE.length];
-
+@FLATSTATICS@
       final List<_Config> configs;
       final boolean accepts;
       final int type;
@@ -554,7 +610,7 @@ val javaCodeSimTemplate = `
       final int[] acts;
       // custom is whether a configuration's actions include an embedded one.
       final boolean custom;
-      final _DState[] next = new _DState[_NUM_CLASSES];
+      final int id;
 
       _DState(List<_Config> configs, boolean accepts, int type, int channel, int[] ops, int[] acts) {
         this.configs = configs;
@@ -570,6 +626,7 @@ val javaCodeSimTemplate = `
           }
         }
         this.custom = custom;
+        this.id = count++;
       }
     }
 
@@ -584,6 +641,7 @@ val javaCodeSimTemplate = `
           boolean accepts = accept(configs);
           d = new _DState(configs, accepts, mType, mChannel, mOps, mActs);
           _DState.STATES.put(configs, d);
+          _Flat.add(d);
         }
         return d;
       }

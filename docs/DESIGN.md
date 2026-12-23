@@ -1844,7 +1844,8 @@ ignored inside a called rule), and the longest accepted prefix wins.
   and the next token that meets it computes it again. The Go cache is shared
   by the lexers of a process: its edges are atomic pointers, and new states
   are interned under a mutex; Java's interns under a lock, and its edges are
-  written as ANTLR's are; Python's and TypeScript's are plain maps, as their
+  written without one, as ANTLR's are, in a flat table (see "The Java
+  lexer's tables" below); Python's and TypeScript's are plain maps, as their
   lexers run on one thread.
 - **Resuming at a dynamic edge.** At a dynamic edge the match doesn't start
   over on the ATN: it goes on from where the static DFA stopped, in the
@@ -1863,6 +1864,42 @@ ignored inside a called rule), and the longest accepted prefix wins.
   matched from its start as before. Starting over from the token's start
   read every keyword of `PlSqlLexer.g4` twice, once on each DFA; in Java that
   was a third of the lexer's time.
+- **The Java lexer's tables.** Three choices make the Java lexers' scan cheap
+  where the static DFA is large; on `PlSqlLexer.g4` they take the antlr
+  flavor from about 0.82 of ANTLR's warm time to about 0.70.
+  - *Edges that say whether they accept.* `_EDGES[s * _NUM_CLASSES + c]` holds
+    the next state `t` as `t * 2`, plus 1 when `t` accepts, so a step learns
+    both from one load, where it read `_ACC_TYPE[t]` too; negative edges
+    (stop, `_DYNAMIC`, predicate decisions) are as they were. The table is a
+    `short[]` when every edge fits one, which halves it: PlSql's 4,000
+    states by 75 classes take 600 KB, not 1.2 MB. A DFA past 16,383 states,
+    or with more predicate decisions than a short holds, keeps an `int[]`.
+    Decoding the short table when the class loads costs about 5% of a
+    fresh JVM's first pass on PlSql.
+  - *A flat runtime DFA.* Each state of the runtime DFA has an id, and its
+    edges live in one `int[]` by id and input class: 0 until a match takes
+    the edge, then the target's id plus 1, times 2, plus 1 when it accepts.
+    A match past the static DFA walks ints and looks a state's object up
+    only for the token it accepts. The table is shared by the lexers of a
+    process: a new state is added under the lock that interns states, and
+    when it is full the table is replaced by one twice as large, published
+    through a volatile field. An edge written to the table being replaced
+    may be lost, and is computed again; a state's slot is set before any
+    edge to it, and a reader that finds the slot empty reads it again under
+    the lock.
+  - *Reading the text.* The antlr flavor reads a stream's code points into
+    their input classes once per stream. From ANTLR's `CodePointCharStream`,
+    which only the runtime's own classes extend, it takes the text in one
+    `getText` call when the text has one char per code point (always, unless
+    the stream holds a code point past U+FFFF), and counts each token's
+    lines from it; any other stream is read through `LA`, as ANTLR's lexer
+    reads it, with tables of where its lines are.
+
+  Two others did not pay: a comb-compressed static table (a template row and
+  each state's exceptions, 12,000 entries in place of 300,000) was slower,
+  since every step then takes two loads and a branch that is hard to
+  predict; and reading the stream with one `seek` and `LA(i)` instead of a
+  `seek` per code point changed nothing.
 - **Reference.** `DFA.Tokenize` runs the DFA the way `BaseLexer.NextToken` runs
   ANTLR's simulator (skip, more, type, channel, EOF, error recovery). The unit
   tests use it, and the generated Go lexer follows it.

@@ -5,6 +5,17 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** the Java lexers where the static DFA is large. A DFA edge now
+  says whether its target accepts, so a step reads one table, and the table
+  is a `short[]` when every edge fits one (half the memory); the runtime
+  DFA's edges live in one flat `int[]` by state and input class rather than
+  an array per state object; and the `antlr` flavor reads an ANTLR
+  `CodePointCharStream`'s text in one call, counting lines from it per
+  token, rather than each code point through `LA` with tables of where the
+  lines are. On grammars-v4's `PlSqlLexer.g4`, the `antlr` flavor's warm
+  time goes from about 0.82 of ANTLR's to about 0.70, measured locally (see
+  [design](docs/DESIGN.md#lexer-lexgen), "The Java lexer's tables"). Tokens,
+  lines and errors are unchanged.
 - **Faster:** generating a parser allocates 13% less: the ATN builder kept
   its tables by state (each state's kind, transitions, labels, ANTLR state
   number and so on) in immutable arrays, and every new state copied the tail

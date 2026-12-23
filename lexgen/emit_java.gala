@@ -167,9 +167,11 @@ public class @CLASS@ extends Lexer {
 
 // javaAntlrFieldsTemplate is the antlr flavor lexer's fields, which hold
 // what its nextToken reads.
-val javaAntlrFieldsTemplate = `  // Where the stream's lines are: for each index i of it, through its size,
-  // how many "\n" come before i and the index of the last one (-1 for none);
-  // and the stream and size they were read from.
+val javaAntlrFieldsTemplate = `  // The stream's text, when the lexer reads it from that (see _galopText),
+  // else null and where the stream's lines are: for each index i of it,
+  // through its size, how many "\n" come before i and the index of the last
+  // one (-1 for none); and the stream and size they were read from.
+  private String _galopText;
   private int[] _galopNls = new int[1];
   private int[] _galopLastNl = {-1};
   private CharStream _galopInput;
@@ -256,6 +258,7 @@ val javaAntlrNextTokenTemplate = `  /**
 
   private Token _galopNext(CharStream input) {
     _Scanner sc = _galopScanner;
+    String text = _galopText;
     int[] nls = _galopNls;
     int[] lastNl = _galopLastNl;
     int n = sc.n;
@@ -297,12 +300,23 @@ val javaAntlrNextTokenTemplate = `  /**
           }
         }
         // Count lines as ANTLR's lexer does: one after each "\n".
-        int ln = lastNl[end];
-        if (ln >= at) {
-          line += nls[end] - nls[at];
-          column = end - ln - 1;
+        if (text != null) {
+          for (int j = at; j < end; j++) {
+            if (text.charAt(j) == '\n') {
+              line++;
+              column = 0;
+            } else {
+              column++;
+            }
+          }
         } else {
-          column += end - at;
+          int ln = lastNl[end];
+          if (ln >= at) {
+            line += nls[end] - nls[at];
+            column = end - ln - 1;
+          } else {
+            column += end - at;
+          }
         }
         if (ttype == 0) {
           // ANTLR's lexer reports the error with the input at the code point
@@ -356,12 +370,25 @@ val javaAntlrNextTokenTemplate = `  /**
     }
   }
 
-  // _galopRead reads input's code points through LA, which is what ANTLR's
-  // lexer matches, into their input classes and where its lines are; the
-  // stream's position is left where it was.
+  // _galopRead reads input's code points into their input classes: from its
+  // text, when _galopText gives it, else through LA, which is what ANTLR's
+  // lexer matches, with where its lines are. The stream's position is left
+  // where it was.
   private void _galopRead(CharStream input) {
-    int at = input.index();
     int size = input.size();
+    _galopInput = input;
+    _galopSize = size;
+    String text = _galopText(input, size);
+    _galopText = text;
+    if (text != null) {
+      int[] classes = new int[size];
+      for (int i = 0; i < size; i++) {
+        classes[i] = _classOf(text.charAt(i));
+      }
+      _galopScanner = new _Scanner(classes);
+      return;
+    }
+    int at = input.index();
     int[] classes = new int[size];
     int[] nls = new int[size + 1];
     int[] lastNl = new int[size + 1];
@@ -381,8 +408,6 @@ val javaAntlrNextTokenTemplate = `  /**
     nls[size] = count;
     lastNl[size] = last;
     input.seek(at);
-    _galopInput = input;
-    _galopSize = size;
     _galopNls = nls;
     _galopLastNl = lastNl;
     _galopScanner = new _Scanner(classes);
@@ -392,7 +417,21 @@ val javaAntlrNextTokenTemplate = `  /**
 
 // javaAntlrScannerTemplate is the antlr flavor lexer's scanner, whose match
 // method is @MATCH@.
-val javaAntlrScannerTemplate = `  // _Scanner matches tokens over the input classes of a stream's code points.
+val javaAntlrScannerTemplate = `  // _galopText is input's text, of size code points, when input is ANTLR's
+  // CodePointCharStream, which only the runtime's own classes extend, and the
+  // text has one char per code point, as it does unless the stream holds a
+  // code point past U+FFFF: char i is then the code point LA reads at index
+  // i, and the lexer reads the text rather than each code point through LA.
+  // Otherwise it is null.
+  private static String _galopText(CharStream input, int size) {
+    if (!(input instanceof org.antlr.v4.runtime.CodePointCharStream) || size == 0) {
+      return null;
+    }
+    String text = input.getText(org.antlr.v4.runtime.misc.Interval.of(0, size - 1));
+    return text.length() == size ? text : null;
+  }
+
+  // _Scanner matches tokens over the input classes of a stream's code points.
   private static final class _Scanner {
     final int[] classes;
     final int n;
