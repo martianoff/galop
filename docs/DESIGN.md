@@ -844,9 +844,13 @@ four states, and on eight goroutines that share the cache, against ANTLR with
 a DFA per parse. Through 0.16.0 such start
 states were not cached. PostgreSQL's grammar (grammars-v4) checks
 `OnlyAcceptableOps()` at the end of every expression, so 64% of its
-full-context predictions on its 213 examples ran uncached. Lexing included,
-the antlr flavor's warm parse of them took 2.0 s; cached, 1.24 s, against
-2.75 s for ANTLR's SLL-then-LL route and 3.95 s for its LL mode.
+full-context predictions on its 213 examples ran uncached. Warm, on one
+machine: the antlr flavor end to end, galop's lexer and parser, took 1.81 s
+uncached and takes 1.13 s cached (first pass 3.47 s and 2.86 s), against 2.82 s for
+ANTLR's SLL-then-LL route and 4.03 s for its LL mode (first pass 5.53 s and
+6.80 s), so 0.40 of ANTLR's faster route, down from 0.64. The parser alone,
+on ANTLR's lexer, went from 2.02 s to 1.27 s, 0.45 of that route's time,
+down from 0.72.
 
 The cache speeds up the
 conflicts the repair checks, and the whole-input rerun where that still runs.

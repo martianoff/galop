@@ -47,8 +47,10 @@ lists every merged pull request.
   never cached; the cache now keys it by the values of the predicates it
   took, which a lookup evaluates outside the cache's lock. On PostgreSQL's
   grammar (grammars-v4), whose every expression ends in a predicate, the
-  antlr flavor's warm parse of the grammar's 213 examples drops from 2.0 s
-  to 1.24 s, against 2.75 s for ANTLR's SLL-then-LL route.
+  antlr flavor's warm parse of the grammar's 213 examples, galop's lexer and
+  parser, drops from 1.81 s to 1.13 s, against 2.82 s for ANTLR's
+  SLL-then-LL route (0.40 of its time, down from 0.64). The parser alone, on
+  ANTLR's lexer, drops from 2.02 s to 1.27 s (0.45, down from 0.72).
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that
