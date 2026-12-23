@@ -505,7 +505,8 @@ under a time budget (25 minutes), and when they run past it the job
 skips the gate with a warning and passes. The gate starts from the caches of
 the `bazel test` shards, which build its binaries, so a skip means the run's
 change itself rebuilt them (a change to the generator, for example). On pushes to
-main, where the caches are warm, a skipped gate fails the job.
+main the gates wait for the shards and start from the caches they saved in the
+same run, and a skipped gate fails the job.
 
 The gate writes its tables to the job summary and its numbers to the `perf` artifact
 (`perf.json`).
