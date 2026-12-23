@@ -238,7 +238,8 @@ jobs:
   # its numbers as an artifact; with PERF_ENFORCE "true" a regression fails
   # the job. A cold cache must never turn a pull request red: the build and
   # the measurement run under a time budget, and running out of it skips the
-  # gate with a warning instead of failing.
+  # gate with a warning instead of failing; on pushes to main a skipped gate
+  # fails the job.
   perf:
     name: performance gate
     runs-on: ubuntu-latest
@@ -332,6 +333,7 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::Performance gate skipped: the build and measurement ran past ${PERF_BUDGET}s (a cold cache)."
+            echo "Performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
@@ -345,6 +347,7 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::Python performance gate skipped: the build and measurement ran past ${PY_PERF_BUDGET}s (a cold cache)."
+            echo "Python performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
@@ -358,6 +361,7 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::TypeScript performance gate skipped: the build and measurement ran past ${TS_PERF_BUDGET}s (a cold cache)."
+            echo "TypeScript performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
@@ -371,9 +375,23 @@ jobs:
           status=$?
           if [ "$status" -eq 124 ]; then
             echo "::warning::Java performance gate skipped: the build and measurement ran past ${JAVA_PERF_BUDGET}s (a cold cache)."
+            echo "Java performance gate" >> "$RUNNER_TEMP/skipped"
             exit 0
           fi
           exit "$status"
+
+      # On main the gates start from the caches the bazel job's shards saved,
+      # which hold their binaries, so a gate that runs out of its budget
+      # there is not a cold cache to wait out: the run goes red. Pull
+      # requests still pass with the warning (a change to the generator
+      # rebuilds everything).
+      - name: No gate skipped on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -s "$RUNNER_TEMP/skipped" ]; then
+            echo "::error::skipped on main: $(paste -sd, "$RUNNER_TEMP/skipped")"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
