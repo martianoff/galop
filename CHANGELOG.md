@@ -64,7 +64,11 @@ lists every merged pull request.
   different syntax error, recover differently, or build a different tree
   for an ambiguous input: PHP's `list($a) = $d $e;` is no viable
   alternative at `list` with ANTLR, and was only an extraneous `$e` with
-  galop. `differential/tails` checks it.
+  galop. `differential/tails` checks it. The Go performance gate's
+  prediction counters rose with the return states ANTLR has (the antlr
+  flavor's SLL states on the corpus, large and generated inputs, and the
+  chain input's contexts), and their baselines were raised to match, a
+  documented correctness exception; no tolerance or ratio bar changed.
 - **Fixed:** the Go antlr flavor's rule methods panicked (index out of
   range) on input whose first token fails a left-recursive rule's first
   element when the rule's loop then goes on, as `- ) - a` does for
