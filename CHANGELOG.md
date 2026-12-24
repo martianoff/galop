@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.17.0
 
 - **Faster:** the Java lexers keep their DFA's edges in an `int[]` again, not
   a `short[]` when every edge fits one. The scan read shorts more slowly than
