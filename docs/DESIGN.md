@@ -506,6 +506,18 @@ lookahead tree stays in front: its unsettled leaves, and any token past the firs
 expect, go to runtime prediction, which finds a syntax error where ANTLR's SLL
 prediction finds it.
 
+The Go target writes the tree as nested `switch` statements, one per token
+read, and drops what does not change the answer. A case whose code is what
+the switch does with a token no case has (its default, or the dead end after
+it) is left out, and cases with the same code become one case with all their
+tokens. Lookahead only reads tokens, so a switch with no case left is that
+one statement. In a decision such as PostgreSQL's `substr_list`, whose
+alternatives all start with `a_expr`, every two- and three-token lookahead
+after most first tokens leaves the decision to runtime prediction, and the
+megabytes of switches that read those tokens become one call. On that grammar
+the antlr flavor's parser goes from 38.1 MB to 9.6 MB, the native flavor's
+from 34.4 MB to 12.5 MB.
+
 Decisions whose alternatives start with a predicate stay `Adaptive` (always
 full LL), because ANTLR evaluates those predicates while predicting.
 

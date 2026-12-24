@@ -127,6 +127,50 @@ X : 'x' ; Y : 'y' ;
     IsTrue(t2, strings.Contains(code, "p.stack = append(p.stack, "))
 }
 
+func TestLookaheadLeftToPredictionIsOneCall(t T) T {
+    // After '(' every lookahead of two and three tokens leaves both
+    // alternatives to runtime prediction, so that subtree is the one call;
+    // after Z the second token decides.
+    val code = parserOf(generate(`grammar A;
+s : a X | a Y ;
+a : '(' a ')' | Z ;
+X : 'x' ; Y : 'y' ; Z : 'z' ;
+`, antlrDefines))
+    val t1 = IsTrue(t, strings.Contains(code, "\tcase AParserT__0:\n\t\treturn p.adaptivePredict(0)\n\tcase AParserZ:\n\t\tswitch p.la(2) {"))
+    IsFalse(t1, strings.Contains(code, "p.la(3)"))
+}
+
+func TestSameCodeMergesCases(t T) T {
+    // Cases with the same code become one, at the first one's place; a case
+    // with the code of the tokens no case has goes.
+    val cases = ArrayOf(
+        Tuple(atn.SetOf(1), ArrayOf("\treturn 1")),
+        Tuple(atn.SetOf(2), ArrayOf("\treturn p.adaptivePredict(0)")),
+        Tuple(atn.SetOf(3), ArrayOf("\treturn 2")),
+        Tuple(atn.SetOf(4, 5), ArrayOf("\treturn 1")),
+    )
+    Eq(t, sameCode(cases, "\treturn p.adaptivePredict(0)"), ArrayOf(
+        Tuple(atn.SetOf(1, 4, 5), ArrayOf("\treturn 1")),
+        Tuple(atn.SetOf(3), ArrayOf("\treturn 2")),
+    ))
+}
+
+func TestSameCodeDropsDeadEndCase(t T) T {
+    // In a switch with no default, the tokens no case has reach the dead end
+    // after it, so a last case whose code is that dead end goes; a case that
+    // does more before it stays.
+    val dead = "\t\treturn p.deadEnd(3)"
+    val cases = ArrayOf(
+        Tuple(atn.SetOf(1), ArrayOf("\t\treturn 1")),
+        Tuple(atn.SetOf(2), ArrayOf("\t\tp.prec = 0", dead)),
+        Tuple(atn.SetOf(3, 4), ArrayOf(dead)),
+    )
+    Eq(t, sameCode(cases, dead), ArrayOf(
+        Tuple(atn.SetOf(1), ArrayOf("\t\treturn 1")),
+        Tuple(atn.SetOf(2), ArrayOf("\t\tp.prec = 0", dead)),
+    ))
+}
+
 func TestUnknownFlavor(t T) T =
     generate(exprGrammar, ArrayOf(g4.OptionEntry("flavor", "nope"))) match {
         case Left(errs) => Eq(t, errs, ArrayOf("Go target: unknown flavor 'nope' (supported: native, antlr)"))

@@ -16,6 +16,16 @@ lists every merged pull request.
   lists only the others, by index. The tables are the same slices, so the
   binary does not change; testdata's SQLite parser goes from 1.70 MB to
   1.57 MB, grammars-v4's PostgreSQL native parser from 34.4 MB to 33.5 MB.
+- **Smaller:** the Go parsers of grammars with many adaptive decisions. A
+  decision's lookahead switch no longer writes a case whose code is what the
+  switch does with any other token, and cases with the same code are one
+  case: where every lookahead after a first token leaves the decision to
+  runtime prediction, the switches that read the second and third tokens
+  are now that one call. grammars-v4's PostgreSQL parser goes from 38.1 MB
+  to 9.6 MB in the `antlr` flavor and from 34.4 MB to 12.5 MB in the native
+  one; sq's SQLite parser from 8.8 MB to 5.9 MB and from 7.0 MB to 4.8 MB,
+  and its native binary grows 1.85 MB instead of 2.51 MB. Trees, errors and
+  recovery are unchanged.
 - **Faster:** the first parse in a process, while galop's Go parsers fill
   their prediction caches, on grammars whose prediction makes many contexts.
   The predictor found a singleton context through a hash table of every
