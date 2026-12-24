@@ -5,6 +5,12 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** the Java lexers keep their DFA's edges in an `int[]` again, not
+  a `short[]` when every edge fits one. The scan read shorts more slowly than
+  ints on HotSpot, and that cost more than the halved table saved. The native
+  lexer of `gala.g4` was about 5% slower warm with shorts, and the `antlr`
+  flavor's PL/SQL lexer about 3%. Measured locally against ANTLR's lexers;
+  tokens are unchanged.
 - **Faster:** the first parse in a process, while galop's Go parsers fill
   their prediction caches, on grammars whose prediction makes many contexts.
   The predictor found a singleton context through a hash table of every
@@ -16,8 +22,7 @@ lists every merged pull request.
   chain input the first pass takes about 29% less time (1,150 ms to 820 ms);
   warm passes and the predictions are unchanged.
 - **Faster:** the Java lexers where the static DFA is large. A DFA edge now
-  says whether its target accepts, so a step reads one table, and the table
-  is a `short[]` when every edge fits one (half the memory); the runtime
+  says whether its target accepts, so a step reads one table; the runtime
   DFA's edges live in one flat `int[]` by state and input class rather than
   an array per state object; and the `antlr` flavor reads an ANTLR
   `CodePointCharStream`'s text in one call, counting lines from it per

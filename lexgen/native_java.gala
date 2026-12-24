@@ -218,23 +218,13 @@ func javaEdges(d DFA) Array[int] {
     return d.Edges.FlatMap((row) => row).Map((t) => if (t >= 0) 2 * t + (if (accepts.Get(t).V1 != TypeInvalid) 1 else 0) else t)
 }
 
-// javaEdgeType is the Java type _EDGES holds javaEdges in (see
-// javaEdgeKind).
-func javaEdgeType(d DFA) string = javaEdgeKind(javaEdges(d))
-
-// javaEdgeKind is the Java type a table of edges is held in: short when
-// every edge fits one, which halves the table a scan reads, else int.
-func javaEdgeKind(edges Array[int]) string =
-    if (edges.ForAll((e) => e >= -32768 && e <= 32767)) "short" else "int"
-
-// javaEdgeTable renders _EDGES (see javaEdges and javaEdgeType).
-func javaEdgeTable(d DFA) string {
-    val kind = javaEdgeType(d)
-    return s"  // _EDGES is the DFA, ${d.States.Size()} states by ${d.Model.Classes.Size()} classes: _EDGES[s * _NUM_CLASSES + c]\n" +
+// javaEdgeTable renders _EDGES (see javaEdges), an int[]: a short[], half
+// the size, made HotSpot's scan slower (see docs/DESIGN.md).
+func javaEdgeTable(d DFA) string =
+    s"  // _EDGES is the DFA, ${d.States.Size()} states by ${d.Model.Classes.Size()} classes: _EDGES[s * _NUM_CLASSES + c]\n" +
         "  // is the next state t as t * 2, plus 1 when t accepts; -1 to stop,\n" +
         "  // _DYNAMIC, or in a lexer with code a predicate decision (_NODE_EDGE).\n" +
-        s"  private static final $kind[] _EDGES = _${kind}s(${javaChunks(JavaEncode(javaEdges(d)))});\n"
-}
+        s"  private static final int[] _EDGES = _ints(${javaChunks(JavaEncode(javaEdges(d)))});\n"
 
 // javaATNTables renders the lexer ATN for the runtime simulator.
 func javaATNTables(m Model) string {
@@ -791,7 +781,7 @@ val javaHelpersTemplate = `  // _classOf is the input class of code point c.
 val javaMatchTemplate = `    void match(int i, int mode) {
       int start = i;
       int[] classes = this.classes;
-      @EDGES@[] edges = _EDGES;
+      int[] edges = _EDGES;
       int s = _MODE_STARTS[mode];
       int best = _ACC_TYPE[s] != 0 ? s : -1;
       int end = i;
@@ -860,7 +850,7 @@ val javaMatchTemplate = `    void match(int i, int mode) {
 @SIM@`
 
 // javaMatch is javaMatchTemplate for DFA d.
-func javaMatch(d DFA) string = fill(fill(javaMatchTemplate, "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate, "@EDGES@", javaEdgeType(d)),
+func javaMatch(d DFA) string = fill(fill(javaMatchTemplate, "@SIM@", if (d.HasDynamicEdges()) javaSimTemplate else javaNoSimTemplate),
     "@FLAT@", javaFlatTemplate, "@FLATSTATICS@", javaFlatStatics)
 
 // javaNoSimTemplate stands in for the simulator when the DFA has no dynamic
@@ -1362,29 +1352,6 @@ val JavaDecoders = `  // _ints decodes a table JavaEncode wrote: numbers in digi
         } else {
           z |= d << shift;
           out[k++] = (z >>> 1) ^ -(z & 1);
-          z = 0;
-          shift = 0;
-        }
-      }
-    }
-    return out;
-  }
-
-  // _shorts is _ints for a table whose numbers each fit a short.
-  private static short[] _shorts(String[] chunks) {
-    short[] out = new short[_count(chunks)];
-    int k = 0;
-    int z = 0;
-    int shift = 0;
-    for (String s : chunks) {
-      for (int i = 0; i < s.length(); i++) {
-        int d = _digit(s.charAt(i));
-        if (d >= 32) {
-          z |= (d - 32) << shift;
-          shift += 5;
-        } else {
-          z |= d << shift;
-          out[k++] = (short) ((z >>> 1) ^ -(z & 1));
           z = 0;
           shift = 0;
         }
