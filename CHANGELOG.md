@@ -11,6 +11,11 @@ lists every merged pull request.
   lexer of `gala.g4` was about 5% slower warm with shorts, and the `antlr`
   flavor's PL/SQL lexer about 3%. Measured locally against ANTLR's lexers;
   tokens are unchanged.
+- **Smaller:** the Go parsers' tables. A table whose values are mostly
+  zero (`false`, `0`, `""`), such as which ATN states are a wildcard's,
+  lists only the others, by index. The tables are the same slices, so the
+  binary does not change; testdata's SQLite parser goes from 1.70 MB to
+  1.57 MB, grammars-v4's PostgreSQL native parser from 34.4 MB to 33.5 MB.
 - **Faster:** the first parse in a process, while galop's Go parsers fill
   their prediction caches, on grammars whose prediction makes many contexts.
   The predictor found a singleton context through a hash table of every
