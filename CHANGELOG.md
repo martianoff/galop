@@ -3,6 +3,16 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Smaller:** the Go parsers of grammars whose decisions see long token
+  lists, such as keywords that can also be names. A lookahead case with
+  more than 8 tokens now tests a bitset, shared by every decision with the
+  same set, instead of listing the tokens. sq's SQLite parser goes from
+  4.8 MB to 1.7 MB (native) and from 5.9 MB to 1.5 MB (`antlr` flavor), and
+  its native binary grows 1.21 MB instead of 1.85 MB; grammars-v4's
+  PostgreSQL parser from 12.5 MB to 9.2 MB and from 9.6 MB to 5.3 MB.
+
 ## 0.17.0
 
 - **Faster:** the Java lexers keep their DFA's edges in an `int[]` again, not

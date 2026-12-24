@@ -518,6 +518,16 @@ megabytes of switches that read those tokens become one call. On that grammar
 the antlr flavor's parser goes from 38.1 MB to 9.6 MB, the native flavor's
 from 34.4 MB to 12.5 MB.
 
+A case lists at most 8 tokens. A longer one, such as the 155 keywords that sq's
+SQLite grammar lets be names, tests the token against a bitset instead,
+after the switch of the short cases (`PFXInLook`): the bitsets of all
+decisions are one shared table, `PFXLookSets`, by token type + 1, and
+equal sets share a row. The cases are disjoint and each one's code returns,
+so the order of the tests does not matter. A bitset is a few words where a
+case list is a search over every token, in the source and in the binary.
+sq's SQLite parser goes from 4.8 MB to 1.7 MB (native) and its stripped
+binary grows 1.21 MB where ANTLR's grows 1.95 MB.
+
 Decisions whose alternatives start with a predicate stay `Adaptive` (always
 full LL), because ANTLR evaluates those predicates while predicting.
 
