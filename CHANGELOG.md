@@ -54,6 +54,34 @@ lists every merged pull request.
 - **Added:** the Go performance gate times galop's antlr flavor on
   grammars-v4's PostgreSQL grammar, on 27 of its example scripts, against
   ANTLR's SLL-then-LL route, and holds it to no slower (`postgres`).
+- **Fixed:** a rule call that ends an alternative after another call now
+  returns where ANTLR's does, to the state after it, in all four targets
+  (Go, Python, TypeScript, Java) and both flavors. galop pointed every call
+  that ends an alternative at the block's end, where ANTLR's ATN factory
+  points only those its `TailEpsilonRemover` reaches without passing a call.
+  Where two alternatives meet in such calls, full-context prediction then
+  took the lower one where ANTLR's reads on, so galop could report a
+  different syntax error, recover differently, or build a different tree
+  for an ambiguous input: PHP's `list($a) = $d $e;` is no viable
+  alternative at `list` with ANTLR, and was only an extraneous `$e` with
+  galop. `differential/tails` checks it. The Go performance gate's
+  prediction counters rose with the return states ANTLR has (the antlr
+  flavor's SLL states on the corpus, large and generated inputs, its
+  full-context states on the generated input, and the chain input's
+  contexts), and their baselines were raised to match, a
+  documented correctness exception. So did the Python gate's first-pass
+  call counters of grule and gala (both flavors) and gala-large, as the
+  first pass walks those states while it fills the prediction caches, and
+  grule's native first-pass ratio over ANTLR's SLL (0.185 to 0.265); their
+  baselines were raised too, also a correctness exception. Warm-pass
+  counters are unchanged, and no tolerance or ratio bar changed.
+- **Fixed:** the Go antlr flavor's rule methods panicked (index out of
+  range) on input whose first token fails a left-recursive rule's first
+  element when the rule's loop then goes on, as `- ) - a` does for
+  `e : e '-' e | u ;` with `u : '-' ID | '-' '(' ID ')' | ID ;`. The
+  recovery ended the rule's context so far at the token before the first;
+  it now ends it at no token, as ANTLR's does. `differential/tails`
+  checks it.
 - **Fixed:** in the Go target, code in parser rules that names `localctx`
   saw it as a `ParserRuleContext`, not with the rule's context interface
   (`IExprContext`) that ANTLR's generated rule function gives it, so code that

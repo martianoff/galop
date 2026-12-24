@@ -25,6 +25,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `mutate/` | The token-level mutants the tests and the fuzz runs use |
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
+| `tails/` | `Tails.g4`, a grammar whose alternatives end in a call, after another call or with no call before, and a left-recursive rule that recovers at the input's start: both flavors against ANTLR's Go parser (below) |
 | `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: both flavors against ANTLR's Go parser (below), and `workload/`, the performance gate's `attrs` input |
 | `preds/` | `Preds.g4`, a grammar with semantic predicates, `Gate.g4`, one with side-effect-free predicates, and `Flip.g4`, whose predicates change value under the same call stack: the antlr and native flavors against ANTLR's Go parser (below) |
 | `lexcode/` | `LexCode.g4`, a grammar with code in its lexer and its parser rules, and `Order.g4`, which shows when lexer actions run: the native flavor against ANTLR's Go parser (below) |
@@ -51,7 +52,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `cmd/perfgate` | The performance gate: counters and time ratios against `perf/baseline.json` (see [FUZZ_AND_PERF.md](../docs/FUZZ_AND_PERF.md)) |
 | `cmd/genalloc` | Runs galop's generator in-process and prints what it allocated: the performance gate's generation memory counter |
 | `cmd/perfjudge` | Judges a report another gate measured (the Python gate's) against a baseline, with the Go gate's rules |
-| `perf/` | The gates' rules and their checked-in baselines (`baseline.json`, `python_baseline.json`), and the guard grammars the Go gate times generating (`grammars/`) |
+| `perf/` | The gates' rules and their checked-in baselines (`baseline.json`, `python_baseline.json`), the pinned galop-sample inputs of the Go and Python gates (`samples.txt`, `python_*_samples.txt`), and the guard grammars the Go gate times generating (`grammars/`) |
 
 ## The corpus
 
@@ -140,6 +141,13 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   runtime prediction past deep nesting, several times in one input, with no
   viable alternative, and for an entry rule without EOF. On rejected inputs it
   also checks ANTLR's first error.
+- `//differential/tails:tails_test` checks both flavors against ANTLR on
+  [`tails/Tails.g4`](tails/Tails.g4), whose alternatives end in calls that
+  ANTLR's ATN factory returns to the block's end, or, after another call, not:
+  full-context prediction must stop where ANTLR's does, with the same errors
+  and trees, on fixed inputs and on mutants. Its entry `s3` checks the antlr
+  flavor's recovery when a left-recursive rule's loop goes on before any
+  token was read.
 - `generated_test` and `generated_deep_test` run `TestGeneratedMatchesANTLR`, `TestMutations` and
   `TestSyntaxErrors` on random sentences of `gala.g4` that `galop-sample` generated with a
   fixed seed (`//differential:samples`, `:samples_deep`): valid code no corpus has, and
