@@ -26,7 +26,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
 | `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: both flavors against ANTLR's Go parser (below), and `workload/`, the performance gate's `attrs` input |
-| `preds/` | `Preds.g4`, a grammar with semantic predicates, and `Gate.g4`, one with side-effect-free predicates: the antlr and native flavors against ANTLR's Go parser (below) |
+| `preds/` | `Preds.g4`, a grammar with semantic predicates, `Gate.g4`, one with side-effect-free predicates, and `Flip.g4`, whose predicates change value under the same call stack: the antlr and native flavors against ANTLR's Go parser (below) |
 | `lexcode/` | `LexCode.g4`, a grammar with code in its lexer and its parser rules, and `Order.g4`, which shows when lexer actions run: the native flavor against ANTLR's Go parser (below) |
 | `deferred/` | `gala.g4` with `{ Decls++ }` and Milvus's `Plan.g4` with `{ Names++ }`, derived at build time from the corpus copies: the native flavor, which defers these actions, against ANTLR's Go parser (below), and the performance gate's `gala-actions` and `plan-actions` inputs |
 | `parserbase/` | `Pg.g4`, a grammar with a parser superclass shaped like the PostgreSQL grammar's (`antlr/base.go`, and its port to the native flavor `native/base.go`): the native flavor against ANTLR's Go parser (below) |
@@ -168,8 +168,16 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   programs and 3,000 mutants, and `ParseProg`'s first error. It checks the
   native flavor on [`preds/Gate.g4`](preds/Gate.g4) the same way (the tree,
   every error and `ParseGate`'s first), and the native flavor on `Preds.g4`
-  as the antlr flavor, on 5,000 mutants. `BenchmarkANTLR` and
-  `BenchmarkGalop` time the antlr flavor and ANTLR.
+  as the antlr flavor, on 5,000 mutants. On
+  [`preds/Flip.g4`](preds/Flip.g4), whose full-context predictions meet
+  predicates that change value from one statement to the next under the same
+  call stack, it checks the antlr flavor's tree and errors against ANTLR
+  with a DFA per parse: on 4,000 programs in one process, on 1,000 with the
+  full-context cache bounded to four states, and on 800 that eight
+  goroutines at once each parse in their own order, sharing the cache; and
+  that a predicate guarded by another runs unguarded only at decisions where
+  ANTLR's does (`-flip_inputs` sets the count). `BenchmarkANTLR` and `BenchmarkGalop`
+  time the antlr flavor and ANTLR.
 - `//differential/lexcode:lexcode_test` checks the native flavor on
   [`lexcode/LexCode.g4`](lexcode/LexCode.g4), whose lexer actions change
   tokens' text and type and whose parser's code reads them: what each action

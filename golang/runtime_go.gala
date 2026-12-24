@@ -778,11 +778,22 @@ type PFXPredictor struct {
 	alt1       PFXMap
 	// In a grammar with semantic predicates, busySem is the closure's busy
 	// set (see visit), and parser evaluates predicates in full-context
-	// prediction (see predicate); without a parser, as when the full-context
-	// cache computes a start state, met says a predicate was collected.
-	busySem map[PFXBusySem]struct{}
-	parser  *PARSER
-	met     bool
+	// prediction (see predicate). answers holds predicates' values (indexed
+	// by predicate: 0 unknown, 1 false, 2 true). Without a parser, as when
+	// the full-context cache computes a start state, they come from answers;
+	// used lists those the closure took, as k*2+value, in the order it first
+	// reached them, asks those it met with no value, and met says it met one.
+	// With a parser, a predicate answers has a value for is not evaluated
+	// again, and one it has none for is evaluated and recorded there.
+	// answerStack is where a parser's own predictor keeps the values of each
+	// full-context prediction in progress (see predictLL).
+	busySem     map[PFXBusySem]struct{}
+	parser      *PARSER
+	answers     []int8
+	answerStack []int8
+	used        []int32
+	asks        []int32
+	met         bool
 }
 
 // PFXBusySem is a key of the busy set in a grammar with semantic
@@ -952,8 +963,10 @@ func (pr *PFXPredictor) predicate(c PFXConfig, k int32, out *PFXConfigSet, eofAs
 	if pr.collect && (!PFXPredCtxDep[k] || depth == 0) {
 		if pr.full {
 			if pr.parser == nil {
-				pr.met = true
-			} else if !pr.parser.sempred(k) {
+				if !pr.answer(k) {
+					return
+				}
+			} else if !pr.evaluate(k) {
 				return
 			}
 		} else {
@@ -961,6 +974,41 @@ func (pr *PFXPredictor) predicate(c PFXConfig, k int32, out *PFXConfigSet, eofAs
 		}
 	}
 	pr.closure(c, out, eofAsEpsilon, depth)
+}
+
+// evaluate is the value of predicate k, from pr.answers where it has one,
+// and otherwise from the parser, recorded in pr.answers.
+func (pr *PFXPredictor) evaluate(k int32) bool {
+	answers := pr.answers
+	if answers == nil {
+		return pr.parser.sempred(k)
+	}
+	if answers[k] == 0 {
+		answers[k] = 1
+		if pr.parser.sempred(k) {
+			answers[k] = 2
+		}
+	}
+	return answers[k] == 2
+}
+
+// answer is the value of predicate k from pr.answers, for the full-context
+// cache's start states, recorded in pr.used. A predicate with no value yet
+// is recorded in pr.asks and stops the path; the caller then evaluates it
+// and computes the start state again (see PFXFullStart).
+func (pr *PFXPredictor) answer(k int32) bool {
+	v := pr.answers[k]
+	if v == 0 {
+		pr.met = true
+		if !slices.Contains(pr.asks, k) {
+			pr.asks = append(pr.asks, k)
+		}
+		return false
+	}
+	if code := k*2 + int32(v-1); !slices.Contains(pr.used, code) {
+		pr.used = append(pr.used, code)
+	}
+	return v == 2
 }
 
 // pastAction continues the closure with c, just past an action: ANTLR's
@@ -1344,11 +1392,6 @@ var (
 
 // PFXDFAError marks an edge on which no alternative is viable.
 var PFXDFAError = &PFXDFAState{}
-
-// PFXFullUncached is the full-context cache's start state for a key whose
-// start state collects a semantic predicate: what it holds depends on what
-// the predicate evaluates to, so that prediction is never cached.
-var PFXFullUncached = &PFXDFAState{}
 
 // PFXNewDFAGen returns an empty generation of the SLL DFA cache.
 func PFXNewDFAGen() *PFXDFAGen {

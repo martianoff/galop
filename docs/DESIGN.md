@@ -776,19 +776,83 @@ walking cached edges no lock; new states are built under the write lock.
 
 The cache is bounded as the SLL DFA cache is (see "The SLL DFA cache is
 bounded" below, with the parsers' concurrency): once its generation holds
-32,768 states, 2^20 contexts, 2^21 configurations or 2^21 frames of start
-keys' stacks, it starts over with an
+32,768 states, 2^20 contexts, 2^21 configurations or 2^21 start entries,
+frames of their stacks and values of their predicates together, it starts over with an
 empty one, and a prediction walking the old generation finishes uncached where
 it would need a new state. Stopping growth instead, as it once did, kept its
 first inputs' states for good, and every later prediction it lacked ran
 uncached. `PFXFullStats` reports its states, the most any generation held and
 the resets; `PFXFullReset` empties it; `PFXFullMaxStates`,
 `PFXFullMaxContexts`, `PFXFullMaxConfigs` and `PFXFullMaxFrames` set the
-bounds. A start state that collects a semantic predicate is not cached (its
-key is marked so): its configurations depend on what the predicate evaluates
-to. Which predicates a start state collects depends only on its key, and no
-later state collects any, so every other prediction of such a grammar is
-cached as before. It speeds up the
+bounds.
+
+A start state that collects semantic predicates depends on their values,
+and no later state collects any, so the cache keys such a start state by the
+values of the predicates its closure took as well. An entry records the
+predicates its closure took, in the order it first reached them, and what
+they evaluated to; a lookup evaluates them in that order, and takes an entry
+where all of them agree. Where no entry agrees, the cache computes the start
+state with the values known so far; a predicate it meets with no value
+stops that computation, and the parser evaluates it and the computation runs
+again. The parser evaluates predicates only outside the cache's lock, since a
+predicate's code may parse with the same grammar on another parser. The values
+a prediction evaluated live on the parser's stack of them for that prediction:
+where its walk falls back to an uncached one (the generation was replaced, or
+an edge's state passed a bound), that one evaluates none of them again, and a
+prediction a predicate's code runs on the same parser keeps its own. Each
+generation counts its entries and their predicates' values against the
+frames bound, so start states that differ only in values can't grow it
+unbounded even under an empty stack.
+
+Why an entry whose values agree holds the start state ANTLR computes:
+ANTLR's full-context closure (`closure` from `computeStartState`, the only
+one that collects predicates) evaluates a predicate where it reaches it, in
+`predTransition`: it seeks the input to the decision's first token and calls
+`evaluate(parser, outerContext)`, which passes `outerContext`, the context of
+the rule invocation the decision is in, to `Sempred` when the predicate
+refers to the rule's attributes or `$ctx` (it is context-dependent), and
+nil otherwise. A context-dependent predicate is collected only at depth 0,
+in the decision's own rule invocation; one met in a rule the closure entered
+or returned to is passed as true, without evaluation. A predicate that fails
+ends its path, and one that holds continues it. So the closure is a function
+of the key (decision, precedence, call stack) and of the values of the
+predicates it reaches, and of nothing else: what a predicate reads, the
+parser's fields, the input at the decision or `outerContext`, only reaches
+the closure through its value. galop's `PFXFullStart` runs at the decision's
+first token and evaluates a predicate with `sempred`, under the parser's
+current context, which is `outerContext`, so it computes the values ANTLR's
+closure would. Now take an entry whose recorded values agree with these. A
+closure under the current values runs as the recorded one did up to the
+first predicate it reaches; that predicate is the entry's first, and its
+value agrees, so the two go on alike up to the next, and so on: the closure
+reaches the entry's predicates and no other, and ends with the entry's
+configurations. Because the outer context and the input reach the key only
+through the values, the key need not hold them, and a parser whose
+predicates read its own state can share the cache with another whose
+predicates give other values. The same argument says where a lookup stops:
+where answers agrees with an entry's first n predicates, ANTLR's closure
+reaches the next, so the lookup evaluates that one, and no predicate past the
+first that disagrees, which ANTLR's closure would not reach. A prediction
+evaluates each predicate once, in its lookup or in a walk that falls back
+uncached, where ANTLR evaluates it on every path of the closure that meets
+it, so counts of evaluations differ, as they already do
+(see [Semantic predicates](#semantic-predicates)). `differential/preds`
+checks this on `Flip.g4`, whose predicates take other values from one
+statement to the next under the same call stack, read the input and a rule's
+argument, and guard one another, on one goroutine, with the cache bounded to
+four states, and on eight goroutines that share the cache, against ANTLR with
+a DFA per parse. Through 0.16.0 such start
+states were not cached. PostgreSQL's grammar (grammars-v4) checks
+`OnlyAcceptableOps()` at the end of every expression, so 64% of its
+full-context predictions on its 213 examples ran uncached. Warm, on one
+machine: the antlr flavor end to end, galop's lexer and parser, took 1.81 s
+uncached and takes 1.13 s cached (first pass 3.47 s and 2.86 s), against 2.82 s for
+ANTLR's SLL-then-LL route and 4.03 s for its LL mode (first pass 5.53 s and
+6.80 s), so 0.40 of ANTLR's faster route, down from 0.64. The parser alone,
+on ANTLR's lexer, went from 2.02 s to 1.27 s, 0.45 of that route's time,
+down from 0.72.
+
+The cache speeds up the
 conflicts the repair checks, and the whole-input rerun where that still runs.
 
 ### Why the first pass is exact
@@ -1775,7 +1839,8 @@ configuration by its semantic context too, and by whether it is collecting.
 An SLL state that accepts or conflicts keeps its alternatives' predicates,
 and every prediction that reaches it evaluates them, as ANTLR evaluates
 them on every prediction through a predicated DFA state. The full-context
-cache skips only the start states that collect a predicate.
+cache keys a start state that collects predicates by their values too (see
+[Full-context cache](#full-context-cache)).
 
 **An SLL pass first.** A parse of a grammar with predicates starts with a
 pass in SLL mode, as a parse of one without does, when its entry rule ends
@@ -1868,7 +1933,9 @@ errors on the project's 167 test inputs and 835 mutants of them.
 dataflow language whose predicates decide calls and names, where the SLL
 pass settles the parse: the tree, every syntax error and the first, on the
 performance gate's 40 programs, which the pass settles alone, and on 3,000
-mutants, most of which it leaves to LL mode.
+mutants, most of which it leaves to LL mode. ANTLR parses each with a DFA of
+its own, as in a fresh process: past 8,000 mutants, ANTLR Go's shared DFA
+gives one a tree that depends on the parses before it.
 
 ## Lexer (`lexgen`)
 
