@@ -1,7 +1,7 @@
 // Command perfgate measures galop's generated parsers and judges the numbers
 // against a checked-in baseline (see docs/FUZZ_AND_PERF.md).
 //
-// It measures twelve inputs. Five are for gala.g4: a fixed subset of the GALA
+// It measures thirteen inputs. Five are for gala.g4: a fixed subset of the GALA
 // corpus, sentences galop-sample generated (valid code no corpus has),
 // mutated corpus files (mostly invalid code), one large file made of the
 // subset's top-level declarations, whose first pass the search settles item
@@ -46,6 +46,12 @@
 // galop's static DFA stop at its state limit: both of galop's lexers, with
 // the default settings, are timed against ANTLR's lexer, and must not be
 // slower.
+// The fourteenth, postgres, is PostgreSQL's regression test scripts with
+// grammars-v4's PostgreSQL grammar, whose parser has a superclass, an action
+// and a predicate at the end of every expression (see //differential/postgres):
+// galop's antlr flavor, lexer and parser, is timed against ANTLR's fastest
+// route, SLL prediction and LL only after an SLL error, and must not be
+// slower; it has no counters.
 // For each input it records
 //
 //   - deterministic counters, each in a fresh process so the process-wide
@@ -111,6 +117,7 @@ import (
 	"github.com/martianoff/galop/differential/plsql"
 	plsqlinput "github.com/martianoff/galop/differential/plsql/input"
 	plsqlnative "github.com/martianoff/galop/differential/plsql/native"
+	"github.com/martianoff/galop/differential/postgres"
 )
 
 var (
@@ -142,7 +149,7 @@ var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 // inputNames are the measured inputs. recovery is gala.g4's too, parsed
 // with error recovery by both flavors (see recoveryCounters and
 // recoveryANTLRCounters), and it has no conversion to time.
-var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow", "attrs", "gala-actions", "plan-actions", "cypher", "plsql")
+var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow", "attrs", "gala-actions", "plan-actions", "cypher", "plsql", "postgres")
 
 // flavors are galop's two output flavors, as the counters name them.
 var flavors = []string{"native", "antlrflavor"}
@@ -517,6 +524,14 @@ func phasesOf(input string) map[string]func(string) {
 			"native": func(q string) { cypher.Galop(q) },
 			"antlr":  func(q string) { cypher.LL(q) },
 			"lexer":  cypher.Lex,
+		}
+	case "postgres":
+		// galop's side is its antlr flavor, lexer and parser, a drop-in for
+		// ANTLR's; ANTLR's is its fastest route, as on flow.
+		return map[string]func(string){
+			"native": func(src string) { postgres.Galop(src) },
+			"antlr":  func(src string) { postgres.SLLFirst(src) },
+			"lexer":  postgres.Lex,
 		}
 	case "flow":
 		// galop's side is its antlr flavor, as Flow's predicates are Go
@@ -931,7 +946,7 @@ func median(xs []float64) float64 {
 }
 
 // loadInputs reads the inputs, and makes chain's, flow's, attrs's, cypher's and
-// plsql's;
+// plsql's (postgres's are embedded scripts);
 // gala-actions is the corpus subset and plan-actions Milvus's expressions. The corpus subset and the mutants are
 // fixed by -every, -mutants and the mutator's seed, so every run measures the
 // same text.
@@ -962,7 +977,7 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs,
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs, "postgres": postgres.Input(),
 		"plsql": plsqlinput.Input(plsqlinput.Keywords(string(grammar)), plsqlinput.Files, plsqlinput.Lines)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {

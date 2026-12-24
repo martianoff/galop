@@ -266,6 +266,17 @@ class in place of ANTLR's `Parser`). Also later: a native lexer superclass that 
 stack of its own), which the native lexers' token loop does not call; the lexer
 bases of yaklang's Python, C# and PHP grammars need it.
 
+**Performance, open.** Over its state budget, the lexer generator halves the
+rule-call depth its static DFA keeps, which shrinks it even where nothing is
+recursive: PostgreSQL's lexer (grammars-v4), with 554 case-insensitive keywords
+and no recursive fragments, is built at a depth below the one its identifiers
+need, so every token leaves the static DFA for the runtime one (#203). A floor
+at the deepest non-recursive call chain would take galop's antlr-flavor lexer
+there from 0.57 to 0.43 of ANTLR's lexer time (26 ms against 35 ms on the perf
+gate's 27 scripts, ANTLR's 61 ms), at the cost of bigger static DFAs (2,672
+states against 141) and longer generation for every lexer over the budget. It
+is left open, to revisit.
+
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with
 ANTLR on the same grammar after the cheap fixes: a grammar that sends valid input to
