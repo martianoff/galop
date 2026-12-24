@@ -627,8 +627,9 @@ flavors, against ANTLR's Python runtime (hermetic Python 3.12,
   [the performance gate](#the-performance-gate-perfgate)): galop-sample walks
   galop's ATN, so a fix to how galop builds the ATN changes the sentences.
   The tail-call fix wrote different cel and grule sentences, and their call
-  counters moved while the parsers did the same work on main's sentences. The
-  diff tests still read the generated sets. Regenerate a file only together with `python_baseline.json`.
+  counters moved with the input: on main's sentences, the fixed cel parsers
+  make the same calls in both passes, and the grule parsers the same warm
+  calls. The diff tests still read the generated sets. Regenerate a file only together with `python_baseline.json`.
 
 It keeps the inputs ANTLR's parser in SLL mode reads without a syntax error. The
 reference is ANTLR in SLL mode, its fastest: the speed-ups galop claims are against it.
