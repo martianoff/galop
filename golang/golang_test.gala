@@ -154,6 +154,61 @@ A : 'a' ; C : 'c' ; D : 'd' ; E : 'e' ; F : 'f' ; G : 'g' ; H : 'h' ; I : 'i' ; 
     IsTrue(t2, strings.Contains(code, "return i < 64 && BGalopLookSets[k][i>>6]&(1<<(i&63)) != 0"))
 }
 
+// longCaseTokens are nine tokens, more than a lookahead case lists.
+val longCaseTokens = "A : 'a' ; C : 'c' ; D : 'd' ; E : 'e' ; F : 'f' ; G : 'g' ; H : 'h' ; I : 'i' ; J : 'j' ;"
+
+func TestLongCaseBelowTheFirstToken(t T) T {
+    // Past the first token the subject is p.la(2), held in t2 inside the case.
+    val code = parserOf(generate(s"grammar B;\ns : X (A | C | D | E | F | G | H | I | J) | X K ;\n$longCaseTokens K : 'k' ; X : 'x' ;\n", antlrDefines))
+    IsTrue(t, strings.Contains(code, "\tcase BParserX:\n\t\tt2 := p.la(2)\n\t\tswitch t2 {\n\t\tcase BParserK:\n\t\t\treturn 2\n\t\t}\n\t\tif BGalopInLook(0, t2) {\n\t\t\treturn 1\n\t\t}\n\t\treturn p.deadEnd(0)\n\t}\n"))
+}
+
+func TestLongCaseWithEOF(t T) T {
+    // EOF (-1) is bit 0; A to I are types 1 to 8, so bits 2 to 9.
+    val code = parserOf(generate(`grammar B;
+s : (A | C | D | E | F | G | H | I)? EOF | K ;
+A : 'a' ; C : 'c' ; D : 'd' ; E : 'e' ; F : 'f' ; G : 'g' ; H : 'h' ; I : 'i' ; K : 'k' ;
+`, antlrDefines))
+    IsTrue(t, strings.Contains(code, "var BGalopLookSets = [...][1]uint64{\n\t{0x3fd},\n}"))
+}
+
+func TestLongCaseOfManyTokenTypes(t T) T {
+    // With 71 token types the bits run past 64: each set is two words.
+    val tokens = ArrayTabulate(69, (i) => s"T${i + 1}")
+    val code = parserOf(generate(
+        s"grammar B;\ns : (${tokens.MkString(" | ")}) X | K ;\n" + tokens.Map((n) => s"$n : '${strings.ToLower(n)}' ;").MkString(" ") + " K : 'k' ; X : 'x' ;\n",
+        antlrDefines,
+    ))
+    val t1 = IsTrue(t, strings.Contains(code, "var BGalopLookSets = [...][2]uint64{\n\t{0xfffffffffffffffc, 0x7f},\n}"))
+    IsTrue(t1, strings.Contains(code, "return i < 128 && BGalopLookSets[k]"))
+}
+
+func TestLongCaseInPrecedenceDecision(t T) T {
+    // The operator loop of a left-recursive rule tests its nine operators
+    // against a set under the precedence check.
+    val code = parserOf(generate(s"grammar B;\ne : e (A | C | D | E | F | G | H | I | J) e | X ;\n$longCaseTokens X : 'x' ;\n", antlrDefines))
+    IsTrue(t, strings.Contains(code, "\tcase _p <= 2:\n\t\tt1 := p.types[p.pos]\n\t\tswitch t1 {\n\t\tcase antlr.TokenEOF:\n\t\t\treturn 2\n\t\t}\n\t\tif BGalopInLook(0, t1) {\n\t\t\treturn 1\n\t\t}\n\t\treturn p.deadEnd(0)\n\tdefault:\n"))
+}
+
+func TestLongCaseInNativeFlavor(t T) T {
+    val code = nativeFiles(s"grammar B;\ns : (A | C | D | E | F | G | H | I | J) X | K ;\n$longCaseTokens K : 'k' ; X : 'x' ;\n").Get("b_parser.go").GetOrElse("")
+    val t1 = IsTrue(t, strings.Contains(code, "\tswitch t1 {\n\tcase BK:\n\t\treturn 2\n\t}\n\tif BGalopInLook(0, t1) {\n\t\treturn 1\n\t}\n"))
+    IsTrue(t1, strings.Contains(code, "var BGalopLookSets = [...][1]uint64{\n\t{0x7fc},\n}"))
+}
+
+func TestLongCasesShareASet(t T) T {
+    // Two decisions over the same nine tokens test the same row.
+    val code = parserOf(generate(s"grammar B;\ns : (A | C | D | E | F | G | H | I | J) X | K ;\nr : (A | C | D | E | F | G | H | I | J) Y | K ;\n$longCaseTokens K : 'k' ; X : 'x' ; Y : 'y' ;\n", antlrDefines))
+    val t1 = Eq(t, strings.Count(code, "if BGalopInLook(0, t1) {"), 2)
+    IsTrue(t1, strings.Contains(code, "var BGalopLookSets = [...][1]uint64{\n\t{0x7fc},\n}"))
+}
+
+func TestLookMasks(t T) T {
+    // Bits by token type + 1 across words; a token past the words panics.
+    val t1 = Eq(t, lookMasks("-1:-1 63:64", 2), ArrayOf(uint64(1), uint64(3)))
+    IsTrue(t1, Try(lookMasks("-1:63", 1)).IsFailure())
+}
+
 func TestSameCodeMergesCases(t T) T {
     // Cases with the same code become one, at the first one's place; a case
     // with the code of the tokens no case has goes.

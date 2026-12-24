@@ -6,6 +6,7 @@ import (
 
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/concurrent"
+    "martianoff/gala/go_builtins"
 
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
@@ -785,14 +786,7 @@ func lookSets(e env, code string) string {
     val index = keys.ZipWithIndex().FoldLeft(EmptyHashMap[string, int](), (acc, ki) => acc.Put(ki.V1, ki.V2))
     val resolved = parts.ZipWithIndex().Map((pi) => if (pi.V2 % 2 == 1) s"${index.Get(pi.V1).GetOrElse(-1)}" else pi.V1).MkString("")
     val words = (e.vocab.MaxType() + 2 + 63) / 64
-    val rows = keys.Map((k) => {
-        val bits = ArrayFromSlice(strings.Split(k, " ")).FlatMap((r) => {
-            val lohi = ArrayFromSlice(strings.Split(r, ":")).Map((n) => Try(strconv.Atoi(n)).GetOrElse(0))
-            ArrayTabulate(lohi.Get(1) - lohi.Get(0) + 1, (j) => lohi.Get(0) + j + 1)
-        })
-        val masks = ArrayTabulate(words, (w) => bits.Filter((b) => b / 64 == w).FoldLeft(uint64(0), (m, b) => m | (uint64(1) << uint64(b % 64))))
-        "\t{" + masks.Map((m) => "0x" + strconv.FormatUint(m, 16)).MkString(", ") + "},"
-    })
+    val rows = keys.Map((k) => "\t{" + lookMasks(k, words).Map((m) => "0x" + strconv.FormatUint(m, 16)).MkString(", ") + "},")
     resolved + "\n" + fill(`
 // PFXLookSets are the token sets of the lookahead cases with more than
 // LOOKMAX tokens, as bits by token type + 1 (see PFXInLook).
@@ -806,6 +800,21 @@ func PFXInLook(k int, t int32) bool {
 	return i < BITS && PFXLookSets[k][i>>6]&(1<<(i&63)) != 0
 }
 `, "PFX", e.pfx, "LOOKMAX", s"$lookSetMax", "WORDS", s"$words", "BITS", s"${words * 64}", "ROWS", rows.MkString("\n"))
+}
+
+// lookMasks is the bitset of a lookahead set written as lookRef writes it
+// (ranges "lo:hi" apart by spaces): words of 64 bits, by token type + 1. A
+// token the words have no bit for is a generator bug, so it panics rather
+// than leave the token out.
+func lookMasks(ranges string, words int) Array[uint64] {
+    val bits = ArrayFromSlice(strings.Split(ranges, " ")).FlatMap((r) => {
+        val lohi = ArrayFromSlice(strings.Split(r, ":")).Map((n) => Try(strconv.Atoi(n)).GetOrElse(-2))
+        ArrayTabulate(lohi.Get(1) - lohi.Get(0) + 1, (j) => lohi.Get(0) + j + 1)
+    })
+    if (bits.Exists((b) => b < 0 || b >= words * 64)) {
+        go_builtins.Panic(s"galop: lookahead set $ranges does not fit $words words of 64 bits")
+    }
+    ArrayTabulate(words, (w) => bits.Filter((b) => b / 64 == w).FoldLeft(uint64(0), (m, b) => m | (uint64(1) << uint64(b % 64))))
 }
 
 // sameCode merges the cases of a switch whose code is the same into one case
