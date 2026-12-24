@@ -1943,13 +1943,15 @@ not equal. Where a grammar's predicates meet in one prediction, the same
 input can get different trees or errors from one run to the next. On a C#
 grammar whose predicates are Go code, each of 20 inputs got two or three
 different results over 100 runs, and galop's result was always one of them.
-On the upstream C# grammar (grammars-v4 `csharp/v8-spec`), ANTLR's Go
-target gave the same result in each of 10 runs, and galop's Go target
-equals it on all 208 inputs. galop's Java target leaves that grammar's
-parser to ANTLR, since 19 of its rules hold code (see [The Java
-target](#the-java-target)); its lexer gives ANTLR's tokens on the same
-inputs. The differential tests compare on grammars where ANTLR's result does
-not vary.
+On the upstream C# grammar (grammars-v4 `csharp/v8-spec`), in a one-off
+check on 208 inputs, ANTLR's Go target gave the same result in each of 10
+runs, and galop's Go target (antlr flavor) matched it on all 208. galop's
+Java target leaves that grammar's parser to ANTLR, since 19 of its rules
+hold code (see [The Java target](#the-java-target)); its lexer gave ANTLR's
+tokens on the same inputs. `//differential/csharp:csharp_test` checks the
+Go target (antlr flavor) against ANTLR's Go target exactly, on the
+grammar's 26 examples and 150 mutants of them. The other differential tests
+also use grammars where ANTLR's result does not vary.
 
 `differential/preds` compares the antlr flavor with ANTLR's Go target on a
 grammar whose predicates read members, the next tokens, labels and
