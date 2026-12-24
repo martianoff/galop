@@ -40,7 +40,7 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  *
  * <p>Usage: PerfGate --judge=&lt;perfjudge&gt; --baseline=&lt;file&gt;
  * [--json=&lt;file&gt;] [--update=&lt;path&gt;] [--enforce=true]
- * [--rounds=N] &lt;workload&gt;..., each workload four arguments: &lt;name&gt;
+ * [--rounds=N] [--prewarm-ms=N] &lt;workload&gt;..., each workload four arguments: &lt;name&gt;
  * &lt;ANTLR lexer class&gt; &lt;galop lexer class&gt; &lt;inputs&gt;, the
  * classes of a parsing workload a prefix and a rule instead
  * (antlrgen.FilterQuery#query: its Lexer and Parser classes), the
@@ -74,7 +74,10 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  * <ul>
  *   <li>Ratio "&lt;name&gt;/w1/warm/native-vs-antlr": galop's warm time over
  *       ANTLR's in the same round, the median over rounds, after a second of
- *       passes for the JIT; a sample lasts at least 50 ms. A workload whose
+ *       passes for the JIT; a sample lasts at least 50 ms. Before any
+ *       workload, ANTLR's lexer of every lexing workload is run for a second,
+ *       twice over (see prewarm; --prewarm-ms=0 skips it), so that ANTLR's
+ *       runtime is timed at its fastest. A workload whose
  *       ratio is worse than the baseline is timed again, and judged on the
  *       better of the two.
  *   <li>Ratio "&lt;name&gt;/w1/cold/native-vs-antlr": one pass in a fresh JVM
@@ -451,6 +454,32 @@ public final class PerfGate {
         + info.get("w/w1/warm/galop-ms"));
   }
 
+  /**
+   * prewarm runs ANTLR's lexer of each lexing workload on its inputs for ms
+   * milliseconds, the workloads in turn, twice, before anything is timed
+   * (none when ms is 0). ANTLR's lexers share its runtime's simulator, and
+   * how the JIT compiles it depends on what has run: in a fresh JVM, ANTLR's
+   * lexer of gala.g4 runs at one of two speeds, about 30% apart, however
+   * long it alone is warmed, and at the faster one once ANTLR's other lexers
+   * have run too. The gate times ANTLR at its fastest.
+   */
+  static void prewarm(List<String> workloads, long ms) throws Throwable {
+    for (int r = 0; r < 2 && ms > 0; r++) {
+      for (int i = 0; i + 4 <= workloads.size(); i += 4) {
+        String antlrClass = workloads.get(i + 1);
+        if (antlrClass.contains("#")) {
+          continue;
+        }
+        Engine e = engine("antlr", antlrClass);
+        List<String> texts = inputsOf(workloads.get(i + 3));
+        long until = System.nanoTime() + ms * 1_000_000L;
+        while (System.nanoTime() < until) {
+          sink += pass(e, texts);
+        }
+      }
+    }
+  }
+
   static long allocated(Engine e, List<String> texts) throws Throwable {
     com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
     long id = Thread.currentThread().getId();
@@ -626,6 +655,8 @@ public final class PerfGate {
     Map<String, Long> counters = new LinkedHashMap<>();
     Map<String, Double> ratios = new LinkedHashMap<>();
     Map<String, Double> info = new LinkedHashMap<>();
+
+    prewarm(workloads, Long.parseLong(flags.getOrDefault("prewarm-ms", "1000")));
 
     for (int i = 0; i + 4 <= workloads.size(); i += 4) {
       String name = workloads.get(i);

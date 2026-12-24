@@ -838,6 +838,15 @@ with the [rules](#the-baselines-rules) the other gates use.
   JIT compiles it, which differs from one JVM to the next (on PL/SQL, one
   JVM's ratio ranges from about 0.65 to 0.95 around a median of 0.78), and
   the median of five is what the bar can judge without flaking.
+  Before it times anything, the gate runs ANTLR's lexer of every lexing
+  input (SigNoz, its 1 KB queries, the GALA corpus, PL/SQL) for a second,
+  twice over. ANTLR's lexers share its runtime's simulator, and how the JIT
+  compiles it depends on what has run. In a fresh JVM, ANTLR's `gala.g4`
+  lexer runs at one of two speeds about 30% apart (about 4.7 ms or 3.6 ms a
+  pass locally), however long it alone is warmed. Once ANTLR's other lexers
+  have run, it runs at the faster one. Without this, the `gala` row on CI
+  swung with ANTLR's time (6.9 to 10.8 ms on one runner model, while
+  galop's stayed within 6.1 to 6.9 ms). `--prewarm-ms=0` skips it.
 - **Counters, within 20%:** `native/<input>/bytes-per-pass` (the antlr
   flavor's `antlrflavor/<input>/bytes-per-pass`), the bytes galop's
   lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's
