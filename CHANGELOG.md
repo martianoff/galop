@@ -69,7 +69,12 @@ lists every merged pull request.
   flavor's SLL states on the corpus, large and generated inputs, its
   full-context states on the generated input, and the chain input's
   contexts), and their baselines were raised to match, a
-  documented correctness exception; no tolerance or ratio bar changed.
+  documented correctness exception. So did the Python gate's first-pass
+  call counters of grule and gala (both flavors) and gala-large, as the
+  first pass walks those states while it fills the prediction caches, and
+  grule's native first-pass ratio over ANTLR's SLL (0.185 to 0.265); their
+  baselines were raised too, also a correctness exception. Warm-pass
+  counters are unchanged, and no tolerance or ratio bar changed.
 - **Fixed:** the Go antlr flavor's rule methods panicked (index out of
   range) on input whose first token fails a left-recursive rule's first
   element when the rule's loop then goes on, as `- ) - a` does for
