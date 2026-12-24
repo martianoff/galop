@@ -2056,12 +2056,8 @@ ignored inside a called rule), and the longest accepted prefix wins.
   - *Edges that say whether they accept.* `_EDGES[s * _NUM_CLASSES + c]` holds
     the next state `t` as `t * 2`, plus 1 when `t` accepts, so a step learns
     both from one load, where it read `_ACC_TYPE[t]` too; negative edges
-    (stop, `_DYNAMIC`, predicate decisions) are as they were. The table is a
-    `short[]` when every edge fits one, which halves it: PlSql's 4,000
-    states by 75 classes take 600 KB, not 1.2 MB. A DFA past 16,383 states,
-    or with more predicate decisions than a short holds, keeps an `int[]`.
-    Decoding the short table when the class loads costs about 5% of a
-    fresh JVM's first pass on PlSql.
+    (stop, `_DYNAMIC`, predicate decisions) are as they were. The table is
+    an `int[]` (see below for `short[]`).
   - *A flat runtime DFA.* Each state of the runtime DFA has an id, and its
     edges live in one `int[]` by id and input class: 0 until a match takes
     the edge, then the target's id plus 1, times 2, plus 1 when it accepts.
@@ -2081,11 +2077,18 @@ ignored inside a called rule), and the longest accepted prefix wins.
     lines from it; any other stream is read through `LA`, as ANTLR's lexer
     reads it, with tables of where its lines are.
 
-  Two others did not pay: a comb-compressed static table (a template row and
-  each state's exceptions, 12,000 entries in place of 300,000) was slower,
-  since every step then takes two loads and a branch that is hard to
-  predict; and reading the stream with one `seek` and `LA(i)` instead of a
-  `seek` per code point changed nothing.
+  Three others did not pay. A comb-compressed static table (a template row
+  and each state's exceptions, 12,000 entries in place of 300,000) was
+  slower, since every step then takes two loads and a branch that is hard to
+  predict. Reading the stream with one `seek` and `LA(i)` instead of a
+  `seek` per code point changed nothing. A `short[]` edge table, used when
+  every edge fit a short, halved the table (PlSql's 4,000 states by 75
+  classes in 600 KB, not 1.2 MB), but HotSpot's scan ran slower on it.
+  Against `int[]` in alternating JVMs, the native lexer of `gala.g4` (274
+  states) took about 5% more warm time, 1.05 of ANTLR's time against 1.00.
+  The `antlr` flavor's PlSql lexer took about 3% more, 0.64 against 0.62
+  warm and 0.72 against 0.69 on a fresh JVM, where decoding the shorts
+  also costs time.
 - **Reference.** `DFA.Tokenize` runs the DFA the way `BaseLexer.NextToken` runs
   ANTLR's simulator (skip, more, type, channel, EOF, error recovery). The unit
   tests use it, and the generated Go lexer follows it.
