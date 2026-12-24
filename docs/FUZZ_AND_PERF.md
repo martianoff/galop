@@ -646,7 +646,8 @@ A sixth, **plsql**, is the Go gate's PL/SQL input, lexed only: galop's lexers,
 both flavors, against ANTLR's Python lexer for `PlSqlLexer.g4`, after a check
 that each gives ANTLR's tokens on every script. Its ratios,
 `plsql/w1/*/native-vs-antlr` and `plsql/w1/*/antlrflavor-vs-antlr`, are held to a
-fixed bar of 1, as in the Go gate.
+fixed bar of 1, as in the Go gate, and its call counters exactly, as every
+workload's are.
 
 The Python gate writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against
