@@ -122,12 +122,38 @@ func predicateTables(e env) string {
     ).MkString("\n")
 }
 
-// goSlice renders `var name = []typ{...}` with a bounded number of values per line.
+// goSlice renders `var name = []typ{...}` with a bounded number of values per
+// line. Where most values are typ's zero value, listing the others by index
+// (`{3: true, 17: true, 99: false}`) is shorter: the last value is always
+// listed, so the slice keeps its length, and it is the same slice.
 func goSlice(name string, typ string, values Array[string]) string = values match {
     // gofmt writes an empty composite literal on one line.
     case Array() => s"var $name = []$typ{}\n"
-    case _ => s"var $name = []$typ{\n" + values.Grouped(24).Map((row) => "\t" + row.MkString(", ") + ",").MkString("\n") + "\n}\n"
+    case _ => {
+        val dense = values.Grouped(24).Map((row) => "\t" + row.MkString(", ") + ",")
+        val last = values.Size() - 1
+        val keyed = zeroValue(typ).Map((zero) => values.ZipWithIndex()
+            .Collect({ case (v, i) if v != zero || i == last => s"$i: $v" })
+            .Grouped(12).Map((row) => "\t" + row.MkString(", ") + ","))
+        val rows = keyed match {
+            case Some(k) if rowsSize(k) < rowsSize(dense) => k
+            case _ => dense
+        }
+        s"var $name = []$typ{\n" + rows.MkString("\n") + "\n}\n"
+    }
 }
+
+// zeroValue is how goSlice's values write the zero value of typ, for the
+// types whose zero it knows.
+func zeroValue(typ string) Option[string] = typ match {
+    case "bool" => Some("false")
+    case "string" => Some("\"\"")
+    case t if ArrayOf("int16", "int32", "uint8", "uint16", "uint64").Contains(t) => Some("0")
+    case _ => None()
+}
+
+// rowsSize is the length of rows written one per line.
+func rowsSize(rows Array[string]) int = rows.FoldLeft(0, (n, r) => n + r.ByteSize() + 1)
 
 // loopReturn is the loop entry in loops that state s, as the return state of
 // a call, leads straight back to: through single epsilon transitions, with
