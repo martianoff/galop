@@ -728,11 +728,38 @@ func emitLookahead(e env, d int, la analysis.Lookahead, ind string) Array[string
             case analysis.Otherwise() => true
             case _ => false
         })
-        val body = ArrayOf(s"${ind}switch $subject {")
-            .AppendAll(disjoint.FlatMap((c) => ArrayOf(s"${ind}case ${e.tokenList(c.Tokens)}:").AppendAll(emitLookahead(e, d, c.Then, ind + "\t"))))
-        if (otherwise) body.AppendAll(ArrayOf(s"${ind}default:", ind + "\t" + runtimeChoice(e, d, allAlts(e, d)), s"$ind}"))
-        else body.AppendAll(ArrayOf(s"$ind}", s"${ind}return p.deadEnd($d)"))
+        // What a token no case has does: the switch's default, or the dead
+        // end after it.
+        val fallThrough = if (otherwise) runtimeChoice(e, d, allAlts(e, d)) else s"return p.deadEnd($d)"
+        val groups = sameCode(disjoint.Map((c) => Tuple(c.Tokens, emitLookahead(e, d, c.Then, ind + "\t"))), ind + "\t" + fallThrough)
+        if (groups.IsEmpty()) ArrayOf(ind + fallThrough)
+        else {
+            val body = ArrayOf(s"${ind}switch $subject {")
+                .AppendAll(groups.FlatMap((g) => ArrayOf(s"${ind}case ${e.tokenList(g.V1)}:").AppendAll(g.V2)))
+            if (otherwise) body.AppendAll(ArrayOf(s"${ind}default:", ind + "\t" + fallThrough, s"$ind}"))
+            else body.AppendAll(ArrayOf(s"$ind}", ind + fallThrough))
+        }
     }
+}
+
+// sameCode merges the cases of a switch whose code is the same into one case
+// with all their tokens, in the order of each code's first case, and drops
+// the cases whose code is fallThrough alone: the tokens no case has get that
+// code too. Lookahead only reads tokens (p.la has no effect), so a switch
+// none of whose cases is left does what fallThrough does, and the subtrees
+// of a decision that leave every token past the first to runtime prediction
+// become that one call.
+func sameCode(cases Array[Tuple[atn.IntervalSet, Array[string]]], fallThrough string) Array[Tuple[atn.IntervalSet, Array[string]]] {
+    val kept = cases.Filter((c) => !(c.V2.Size() == 1 && c.V2.Head() == fallThrough))
+    // The groups so far, and the index of each code's group.
+    val init = Tuple(EmptyArray[Tuple[atn.IntervalSet, Array[string]]](), EmptyHashMap[string, int]())
+    kept.FoldLeft(init, (acc, c) => {
+        val key = c.V2.MkString("\n")
+        acc.V2.Get(key) match {
+            case Some(i) => Tuple(acc.V1.Updated(i, Tuple(acc.V1.Get(i).V1.Union(c.V1), c.V2)), acc.V2)
+            case None() => Tuple(acc.V1.Append(c), acc.V2.Put(key, acc.V1.Size()))
+        }
+    }).V1
 }
 
 // fill replaces each placeholder in template with its value; pairs alternate
