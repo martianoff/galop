@@ -75,7 +75,7 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  *   <li>Ratio "&lt;name&gt;/w1/warm/native-vs-antlr": galop's warm time over
  *       ANTLR's in the same round, the median over rounds, after a second of
  *       passes for the JIT; a sample lasts at least 50 ms. Before any
- *       workload, ANTLR's lexer of every lexing workload is run for a second,
+ *       workload, ANTLR's lexer of every native lexing workload is run for a second,
  *       twice over (see prewarm; --prewarm-ms=0 skips it), so that ANTLR's
  *       runtime is timed at its fastest. A workload whose
  *       ratio is worse than the baseline is timed again, and judged on the
@@ -455,19 +455,22 @@ public final class PerfGate {
   }
 
   /**
-   * prewarm runs ANTLR's lexer of each lexing workload on its inputs for ms
-   * milliseconds, the workloads in turn, twice, before anything is timed
-   * (none when ms is 0). ANTLR's lexers share its runtime's simulator, and
-   * how the JIT compiles it depends on what has run: in a fresh JVM, ANTLR's
-   * lexer of gala.g4 runs at one of two speeds, about 30% apart, however
-   * long it alone is warmed, and at the faster one once ANTLR's other lexers
-   * have run too. The gate times ANTLR at its fastest.
+   * prewarm runs ANTLR's lexer of each native lexing workload on its inputs
+   * for ms milliseconds, the workloads in turn, twice, before anything is
+   * timed (none when ms is 0). ANTLR's lexers share its runtime's simulator,
+   * and how the JIT compiles it depends on what has run: in a fresh JVM,
+   * ANTLR's lexer of gala.g4 runs at one of two speeds, about 30% apart,
+   * however long it alone is warmed, and at the faster one once ANTLR's
+   * other lexers have run too. The gate times ANTLR at its fastest. An
+   * antlr-flavor lexing workload (plsql) is left out: ANTLR's PlSqlLexer,
+   * with its superclass's predicates, leaves the simulator slower for every
+   * other lexer, and its own rows are timed in fresh JVMs.
    */
   static void prewarm(List<String> workloads, long ms) throws Throwable {
     for (int r = 0; r < 2 && ms > 0; r++) {
       for (int i = 0; i + 4 <= workloads.size(); i += 4) {
         String antlrClass = workloads.get(i + 1);
-        if (antlrClass.contains("#")) {
+        if (antlrClass.contains("#") || isLexer(workloads.get(i + 2))) {
           continue;
         }
         Engine e = engine("antlr", antlrClass);
