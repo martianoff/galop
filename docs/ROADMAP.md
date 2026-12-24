@@ -178,6 +178,8 @@ Roughly by payoff, and not before M4 ships:
 - **GALA as an output target**, for DSL parsers written in GALA.
 - **Editor tooling from the same grammar**: highlighting, outline, an LSP skeleton.
 - **Incremental reparsing** for editors.
+- **Generating only what chosen entry rules reach** (exploring): a project that calls a few
+  rules of a large grammar would get a smaller parser.
 
 ### More target languages
 
@@ -192,8 +194,9 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 | Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them, and the native flavor runs code in parser rules as ANTLR's Python3 target runs it. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
 | Java | ANTLR's reference target, the most used. In stages, each checked against ANTLR's Java runtime: the native lexer and parser (done: ANTLR's tokens, trees and first error, and the typed API; see the README for their speed), error recovery (done: ANTLR's recovered trees and every error it reports), the `antlr` flavor (done: a subclass of ANTLR's `Lexer`, and of its `Parser` that builds ANTLR's contexts for code that walks them), then the Go target's prediction speedups where they pay on the JVM | ANTLR's Java runtime |
 | TypeScript / JavaScript | both flavors done: ANTLR's tokens, trees, first error and error recovery, the native flavor 1.8× to 7.3× ANTLR at its fastest (see the README); the `antlr` flavor builds ANTLR's contexts for code that walks them, 0.9× to 3.2× ANTLR at its fastest (17× on Quint, where ANTLR's SLL stage fails on valid input), about even only on short expressions. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
-| C++ | native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
-| C# | .NET projects | ANTLR's C# runtime |
+| Rust | the native flavor only: ANTLR has no maintained Rust runtime (the community antlr4rust's last release is a 2022 beta, on ANTLR 4.8), so galop would be a maintained way to use a `.g4` grammar from Rust, and to share one grammar between Rust and galop's other targets | ANTLR's Go runtime on the same inputs (tokens, trees, first error, recovery), and antlr4rust where it runs |
+| C++ | after 1.0: native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
+| C# | after 1.0: .NET projects | ANTLR's C# runtime |
 
 Each target is a `codegen.Target`, as Go is. It gets both flavors where the language
 allows (the `antlr` flavor builds that runtime's own contexts; the native flavor needs
@@ -282,6 +285,23 @@ supports, and whose grammars use only what it supports. Its speed is compared wi
 ANTLR on the same grammar after the cheap fixes: a grammar that sends valid input to
 ANTLR's full-context fallback (one shared rule called from contexts SLL cannot tell
 apart) is often fixed in the grammar itself, and that fixed ANTLR is the baseline.
+
+## 1.0
+
+galop is pre-1.0: a minor release may change the generated API or the CLI, and
+CHANGELOG.md says how. 1.0 is reached when all of these hold:
+
+- **Targets.** Go, Python, TypeScript and Java are complete in both flavors (Java's
+  remaining piece is the `antlr` flavor's parser), and Rust is complete in the native
+  flavor. Each one has the differential tests against ANTLR and a performance gate.
+- **A stable generated API.** For each target, the generated API is written down and
+  covered by tests: entry functions, tree types and their accessors, listeners and
+  visitors, tokens and error values. So are the CLI's flags and the Bazel rule's attributes.
+- **A stability policy.** From 1.0, those change incompatibly only in a major release.
+  A difference from ANTLR's meaning of a grammar is a bug, unless it is documented
+  and tested, as it is today.
+
+C++ and C# come after 1.0.
 
 ## Risks
 
