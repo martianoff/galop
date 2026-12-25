@@ -1,10 +1,12 @@
 package golang
 
 import (
+    "strconv"
     "strings"
 
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/concurrent"
+    "martianoff/gala/go_builtins"
 
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
@@ -114,7 +116,7 @@ func antlrParser(e env, pkg string, version string, grammarFile string) string {
         parserCore(e),
         e.rules.Map((r) => entryMethod(e, r)).MkString("\n"),
         ruleCode.MkString("\n"),
-        decisionCode.MkString("\n"),
+        lookSets(e, decisionCode.MkString("\n")),
         guessCode(e),
     )
     parts.AppendAll(runtime).Filter(_ != "").MkString("\n")
@@ -732,14 +734,87 @@ func emitLookahead(e env, d int, la analysis.Lookahead, ind string) Array[string
         // end after it.
         val fallThrough = if (otherwise) runtimeChoice(e, d, allAlts(e, d)) else s"return p.deadEnd($d)"
         val groups = sameCode(disjoint.Map((c) => Tuple(c.Tokens, emitLookahead(e, d, c.Then, ind + "\t"))), ind + "\t" + fallThrough)
+        val (short, long) = groups.Partition((g) => g.V1.Size() <= lookSetMax)
         if (groups.IsEmpty()) ArrayOf(ind + fallThrough)
-        else {
+        else if (long.IsEmpty()) {
             val body = ArrayOf(s"${ind}switch $subject {")
                 .AppendAll(groups.FlatMap((g) => ArrayOf(s"${ind}case ${e.tokenList(g.V1)}:").AppendAll(g.V2)))
             if (otherwise) body.AppendAll(ArrayOf(s"${ind}default:", ind + "\t" + fallThrough, s"$ind}"))
             else body.AppendAll(ArrayOf(s"$ind}", ind + fallThrough))
+        } else {
+            // The cases are disjoint and the code of each returns, so the
+            // short ones stay a switch and the long ones test their sets
+            // after it.
+            val v = s"t$depth"
+            val shortSwitch = if (short.IsEmpty()) EmptyArray[string]()
+                else ArrayOf(s"${ind}switch $v {")
+                    .AppendAll(short.FlatMap((g) => ArrayOf(s"${ind}case ${e.tokenList(g.V1)}:").AppendAll(g.V2)))
+                    .Append(s"$ind}")
+            ArrayOf(s"$ind$v := $subject")
+                .AppendAll(shortSwitch)
+                .AppendAll(long.FlatMap((g) => ArrayOf(s"${ind}if ${e.pfx}InLook(${lookRef(g.V1)}, $v) {").AppendAll(g.V2).Append(s"$ind}")))
+                .Append(ind + fallThrough)
         }
     }
+}
+
+// lookSetMax is the most tokens a lookahead case lists. A case with more
+// tests the token against a bitset of PFXLookSets instead (see lookSets): in
+// a grammar whose keywords can also be names, hundreds of tokens make up
+// many cases, and a bitset is a few words where a case list is a search
+// over every token, in the source and in the binary.
+val lookSetMax = 8
+
+// lookRef is the placeholder for set's index in PFXLookSets, which lookSets
+// fills in once every decision is emitted: the set's ranges between NUL
+// bytes, which neither Go code nor a grammar's text (in a decision's
+// comment) holds.
+func lookRef(set atn.IntervalSet) string =
+    "\u0000" + set.Ranges.Map((r) => s"${r.Lo}:${r.Hi}").MkString(" ") + "\u0000"
+
+// lookSets numbers the sets code refers to with lookRef, in the order of
+// their first use, and returns code with each placeholder replaced by its
+// number, followed by PFXLookSets and PFXInLook when code uses any. A set is
+// a bitset by token type + 1, so EOF (-1) is bit 0.
+func lookSets(e env, code string) string {
+    val parts = ArrayFromSlice(strings.Split(code, "\u0000"))
+    // The odd parts are the placeholders' ranges.
+    val keys = parts.ZipWithIndex().Collect({ case (k, i) if i % 2 == 1 => k }).Distinct()
+    if (keys.IsEmpty()) {
+        return code
+    }
+    val index = keys.ZipWithIndex().FoldLeft(EmptyHashMap[string, int](), (acc, ki) => acc.Put(ki.V1, ki.V2))
+    val resolved = parts.ZipWithIndex().Map((pi) => if (pi.V2 % 2 == 1) s"${index.Get(pi.V1).GetOrElse(-1)}" else pi.V1).MkString("")
+    val words = (e.vocab.MaxType() + 2 + 63) / 64
+    val rows = keys.Map((k) => "\t{" + lookMasks(k, words).Map((m) => "0x" + strconv.FormatUint(m, 16)).MkString(", ") + "},")
+    resolved + "\n" + fill(`
+// PFXLookSets are the token sets of the lookahead cases with more than
+// LOOKMAX tokens, as bits by token type + 1 (see PFXInLook).
+var PFXLookSets = [...][WORDS]uint64{
+ROWS
+}
+
+// PFXInLook reports whether token type t is in PFXLookSets[k].
+func PFXInLook(k int, t int32) bool {
+	i := uint(t + 1)
+	return i < BITS && PFXLookSets[k][i>>6]&(1<<(i&63)) != 0
+}
+`, "PFX", e.pfx, "LOOKMAX", s"$lookSetMax", "WORDS", s"$words", "BITS", s"${words * 64}", "ROWS", rows.MkString("\n"))
+}
+
+// lookMasks is the bitset of a lookahead set written as lookRef writes it
+// (ranges "lo:hi" apart by spaces): words of 64 bits, by token type + 1. A
+// token the words have no bit for is a generator bug, so it panics rather
+// than leave the token out.
+func lookMasks(ranges string, words int) Array[uint64] {
+    val bits = ArrayFromSlice(strings.Split(ranges, " ")).FlatMap((r) => {
+        val lohi = ArrayFromSlice(strings.Split(r, ":")).Map((n) => Try(strconv.Atoi(n)).GetOrElse(-2))
+        ArrayTabulate(lohi.Get(1) - lohi.Get(0) + 1, (j) => lohi.Get(0) + j + 1)
+    })
+    if (bits.Exists((b) => b < 0 || b >= words * 64)) {
+        go_builtins.Panic(s"galop: lookahead set $ranges does not fit $words words of 64 bits")
+    }
+    ArrayTabulate(words, (w) => bits.Filter((b) => b / 64 == w).FoldLeft(uint64(0), (m, b) => m | (uint64(1) << uint64(b % 64))))
 }
 
 // sameCode merges the cases of a switch whose code is the same into one case
