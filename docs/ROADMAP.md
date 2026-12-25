@@ -292,7 +292,9 @@ galop is pre-1.0: a minor release may change the generated API or the CLI, and
 CHANGELOG.md says how. 1.0 is reached when all of these hold:
 
 - **Targets.** Go, Python, TypeScript and Java are complete in both flavors (Java's
-  remaining piece is the `antlr` flavor's parser), and Rust is complete in the native
+  remaining piece is grammar code in the native flavor; its `antlr` flavor's
+  parser of a grammar with code in its parser rules is ANTLR's, as in Python
+  and TypeScript), and Rust is complete in the native
   flavor. Each one has the differential tests against ANTLR and a performance gate.
 - **A stable generated API.** For each target, the generated API is written down and
   covered by tests: entry functions, tree types and their accessors, listeners and

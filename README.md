@@ -189,7 +189,8 @@ time over ANTLR's:
 
 The `antlr` flavor runs on ANTLR's Java runtime and stands in for ANTLR's
 lexer and parser: it parses with galop and then builds ANTLR's contexts with
-the runtime's own methods. On the same inputs, the performance gate's CI
+the runtime's own methods. For a grammar with code in its parser rules, its
+parser is ANTLR's own, so it parses at ANTLR's speed. On the same inputs, the performance gate's CI
 measures (ubuntu-latest, one run, as its baseline holds them), the cell in
 parentheses galop's time over ANTLR's at its fastest:
 
@@ -453,7 +454,9 @@ galop options:
   see with ANTLR's parser, error recovery and `BailErrorStrategy` included.
   ANTLR's rule methods are final, so the parser extends `Parser`, not
   `CalcParser`: a program declares it as `CalcGalopParser` (see
-  [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs).
+  [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs); for a
+  grammar with code in its parser rules, the parser class is ANTLR's
+  parser, unchanged, which runs the code itself, at ANTLR's speed.
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
@@ -991,6 +994,8 @@ Elsewhere galop rejects the grammar, with a message naming the rules:
 | Python, native | yes | yes | yes |
 | TypeScript, native | yes | yes | yes |
 | TypeScript, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
+| Java, native | no | no | no |
+| Java, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
 
 Each module galop generates names which of these it lacks; the native
 Python or TypeScript parser module of a grammar with code it rejects only
