@@ -2323,9 +2323,7 @@ lexer grammar, or for a combined grammar's lexer, the unscoped `@header` and
 lexer every named action of the grammar). Go also takes
 `@lexer::structmembers`, which ANTLR's Go target puts in the lexer's struct.
 galop generates them the way ANTLR 4.13.1's Go, Python3, TypeScript and Java
-targets do, in every flavor of the Go, Python and TypeScript targets and in
-the Java target's `antlr` flavor (the Java target's native flavor rejects
-them for now, as error 505): the code is pasted verbatim
+targets do, in every flavor of every target: the code is pasted verbatim
 into methods of the lexer, `action` and `sempred` dispatch on the rule as
 ANTLR's do, and a method per rule (`ID_action`, `ID_sempred`; in Go
 `Id_Action`, `Id_Sempred`) switches on the action's or predicate's index,
@@ -2370,7 +2368,8 @@ the `antlr` flavors an action at the end of a rule may move the input
 lexing goes on where it left the input, with the line and column of the
 token's end (`differential/actions:Seek.g4`, `differential/python/PySeek.g4`,
 `differential/typescript/TsSeek.g4`, `differential/java/JavaSeek.g4`).
-The native lexers' input has no `seek` among its members.
+The native lexers' input has no `seek` among its members, so the Java
+native lexer of `JavaSeek.g4` does not compile.
 
 The `antlr` flavors' lexers are ANTLR lexers, so code calls ANTLR's runtime as
 it does in ANTLR's lexer. The Go lexer overrides `SetMode`, `PushMode`,
@@ -2383,30 +2382,32 @@ lexer compiles only unchecked. The Java lexer of a grammar with code gets
 what ANTLR's Java lexer class has around it: the `@lexer::header` after the
 package declaration, ANTLR's imports (`org.antlr.v4.runtime.*` and the
 rest), and ANTLR's `@SuppressWarnings` annotation on the class, so that the
-grammar's code compiles as it does in ANTLR's lexer. The native
+grammar's code compiles as it does in ANTLR's lexer; so does the native Java
+lexer of a grammar with code. The native
 flavors have no runtime; their lexer is a type with the members of ANTLR's
 lexer that make sense without one, named as ANTLR names its lexer class
 (`<Grammar>` for a lexer grammar, `<Grammar>Lexer` for a combined one; in Go
 `<Prefix>Lexer`), and the module's lex function lexes with a new one each
 time; a program that wants what the members keep makes one and calls its
-`Lex`/`lex` method. While a predicate runs, the input position, line and
+`Lex`/`lex` method (Java: `tokenize`, as `lex` is the class's static
+function). While a predicate runs, the input position, line and
 column are where it is met; while an action runs, as above. The members:
 
-| | Go `native` | Python `native` | TypeScript `native` |
-|---|---|---|---|
-| Text so far, or set | `GetText()`, `SetText(s)` | `text` (get/set) | `text` (get/set) |
-| Type | `GetType()`, `SetType(t)` | `type`, `_type` | `type`, `_type` |
-| Channel | `SetChannel(c)` | `_channel` | `_channel` |
-| Skip, more | `Skip()`, `More()` | `skip()`, `more()` | `skip()`, `more()` |
-| Modes | `SetMode`, `PushMode`, `PopMode` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `setMode`, `getMode`, `getModeStack`, `pushMode`, `popMode`, `_mode`, `_modeStack` |
-| Position | `GetLine()`, `GetCharPositionInLine()`, `GetCharIndex()` | `line`, `column`, `getCharIndex()` | `line`, `column`, `getCharIndex()` |
-| Token start | `TokenStartCharIndex`, `TokenStartLine`, `TokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` |
-| Input | `GetInputStream()`: `LA`, `Index`, `Size`, `GetText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`: `LA`, `index`, `size`, `getText` |
-| Constants | the token types (`<Prefix><Token>`) | the class's: token types, modes, channels, `SKIP`, `MORE`, `HIDDEN`, ... | the class's statics: token types, modes, `EOF`, `SKIP`, `MORE`, `HIDDEN`, ... |
+| | Go `native` | Python `native` | TypeScript `native` | Java `native` |
+|---|---|---|---|---|
+| Text so far, or set | `GetText()`, `SetText(s)` | `text` (get/set) | `text` (get/set) | `getText()`, `setText(s)`, `_text` |
+| Type | `GetType()`, `SetType(t)` | `type`, `_type` | `type`, `_type` | `getType()`, `setType(t)`, `_type` |
+| Channel | `SetChannel(c)` | `_channel` | `_channel` | `getChannel()`, `setChannel(c)`, `_channel` |
+| Skip, more | `Skip()`, `More()` | `skip()`, `more()` | `skip()`, `more()` | `skip()`, `more()` |
+| Modes | `SetMode`, `PushMode`, `PopMode` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `setMode`, `getMode`, `getModeStack`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` |
+| Position | `GetLine()`, `GetCharPositionInLine()`, `GetCharIndex()` | `line`, `column`, `getCharIndex()` | `line`, `column`, `getCharIndex()` | `getLine()`, `getCharPositionInLine()` and their setters, `getCharIndex()` |
+| Token start | `TokenStartCharIndex`, `TokenStartLine`, `TokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartCharPositionInLine` |
+| Input | `GetInputStream()`: `LA`, `Index`, `Size`, `GetText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`, `getInputStream()`: `LA`, `index()`, `size()`, `getText(Interval)` |
+| Constants | the token types (`<Prefix><Token>`) | the class's: token types, modes, channels, `SKIP`, `MORE`, `HIDDEN`, ... | the class's statics: token types, modes, `EOF`, `SKIP`, `MORE`, `HIDDEN`, ... | the class's: token types, modes, channels, `EOF`, `SKIP`, `MORE`, `HIDDEN`, `DEFAULT_MODE`, ... |
 
 Positions count code points, as ANTLR's do. A text an action sets is the
 token's text in the native token arrays too (Go `Texts`/`HiddenTexts`,
-Python `texts`/`hidden_texts`, TypeScript `texts`/`hiddenTexts`), and
+Python `texts`/`hidden_texts`, TypeScript and Java `texts`/`hiddenTexts`), and
 `popMode` with no mode saved, from code or a command, ends lexing with the
 native lexers' located mode error, as a command's does.
 
@@ -2419,7 +2420,7 @@ the type, text and channel, skip, and push and pop modes; actions met before
 the end, in a loop; predicates and actions in fragments; and a recursive
 fragment with a predicate matched on the ATN. Every flavor's tokens, errors
 and the log the actions write must be ANTLR's, on the inputs and mutants of
-them.
+them (Java: `javaactions_test` and `javaactions_native_test`).
 
 What differs from ANTLR, each covered by a test:
 
@@ -2460,7 +2461,9 @@ What differs from ANTLR, each covered by a test:
   ANTLR's ATN fields (see [the Java antlr flavor](#the-java-antlr-flavor)).
   The native lexers have only the members
   above, and pass `nil`/`None`/`null` as `sempred`'s and `action`'s context,
-  as ANTLR's lexer does. In the native flavors, `emit()` and overriding
+  as ANTLR's lexer does; the Java one's `action` and `sempred` take an
+  `Object` context, as there is no `RuleContext`, and its class holds the
+  nested class named as ANTLR's lexer class too, where the names differ. In the native flavors, `emit()` and overriding
   `nextToken` are not supported (see the next section).
 
 ### A lexer's superclass
@@ -2468,10 +2471,8 @@ What differs from ANTLR, each covered by a test:
 A lexer grammar's `superClass` option (`options { superClass = Base; }`, or
 `-DsuperClass=Base`) names the class its lexer extends, as in ANTLR. As in
 ANTLR, a combined grammar's `superClass` is its parser's: its lexer has none.
-galop generates it as ANTLR 4.13.1's targets do, where lexer code runs: in
-every flavor of the Go, Python and TypeScript targets and in the Java
-target's `antlr` flavor. The Java target's native flavor rejects it, as it
-rejects lexer code, with error 505:
+galop generates it as ANTLR 4.13.1's targets do, in every flavor of every
+target:
 
 | | ANTLR's lexer, and galop's | the superclass is |
 |---|---|---|
@@ -2482,6 +2483,7 @@ rejects lexer code, with error 505:
 | Python `native` | the class extends `Base`, imported as above; its `__init__` calls `super().__init__()` | a class whose `__init__` takes no arguments |
 | TypeScript `native` | the class extends `Base`, imported with `import Base from "./Base.js"` (ANTLR's has `'./Base'`; galop's modules import each other with the extension, so that Node.js runs them) | the default export of the module `Base`, constructed with no arguments |
 | Java `antlr` | `public class LGalopLexer extends Base`, with no import, as ANTLR's: `Base` is in the lexer's package, or qualified (`-DsuperClass=pkg.Base`), or imported in `@lexer::header` | a subclass of the runtime's `Lexer` with a constructor that takes a `CharStream` |
+| Java `native` | `public class LLexer extends Base`, named as above | a class with a constructor that takes no arguments |
 
 A superclass often overrides `NextToken`/`nextToken` (to insert tokens, or to
 track the last token) and calls the runtime's. So in the `antlr` flavors the
@@ -2512,12 +2514,19 @@ it is still the DFA that matches.
 
 The native flavors have no runtime lexer to extend: their superclass adds
 members the grammar's code may use (fields, methods, constants), and the token
-loop stays galop's, so a superclass cannot override how tokens are made.
+loop stays galop's, so a superclass cannot override how tokens are made. In
+Java, a superclass's methods that read the lexer's members (`_input`,
+`_tokenStartCharIndex`) reach them through the lexer class, `((LLexer)
+this)._input.LA(1)`, compiled with it: the members are the subclass's, and
+the input's type is a class nested in it. `differential/java`'s
+`PlSqlLexerMembers` is such a superclass, for grammars-v4's
+`PlSqlLexer.g4`, whose tokens `plsql_native_test` checks against ANTLR's.
 
 The differential tests (`differential/superclass`, `superclass_test` in
 `differential/python`, `superclass_test` and `superclass_antlr_test` in
-`differential/typescript`, and `javaactions_superclass_test` and
-`javaseek_superclass_test` in `differential/java`) generate the actions
+`differential/typescript`, and `javaactions_superclass_test`,
+`javaseek_superclass_test` and `javaactions_native_superclass_test` in
+`differential/java`) generate the actions
 grammars of the previous section with a `superClass` option. In the `antlr`
 flavors the superclass overrides `NextToken`/`nextToken` to insert a token
 before each newline and to record the lexer's text, line, column and token
@@ -3449,12 +3458,13 @@ flowchart LR
   names (`String`, `Math`, `List`; `lexgen.JavaGlobals`), a Java keyword, or
   a name starting with an underscore gets a trailing underscore (`String_`),
   in the lexer and the parser class.
-- Embedded actions and semantic predicates, in lexer or parser rules, and
-  rule arguments, return values, locals, `@init` and `@after`, are galop's
+- Both flavors' lexers run lexer code and extend a lexer grammar's
+  `superClass` (see [lexer code](#actions-and-predicates-in-lexer-rules)).
+  Embedded actions and semantic predicates in parser rules, and rule
+  arguments, return values, locals, `@init` and `@after`, are galop's
   error 500 for the native flavor ("galop does not support ... yet"),
-  reported as the target's error 505, and so is a lexer grammar's
-  `superClass` option. The `antlr` flavor runs lexer code, and its parser
-  of a grammar with code in its parser rules is ANTLR's own (see
+  reported as the target's error 505. The `antlr` flavor's parser of a
+  grammar with code in its parser rules is ANTLR's own (see
   [below](#the-java-antlr-flavor)).
 
 The parser class is a port of the TypeScript target's parser module, and

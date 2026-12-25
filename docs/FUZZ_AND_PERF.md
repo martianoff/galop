@@ -812,10 +812,13 @@ recovering (`parse-signoz-errors`):
   characters inserted, removed or swapped; the TypeScript gate's), those
   with a syntax error;
 - **plsql:** the Go gate's PL/SQL input, lexed by galop's antlr-flavor lexer
-  for `PlSqlLexer.g4` (the native Java flavor doesn't run grammar code yet)
-  against ANTLR's, after a check that it gives ANTLR's tokens on every
-  script. Its ratios, `plsql/w1/*/antlrflavor-vs-antlr`, are held to a fixed
-  bar of 1, as in the Go gate.
+  for `PlSqlLexer.g4` against ANTLR's, after a check that it gives ANTLR's
+  tokens on every script. Its ratios, `plsql/w1/*/antlrflavor-vs-antlr`, are
+  held to a fixed bar of 1, as in the Go gate.
+- **plsql-native:** the same input, lexed by galop's native lexer for
+  `PlSqlLexer.g4`, whose superclass is `PlSqlLexerMembers`
+  (`plsql_native_test` checks its tokens against ANTLR's). Its ratios,
+  `plsql-native/w1/*/native-vs-antlr`, are held to the same bar.
 
 It writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against

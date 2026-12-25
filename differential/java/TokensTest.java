@@ -21,12 +21,13 @@ import org.antlr.v4.runtime.Token;
  *
  * <p>Usage: TokensTest &lt;ANTLR lexer class&gt; &lt;galop lexer class&gt;
  * &lt;galop antlr-flavor lexer class&gt;
- * [inputs:&lt;rloc&gt; | samples:&lt;rloc&gt; | manifest:&lt;rloc&gt;]...
+ * [inputs:&lt;rloc&gt; | samples:&lt;rloc&gt; | json:&lt;rloc&gt; | manifest:&lt;rloc&gt;]...
  *
  * <p>The inputs are files of escaped lines (inputs:), galop-sample sentences
- * (samples:) and the files of corpus manifests (manifest:); with the lines
- * and sentences come mutants of them (code points inserted, inputs cut
- * short), the sentences joined in pairs and into one, and a few edge cases.
+ * (samples:), JSON arrays of strings (json:) and the files of corpus
+ * manifests (manifest:); with the lines, sentences and strings come mutants
+ * of them (code points inserted, inputs cut short), the sentences joined in
+ * pairs and into one, and a few edge cases.
  * For each input both lexers must give the same tokens (type, channel, text,
  * line, column, through EOF), the same token recognition errors, and each
  * error after the same number of default-channel tokens; a lexer that pops
@@ -231,6 +232,8 @@ public final class TokensTest {
         sentences.addAll(Inputs.lines(rloc));
       } else if (a.startsWith("samples:")) {
         sentences.addAll(Inputs.samples(rloc));
+      } else if (a.startsWith("json:")) {
+        sentences.addAll(Inputs.json(rloc));
       } else if (a.startsWith("manifest:")) {
         files.addAll(Inputs.manifest(rloc));
       } else {

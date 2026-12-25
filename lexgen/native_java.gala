@@ -18,9 +18,11 @@ import (
 // them.
 
 // NativeJavaLexerFile generates the native Java lexer of in's grammar as
-// file name, declaring class className in package pkg (none when empty).
+// file name, declaring class className in package pkg (none when empty),
+// with the lexer's named actions and superclass.
 func NativeJavaLexerFile(in codegen.Input, opts codegen.Options, name string, className string) Either[Array[string], codegen.OutputFile] =
-    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeJava(d, in.Grammar.Name, in.Grammar.Channels, opts.Package, className)))
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeJava(d, in.Grammar.Name, in.Grammar.Channels, opts.Package, className,
+        LexerNamedActions(in.Grammar), isCombined(in.Grammar), LexerSuperClass(in.Grammar, opts))))
 
 // javaNativeNames are the names the native lexer class declares itself, and
 // those the parser class declares next to the token constants it re-declares:
@@ -67,22 +69,42 @@ func NativeJavaName(name string) string =
 // `channels {}` names. Like the TypeScript native lexer, it knows every token
 // type of the grammar, the parser's `tokens {}` included, and its name lists
 // are indexed by type.
-func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, className string) string {
+//
+// A grammar with code (embedded actions, predicates or the named actions
+// named) gets javaNativeCodeLexerTemplate's class, with a lexer object for
+// its code to run in, whose name in the code is ANTLR's lexer class's
+// (combined says the grammar is a combined one). So does a grammar with a
+// superclass (superClass), which the class then extends.
+func EmitNativeJava(
+    d DFA,
+    grammar string,
+    channels Array[string],
+    pkg string,
+    className string,
+    named HashMap[string, string] = EmptyHashMap[string, string](),
+    combined bool = false,
+    superClass Option[string] = None[string](),
+) string {
     val vocab = d.Model.ATN.Vocab
+    val tokenNames = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => NativeJavaName(vocab.Names.Get(t)))
     val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
         val lit = vocab.LiteralName(t).Filter((l) => !gostrings.Contains(l, "\\")).Map((l) => " // " + l).GetOrElse("")
-        s"  public static final int ${NativeJavaName(vocab.Names.Get(t))} = $t;$lit"
+        s"  public static final int ${tokenNames.Get(t - 1)} = $t;$lit"
     })
+    val channelNames = channels.Map(NativeJavaName)
+    // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
+    val modes = modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => (NativeJavaName(mi.V1), mi.V2))
     val chans = ArrayOf("  public static final int DEFAULT_CHANNEL = 0;", "  public static final int HIDDEN_CHANNEL = 1;")
-        .AppendAll(channels.ZipWithIndex().Map((ci) => s"  public static final int ${NativeJavaName(ci.V1)} = ${ci.V2 + 2};"))
-        // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
-        .AppendAll(modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => s"  public static final int ${NativeJavaName(mi.V1)} = ${mi.V2};"))
+        .AppendAll(channelNames.ZipWithIndex().Map((ci) => s"  public static final int ${ci.V1} = ${ci.V2 + 2};"))
+        .AppendAll(modes.Map((mi) => s"  public static final int ${mi.V1} = ${mi.V2};"))
     val names = ArrayOf(
         JavaStrings("LITERAL_NAMES", literalNamesUTF16(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         JavaStrings("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
-    fill(
-        javaNativeLexerTemplate,
+    val code = d.Model.HasCode() || named.NonEmpty() || superClass.IsDefined()
+    val constants = tokenNames.AppendAll(channelNames).AppendAll(modes.Map(_.V1))
+    val codeFill = if (code) javaNativeCodeFill(d, grammar, className, combined, constants, named, superClass) else EmptyArray[string]()
+    val pairs = ArrayOf(
         "@PACKAGE@", JavaPackage(pkg),
         "@CLASS@", className,
         "@GRAMMAR@", grammar,
@@ -92,12 +114,13 @@ func EmitNativeJava(d DFA, grammar string, channels Array[string], pkg string, c
         "@CHANNELS@", chans.MkString("\n"),
         "@NAMES@", names,
         "@MAXTYPE@", strconv.Itoa(vocab.MaxType()),
-        "@TABLES@", javaTables(d),
+        "@TABLES@", javaTables(d, code),
         "@HELPERS@", javaHelpersTemplate,
-        "@MATCH@", javaMatch(d),
-        "@BITSETS@", if (d.HasDynamicEdges()) javaSimHelpers else "",
+        "@MATCH@", if (code) javaNativeCodeScan(javaCodeMatch(d), className) else javaMatch(d),
+        "@BITSETS@", if (code && d.NeedsATN()) javaNativeCodeScan(javaCodeSimHelpers, className) else if (!code && d.HasDynamicEdges()) javaSimHelpers else "",
         "@DECODERS@", JavaDecoders,
-    )
+    ).AppendAll(codeFill)
+    fill(if (code) javaNativeCodeLexerTemplate else javaNativeLexerTemplate, pairs.ToGoSlice()...)
 }
 
 // JavaPackage is the package declaration of a generated class, a line and a

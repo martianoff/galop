@@ -5,6 +5,20 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Java target's native lexer runs lexer code: embedded
+  actions and predicates in lexer rules, `@lexer::header` and
+  `@lexer::members`, as ANTLR's Java lexer runs them, and extends a lexer
+  grammar's `superClass`, which adds members for the code. The lexer is a
+  class with the members of ANTLR's Java `Lexer` that make sense without
+  ANTLR's runtime (`getText()`, `setType(t)`, `_channel`, `pushMode(m)`,
+  `_input.LA(i)`, ...); `lex(src)` lexes with a new one, and a lexer's own
+  `tokenize(src)` keeps what its members record. Texts the actions set are
+  the tokens' texts (`texts`, `hiddenTexts`). Code in parser rules is still
+  error 505 in the native flavor. A test checks the lexer's tokens and what
+  its actions see against ANTLR's Java lexer, with and without a
+  superclass, and grammars-v4's PL/SQL lexer, which the Java performance
+  gate now times in the native flavor too. Grammars without lexer code
+  generate the same lexer as before.
 - **Changed:** the Java target's `antlr` flavor no longer warns (509) about a
   grammar with code in its parser rules. Its parser class for such a
   grammar is ANTLR's parser, unchanged, which runs the code as ANTLR does,

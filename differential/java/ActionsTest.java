@@ -1,6 +1,8 @@
 package galopdiff;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -14,8 +16,9 @@ import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 
 /**
- * ActionsTest checks galop's antlr flavor Java lexer of a lexer grammar with
- * code, or a superclass, against ANTLR's Java lexer of it.
+ * ActionsTest checks galop's Java lexer of a lexer grammar with code, or a
+ * superclass, against ANTLR's Java lexer of it: the antlr flavor's, or the
+ * native flavor's, which ActionsTest tells by its not being an ANTLR Lexer.
  *
  * <p>Usage: ActionsTest &lt;ANTLR lexer class&gt; &lt;galop lexer class&gt;
  * &lt;inputs rloc&gt; &lt;alphabet&gt;
@@ -29,6 +32,13 @@ import org.antlr.v4.runtime.Token;
  * its actions write, and what its superclass saw (JavaActionsBase's seen and
  * skips); where ANTLR's lexer throws, galop's must throw the same after the
  * same records.
+ *
+ * <p>A native lexer gives its tokens as TokensTest.galopTokens shows them,
+ * which ANTLR's lexer's are shown as for it (TokensTest.lexerTokens): each
+ * token's type, channel, text, line and column, hidden ones among the
+ * others, then the errors; it stops with a LexerModeError where ANTLR's
+ * lexer throws EmptyStackException. A native lexer's records are those of
+ * the lexer object tokenize lexes with.
  *
  * <p>It exits 1 on any mismatch.
  */
@@ -67,6 +77,67 @@ public final class ActionsTest {
     } catch (RuntimeException e) {
       out.append("thrown ").append(e.getClass().getName()).append('\n');
     }
+    return out.append(records(cls, lexer)).toString();
+  }
+
+  /**
+   * nativeLex is what native lexer class cls does on text, as a string: its
+   * tokens, then its records.
+   */
+  static String nativeLex(Class<?> cls, String text) throws ReflectiveOperationException {
+    Object lexer = cls.getConstructor().newInstance();
+    StringBuilder out = new StringBuilder();
+    try {
+      Object ts = cls.getMethod("tokenize", String.class).invoke(lexer, text);
+      out.append(nativeTokens(ts));
+    } catch (InvocationTargetException e) {
+      if (!e.getCause().getClass().getSimpleName().equals("LexerModeError")) {
+        throw e;
+      }
+      out.append("popMode with no saved mode");
+    }
+    return out.append('\n').append(records(cls, lexer)).toString();
+  }
+
+  /** antlrNativeLex is what ANTLR's lexer of class cls does on text, as nativeLex shows it. */
+  static String antlrNativeLex(Class<?> cls, String text) throws ReflectiveOperationException {
+    Lexer lexer = TokensTest.newLexer(cls, "");
+    return TokensTest.lexerTokens(lexer, text, false) + "\n" + records(cls, lexer);
+  }
+
+  /** nativeTokens are the tokens ts of a native lexer, as TokensTest.galopTokens shows them. */
+  static String nativeTokens(Object ts) throws ReflectiveOperationException {
+    Class<?> c = ts.getClass();
+    int[] types = (int[]) c.getField("types").get(ts);
+    int[] lines = (int[]) c.getField("lines").get(ts);
+    int[] columns = (int[]) c.getField("columns").get(ts);
+    List<?> hidden = (List<?>) c.getField("hidden").get(ts);
+    List<?> errors = (List<?>) c.getField("errors").get(ts);
+    int[] errorAt = (int[]) c.getField("errorAt").get(ts);
+    Method text = c.getMethod("text", int.class);
+    Method hiddenText = c.getMethod("hiddenText", int.class);
+    StringBuilder b = new StringBuilder();
+    int h = 0;
+    for (int i = 0; i < types.length; i++) {
+      for (; h < hidden.size() && TokensTest.intField(hidden.get(h), "next") == i; h++) {
+        Object t = hidden.get(h);
+        TokensTest.token(b, TokensTest.intField(t, "type"), TokensTest.intField(t, "channel"),
+            (String) hiddenText.invoke(ts, h), TokensTest.intField(t, "line"), TokensTest.intField(t, "column"));
+      }
+      TokensTest.token(b, types[i], 0, (String) text.invoke(ts, i), lines[i], columns[i]);
+    }
+    b.append("errors:\n");
+    for (int i = 0; i < errors.size(); i++) {
+      Object e = errors.get(i);
+      b.append(TokensTest.intField(e, "line")).append(':').append(TokensTest.intField(e, "column")).append(' ')
+          .append(e.getClass().getField("msg").get(e)).append(" @").append(errorAt[i]).append('\n');
+    }
+    return b.toString();
+  }
+
+  /** records are the RECORDS of lexer, of class cls, where it has them. */
+  static String records(Class<?> cls, Object lexer) throws ReflectiveOperationException {
+    StringBuilder out = new StringBuilder();
     for (String name : RECORDS) {
       Field f = field(cls, name);
       if (f != null) {
@@ -124,12 +195,13 @@ public final class ActionsTest {
   public static void main(String[] args) throws Exception {
     Class<?> antlr = Class.forName(args[0]);
     Class<?> galop = Class.forName(args[1]);
+    boolean nativeFlavor = !Lexer.class.isAssignableFrom(galop);
     List<String> inputs = mutants(Inputs.lines(args[2]), ALPHABETS.get(args[3]));
     int failures = 0;
     int inserted = 0;
     for (String text : inputs) {
-      String want = lex(antlr, text);
-      String got = lex(galop, text);
+      String want = nativeFlavor ? antlrNativeLex(antlr, text) : lex(antlr, text);
+      String got = nativeFlavor ? nativeLex(galop, text) : lex(galop, text);
       if (!got.equals(want)) {
         failures++;
         if (failures <= 10) {
