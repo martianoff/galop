@@ -12,20 +12,6 @@ lists every merged pull request.
   4.8 MB to 1.7 MB (native) and from 5.9 MB to 1.5 MB (`antlr` flavor), and
   its native binary grows 1.21 MB instead of 1.85 MB; grammars-v4's
   PostgreSQL parser from 12.5 MB to 9.2 MB and from 9.6 MB to 5.3 MB.
-
-## 0.17.0
-
-- **Faster:** the Java lexers keep their DFA's edges in an `int[]` again, not
-  a `short[]` when every edge fits one. The scan read shorts more slowly than
-  ints on HotSpot, and that cost more than the halved table saved. The native
-  lexer of `gala.g4` was about 5% slower warm with shorts, and the `antlr`
-  flavor's PL/SQL lexer about 3%. Measured locally against ANTLR's lexers;
-  tokens are unchanged.
-- **Smaller:** the Go parsers' tables. A table whose values are mostly
-  zero (`false`, `0`, `""`), such as which ATN states are a wildcard's,
-  lists only the others, by index. The tables are the same slices, so the
-  binary does not change; testdata's SQLite parser goes from 1.70 MB to
-  1.57 MB, grammars-v4's PostgreSQL native parser from 34.4 MB to 33.5 MB.
 - **Smaller:** the Go parsers of grammars with many adaptive decisions. A
   decision's lookahead switch no longer writes a case whose code is what the
   switch does with any other token, and cases with the same code are one
@@ -36,6 +22,20 @@ lists every merged pull request.
   one; sq's SQLite parser from 8.8 MB to 5.9 MB and from 7.0 MB to 4.8 MB,
   and its native binary grows 1.85 MB instead of 2.51 MB. Trees, errors and
   recovery are unchanged.
+- **Smaller:** the Go parsers' tables. A table whose values are mostly
+  zero (`false`, `0`, `""`), such as which ATN states are a wildcard's,
+  lists only the others, by index. The tables are the same slices, so the
+  binary does not change; testdata's SQLite parser goes from 1.70 MB to
+  1.57 MB, grammars-v4's PostgreSQL native parser from 34.4 MB to 33.5 MB.
+
+## 0.17.0
+
+- **Faster:** the Java lexers keep their DFA's edges in an `int[]` again, not
+  a `short[]` when every edge fits one. The scan read shorts more slowly than
+  ints on HotSpot, and that cost more than the halved table saved. The native
+  lexer of `gala.g4` was about 5% slower warm with shorts, and the `antlr`
+  flavor's PL/SQL lexer about 3%. Measured locally against ANTLR's lexers;
+  tokens are unchanged.
 - **Faster:** the first parse in a process, while galop's Go parsers fill
   their prediction caches, on grammars whose prediction makes many contexts.
   The predictor found a singleton context through a hash table of every
