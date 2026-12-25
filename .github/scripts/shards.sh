@@ -11,8 +11,8 @@
 # `bazel test //...` builds every target not tagged manual, tests or not, and
 # runs the tests among them; a shard is a query over those targets. Core
 # takes every target outside //differential, and differential every target
-# under it outside //differential/diff and the Python, TypeScript and Java
-# areas (each a shard of its own), so a target in a new package lands in one
+# under it outside //differential/diff and the Python, TypeScript, Java and
+# Rust areas (each a shard of its own), so a target in a new package lands in one
 # of those two rather than in no shard. Python's tests
 # split by name: the antlr flavor's (named *antlr*), the other tests named
 # *parser*, and the rest, with the area's targets that are not tests (the
@@ -24,12 +24,12 @@ ALL="//... except attr(tags, '\\bmanual\\b', //...)"
 
 # query SHARD: the shard's targets, as a query expression.
 query() {
-  local py="//differential/python/..." ts="//differential/typescript/..." java="//differential/java/..." diff="//differential/diff/..."
+  local py="//differential/python/..." ts="//differential/typescript/..." java="//differential/java/..." rust="//differential/rust/..." diff="//differential/diff/..."
   local pyantlr="attr(name, antlr, tests($py))" pyparser="attr(name, parser, tests($py))"
   local tsnative="(tests($ts) - attr(name, antlr, tests($ts)))"
   case "$1" in
   core) echo "($ALL) - //differential/..." ;;
-  differential) echo "($ALL) intersect (//differential/... - $diff - $py - $ts - $java)" ;;
+  differential) echo "($ALL) intersect (//differential/... - $diff - $py - $ts - $java - $rust)" ;;
   diff) echo "($ALL) intersect $diff" ;;
   python) echo "($ALL) intersect ($py - $pyantlr - $pyparser)" ;;
   parsers-python) echo "($ALL) intersect ($pyparser - $pyantlr)" ;;
@@ -37,11 +37,12 @@ query() {
   typescript) echo "($ALL) intersect $tsnative" ;;
   antlr-typescript) echo "($ALL) intersect ($ts - $tsnative)" ;;
   java) echo "($ALL) intersect $java" ;;
+  rust) echo "($ALL) intersect $rust" ;;
   *) echo "unknown shard $1" >&2; exit 2 ;;
   esac
 }
 
-SHARDS="core differential diff python parsers-python antlr-python typescript antlr-typescript java"
+SHARDS="core differential diff python parsers-python antlr-python typescript antlr-typescript java rust"
 
 case "${1:-}" in
 targets)

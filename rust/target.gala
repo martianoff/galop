@@ -1,0 +1,96 @@
+package rust
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/diag"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// rustTarget generates Rust (`-Dlanguage=Rust`). ANTLR has no maintained
+// Rust target, so the name is galop's.
+struct rustTarget()
+
+// Target is the Rust code generator: lexers in the native flavor, a module
+// that needs only Rust's standard library. Parsers are not written yet.
+func Target() codegen.Target = rustTarget()
+
+func (t rustTarget) Language() string = "Rust"
+
+// RustFlavors are the values of the Rust target's `flavor` option: only
+// `native`, galop's own tokens with no runtime crate, as ANTLR has no
+// maintained Rust runtime to build an `antlr` flavor on.
+val RustFlavors = ArrayOf("native")
+
+func (t rustTarget) Flavors() Array[string] = RustFlavors
+
+// LexerModule names the lexer module of grammar g, and its file without
+// `.rs`: the grammar's name in lower case and `_lexer`, without a lexer
+// grammar's own trailing `Lexer` (`calc_lexer` for both `grammar Calc;` and
+// `lexer grammar CalcLexer;`), as ANTLR's Go target names its lexer file.
+func LexerModule(g g4.Grammar) string = strings.ToLower(g.Kind match {
+    case g4.LexerOnly() if g.Name != "Lexer" => strings.TrimSuffix(g.Name, "Lexer")
+    case _ => g.Name
+}) + "_lexer"
+
+// FileNames lists the lexer module's file, for a grammar with lexer rules.
+func (t rustTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
+    c.Lexer.Map((_) => ArrayOf(LexerModule(g) + ".rs")).GetOrElse(EmptyArray[string]())
+
+// Generate writes the lexer of a lexer or combined grammar. The `-package`
+// option does not apply: a Rust module's path is where the crate declares
+// it.
+func (t rustTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
+    t.Check(in.Grammar, in.Compiled, opts) match {
+        case Array() => lexgen.NativeRustLexerFile(in, opts, LexerModule(in.Grammar) + ".rs").Map((f) => ArrayOf(f))
+        case problems => Left(problems)
+    }
+
+// Check lists what Generate rejects: a grammar without lexer rules, whose
+// parser the target cannot write yet; code in the lexer (embedded actions,
+// semantic predicates, the lexer's named actions and a lexer grammar's
+// superClass), which it cannot run yet; and what the lexer uses that
+// galop's lexers do not support (lexgen.Problems).
+func (t rustTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = c.Lexer match {
+    case Some(lexer) => lexerCode(g, lexer, opts) match {
+        case Array() => lexgen.Problems(c, g.Channels, opts)
+        case code => ArrayOf(diag.Unsupported.New(s"code in lexers in the Rust target (${code.MkString(", ")})").Message)
+    }
+    case None() => ArrayOf(noLexer)
+}
+
+// Shortfalls is, for a grammar with parser rules, that the Rust target
+// writes only its lexer so far: generation writes it and warns (warning
+// 509).
+func (t rustTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
+    if (c.Lexer.IsDefined() && c.Parser.IsDefined()) ArrayOf(s"Rust target: no parser for ${g.Name}: the Rust target writes only lexers so far")
+    else EmptyArray[string]()
+
+// noLexer is Check's error for a grammar without lexer rules.
+val noLexer = "Rust target: the grammar has no lexer rules, and the Rust target writes only lexers so far"
+
+// lexerCode names the code in the lexer that the Rust lexer cannot run yet:
+// the rules with embedded actions or semantic predicates, the named actions
+// ANTLR gives only the lexer (those scoped to it, and a lexer grammar's),
+// and a lexer grammar's superClass option.
+func lexerCode(g g4.Grammar, lexer atn.ATN, opts codegen.Options) Array[string] {
+    val rules = lexer.States.FlatMap((st) => st.Out.Collect({
+        case atn.Predicate(_, rule, _) => "rule " + lexer.RuleNames.Get(rule)
+        case atn.Action(_, rule, _) => "rule " + lexer.RuleNames.Get(rule)
+    })).Distinct()
+    val lexerOnly = g.Kind match {
+        case g4.LexerOnly() => true
+        case _ => false
+    }
+    val named = g.Actions.Filter((a) => lexerOnly || a.Scope.Exists(_ == "lexer")).Map((a) => "@" + a.Name).Distinct()
+    val superClass = lexgen.LexerSuperClass(g, opts) match {
+        case Some(base) => ArrayOf("superClass " + base)
+        case None() => EmptyArray[string]()
+    }
+    rules.AppendAll(named).AppendAll(superClass)
+}

@@ -25,6 +25,19 @@ lists every merged pull request.
   the order of a Go map, which changes on every run, so the Go target is
   unchanged (see the design's "Semantic predicates"). Grammars without
   predicates generate the same parsers as before.
+- **Added:** a Rust target, first stage: `-Dlanguage=Rust` writes
+  `<grammar>_lexer.rs`, a native lexer module that needs only Rust's
+  standard library, whose `lex(src)` gives the tokens and token recognition
+  errors ANTLR 4.13's lexer gives, with byte spans into the `&str`. It builds
+  with Rust 1.70 and later, passes `cargo clippy` with no warning, is left
+  unchanged by `rustfmt`, and has no `unsafe` code; any number of threads may
+  lex at once. It is checked against ANTLR's Go runtime on the corpus and
+  test grammars and the GALA corpus, and has a performance gate
+  (`//differential/rust:perfgate`). The parser, error recovery and code in
+  grammars follow; until then a combined grammar gets its lexer with warning
+  509, and a grammar without lexer rules, or with code in its lexer, is
+  error 505 (see [design](docs/DESIGN.md#the-rust-target)). `-package` does
+  not apply to Rust, and the usage text says so.
 - **Added:** the Java target's native parser runs code in parser rules:
   embedded actions, semantic predicates, rule arguments, return values,
   locals, `@init`, `@after`, `@header` and `@members`, as ANTLR's Java

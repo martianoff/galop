@@ -183,7 +183,7 @@ Roughly by payoff, and not before M4 ships:
 
 ### More target languages
 
-Go, Python and TypeScript are galop's complete targets today, each in both flavors, and Java has its native lexer and parser and the `antlr` flavor's lexer and parser. Projects that use ANTLR often generate one grammar
+Go, Python and TypeScript are galop's complete targets today, each in both flavors, Java has its native lexer and parser and the `antlr` flavor's lexer and parser, and Rust its lexer. Projects that use ANTLR often generate one grammar
 into several languages, and a project whose parsers are not all in languages galop
 supports cannot adopt it: a second generator for some languages is extra work, not a
 gain. More targets therefore come next, in the order ANTLR users most need them:
@@ -194,7 +194,7 @@ gain. More targets therefore come next, in the order ANTLR users most need them:
 | Python | lexers and parsers, both flavors, done: ANTLR's trees, first error and error recovery (below); the antlr flavor builds ANTLR's contexts for code that walks them, and the native flavor runs code in parser rules as ANTLR's Python3 target runs it. The largest gain: on gofileseq's grammar ANTLR's Python runtime takes 6.5 ms for a frame range its Go runtime parses in 0.39 ms | ANTLR's Python runtime |
 | Java | ANTLR's reference target, the most used. In stages, each checked against ANTLR's Java runtime: the native lexer and parser (done: ANTLR's tokens, trees and first error, and the typed API; see the README for their speed), error recovery (done: ANTLR's recovered trees and every error it reports), the `antlr` flavor (done: a subclass of ANTLR's `Lexer`, and of its `Parser` that builds ANTLR's contexts for code that walks them), then the Go target's prediction speedups where they pay on the JVM | ANTLR's Java runtime |
 | TypeScript / JavaScript | both flavors done: ANTLR's tokens, trees, first error and error recovery, the native flavor 1.8× to 7.3× ANTLR at its fastest (see the README); the `antlr` flavor builds ANTLR's contexts for code that walks them, 0.9× to 3.2× ANTLR at its fastest (17× on Quint, where ANTLR's SLL stage fails on valid input), about even only on short expressions. Parsers in browsers, editors and Node.js services | ANTLR's TypeScript target on the `antlr4` runtime |
-| Rust | the native flavor only: ANTLR has no maintained Rust runtime (the community antlr4rust's last release is a 2022 beta, on ANTLR 4.8), so galop would be a maintained way to use a `.g4` grammar from Rust, and to share one grammar between Rust and galop's other targets | ANTLR's Go runtime on the same inputs (tokens, trees, first error, recovery), and antlr4rust where it runs |
+| Rust | the native flavor only: ANTLR has no maintained Rust runtime (the community antlr4rust's last release is a 2022 beta, on ANTLR 4.8), so galop would be a maintained way to use a `.g4` grammar from Rust, and to share one grammar between Rust and galop's other targets. In stages, each with its performance gate: the lexer (done: ANTLR's tokens and errors, a module that needs only `std`, Rust 1.70 and later, see the README for its speed), the native parser with its typed API, error recovery, code in grammars, then the Go target's prediction speedups | ANTLR's Go runtime on the same inputs (tokens, trees, first error, recovery), and antlr4rust where it runs |
 | C++ | after 1.0: native tools that share a grammar with Python or Java | ANTLR's C++ runtime |
 | C# | after 1.0: .NET projects | ANTLR's C# runtime |
 

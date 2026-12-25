@@ -62,8 +62,8 @@ jobs:
   # core (every target outside //differential), diff (//differential/diff,
   # the ANTLR differential), differential (the rest of //differential), the Python differential targets in three shards (the
   # antlr flavor's tests, the other tests named *parser*, the rest), the
-  # TypeScript ones in two (the tests not named *antlr*, the rest), and the
-  # Java ones. Like bazel test //..., the shards build every target, tests or
+  # TypeScript ones in two (the tests not named *antlr*, the rest), the
+  # Java ones, and the Rust ones. Like bazel test //..., the shards build every target, tests or
   # not: the performance gates' binaries among them, which keeps them in the
   # caches the gates start from.
   # Unsharded, a run that rebuilt everything (a change to the generator, which
@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, differential, diff, python, parsers-python, antlr-python, typescript, antlr-typescript, java]
+        shard: [core, differential, diff, python, parsers-python, antlr-python, typescript, antlr-typescript, java, rust]
     steps:
       # The runner's root disk has about 14 GB free, and Bazel's output base for
       # these builds outgrows it ("no space left on device"). Drop preinstalled
@@ -167,6 +167,15 @@ jobs:
           bash .github/scripts/shards.sh targets ${{ matrix.shard }} > "$RUNNER_TEMP/targets"
           bazel test --jobs=2 --target_pattern_file="$RUNNER_TEMP/targets"
 
+      # The Rust target's minimum supported Rust version: the lexers the
+      # shard generated, and their API test, built with Cargo and Rust 1.70
+      # (Bazel builds them with the latest stable Rust).
+      - name: Rust lexers build with Rust 1.70
+        if: matrix.shard == 'rust'
+        run: |
+          rustup toolchain install 1.70.0 --profile minimal
+          bash .github/scripts/rust-msrv.sh 1.70.0 "$(bazel info bazel-bin)/differential/rust"
+
       # BUILD files are generated; a stale one means someone added or removed a
       # .gala file without running gazelle.
       - name: BUILD files are up to date
@@ -233,8 +242,9 @@ jobs:
   # ratios of galop's Go parsers for gala.g4 and Milvus's Plan.g4, judged
   # against differential/perf/baseline.json, then of its Python parsers,
   # judged against differential/perf/python_baseline.json, and of its TypeScript
-  # parsers, judged against differential/perf/typescript_baseline.json, and of its Java lexers and parsers, judged against
-  # differential/perf/java_baseline.json. It reports in the job summary and keeps
+  # parsers, judged against differential/perf/typescript_baseline.json, of its Java lexers and parsers, judged against
+  # differential/perf/java_baseline.json, and of its Rust lexers, judged
+  # against differential/perf/rust_baseline.json. It reports in the job summary and keeps
   # its numbers as an artifact; with PERF_ENFORCE "true" a regression fails
   # the job. A cold cache must never turn a pull request red: the build and
   # the measurement run under a time budget, and running out of it skips the
@@ -253,6 +263,7 @@ jobs:
       PY_PERF_BUDGET: 900
       TS_PERF_BUDGET: 600
       JAVA_PERF_BUDGET: 600
+      RUST_PERF_BUDGET: 600
     steps: &perf-steps
       # The runner's root disk has about 14 GB free, and Bazel's output base for
       # these builds outgrows it ("no space left on device"). Drop preinstalled
@@ -316,6 +327,11 @@ jobs:
           path: ~/.cache/bazel-disk
           key: bazel-disk-java-${{ github.run_id }}
           restore-keys: bazel-disk-java-
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-rust-${{ github.run_id }}
+          restore-keys: bazel-disk-rust-
 
       - name: Performance gate
         run: |
@@ -381,6 +397,21 @@ jobs:
           fi
           exit "$status"
 
+      # The same gate over galop's Rust lexers, against ANTLR's Go lexers,
+      # judged against differential/perf/rust_baseline.json with the same
+      # rules.
+      - name: Rust performance gate
+        run: |
+          set +e
+          timeout "$RUST_PERF_BUDGET" bazel run //differential/rust:perfgate --jobs=2 -- -enforce=$PERF_ENFORCE -json="$RUNNER_TEMP/perf-rust.json"
+          status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "::warning::Rust performance gate skipped: the build and measurement ran past ${RUST_PERF_BUDGET}s (a cold cache)."
+            echo "Rust performance gate" >> "$RUNNER_TEMP/skipped"
+            exit 0
+          fi
+          exit "$status"
+
       # On main the gates run after the bazel job's shards and start from the
       # caches those shards saved in the same run, which hold the gates'
       # binaries, so a gate that runs out of its budget there is not a cold
@@ -403,6 +434,7 @@ jobs:
             ${{ runner.temp }}/perf-python.json
             ${{ runner.temp }}/perf-typescript.json
             ${{ runner.temp }}/perf-java.json
+            ${{ runner.temp }}/perf-rust.json
           if-no-files-found: ignore
 
   # The same gates on pushes to main, after the bazel job's shards: they
