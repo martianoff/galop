@@ -22,6 +22,10 @@ lists every merged pull request.
   of a conjunction are evaluated in the order of ANTLR's Java runtime. A
   test checks the trace, the contexts and every error against ANTLR's Java
   parser. Grammars without parser code generate the same parser as before.
+- **Fixed:** a string in an action or predicate (`{...}`) now runs past
+  the end of its line, as in ANTLR: a Java text block (`"""..."""`) or a
+  multi-line string holding a brace no longer ends the action early or
+  makes it "unterminated".
 - **Added:** the Java target's native lexer runs lexer code: embedded
   actions and predicates in lexer rules, `@lexer::header` and
   `@lexer::members`, as ANTLR's Java lexer runs them, and extends a lexer
