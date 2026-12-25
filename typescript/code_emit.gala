@@ -259,9 +259,10 @@ func actionIndex(a atn.ATN) HashMap[int, int] =
 // codeTables are the tables the walk and prediction read in a code grammar's
 // parser: ANTLR's number of each state, which rules are left-recursive and
 // which have an @after action, the states whose match or call stores into a
-// label (see labelSetters), and each predicate's text and whether it reads
+// label (see labelSetters), and each predicate's text, whether it reads
 // attributes (ANTLR's isCtxDependent: prediction evaluates it only in the
-// decision's own rule invocation).
+// decision's own rule invocation), its rule and ANTLR's number of it (which
+// ANTLR's Predicate hashes: see _and in typescript/predict_runtime.gala).
 func codeTables(e penv) string {
     val preds = e.parser.Codes.Filter(_.Predicate)
     val setters = HashSetFromSlice(labelSetters(e).Map(_.State).ToGoSlice())
@@ -275,7 +276,10 @@ func codeTables(e penv) string {
         tsBools("_S_SET", e.parser.States.Map((s) => setters.Contains(s.Id))),
         tsBools("_PRED_CTXDEP", preds.Map((c) => g4.UsesAttributes(c.Body))),
         tsStrings("_PRED_TEXT", preds.Map((c) => jsString(c.Body))),
-    ).MkString("\n")
+    ).AppendAll(if (preds.IsEmpty()) EmptyArray[string]() else ArrayOf(
+        tsInts("_PRED_RULE", preds.Map(_.Rule)),
+        tsInts("_PRED_INDEX", e.parser.ANTLRPredIndexes()),
+    )).MkString("\n")
 }
 
 // labelSetter is what ANTLR's generated code stores at a state's token match
@@ -653,15 +657,20 @@ func calleeOf(e penv, s int) int = e.parser.States.Get(s).Out.Collect({ case atn
 
 // variant keeps the lines of template for a code grammar's parser (code) or
 // another's: a line marked /*P*/ is only in the first, one marked /*p*/ only
-// in the second, without the mark.
-func variant(template string, code bool) string {
-    val keep = if (code) "/*P*/" else "/*p*/"
-    val drop = if (code) "/*p*/" else "/*P*/"
+// in the second, without the mark. Of a code grammar's, a line marked /*Q*/
+// is only in the parser of one with semantic predicates (preds), and one
+// marked /*q*/ only in the others, which get the lines they got before
+// galop ordered predicates as ANTLR's runtime does.
+func variant(template string, code bool, preds bool = false) string {
+    val keep = if (!code) ArrayOf("/*p*/") else if (preds) ArrayOf("/*P*/", "/*Q*/") else ArrayOf("/*P*/", "/*q*/")
     ArrayFromSlice(strings.Split(template, "\n")).Collect({
-        case l if strings.HasPrefix(l, keep) => strings.TrimPrefix(l, keep)
-        case l if !strings.HasPrefix(l, drop) => l
+        case l if !variantMarks.Exists((m) => strings.HasPrefix(l, m)) => l
+        case l if keep.Exists((m) => strings.HasPrefix(l, m)) => strings.TrimPrefix(strings.TrimPrefix(l, keep.Head()), keep.Last())
     }).MkString("\n")
 }
+
+// variantMarks are the marks of lines in only some variants (see variant).
+val variantMarks = ArrayOf("/*P*/", "/*p*/", "/*Q*/", "/*q*/")
 
 // codeParserBody is a code grammar's parser module after its header: the
 // tables, prediction, the walk, the code runtime, the context classes and
@@ -675,7 +684,7 @@ func codeParserBody(e penv) string {
     val funcs = When(sll.Contains(2), ruleFunctions(e))
     headerCode(e.code.Get()) + "\n" + ruleConsts + "\n\n" + ruleNames + variant(treeTemplate, true) + typedAPI(e) + setsTemplate +
         atnTables(e) + errorTables(e) + recoveryTables(e) + codeTables(e) + "\n" + funcs.Map(_.Tables).GetOrElse("") +
-        variant(predictTemplate, true) + errorsCode(e) + funcs.Map((f) => f.Parser + codeFirstPassTemplate).GetOrElse("") +
+        variant(predictTemplate, true, e.parser.Codes.Exists(_.Predicate)) + errorsCode(e) + funcs.Map((f) => f.Parser + codeFirstPassTemplate).GetOrElse("") +
         lexgen.TsInts("_SLL_CODE", sll, "says how a parse of each rule may take an SLL pass (see\n// _CodeParser._run).") +
         "\n" + variant(recoveryTemplate, true) +
         fill(codeRuntimeTemplate, "@FIRSTPASS@", funcs.Map((_) => "sll === 2 && _sllParses(this._tokens, rule)").GetOrElse("false")) +

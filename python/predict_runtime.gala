@@ -20,7 +20,10 @@ package python
 // predicate kind 5, whose arg is its number. Lines marked /*P*/ are only in
 // the parser of a grammar with code (see variant), and lines marked /*p*/
 // only in the others, which get the predictor they got before code was
-// supported.
+// supported. Of a code grammar's, lines marked /*Q*/ are only in the parser
+// of one with semantic predicates, which evaluates a conjunction's and a
+// disjunction's in ANTLR's runtime's order, and lines marked /*q*/ only in
+// the others.
 val predictTemplate = `
 _EMPTY_RET = 0x7FFFFFFF
 
@@ -68,9 +71,13 @@ def _has_empty_path(ctx):
 /*P*/
 /*P*/# Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
 /*P*/# which keeps each operand once), interned so that equal contexts have equal
-/*P*/# ids: _SEM_AND[id] holds a context's predicate numbers, ascending. Context
-/*P*/# 0 is ANTLR's NONE. Prediction only conjoins them; where it decides, it
-/*P*/# disjoins an alternative's contexts as a list (see _pred_alts).
+/*q*/# ids: _SEM_AND[id] holds a context's predicate numbers, ascending. Context
+/*q*/# 0 is ANTLR's NONE. Prediction only conjoins them; where it decides, it
+/*q*/# disjoins an alternative's contexts as a list (see _pred_alts).
+/*Q*/# ids: _SEM_AND[id] holds a context's predicate numbers, in the order
+/*Q*/# ANTLR's AND holds and evaluates them (see _and). Context 0 is ANTLR's
+/*Q*/# NONE. Prediction only conjoins them; where it decides, it disjoins an
+/*Q*/# alternative's contexts as a list (see _pred_alts).
 /*P*/_SEM_AND = [()]
 /*P*/_SEM_ID = {(): 0}
 /*P*/
@@ -88,12 +95,58 @@ def _has_empty_path(ctx):
 /*P*/
 /*P*/
 /*P*/def _and(a, b):
-/*P*/    """ANTLR's SemanticContext.andContext of contexts a and b."""
+/*q*/    """ANTLR's SemanticContext.andContext of contexts a and b."""
+/*Q*/    """ANTLR's SemanticContext.andContext of contexts a and b. ANTLR's AND
+/*Q*/    puts a's operands, then b's, in a set and evaluates them in its order,
+/*Q*/    which the predicates' hash codes decide; so does _and, with a set of
+/*Q*/    keys hashed as ANTLR's predicates (see _SemKey)."""
 /*P*/    if a == 0 or a == b:
 /*P*/        return b
 /*P*/    if b == 0:
 /*P*/        return a
-/*P*/    return _sem_intern(tuple(sorted(set(_SEM_AND[a]) | set(_SEM_AND[b]))))
+/*q*/    return _sem_intern(tuple(sorted(set(_SEM_AND[a]) | set(_SEM_AND[b]))))
+/*Q*/    operands = set()
+/*Q*/    operands.update(_sem_key(_sem_intern((k,))) for k in _SEM_AND[a])
+/*Q*/    operands.update(_sem_key(_sem_intern((k,))) for k in _SEM_AND[b])
+/*Q*/    return _sem_intern(tuple(_SEM_AND[o.id][0] for o in operands))
+/*Q*/
+/*Q*/
+/*Q*/class _SemKey:
+/*Q*/    """Context id as an operand of ANTLR's AND and OR, hashed as ANTLR's
+/*Q*/    Predicate (a context of one predicate: its rule index, its predicate
+/*Q*/    index and whether it is context dependent) or AND (of more: its
+/*Q*/    operands in order, then the string "AND") is, so that a set of keys
+/*Q*/    added in ANTLR's order iterates in the order ANTLR's set does. A
+/*Q*/    context has one key (see _sem_key), which equals only itself, as an
+/*Q*/    operand equals only an operand of the same context in ANTLR's."""
+/*Q*/
+/*Q*/    __slots__ = ("id", "h")
+/*Q*/
+/*Q*/    def __init__(self, i):
+/*Q*/        self.id = i
+/*Q*/        ks = _SEM_AND[i]
+/*Q*/        if len(ks) == 1:
+/*Q*/            k = ks[0]
+/*Q*/            self.h = hash((_PRED_RULE[k], _PRED_INDEX[k], bool(_PRED_CTXDEP[k])))
+/*Q*/        else:
+/*Q*/            h = 0
+/*Q*/            for k in ks:
+/*Q*/                h = hash((h, _sem_key(_sem_intern((k,)))))
+/*Q*/            self.h = hash((h, "AND"))
+/*Q*/
+/*Q*/    def __hash__(self):
+/*Q*/        return self.h
+/*Q*/
+/*Q*/
+/*Q*/_SEM_KEYS = {}
+/*Q*/
+/*Q*/
+/*Q*/def _sem_key(i):
+/*Q*/    """The key of context i (see _SemKey)."""
+/*Q*/    key = _SEM_KEYS.get(i)
+/*Q*/    if key is None:
+/*Q*/        key = _SEM_KEYS.setdefault(i, _SemKey(i))
+/*Q*/    return key
 
 
 def _merge(a, b, wildcard):
@@ -488,6 +541,9 @@ def _finished_entry_rule(items):
 /*P*/    out = []
 /*P*/    needs = False
 /*P*/    for a in sorted({c[1] for c in items}):
+/*Q*/        # ANTLR's orContext, over the alternative's configurations in turn:
+/*Q*/        # the first context alone, then a set of the operands so far and
+/*Q*/        # the next, in its order (see _SemKey).
 /*P*/        sems = []
 /*P*/        for c in items:
 /*P*/            if c[1] != a:
@@ -495,8 +551,15 @@ def _finished_entry_rule(items):
 /*P*/            if not c[5]:
 /*P*/                sems = None
 /*P*/                break
-/*P*/            if c[5] not in sems:
-/*P*/                sems.append(c[5])
+/*q*/            if c[5] not in sems:
+/*q*/                sems.append(c[5])
+/*Q*/            if sems:
+/*Q*/                operands = set()
+/*Q*/                operands.update(_sem_key(x) for x in sems)
+/*Q*/                operands.add(_sem_key(c[5]))
+/*Q*/                sems = [o.id for o in operands]
+/*Q*/            else:
+/*Q*/                sems = [c[5]]
 /*P*/        if sems is not None:
 /*P*/            needs = True
 /*P*/        out.append((a, None if sems is None else [_SEM_AND[x] for x in sems]))

@@ -2075,15 +2075,41 @@ rule's loop entry (ANTLR's `canDropLoopEntryEdgeInLeftRecursiveRule` checks
 fixed shapes that an action breaks), which Quint's grammar, with an action
 ending a binary alternative, showed.
 
+**The order of a conjunction or disjunction.** Where SLL prediction
+evaluates the predicates a configuration collected (a conjunction, ANTLR's
+`AND`) or an alternative's configurations together (a disjunction, `OR`),
+it stops at the first that fails (`AND`) or holds (`OR`), so with
+predicates that have side effects the order shows. Each of ANTLR's runtimes
+keeps the operands in a hash set of its own, built from the operands so far
+and the next (a predicate's hash code is that of its rule index, its
+predicate index, which is ANTLR's number of it among the parser's
+predicates and precedence predicates, and whether it reads attributes), and
+evaluates them in the set's order. galop's parsers take that order where it
+is the same from one run to the next:
+
+| Target | ANTLR's runtime keeps the operands in | galop |
+|--------|----------------------------------------|-------|
+| Java | a `java.util.HashSet`; `Predicate.hashCode` is a MurmurHash, `AND.hashCode` the object's identity | the set's order (`_PredKey`), but for a disjunction that holds a conjunction: configuration order (see [Running it (Java)](#code-in-parser-rules)) |
+| TypeScript | the `antlr4` package's `misc/HashSet.js` (4.13.2): 16 buckets, doubled past three quarters, by `HashCode` of the predicate, iterated by bucket, then in the order added; `AND`'s hash code hashes the string `"AND"`, whose hash is seeded by `Math.random()` when the runtime loads | the set's order (`_inSetOrder`, `_predHash`), but for a disjunction that holds a conjunction: configuration order |
+| Python | a Python `set`; `Predicate.__hash__` hashes the tuple of its numbers, `AND.__hash__` its operands and the string `"AND"`, whose hash changes with `PYTHONHASHSEED` | the set's order, a disjunction that holds a conjunction included: galop builds a `set` of keys hashed as ANTLR's operands (`_SemKey`), so in the same interpreter it has the order ANTLR's parser would have there |
+| Go | a `JStore`, a Go map of hash codes, whose `Values()` come in map order, random on each call | ascending predicate number, one of the orders ANTLR's runtime can take (see below) |
+
+The `antlr4` package before 4.13.2 kept a hash set's operands in the order
+they were added; galop follows 4.13.2, which `//differential/typescript`
+pins. ANTLR's Java runtime's order of a disjunction that holds a
+conjunction, and its JavaScript runtime's, change from one run to the
+next, and the Go runtime's every order does: galop cannot match them run for
+run. The code differential tests of the Java, TypeScript and Python targets
+(`Code.g4`'s `ord`, `ors` and, for Python, `orh` statements) record each
+predicate's evaluation, on samples whose order is not the predicates'
+ascending order.
+
 **Differences from ANTLR.** How often a predicate is evaluated can differ:
-ANTLR's closure order and busy set are not galop's, and ANTLR's Go and
-JavaScript runtimes evaluate the predicates of a conjunction in the order
-of a hash set. galop's Java parser takes the order of ANTLR's Java
-runtime's hash set, from the predicates' ANTLR numbers (`_PRED_INDEX`) and
-their hash (`_PredKey`), but for a disjunction that holds a conjunction
-(see [Code in parser rules](#code-in-parser-rules), Running it (Java)).
-Predicates with side effects can therefore see different counts; the
-checks below found none in their grammars.
+ANTLR's closure order and busy set are not galop's. A precedence predicate
+is evaluated where the closure meets it (see above), where ANTLR may conjoin
+it with the configuration's predicates and evaluate it among them; it reads
+no state an action changes. Predicates with side effects can therefore see
+different counts; the checks below found none in their grammars.
 
 **ANTLR's Go runtime is not deterministic here.** It builds a combined
 predicate (`NewOR`, `NewAND`) from a map, so the operands come in map order,

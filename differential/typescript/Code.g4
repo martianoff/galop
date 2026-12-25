@@ -57,6 +57,12 @@ adjacent(): boolean {
   return a != null && b != null && a.stop + 1 === b.start;
 }
 
+/** tp records that predicate i was evaluated, and returns r. */
+tp(i: number, r: boolean): boolean {
+  tr("tp", i, r);
+  return r;
+}
+
 /** where describes the parser's position: its state, rule and next token. */
 where(): string {
   const t = this.getCurrentToken();
@@ -108,7 +114,19 @@ stmt[d: number] returns [n: number = 0]
     | 'dsix' ce 'end' ';' # DSix
     | 'deep' {$d > 1}? ID ';' { this.notifyErrorListeners("deep z " + $d); } # Deep
     | 'yell' ID ';' { if ($ID.text === "bad") { this.notifyErrorListeners("bad y", $ID, null); } } # Yell
+    | 'ord' (oa | ID) ';' # Ord
+    | 'ors' (og | ID) ';' # Ors
     ;
+
+// Ord's decision conjoins oa's, ob's and oc's predicates, and Ors's
+// disjoins og's: ANTLR's AND and OR evaluate their operands in the order of
+// a hash set of its JavaScript runtime, which tp's trace shows (ob's, oa's,
+// oc's; og's second, first, third: the order of the predicates' hash codes,
+// from their rule and ANTLR's number of them, which the rules' order sets).
+og : {this.tp(4, false)}? ID | {this.tp(5, this.plus)}? ID | {this.tp(6, false)}? ID ;
+oa : {this.tp(1, this.plus)}? ob ;
+ob : {this.tp(2, true)}? oc ;
+oc : {this.tp(3, !this.plus)}? ID ;
 
 name[d: number] returns [size: number]
 @init { tr("name init", $d); }

@@ -60,6 +60,11 @@ def adjacent(self):
     b = self.getTokenStream().LT(1)
     return a is not None and b is not None and a.stop + 1 == b.start
 
+def tp(self, i, r):
+    """Records that predicate i was evaluated, and returns r."""
+    tr("tp", i, r)
+    return r
+
 def where(self):
     """The position of the parser: its state, rule and next token."""
     t = self.getCurrentToken()
@@ -128,7 +133,24 @@ tr("call", $name.text, $name.size, None if $name.stop is None else $name.stop.te
 if $ID.text == "bad":
     self.notifyErrorListeners("bad y", $ID, None)
 } # Yell
+    | 'ord' (oa | ID) ';' # Ord
+    | 'ors' (og | ID) ';' # Ors
+    | 'orh' (oh | ID) ';' # Orh
     ;
+
+// Ord's decision conjoins oa's, ob's and oc's predicates, Ors's disjoins
+// og's, and Orh's disjoins a conjunction of two of oh's and its third:
+// ANTLR's AND and OR evaluate their operands in the order of a Python set,
+// which tp's trace shows (ob's, oc's, oa's; og's second, third, first). A
+// predicate's hash code is that of its rule and ANTLR's number of it, which
+// the rules' order sets; a conjunction's hashes the string "AND" too, whose
+// hash code changes from one process to the next (PYTHONHASHSEED), so Orh's
+// order does.
+og : {self.tp(4, False)}? ID | {self.tp(5, self.plus)}? ID | {self.tp(6, False)}? ID ;
+oh : ({self.tp(7, False)}? {self.tp(8, True)}? | {self.tp(9, self.plus)}?) ID ;
+oa : {self.tp(1, self.plus)}? ob ;
+ob : {self.tp(2, True)}? oc ;
+oc : {self.tp(3, not self.plus)}? ID ;
 
 name[d] returns [size]
 @init {tr("name init", $d)}

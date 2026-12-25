@@ -20,7 +20,10 @@ package typescript
 // a predicate kind 5, whose arg is its number. Lines marked /*P*/ are only in
 // the parser of a grammar with code (see variant), and lines marked /*p*/
 // only in the others, which get the predictor they got before code was
-// supported.
+// supported. Of a code grammar's, lines marked /*Q*/ are only in the parser
+// of one with semantic predicates, which evaluates a conjunction's and a
+// disjunction's in ANTLR's runtime's order, and lines marked /*q*/ only in
+// the others.
 val predictTemplate = `
 const _EMPTY_RET = 0x7fffffff;
 
@@ -64,13 +67,21 @@ function _hasEmptyPath(ctx: number): boolean {
 /*P*/
 /*P*/// Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
 /*P*/// which keeps each operand once), interned so that equal contexts have
-/*P*/// equal ids: _SEM_AND[id] holds a context's predicate numbers, ascending.
-/*P*/// Context 0 is ANTLR's NONE. Prediction only conjoins them; where it decides,
-/*P*/// it disjoins an alternative's contexts as a list (see _predAlts).
+/*q*/// equal ids: _SEM_AND[id] holds a context's predicate numbers, ascending.
+/*q*/// Context 0 is ANTLR's NONE. Prediction only conjoins them; where it decides,
+/*q*/// it disjoins an alternative's contexts as a list (see _predAlts).
+/*Q*/// equal ids: _SEM_AND[id] holds a context's predicate numbers, in the order
+/*Q*/// ANTLR's AND holds and evaluates them (see _and). Context 0 is ANTLR's
+/*Q*/// NONE. Prediction only conjoins them; where it decides, it disjoins an
+/*Q*/// alternative's contexts as a list (see _predAlts).
 /*P*/const _SEM_AND: number[][] = [[]];
 /*P*/const _SEM_ID = new Map<string, number>([["", 0]]);
 /*P*/
-/*P*/// _and is ANTLR's SemanticContext.andContext of contexts a and b.
+/*q*/// _and is ANTLR's SemanticContext.andContext of contexts a and b.
+/*Q*/// _and is ANTLR's SemanticContext.andContext of contexts a and b. ANTLR's
+/*Q*/// AND puts a's operands, then b's, in a HashSet of its JavaScript runtime
+/*Q*/// and evaluates them in its order, which the predicates' hash codes decide;
+/*Q*/// so does _and (see _inSetOrder).
 /*P*/function _and(a: number, b: number): number {
 /*P*/  if (a === 0 || a === b) {
 /*P*/    return b;
@@ -78,7 +89,8 @@ function _hasEmptyPath(ctx: number): boolean {
 /*P*/  if (b === 0) {
 /*P*/    return a;
 /*P*/  }
-/*P*/  const and = Array.from(new Set(_SEM_AND[a].concat(_SEM_AND[b]))).sort((x, y) => x - y);
+/*q*/  const and = Array.from(new Set(_SEM_AND[a].concat(_SEM_AND[b]))).sort((x, y) => x - y);
+/*Q*/  const and = _inSetOrder(_SEM_AND[a].concat(_SEM_AND[b]));
 /*P*/  const key = and.join(",");
 /*P*/  let id = _SEM_ID.get(key);
 /*P*/  if (id === undefined) {
@@ -99,6 +111,76 @@ function _hasEmptyPath(ctx: number): boolean {
 /*P*/  }
 /*P*/  return id;
 /*P*/}
+/*Q*/
+/*Q*/// _inSetOrder is the predicates ks, each once, in the order a HashSet of
+/*Q*/// ANTLR's JavaScript runtime (4.13.2, misc/HashSet.js) iterates them when
+/*Q*/// they are added in turn: in buckets by hash code, 16 at first and twice as
+/*Q*/// many each time an add finds more than three quarters of them used, in
+/*Q*/// bucket order, and in the order they were added within a bucket.
+/*Q*/function _inSetOrder(ks: readonly number[]): number[] {
+/*Q*/  let buckets: (number[] | undefined)[] = new Array(16);
+/*Q*/  let count = 0;
+/*Q*/  for (const k of ks) {
+/*Q*/    if (count > Math.floor(buckets.length * 0.75)) {
+/*Q*/      const old = buckets;
+/*Q*/      buckets = new Array(old.length * 2);
+/*Q*/      for (const b of old) {
+/*Q*/        for (const o of b ?? []) {
+/*Q*/          const slot = _predHash(o) & (buckets.length - 1);
+/*Q*/          const nb = buckets[slot];
+/*Q*/          if (nb === undefined) {
+/*Q*/            buckets[slot] = [o];
+/*Q*/          } else {
+/*Q*/            nb.push(o);
+/*Q*/          }
+/*Q*/        }
+/*Q*/      }
+/*Q*/    }
+/*Q*/    const slot = _predHash(k) & (buckets.length - 1);
+/*Q*/    const b = buckets[slot];
+/*Q*/    if (b === undefined) {
+/*Q*/      buckets[slot] = [k];
+/*Q*/      count++;
+/*Q*/    } else if (!b.includes(k)) {
+/*Q*/      b.push(k);
+/*Q*/      count++;
+/*Q*/    }
+/*Q*/  }
+/*Q*/  const out: number[] = [];
+/*Q*/  for (const b of buckets) {
+/*Q*/    out.push(...(b ?? []));
+/*Q*/  }
+/*Q*/  return out;
+/*Q*/}
+/*Q*/
+/*Q*/const _PRED_HASH: number[] = [];
+/*Q*/
+/*Q*/// _predHash is predicate k's hash code in ANTLR's JavaScript runtime: its
+/*Q*/// Predicate's updateHashCode (rule index, predicate index, whether it is
+/*Q*/// context dependent) through misc/HashCode.js, whose arithmetic, partly
+/*Q*/// in floating point, is kept as it is.
+/*Q*/function _predHash(k: number): number {
+/*Q*/  let h = _PRED_HASH[k];
+/*Q*/  if (h === undefined) {
+/*Q*/    let hash = 0;
+/*Q*/    for (const value of [_PRED_RULE[k], _PRED_INDEX[k], _PRED_CTXDEP[k]]) {
+/*Q*/      let v = value * 0xCC9E2D51;
+/*Q*/      v = (v << 15) | (v >>> 17);
+/*Q*/      v = v * 0x1B873593;
+/*Q*/      hash = hash ^ v;
+/*Q*/      hash = (hash << 13) | (hash >>> 19);
+/*Q*/      hash = hash * 5 + 0xE6546B64;
+/*Q*/    }
+/*Q*/    hash = hash ^ (3 * 4);
+/*Q*/    hash = hash ^ (hash >>> 16);
+/*Q*/    hash = hash * 0x85EBCA6B;
+/*Q*/    hash = hash ^ (hash >>> 13);
+/*Q*/    hash = hash * 0xC2B2AE35;
+/*Q*/    h = hash ^ (hash >>> 16);
+/*Q*/    _PRED_HASH[k] = h;
+/*Q*/  }
+/*Q*/  return h;
+/*Q*/}
 
 // _merge is ANTLR's PredictionContext.merge; wildcard is rootIsWildcard (SLL).
 function _merge(a: number, b: number, wildcard: boolean): number {
@@ -683,14 +765,27 @@ function _finishedEntryRule(items: readonly _Config[]): number {
 /*P*/        sems = null;
 /*P*/        break;
 /*P*/      }
-/*P*/      if (!sems.includes(c.sem)) {
-/*P*/        sems.push(c.sem);
-/*P*/      }
+/*q*/      if (!sems.includes(c.sem)) {
+/*q*/        sems.push(c.sem);
+/*q*/      }
+/*Q*/      sems.push(c.sem);
 /*P*/    }
-/*P*/    if (sems !== null) {
-/*P*/      needs = true;
+/*q*/    if (sems !== null) {
+/*q*/      needs = true;
+/*Q*/    if (sems === null) {
+/*Q*/      out.push([a, null]);
+/*Q*/      continue;
 /*P*/    }
-/*P*/    out.push([a, sems === null ? null : sems.map((x) => _SEM_AND[x])]);
+/*q*/    out.push([a, sems === null ? null : sems.map((x) => _SEM_AND[x])]);
+/*Q*/    needs = true;
+/*Q*/    // ANTLR's OR holds its operands in a HashSet too: where each is one
+/*Q*/    // predicate, galop takes its order (see _inSetOrder). A conjunction's
+/*Q*/    // hash code hashes the string "AND", whose hash code is seeded at random
+/*Q*/    // when ANTLR's runtime loads, so ANTLR's order of an OR with one varies
+/*Q*/    // from run to run; galop keeps the configurations' order there.
+/*Q*/    out.push([a, sems.every((x) => _SEM_AND[x].length === 1)
+/*Q*/      ? _inSetOrder(sems.map((x) => _SEM_AND[x][0])).map((k) => [k])
+/*Q*/      : Array.from(new Set(sems)).map((x) => _SEM_AND[x])]);
 /*P*/  }
 /*P*/  return needs ? out : null;
 /*P*/}
