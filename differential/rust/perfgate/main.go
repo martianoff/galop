@@ -4,9 +4,10 @@
 // rules of the other gates (see docs/FUZZ_AND_PERF.md).
 //
 // Usage: perfgate -judge=<perfjudge> -baseline=<file> [-json=<file>]
-// [-update=<path>] [-enforce] [-rounds=N] <workload>..., each workload four
-// arguments: its name, the ANTLR lexer (a key of lexers), the Rust lexer's
-// bench program (bench.rs, by runfiles location) and the inputs:
+// [-update=<path>] [-enforce] [-rounds=N] -workload=<w>..., each workload
+// four comma-separated fields: its name, the ANTLR lexer (a key of lexers),
+// the Rust lexer's bench program (bench.rs, by runfiles location) and the
+// inputs:
 // "json:<rloc>" (a JSON array of strings), "join:<bytes>:<n>:<rloc>" (n
 // inputs of about that many bytes joined from them with OR) or
 // "nth:<n>:<rloc>" (every nth file of a corpus manifest).
@@ -67,6 +68,22 @@ var (
 	coldIn   = flag.String("cold_inputs", "", "internal: the inputs of -cold")
 )
 
+// workloads are the -workload flags, each name,lexer,bench,inputs. A flag
+// rather than positional arguments, so that flags bazel run appends after
+// the BUILD file's arguments are still parsed.
+var workloads [][]string
+
+func init() {
+	flag.Func("workload", "a workload: name,lexer,bench,inputs (repeatable)", func(v string) error {
+		f := strings.Split(v, ",")
+		if len(f) != 4 {
+			return fmt.Errorf("a workload has four comma-separated fields, got %q", v)
+		}
+		workloads = append(workloads, f)
+		return nil
+	})
+}
+
 const (
 	sample   = 50 * time.Millisecond
 	coldRuns = 7
@@ -90,9 +107,8 @@ func main() {
 }
 
 func run() int {
-	args := flag.Args()
-	if len(args)%4 != 0 {
-		check(fmt.Errorf("workloads take four arguments each, got %d", len(args)))
+	if flag.NArg() != 0 || len(workloads) == 0 {
+		check(fmt.Errorf("want one or more -workload flags and no arguments, got %d workloads and arguments %q", len(workloads), flag.Args()))
 	}
 	b, err := perf.ReadBaseline(corpus.Locate(*baseline))
 	check(err)
@@ -100,8 +116,8 @@ func run() int {
 	dir, err := os.MkdirTemp("", "perfgate-rust-")
 	check(err)
 	defer os.RemoveAll(dir)
-	for i := 0; i < len(args); i += 4 {
-		name, key, bench, spec := args[i], args[i+1], corpus.Locate(args[i+2]), args[i+3]
+	for _, wl := range workloads {
+		name, key, bench, spec := wl[0], wl[1], corpus.Locate(wl[2]), wl[3]
 		newLexer, ok := lexers[key]
 		if !ok {
 			check(fmt.Errorf("no ANTLR lexer %q", key))
