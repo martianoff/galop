@@ -960,6 +960,10 @@ runtime builds them; and the parser members the code calls are there
 (`this._input` with `LT`, `LA`, `getText` and the hidden tokens,
 `this._ctx`, `this.state`, `getCurrentToken`, `notifyErrorListeners`,
 `precpred`, `getInvokingContext`, ...), with ANTLR's `Token` and `Interval`.
+A local variable one action declares is in scope in the code after it, and
+the code names the rule's arguments bare, as in ANTLR's rule method; such a
+local named inside a function or a class, or declared with `var`, is error
+505 (see [design](docs/DESIGN.md#code-in-parser-rules)).
 Predicates are evaluated where ANTLR's JavaScript runtime evaluates them.
 `new ExprParser(tokens).parseProg(args)` runs the code and returns the
 tree's root (`parser.result` is ANTLR's context); a module function

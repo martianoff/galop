@@ -56,8 +56,28 @@ func (e penv) sllCode(rule int) int {
     else 0
 }
 
+// codeEnv is what translating a code grammar's code reads: the grammar, its
+// parser network and its rules.
+struct codeEnv(g g4.Grammar, parser atn.ATN, rules Array[atn.RuleIR])
+
+// ce is e's codeEnv.
+func (e penv) ce() codeEnv = codeEnv(e.code.Get(), e.parser, e.rules)
+
 // grammarRule is the grammar's parser rule of rule index i.
-func (e penv) grammarRule(i int) g4.Rule = e.code.Get().Rules.Filter((r) => !r.IsLexer()).Get(i)
+func (c codeEnv) grammarRule(i int) g4.Rule = c.g.Rules.Filter((r) => !r.IsLexer()).Get(i)
+
+func (e penv) grammarRule(i int) g4.Rule = e.ce().grammarRule(i)
+
+// recursive says whether rule index is a rewritten left-recursive rule.
+func (c codeEnv) recursive(index int) bool = c.rules.Get(index).Rewrite.IsDefined()
+
+func (e penv) codeScope(rule int, alt int) g4.AltScope = e.ce().codeScope(rule, alt)
+
+func (e penv) altClass(rule int, alt int) string = e.ce().altClass(rule, alt)
+
+func (e penv) tsCode(rule int, scope g4.AltScope, cls string, text string) string = e.ce().tsCode(rule, scope, cls, text)
+
+func (e penv) siteCode(c atn.CodeSite, text string) string = e.ce().siteCode(c, text)
 
 // ParserClass is the name of a code grammar's parser class, ANTLR's: the
 // grammar's name, with `Parser` added to a combined grammar's.
@@ -86,9 +106,10 @@ val contextMembers = ArrayOf(
 // cannot run as ANTLR's TypeScript target does: the superClass,
 // contextSuperClass and TokenLabelType options, whose classes extend or
 // replace ANTLR runtime classes, context classes named like a class of the
-// runtime, and rule attributes named like a member of a context (`depth`),
-// whose class TypeScript would reject, as it rejects ANTLR's.
-func codeProblems(g g4.Grammar, rules Array[atn.RuleIR]) Array[string] {
+// runtime, rule attributes named like a member of a context (`depth`),
+// whose class TypeScript would reject, as it rejects ANTLR's, and locals the
+// code shares across actions in a way galop cannot keep (see keepTsLocals).
+func codeProblems(g g4.Grammar, a atn.ATN, rules Array[atn.RuleIR]) Array[string] {
     val options = ArrayOf("superClass", "contextSuperClass", "TokenLabelType").Filter((o) => g.Options.Exists(_.Name == o))
     val parserRules = g.Rules.Filter((r) => !r.IsLexer())
     val clashes = rules.FlatMap((r) => ArrayOf(r.Name).AppendAll(codegen.AltLabels(r)))
@@ -98,25 +119,49 @@ func codeProblems(g g4.Grammar, rules Array[atn.RuleIR]) Array[string] {
         When(options.NonEmpty(), s"the ${options.MkString(", ")} option${if (options.Size() > 1) "s are" else " is"} not supported: the classes it names extend ANTLR's runtime"),
         When(clashes.NonEmpty(), s"context classes named like a class of the runtime: ${clashes.Map(ContextClass).MkString(", ")}"),
         When(members.NonEmpty(), s"rule attributes named like a member of a rule context: ${members.MkString(", ")}"),
-    ).Collect((o) => o)
+    ).Collect((o) => o).AppendAll(rulesLocals(codeEnv(g, a, rules)).FlatMap(_.Problems))
 }
+
+// pieces are rule's pieces of code, as ANTLR's rule method runs them (see
+// keepTsLocals and codegen.RulePieces), with whether each may run more than
+// once in one invocation of the rule (in a loop, or in a left-recursive
+// rule). It is None where galop cannot place the rule's actions or
+// predicates.
+func (c codeEnv) pieces(rule int) Option[Tuple[Array[codegen.CodePiece], Array[bool]]] {
+    val r = c.grammarRule(rule)
+    val cls = ContextClass(c.rules.Get(rule).Name)
+    val loops = codegen.NodeLoops(r)
+    codegen.RulePieces(r, rule, c.parser, callSites(c), codegen.PieceCode(
+        (body) => c.tsCode(rule, g4.RuleScope(r), cls, body),
+        (site, text) => c.siteCode(site, text),
+        (k) => c.tsCode(rule, c.codeScope(rule, k.Alt), c.altClass(rule, k.Alt), k.Args.Text),
+    )).Map((ps) => (ps, ps.Map((p) => p.Key != "i" && p.Key != "z" && (c.recursive(rule) || loops.GetOption(p.Order).GetOrElse(false)))))
+}
+
+// rulesLocals is each rule's tsLocals (see keepTsLocals), or the problem of
+// a rule whose code galop cannot place.
+func rulesLocals(c codeEnv) Array[tsLocals] = c.rules.Map((ir) => c.pieces(ir.Index) match {
+    case Some(pr) => keepTsLocals(ir.Name, pr.V1, pr.V2, c.ruleArgs(ir.Index).Map((d) => (antlrName(d.Name), attrType(d))))
+    case None() => tsLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
+        ArrayOf(s"galop cannot place the code of rule ${ir.Name} in its alternatives"))
+})
 
 // codeScope is the scope code at a site of rule index rule, in outer
 // alternative alt, resolves against: a left-recursive rule's whole rewrite,
 // or the alternative's.
-func (e penv) codeScope(rule int, alt int) g4.AltScope {
-    val r = e.grammarRule(rule)
-    if (e.recursive(rule)) g4.ScopeOfRecursive(r) else g4.ScopeOfAlt(r.Alts.Get(if (alt < 0) 0 else alt))
+func (c codeEnv) codeScope(rule int, alt int) g4.AltScope {
+    val r = c.grammarRule(rule)
+    if (c.recursive(rule)) g4.ScopeOfRecursive(r) else g4.ScopeOfAlt(r.Alts.Get(if (alt < 0) 0 else alt))
 }
 
 // labeledRule says whether rule (its index) has labeled alternatives: ANTLR's
 // code then casts localctx to the context class of the code's alternative.
-func (e penv) labeledRule(rule int) bool = codegen.AltLabels(e.rules.Get(rule)).NonEmpty()
+func (c codeEnv) labeledRule(rule int) bool = codegen.AltLabels(c.rules.Get(rule)).NonEmpty()
 
 // altClass is the context class of outer alternative alt of rule: its
 // label's, or the rule's.
-func (e penv) altClass(rule int, alt int) string {
-    val r = e.grammarRule(rule)
+func (c codeEnv) altClass(rule int, alt int) string {
+    val r = c.grammarRule(rule)
     r.Alts.GetOption(alt).FlatMap(_.Label) match {
         case Some(l) => ContextClass(l)
         case None() => ContextClass(r.Name)
@@ -125,19 +170,19 @@ func (e penv) altClass(rule int, alt int) string {
 
 // typedCtx is ANTLR's typedContext for code whose context class is cls, in
 // rule: localctx, cast to cls in a rule with labeled alternatives.
-func (e penv) typedCtx(rule int, cls string) string = if (e.labeledRule(rule)) s"(localctx as $cls)" else "localctx"
+func (c codeEnv) typedCtx(rule int, cls string) string = if (c.labeledRule(rule)) s"(localctx as $cls)" else "localctx"
 
 // tsCode is code of rule index rule, in scope, whose context class is cls,
 // with its attribute references translated as ANTLR's TypeScript target
 // translates them.
-func (e penv) tsCode(rule int, scope g4.AltScope, cls string, text string) string =
-    g4.ResolveCode(e.code.Get(), e.grammarRule(rule), scope, text).Map((c) => e.tsChunk(rule, scope, cls, c)).MkString("")
+func (e codeEnv) tsCode(rule int, scope g4.AltScope, cls string, text string) string =
+    g4.ResolveCode(e.g, e.grammarRule(rule), scope, text).Map((c) => e.tsChunk(rule, scope, cls, c)).MkString("")
 
 // labelField is the field of label or implicit label l (`_ID`) in scope.
 func labelField(scope g4.AltScope, l string) string =
     if (scope.Labels.Exists(_.Name == l)) "_" + antlrName(l) else "_" + antlrName(strings.TrimPrefix(l, "_"))
 
-func (e penv) tsChunk(rule int, scope g4.AltScope, cls string, c g4.CodeChunk) string {
+func (e codeEnv) tsChunk(rule int, scope g4.AltScope, cls string, c g4.CodeChunk) string {
     val ctx = e.typedCtx(rule, cls)
     val field = (l string) => ctx + "." + labelField(scope, l)
     c match {
@@ -188,7 +233,7 @@ func (e penv) tsChunk(rule int, scope g4.AltScope, cls string, c g4.CodeChunk) s
 }
 
 // siteCode is code at site c, translated in its alternative's scope.
-func (e penv) siteCode(c atn.CodeSite, text string) string =
+func (e codeEnv) siteCode(c atn.CodeSite, text string) string =
     e.tsCode(c.Rule, e.codeScope(c.Rule, c.Alt), e.altClass(c.Rule, c.Alt), text)
 
 // predInfo is a semantic predicate and its fail option's value, if any.
@@ -299,7 +344,7 @@ struct labelSetter(State int, Class string, Fields Array[string], List Option[st
 // by the grammar's token index) is not declared.
 func labelSetters(e penv) Array[labelSetter] {
     val a = e.parser
-    val args = callSites(e)
+    val args = callSites(e.ce())
     a.States.FlatMap((st) => {
         val rule = st.Rule
         val alt = a.OuterAlts.Get(st.Id)
@@ -363,8 +408,10 @@ func classFields(e penv) HashMap[string, Array[fieldDecl]] {
 func attrType(d g4.AttrDecl) string = if (strings.TrimSpace(d.Type) == "") "any" else strings.TrimSpace(d.Type)
 
 // ruleArgs are the arguments rule (its index) declares.
-func (e penv) ruleArgs(rule int) Array[g4.AttrDecl] =
-    e.grammarRule(rule).Args().Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]())
+func (e penv) ruleArgs(rule int) Array[g4.AttrDecl] = e.ce().ruleArgs(rule)
+
+func (c codeEnv) ruleArgs(rule int) Array[g4.AttrDecl] =
+    c.grammarRule(rule).Args().Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]())
 
 // contextClasses are the context classes, as ANTLR's StructDecl and
 // AltLabelStructDecl declare them: a rule's, with its arguments, return
@@ -435,8 +482,8 @@ func nameList(names Array[Option[string]]) string {
 }
 
 // caseBlock is a switch case that runs body with localctx, typed cls, the
-// context ctx.
-func caseBlock(key string, cls string, body string) string = caseOn(key, "ctx", cls, body)
+// context _galopCtx.
+func caseBlock(key string, cls string, body string) string = caseOn(key, "_galopCtx", cls, body)
 
 // caseOn is a switch case that runs body with localctx, typed cls, the
 // context in variable v.
@@ -455,27 +502,43 @@ func parserClass(e penv) string {
     val tokens = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => s"  public static readonly ${vocab.Name(t)} = $t;")
     val literal = ArrayTabulate(vocab.MaxType() + 1, (t) => if (t == 0) None[string]() else vocab.LiteralNameUTF16(t))
     val symbolic = ArrayTabulate(vocab.MaxType() + 1, (t) => if (t == 0 || vocab.Implicit.Get(t)) None[string]() else Some(vocab.Name(t)))
-    val actions = a.Codes.Filter((c) => !c.Predicate).ZipWithIndex().Map((ci) =>
-        caseBlock(s"${ci.V2}", ContextClass(e.rules.Get(ci.V1.Rule).Name), "      " + e.siteCode(ci.V1, ci.V1.Body) + "\n      break;"))
+    val locals = rulesLocals(e.ce())
+    // frame declares _galopF, the frame of rule's kept locals, where piece
+    // key of rule reads them; text is the piece's text with them, or orig.
+    val frame = (rule int, key string) =>
+        if (locals.Get(rule).Texts.Contains(key)) s"      const _galopF = _galopL as _GalopLocals$rule;\n" else ""
+    val text = (rule int, key string, orig string) => locals.Get(rule).Texts.GetOrElse(key, orig)
+    val actions = codegen.NumberedCodes(a, false).Map((ci) => {
+        val (site, n) = ci
+        caseBlock(s"$n", ContextClass(e.rules.Get(site.Rule).Name),
+            frame(site.Rule, s"a$n") + "      " + text(site.Rule, s"a$n", e.siteCode(site, site.Body)) + "\n      break;")
+    })
     val preds = predicateInfo(g, a)
     val tests = preds.ZipWithIndex().Map((pi) =>
         caseBlock(s"${pi.V2}", ruleCls(pi.V1.Site.Rule), s"      return (${e.siteCode(pi.V1.Site, pi.V1.Site.Body)});"))
+    val checks = preds.ZipWithIndex().Collect({ case (pi, k) if locals.Get(pi.Site.Rule).Texts.Contains(s"p$k") =>
+        caseBlock(s"$k", ruleCls(pi.Site.Rule), frame(pi.Site.Rule, s"p$k") + s"      return (${text(pi.Site.Rule, s"p$k", "")});") })
     val fails = preds.ZipWithIndex().Collect({ case (pi, k) if pi.Fail.IsDefined() =>
-        caseBlock(s"$k", ruleCls(pi.Site.Rule), s"      return ${failMessage(pi.Fail, (c) => e.siteCode(pi.Site, c))};") })
-    val ruleAction = (name string) => e.rules.Collect((ir) => {
+        caseBlock(s"$k", ruleCls(pi.Site.Rule),
+            frame(pi.Site.Rule, s"f$k") + s"      return ${failMessage(pi.Fail, (c) => text(pi.Site.Rule, s"f$k", e.siteCode(pi.Site, c)))};") })
+    val ruleAction = (name string, key string) => e.rules.Collect((ir) => {
         val r = e.grammarRule(ir.Index)
-        r.Actions().Find(_.Name == name).Map((act) =>
-            caseBlock(s"${ir.Index}", ruleCls(ir.Index), "      " + e.tsCode(ir.Index, g4.RuleScope(r), ruleCls(ir.Index), act.Body) + "\n      break;"))
+        r.Actions().Find(_.Name == name).Map((act) => caseBlock(s"${ir.Index}", ruleCls(ir.Index),
+            frame(ir.Index, key) + "      " + text(ir.Index, key, e.tsCode(ir.Index, g4.RuleScope(r), ruleCls(ir.Index), act.Body)) + "\n      break;"))
     })
-    val calls = callSites(e).Map((c) => {
+    val calls = callSites(e.ce()).Map((c) => {
         val callee = calleeOf(e, c.State)
-        caseOn(s"${c.State}", "parent", ruleCls(c.Rule),
-            s"      return new ${ruleCls(callee)}(this, parent, invoking, ${e.tsCode(c.Rule, e.codeScope(c.Rule, c.Alt), e.altClass(c.Rule, c.Alt), c.Args.Text)});")
+        caseOn(s"${c.State}", "_galopParent", ruleCls(c.Rule), frame(c.Rule, s"c${c.State}") +
+            s"      return new ${ruleCls(callee)}(this, _galopParent, _galopInvoking, ${text(c.Rule, s"c${c.State}", e.tsCode(c.Rule, e.codeScope(c.Rule, c.Alt), e.altClass(c.Rule, c.Alt), c.Args.Text))});")
     })
+    // A frame starts with the rule's arguments its code names.
+    val newFrames = locals.ZipWithIndex().Collect({ case (l, rule) if l.Fields.NonEmpty() =>
+        s"    case $rule: {\n      const f = new _GalopLocals$rule();\n" +
+            l.Args.Map((fa) => s"      f.${fa.V1} = (_galopCtx as ${ruleCls(rule)}).${fa.V2};\n").MkString("") + "      return f;\n    }" })
     val contexts = e.rules.Map((ir) => {
         val args = e.ruleArgs(ir.Index)
-        if (args.IsEmpty()) s"    case ${ir.Index}:\n      return new ${ruleCls(ir.Index)}(this, parent, invoking);"
-        else s"    case ${ir.Index}: {\n      const a = call === -1 ? this._args : [];\n      return new ${ruleCls(ir.Index)}(this, parent, invoking, " +
+        if (args.IsEmpty()) s"    case ${ir.Index}:\n      return new ${ruleCls(ir.Index)}(this, _galopParent, _galopInvoking);"
+        else s"    case ${ir.Index}: {\n      const a = _galopCall === -1 ? this._args : [];\n      return new ${ruleCls(ir.Index)}(this, _galopParent, _galopInvoking, " +
             args.ZipWithIndex().Map((di) => s"a[${di.V2}] as ${attrType(di.V1)}").MkString(", ") + ");\n    }"
     })
     val alts = e.rules.FlatMap((ir) => codegen.AltLabels(ir).ZipWithIndex().Map((li) =>
@@ -520,7 +583,10 @@ func parserClass(e penv) string {
         fill(codeEntryMethods, "@ENTRY@", EntryName(r.Name), "@RULE@", r.Name, "@CLASS@", node, "@INDEX@", s"${r.Index}",
             "@PARAMS@", params, "@ARGS@", pass)
     }).MkString("\n")
-    ArrayOf(
+    val frames = locals.ZipWithIndex().Collect({ case (l, rule) if l.Fields.NonEmpty() =>
+        s"/** _GalopLocals$rule holds the locals of an invocation of rule ${e.rules.Get(rule).Name} that its code declares in one piece and names in another. */\n" +
+            s"class _GalopLocals$rule {\n" + l.Fields.Map((f) => s"  ${f.V1}!: ${f.V2};\n").MkString("") + "}\n\n" })
+    frames.MkString("") + ArrayOf(
         s"/**\n * $p is the parser of the ${e.grammar} grammar with its code, as ANTLR's TypeScript\n * target generates it: its constants and names, the grammar's @members, and\n * parse<Rule> methods, which run the code as ANTLR's generated parser runs it.\n */",
         s"export class $p extends _CodeParser {",
         tokens.MkString("\n"),
@@ -537,18 +603,26 @@ func parserClass(e penv) string {
         membersCode(g),
         "  constructor(tokens: Tokens | string) {\n    super(tokens);\n  }",
         entries,
-        "  _galopAction(n: number, ctx: ParserRuleContext): void {\n" + sw("n", actions) + "  }",
+        // The grammar's code runs in these, whose parameters are named so
+        // that the names the code uses cannot clash with them. _galopL is the
+        // frame of the rule's kept locals (see keepTsLocals), or null.
+        "  _galopLocals(_galopRule: number, _galopCtx: ParserRuleContext): unknown {\n" + sw("_galopRule", newFrames) + "    return null;\n  }",
         "",
-        "  _galopSempred(k: number, ctx: ParserRuleContext | null): boolean {\n" + sw("k", tests) + "    return true;\n  }",
+        "  _galopAction(_galopN: number, _galopCtx: ParserRuleContext, _galopL: unknown): void {\n" + sw("_galopN", actions) + "  }",
         "",
-        "  _galopFail(k: number, ctx: ParserRuleContext): string | null {\n" + sw("k", fails) + "    return null;\n  }",
+        "  _galopSempred(_galopK: number, _galopCtx: ParserRuleContext | null): boolean {\n" + sw("_galopK", tests) + "    return true;\n  }",
         "",
-        "  _galopInit(rule: number, ctx: ParserRuleContext): void {\n" + sw("rule", ruleAction("init")) + "  }",
+        "  _galopCheck(_galopK: number, _galopCtx: ParserRuleContext, _galopL: unknown): boolean {\n" + sw("_galopK", checks) +
+            "    return this._galopSempred(_galopK, _galopCtx);\n  }",
         "",
-        "  _galopAfter(rule: number, ctx: ParserRuleContext): void {\n" + sw("rule", ruleAction("after")) + "  }",
+        "  _galopFail(_galopK: number, _galopCtx: ParserRuleContext, _galopL: unknown): string | null {\n" + sw("_galopK", fails) + "    return null;\n  }",
         "",
-        "  _galopContext(rule: number, parent: ParserRuleContext | null, invoking: number, call: number): ParserRuleContext {\n" +
-            sw("call", calls) + sw("rule", contexts) + "    throw new Error(\"galop: no rule \" + rule);\n  }",
+        "  _galopInit(_galopRule: number, _galopCtx: ParserRuleContext, _galopL: unknown): void {\n" + sw("_galopRule", ruleAction("init", "i")) + "  }",
+        "",
+        "  _galopAfter(_galopRule: number, _galopCtx: ParserRuleContext, _galopL: unknown): void {\n" + sw("_galopRule", ruleAction("after", "z")) + "  }",
+        "",
+        "  _galopContext(_galopRule: number, _galopParent: ParserRuleContext | null, _galopInvoking: number, _galopCall: number, _galopL: unknown): ParserRuleContext {\n" +
+            sw("_galopCall", calls) + sw("_galopRule", contexts) + "    throw new Error(\"galop: no rule \" + _galopRule);\n  }",
         "",
         "  _galopAlt(rule: number, alt: number, ctx: ParserRuleContext): ParserRuleContext {\n" +
             sw("rule * 65536 + alt", alts) + "    return ctx;\n  }",
@@ -620,37 +694,8 @@ func codeEntries(e penv) string = e.rules.Map((r) => {
         "@ARGS@", args.Map((d) => antlrName(d.Name)).MkString(", "))
 }).MkString("\n")
 
-// callSite is a rule call written with arguments: the state its transition
-// leaves, the calling rule and outer alternative, and the arguments.
-struct callSite(State int, Rule int, Alt int, Args g4.ArgAction)
-
-// callSites pairs each call written with arguments with its state, as the Go
-// target's callSites does: the calls of each outer alternative, in source
-// order, are its rule call states in the order they were built (a binary or
-// suffix alternative of a left-recursive rule drops its leading call).
-func callSites(e penv) Array[callSite] = e.rules.FlatMap((ir) => {
-    val r = e.grammarRule(ir.Index)
-    val calls = e.parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
-        case atn.RuleCall(_, _, _) => true
-        case _ => false
-    }))
-    val located = r.Located()
-    val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
-    val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
-    r.Alts.ZipWithIndex().FlatMap((ai) => {
-        val nodes = ArrayTabulate(sizes.Get(ai.V2), (k) => starts.Get(ai.V2) + k)
-        val dropped = e.recursive(ir.Index) && ai.V1.Elements.HeadOption().Exists((h) => g4.ElementNodes(h).Exists((n) => n match {
-            case g4.RuleRef(name) => name == r.Name
-            case _ => false
-        }))
-        val refs = nodes.Filter((n) => located.Get(n).Element match {
-            case g4.RuleRef(_) => true
-            case _ => false
-        }).Drop(if (dropped) 1 else 0)
-        val states = calls.Filter((st) => e.parser.OuterAlts.Get(st.Id) == ai.V2)
-        refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => callSite(st.Id, ir.Index, ai.V2, r.ArgsOf(n).Get()) })
-    })
-})
+// callSites are the calls written with arguments (see codegen.ArgCalls).
+func callSites(e codeEnv) Array[codegen.ArgCall] = codegen.ArgCalls(e.parser, e.rules, e.grammarRule)
 
 // calleeOf is the rule state s calls.
 func calleeOf(e penv, s int) int = e.parser.States.Get(s).Out.Collect({ case atn.RuleCall(_, r, _) => r }).HeadOption().GetOrElse(-1)
