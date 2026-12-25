@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** the Java target's `antlr` flavor parser. Where it builds ANTLR's
+  contexts without the parser's methods, it now builds them as the parse
+  finishes each node rather than after it; the parse's buffers are reused by
+  the next parse on the same thread; the token stream is read once, without
+  swapping the lexer's error listeners where it has none; and with the default
+  error strategy an input the first pass fails is parsed recovering at once,
+  without an LL pass first. On the Java performance gate it is now faster than
+  ANTLR at its fastest (SLL, then LL) on SigNoz's expressions and the GALA
+  corpus, warm and in a fresh JVM; recovering from syntax errors it is still
+  slower (see the README).
 - **Fixed:** a left-recursive rule with an argument list (`e[int d] : e '+'
   e | INT`, even `e[]`) is now ANTLR's error 169, "rule e is left recursive
   but doesn't conform to a pattern ANTLR can handle", at the rule's name, as

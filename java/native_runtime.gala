@@ -577,27 +577,90 @@ val setsTemplate = `
 // parserTemplate is the parser's state and the helpers every rule uses; the
 // rules' and decisions' methods follow, and close the class.
 val parserTemplate = `
-  // _Parser is the state of one parse. stack holds the follow states of the
-  // rule calls being parsed, for full-context prediction.
-  private static final class _Parser extends _Predictor {
-    // kids[0:nk] are the children of the rules being parsed, innermost last.
+  // _Buffers are the arrays a parse builds its nodes in. Each thread keeps
+  // one set between parses (_BUFFERS), which a parse takes and gives back
+  // once it has copied or read the nodes, so that a short parse allocates
+  // none; a parse that finds them taken, or that grew them past
+  // _KEPT_NODES, uses its own.
+  private static final class _Buffers {
     int[] kids = new int[64];
-    int nk;
     final _Ints labs = new _Ints(16);
     final _Ints rule = new _Ints(64);
     final _Ints alt = new _Ints(64);
     final _Ints start = new _Ints(64);
     final _Ints stop = new _Ints(64);
-    // kidStart and kidList are the nodes' children, as Tree has them.
     final _Ints kidStart = new _Ints(64);
     final _Ints kidList = new _Ints(128);
     final _Ints nodeLabel = new _Ints(64);
     final _Ints tokenLabels = new _Ints(16);
+    final _Ints calls = new _Ints(64);
+    boolean taken;
+  }
+
+  private static final int _KEPT_NODES = 1 << 16;
+
+  private static final ThreadLocal<_Buffers> _BUFFERS = ThreadLocal.withInitial(_Buffers::new);
+
+  // _giveBack gives buffers b back to this thread, if they are its.
+  private static void _giveBack(_Buffers b) {
+    if (b == _BUFFERS.get()) {
+      if (b.kidList.a.length > _KEPT_NODES || b.rule.a.length > _KEPT_NODES) {
+        _BUFFERS.remove();
+      } else {
+        b.taken = false;
+      }
+    }
+  }
+
+  // _takeBuffers is this thread's _Buffers, emptied, or new ones if a parse
+  // has them.
+  private static _Buffers _takeBuffers() {
+    _Buffers b = _BUFFERS.get();
+    if (b.taken) {
+      return new _Buffers();
+    }
+    b.taken = true;
+    b.labs.n = 0;
+    b.rule.n = 0;
+    b.alt.n = 0;
+    b.start.n = 0;
+    b.stop.n = 0;
+    b.kidStart.n = 0;
+    b.kidList.n = 0;
+    b.nodeLabel.n = 0;
+    b.tokenLabels.n = 0;
+    b.calls.n = 0;
+    return b;
+  }
+
+  // _Parser is the state of one parse. stack holds the follow states of the
+  // rule calls being parsed, for full-context prediction.
+  private static final class _Parser extends _Predictor {
+    final _Buffers buf = _takeBuffers();
+    // kids[0:nk] are the children of the rules being parsed, innermost last.
+    int[] kids = buf.kids;
+    int nk;
+    final _Ints labs = buf.labs;
+    final _Ints rule = buf.rule;
+    final _Ints alt = buf.alt;
+    final _Ints start = buf.start;
+    final _Ints stop = buf.stop;
+    // kidStart and kidList are the nodes' children, as Tree has them.
+    final _Ints kidStart = buf.kidStart;
+    final _Ints kidList = buf.kidList;
+    final _Ints nodeLabel = buf.nodeLabel;
+    final _Ints tokenLabels = buf.tokenLabels;
     int root = -1;@CALLFIELD@
 
     _Parser(@LEXER@.Tokens ts) {
       super(ts);
       kidStart.add(0);
+    }
+
+    // _release gives the parse's buffers back, once nothing reads them.
+    void _release() {
+      buf.kids = kids;
+      _giveBack(buf);
     }
 
     int _la(int i) {
@@ -619,7 +682,7 @@ val parserTemplate = `
     // its index.
     int _finish(int rule, int alt, int start, int mark, int labs) {
       int node = this.rule.n;
-      this.rule.add(rule);
+      this.rule.add(rule);@FINISHHOOK@
       this.alt.add(alt);
       this.start.add(start);
       this.stop.add(pos - 1);
@@ -653,7 +716,7 @@ val parserTemplate = `
       _add(-1 - i);
       if (types[i] != EOF) {
         pos = i + 1;
-      }
+      }@CONSUMEHOOK@
       return i;
     }
 
@@ -762,7 +825,9 @@ val parseTemplate = `
     } catch (_Stop e) {
       throw _syntaxError(ts, rule);
     }
-    return _node(p._tree(), p.root);
+    Tree tree = p._tree();
+    p._release();
+    return _node(tree, p.root);
   }
 
   /**
@@ -818,11 +883,15 @@ val parseTemplate = `
     try {
       p.root = _runRule(p, rule);
     } catch (_Stop e) {
+      p._release();
       _Recovery r = new _Recovery(ts);
       int root = r.recover(rule);
-      return new Recovered<>(c.cast(_node(r.tree(), root)), r.errors());
+      Tree tree = r.tree();
+      r._release();
+      return new Recovered<>(c.cast(_node(tree, root)), r.errors());
     }
     Tree tree = p._tree();
+    p._release();
     int[] at = ts.errorAt;
     if (at.length > 0) {
       if (at[at.length - 1] <= p.pos) {
@@ -832,6 +901,7 @@ val parseTemplate = `
         // How far ANTLR's parse reads decides which lexer errors it reports.
         _Recovery r = new _Recovery(ts);
         r.recover(rule);
+        r._release();
         tree.read = r.read();
       }
     }
@@ -844,19 +914,26 @@ val parseTemplate = `
 val firstPassTemplate = `
   // _firstPass parses tokens as rule: an SLL first pass where _SLL_FIRST
   // allows it (see _Predictor), then, if that fails, in LL mode. It returns
-  // the parser, its root in root; it throws _STOP where LL fails.
-  private static _Parser _firstPass(@LEXER@.Tokens tokens, int rule) {
-    _Parser p = new _Parser(tokens);
+  // the parser, its root in root, whose buffers the caller releases; it
+  // throws _STOP where LL fails.
+  private static _Parser _firstPass(@LEXER@.Tokens tokens, int rule@FUSEPARAM@) {
+    _Parser p = new _Parser(tokens);@FUSESET@
     if (_SLL_FIRST[rule] != 0) {
       p.sll = true;
       try {
         p.root = _runRule(p, rule);
         return p;
       } catch (_Stop e) {
-        p = new _Parser(tokens);
+        p._release();
+        p = new _Parser(tokens);@FUSESET@
       }
     }
-    p.root = _runRule(p, rule);
+    try {
+      p.root = _runRule(p, rule);
+    } catch (_Stop e) {
+      p._release();
+      throw e;
+    }
     return p;
   }
 `

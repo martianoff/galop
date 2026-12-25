@@ -76,7 +76,7 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  * </ul>
  *
  * <p>The same holds without a parse listener, where galop builds the
- * contexts directly when the parse has no errors. With BailErrorStrategy,
+ * contexts as it parses when the parse has no errors. With BailErrorStrategy,
  * both must throw the same, after the same errors, with the same exception
  * set on the contexts. Where ANTLR reports an error, ANTLR parses again as in
  * a fresh process (see ParserTest.java), which is what galop parses as. The
@@ -411,6 +411,28 @@ public final class AntlrParserTest {
         parser.getState(), parser.getNumberOfSyntaxErrors());
   }
 
+  // parseAlone is parse(true, text, false, false, false) on a new thread.
+  List<?> parseAlone(String text) throws Exception {
+    Object[] out = new Object[1];
+    Throwable[] thrown = new Throwable[1];
+    Thread th = new Thread(() -> {
+      try {
+        out[0] = parse(true, text, false, false, false);
+      } catch (Throwable e) {
+        thrown[0] = e;
+      }
+    });
+    th.start();
+    th.join();
+    if (thrown[0] instanceof Exception) {
+      throw (Exception) thrown[0];
+    }
+    if (thrown[0] != null) {
+      throw new RuntimeException(thrown[0]);
+    }
+    return (List<?>) out[0];
+  }
+
   private Method ruleMethod(Class<?> c) throws NoSuchMethodException {
     try {
       return c.getMethod(start);
@@ -553,9 +575,10 @@ public final class AntlrParserTest {
           problems.add(brief + ": BailErrorStrategy:\n  ANTLR " + wantBail + "\n  galop " + gotBail);
         }
       }
-      // Without parse listeners galop builds the contexts directly where the
-      // parse has no errors: the same tree and errors.
-      List<?> plain = (List<?>) t.parse(true, text, false, false, false);
+      // Without parse listeners galop builds the contexts as it parses where
+      // the parse has no errors: the same tree and errors. It parses on a
+      // thread of its own, so with buffers no other parse has grown.
+      List<?> plain = t.parseAlone(text);
       List<Object> wantPlain = new ArrayList<>();
       List<Object> wantErrors = new ArrayList<>();
       for (Object e : (List<?>) want.get(0)) {

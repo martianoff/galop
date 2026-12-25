@@ -195,16 +195,17 @@ parentheses galop's time over ANTLR's at its fastest:
 
 | Lex and parse, `antlr` flavor | ANTLR 4.13, LL (default), warm | ANTLR, SLL then LL, warm | galop, warm | ANTLR, SLL then LL, fresh JVM | galop, fresh JVM |
 |---|---:|---:|---:|---:|---:|
-| SigNoz filter expressions (845 inputs, 31 KB) | 13.7 ms | 1.08 ms | 1.57 ms (1.45× ANTLR's time) | 94 ms | 81 ms (0.87× ANTLR's time) |
-| SigNoz, 1 KB queries (100 inputs, 103 KB) | 40.9 ms | 2.92 ms | 3.74 ms (1.29× ANTLR's time) | 103 ms | 91 ms (0.89× ANTLR's time) |
-| GALA compiler corpus, every third file (239 inputs) | 1.25 s | 64.1 ms | 37.8 ms (0.59× ANTLR's time) | 1.14 s | 1.07 s (0.94× ANTLR's time) |
-| SigNoz filter expressions with errors, recovering (131 inputs) | | 0.75 ms | 1.31 ms (1.74× ANTLR's time) | 78 ms | 113 ms (1.45× ANTLR's time) |
+| SigNoz filter expressions (845 inputs, 31 KB) | 17.2 ms | 1.20 ms | 1.15 ms (0.96× ANTLR's time) | 117 ms | 91 ms (0.78× ANTLR's time) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 51.5 ms | 3.45 ms | 2.94 ms (0.85× ANTLR's time) | 130 ms | 106 ms (0.82× ANTLR's time) |
+| GALA compiler corpus, every third file (239 inputs) | 1.52 s | 75.6 ms | 35.9 ms (0.48× ANTLR's time) | 1.37 s | 1.28 s (0.93× ANTLR's time) |
+| SigNoz filter expressions with errors, recovering (131 inputs) | | 1.45 ms | 2.02 ms (1.38× ANTLR's time) | 99 ms | 132 ms (1.34× ANTLR's time) |
 
-Building ANTLR's contexts costs about what ANTLR's SLL parse of a short
-expression costs: warm, the flavor is slower than ANTLR at its best on
-SigNoz's expressions and faster on the GALA corpus; in a fresh JVM it is
-faster where the input parses and slower where it recovers. Against ANTLR as
-it runs by default (LL), it is 9× to 33× faster warm.
+Building ANTLR's contexts as the parse goes costs little: where the input
+parses, the flavor is faster than ANTLR at its best, warm and in a fresh JVM.
+Where it recovers it is slower. ANTLR makes one pass, while galop makes three:
+its first pass, which fails at the first error, the recovering walk that
+reports ANTLR's errors, and the build of the contexts. Against ANTLR as it
+runs by default (LL), it is 15× to 42× faster warm.
 
 The lexers alone:
 

@@ -3651,6 +3651,26 @@ flowchart LR
   a failed match after a sync noted a state is in the noted state and
   context (`DefaultErrorStrategy.nextTokensState` and
   `nextTokensContext`), which the recovering walk records.
+- **Building as it parses.** Where the direct build applies (no lexer
+  errors, no parse listeners, the runtime's own tree-building methods, and
+  `getBuildParseTree()`), the native parse makes the contexts itself as it
+  finishes each node (`_Fuse`), rather than leaving arrays for a build
+  afterwards: a context gets its children, labels, start and stop tokens
+  when its node ends, and its parent and invoking state when its parent's
+  does; a left-recursive node whose first child is a node of its rule takes
+  that child's context as its first child, as `pushNewRecursionContext`
+  does. A retry of one item (see [Why a retry of one item is
+  exact](#why-a-retry-of-one-item-is-exact)) drops what the failed item
+  built; where the parse has already matched EOF, it gives up the first
+  pass instead, since `matchedEOF` cannot be taken back. Where the first pass
+  fails, its contexts are dropped: under `BailErrorStrategy` the LL pass
+  builds them again, and with the default strategy the recovering walk
+  runs at once, since it parses as the LL pass would until the first error.
+- The native parse's node arrays, and the recovering walk's, are kept per
+  thread (`_Buffers`) and reused by the next parse on that thread; a parse
+  allocates its tokens and contexts and little else. The token stream is
+  read into an array once, without swapping the lexer's error listeners
+  where it has none.
 - The classes declare the grammar's tokens, channels and modes as ANTLR
   names them, so a token named `Math` or `Arrays` is a field that hides the
   class of that name: the flavor's code writes the classes it calls static

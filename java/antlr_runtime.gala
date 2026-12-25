@@ -156,6 +156,10 @@ val antlrRuntimeTemplate = `
     List<_LexerCall> calls = new ArrayList<>();
     List<Integer> held = new ArrayList<>();
     Recognizer<?, ?> lexer = source instanceof Recognizer ? (Recognizer<?, ?>) source : null;
+    if (lexer != null && lexer.getErrorListeners().isEmpty()) {
+      // No one hears the lexer's errors: there are none to record.
+      lexer = null;
+    }
     List<ANTLRErrorListener> listeners = null;
     if (lexer != null) {
       listeners = new ArrayList<>(lexer.getErrorListeners());
@@ -184,14 +188,24 @@ val antlrRuntimeTemplate = `
         } else {
           // CommonTokenStream reads the tokens of the channel of its first.
           int channel = at.getChannel();
-          List<Token> on = new ArrayList<>(tokens.size());
+          int n = 0;
           for (Token t : tokens) {
             if (all || t.getChannel() == channel || t.getType() == EOF) {
-              on.add(t);
+              n++;
             }
           }
-          all = on.size() == tokens.size();
-          antlr = on.toArray(new Token[0]);
+          antlr = new Token[n];
+          if (n == tokens.size()) {
+            antlr = tokens.toArray(antlr);
+          } else {
+            int k = 0;
+            for (Token t : tokens) {
+              if (all || t.getChannel() == channel || t.getType() == EOF) {
+                antlr[k++] = t;
+              }
+            }
+          }
+          all = n == tokens.size();
         }
       } else {
         List<Token> on = new ArrayList<>();
@@ -251,7 +265,7 @@ val antlrRuntimeTemplate = `
   };
 
   // _DIRECT says whether a parser class builds contexts with the runtime's
-  // own methods, so that _Direct may build them without calling them: no
+  // own methods, so that _Fuse may build them without calling them: no
   // class between it and Parser declares one of them. Some are protected, so
   // each class's declared methods are searched.
   private static final ClassValue<Boolean> _DIRECT = new ClassValue<Boolean>() {
@@ -370,29 +384,47 @@ val antlrRuntimeTemplate = `
     return f;
   }
 
-  // _labelsByNode groups a tree's token labels by node: token, label pairs.
-  private static HashMap<Integer, _Ints> _labelsByNode(Tree tree) {
-    HashMap<Integer, _Ints> labels = new HashMap<>();
-    int[] tl = tree.tokenLabels;
-    for (int i = 0; i < tl.length; i += 3) {
-      _Ints list = labels.computeIfAbsent(tl[i], (k) -> new _Ints(4));
+  private static final _Ints[] _NO_LABELS = new _Ints[0];
+
+  // _labelsByNode groups token labels tl (node, token, label triples) by
+  // node: token, label pairs, null for a node without.
+  private static _Ints[] _labelsByNode(int[] tl, int n) {
+    if (n == 0) {
+      return _NO_LABELS;
+    }
+    int nodes = 0;
+    for (int i = 0; i < n; i += 3) {
+      nodes = Math.max(nodes, tl[i] + 1);
+    }
+    _Ints[] labels = new _Ints[nodes];
+    for (int i = 0; i < n; i += 3) {
+      _Ints list = labels[tl[i]];
+      if (list == null) {
+        list = labels[tl[i]] = new _Ints(4);
+      }
       list.add(tl[i + 1]);
       list.add(tl[i + 2]);
     }
     return labels;
   }
 
+  // _labelsOf are node's token, label pairs in labels (_labelsByNode), or
+  // null.
+  private static _Ints _labelsOf(_Ints[] labels, int node) {
+    return node < labels.length ? labels[node] : null;
+  }
+
   // _chain is a left-recursive node's chain of nodes, the first the primary
   // alternative's, each the first child of the next, node last.
-  private static int[] _chain(Tree tree, int node, int rule) {
+  private static int[] _chain(int[] kidStart, int[] kidList, int[] rules, int node, int rule) {
     _Ints chain = new _Ints(4);
     chain.add(node);
     for (;;) {
       int last = chain.a[chain.n - 1];
-      int first = tree.kidStart[last];
-      if (first < tree.kidStart[last + 1]) {
-        int k = tree.kidList[first];
-        if (k >= 0 && tree.rule[k] == rule) {
+      int first = kidStart[last];
+      if (first < kidStart[last + 1]) {
+        int k = kidList[first];
+        if (k >= 0 && rules[k] == rule) {
           chain.add(k);
           continue;
         }
@@ -422,130 +454,112 @@ val antlrRuntimeTemplate = `
     return alt == 0 ? ctx : _newAltContext(rule, alt, ctx);
   }
 
-  // _Direct builds ANTLR's contexts for a native tree without syntax
-  // errors, for a parser without parse listeners: the contexts and their
-  // fields are what _Build leaves, without calling the parser's methods for
-  // each node and token. calls holds each node a rule call made's invoking
-  // state; state is the parser's state after the outermost rule, if it is
-  // left-recursive.
-  private static final class _Direct {
+  // _Fuse builds ANTLR's contexts as the native parse finishes each node,
+  // for a parse without lexer errors and a parser without parse listeners
+  // that builds the tree with the runtime's own methods (_DIRECT): the
+  // contexts and their fields are what _Build leaves, without calling the
+  // parser's methods for each node and token. A node's context gets its
+  // parent and invoking state when its parent finishes. A left-recursive
+  // node whose first child is a node of its rule takes that child's context
+  // as its first child, as pushNewRecursionContext does.
+  private static final class _Fuse {
     final @CLASS@ p;
-    final int[] starts;
-    final Tree tree;
-    final int[] calls;
     final Token[] antlr;
-    final HashMap<Integer, _Ints> labels;
     // before is the token before the parse's first, the stop token of a
     // node that ends before it.
     final Token before;
-    int state;
-    // matchedEOF is the parser's matchedEOF as the build goes: once a rule
+    ParserRuleContext[] contexts = new ParserRuleContext[64];
+    // matchedEOF is the parser's matchedEOF as the parse goes: once a rule
     // has matched EOF, exitRule makes EOF the stop token of each context it
     // ends.
     boolean matchedEOF;
 
-    _Direct(@CLASS@ parser, int[] starts, Tree tree, int[] calls) {
+    _Fuse(@CLASS@ parser, Token[] antlr) {
       p = parser;
-      this.starts = starts;
-      this.tree = tree;
-      this.calls = calls;
-      antlr = tree.tokens.antlr;
-      labels = _labelsByNode(tree);
+      this.antlr = antlr;
       before = parser.getInputStream().LT(-1);
-      state = parser.getState();
       matchedEOF = parser.matchedEOF;
     }
 
-    // exitStop is the stop token exitRule gives node's context.
-    Token exitStop(int node) {
-      return matchedEOF ? antlr[antlr.length - 1] : stop(node);
-    }
+    // chained says whether the last node finish made is a left-recursive
+    // loop's iteration: its first child is a node of its rule.
+    boolean chained;
 
-    Token stop(int node) {
-      int i = tree.stop[node];
-      return i >= 0 ? antlr[i] : before;
-    }
-
-    int call(int node) {
-      return node < calls.length ? calls[node] : -1;
-    }
-
-    void kids(int node, ParserRuleContext ctx, int first) {
-      int rule = tree.rule[node];
-      _Ints labs = labels.get(node);
-      int[] list = tree.kidList;
-      for (int j = tree.kidStart[node] + first; j < tree.kidStart[node + 1]; j++) {
-        int k = list[j];
-        if (k >= 0) {
-          ParserRuleContext child = build(k, ctx, call(k));
-          if (tree.nodeLabel[k] != 0) {
-            _setLabel(p, ctx, rule, tree.nodeLabel[k], child);
-          }
-          continue;
-        }
-        Token tok = antlr[-1 - k];
-        if (tok.getType() == EOF) {
-          matchedEOF = true;
-        }
-        ctx.addChild(p.createTerminalNode(ctx, tok));
-        if (labs != null) {
-          for (int i = 0; i < labs.n; i += 2) {
-            if (labs.a[i] == -1 - k) {
-              _setLabel(p, ctx, rule, labs.a[i + 1], tok);
-            }
-          }
-        }
+    // finish makes node's context, of rule's alternative alt (labeled alt
+    // > 0), which started at token start and whose children are
+    // np.kids[mark:np.nk], with the token labels np.labs[labs:].
+    void finish(_Parser np, int node, int rule, int alt, int start, int mark, int labs) {
+      if (node == contexts.length) {
+        contexts = java.util.Arrays.copyOf(contexts, 2 * node);
       }
-    }
-
-    ParserRuleContext build(int node, ParserRuleContext parent, int invoking) {
-      int rule = tree.rule[node];
-      if (_RECURSIVE[rule] != 0) {
-        return buildRecursive(node, rule, parent, invoking);
+      ParserRuleContext ctx = _context(rule, alt, null, -1);
+      if (np.nk > mark) {
+        // Each kid becomes a child: the list need not grow.
+        ctx.children = new ArrayList<>(np.nk - mark);
       }
-      ParserRuleContext ctx = _context(rule, tree.alt[node], parent, invoking);
-      ctx.start = antlr[tree.start[node]];
-      if (parent != null) {
-        parent.addChild(ctx);
-      }
-      kids(node, ctx, 0);
-      ctx.stop = exitStop(node);
-      return ctx;
-    }
-
-    ParserRuleContext buildRecursive(int node, int rule, ParserRuleContext parent, int parentState) {
-      int[] chain = _chain(tree, node, rule);
-      int start = starts[rule];
-      int primary = chain[0];
-      ParserRuleContext ctx = _context(rule, tree.alt[primary], parent, parentState);
-      ctx.start = antlr[tree.start[primary]];
-      kids(primary, ctx, 0);
-      ctx.stop = stop(primary);
-      for (int i = 1; i < chain.length; i++) {
-        int n = chain[i];
-        ParserRuleContext prev = ctx;
-        ctx = _context(rule, tree.alt[n], parent, parentState);
-        int left = tree.nodeLabel[chain[i - 1]];
+      int first = mark;
+      boolean recursive = _RECURSIVE[rule] != 0;
+      int k0 = mark < np.nk ? np.kids[mark] : -1;
+      chained = recursive && k0 >= 0 && np.rule.a[k0] == rule;
+      if (chained) {
+        int k = k0;
+        ParserRuleContext prev = contexts[k];
+        int left = np.nodeLabel.a[k];
         if (left != 0) {
           _setLabel(p, ctx, rule, left, prev);
         }
-        // pushNewRecursionContext
         prev.parent = ctx;
-        prev.invokingState = start;
-        prev.stop = stop(chain[i - 1]);
+        prev.invokingState = _RULE_STARTS[rule];
         ctx.start = prev.start;
         ctx.addChild(prev);
-        kids(n, ctx, 1);
+        first++;
+      } else {
+        ctx.start = antlr[start];
       }
-      // unrollRecursionContexts
-      ctx.stop = stop(chain[chain.length - 1]);
+      kids(np, ctx, rule, first, labs);
+      // The stop token is the last the node consumed, or LT(-1) where it
+      // consumed none.
+      int last = np.pos - 1;
+      ctx.stop = matchedEOF && !recursive ? antlr[antlr.length - 1] : last >= 0 ? antlr[last] : before;
+      contexts[node] = ctx;
+    }
+
+    void kids(_Parser np, ParserRuleContext ctx, int rule, int first, int labs) {
+      int[] kids = np.kids;
+      _Ints ls = np.labs;
+      for (int j = first; j < np.nk; j++) {
+        int k = kids[j];
+        if (k >= 0) {
+          // The child has its invoking state (_Parser._call).
+          ParserRuleContext child = contexts[k];
+          child.parent = ctx;
+          ctx.addChild(child);
+          int label = np.nodeLabel.a[k];
+          if (label != 0) {
+            _setLabel(p, ctx, rule, label, child);
+          }
+          continue;
+        }
+        int i = -1 - k;
+        Token tok = antlr[i];
+        ctx.addChild(p.createTerminalNode(ctx, tok));
+        for (int q = labs; q < ls.n; q += 2) {
+          if (ls.a[q + 1] == i) {
+            _setLabel(p, ctx, rule, ls.a[q], tok);
+          }
+        }
+      }
+    }
+
+    // root is the context of the parse's root node, whose parent is parent
+    // and invoking state invoking.
+    ParserRuleContext root(int node, ParserRuleContext parent, int invoking) {
+      ParserRuleContext ctx = contexts[node];
       ctx.parent = parent;
+      ctx.invokingState = invoking;
       if (parent != null) {
         parent.addChild(ctx);
       }
-      // The generated code's last state: the loop's, at its last decision
-      // (its entry, or its loop back after an iteration).
-      state = _LOOP_STATES[rule][chain.length > 1 ? 1 : 0];
       return ctx;
     }
   }
@@ -598,15 +612,17 @@ val antlrRuntimeTemplate = `
     int nextEvent;
     final HashMap<Integer, Token> conjured = new HashMap<>();
     final HashMap<Long, RecognitionException> reported = new HashMap<>();
-    final HashMap<Integer, _Ints> labels;
+    final _Ints[] labels;
     // exceptions are the tree's exceptions by node, six numbers each:
-    // token, kind, start, state, noted state and noted node.
-    final HashMap<Integer, _Ints> exceptions = new HashMap<>();
+    // token, kind, start, state, noted state and noted node; null for a
+    // node without.
+    final _Ints[] exceptions;
     // contexts holds each node's context, once the build has made it.
-    final HashMap<Integer, ParserRuleContext> contexts = new HashMap<>();
-    // iterating holds the left-recursive nodes whose loop began an iteration
-    // that an error ended, with their number of children then.
-    final HashMap<Integer, Integer> iterating = new HashMap<>();
+    final ParserRuleContext[] contexts;
+    // iterating holds, for each left-recursive node whose loop began an
+    // iteration that an error ended, its number of children then; -1 for
+    // other nodes. It is null for a tree without such nodes.
+    final int[] iterating;
 
     _Build(@CLASS@ parser, int[] starts, Tree tree, List<_Event> events, int[] calls, int[] excStates, int[] excNotes,
         BitSet inline) {
@@ -617,10 +633,16 @@ val antlrRuntimeTemplate = `
       ts = tree.tokens;
       this.events = events;
       this.calls = calls;
-      labels = _labelsByNode(tree);
+      labels = _labelsByNode(tree.tokenLabels, tree.tokenLabels.length);
+      int nodes = tree.rule.length;
+      contexts = new ParserRuleContext[nodes];
+      exceptions = new _Ints[nodes];
       int[] ex = tree.exceptions;
       for (int i = 0; i < ex.length; i += 4) {
-        _Ints list = exceptions.computeIfAbsent(ex[i], (k) -> new _Ints(4));
+        _Ints list = exceptions[ex[i]];
+        if (list == null) {
+          list = exceptions[ex[i]] = new _Ints(6);
+        }
         list.add(ex[i + 1]);
         list.add(ex[i + 2]);
         list.add(ex[i + 3]);
@@ -629,8 +651,12 @@ val antlrRuntimeTemplate = `
         list.add(excNotes[i / 2 + 1]);
       }
       int[] open = tree.openIterations;
+      iterating = open.length == 0 ? null : new int[nodes];
+      if (iterating != null) {
+        java.util.Arrays.fill(iterating, -1);
+      }
       for (int i = 0; i < open.length; i += 4) {
-        iterating.put(open[i], open[i + 1]);
+        iterating[open[i]] = open[i + 1];
       }
     }
 
@@ -684,14 +710,14 @@ val antlrRuntimeTemplate = `
       if (kind == NO_VIABLE_ALT) {
         return new NoViableAltException(p, p.getInputStream(), start >= 0 ? token(start) : tok, tok, null, p.getContext());
       }
-      ParserRuleContext noted = notedNode >= 0 ? contexts.get(notedNode) : null;
+      ParserRuleContext noted = notedNode >= 0 ? contexts[notedNode] : null;
       return _exceptionAt(p, kind, tok, msg, notedState, noted);
     }
 
     // setException sets the exception of node's context, ctx, if an error
     // ended it.
     void setException(int node, ParserRuleContext ctx) {
-      _Ints list = exceptions.get(node);
+      _Ints list = exceptions[node];
       if (list == null) {
         return;
       }
@@ -727,7 +753,7 @@ val antlrRuntimeTemplate = `
     // loop of a left-recursive rule begins among a primary node's children,
     // whose stop token the generated code sets then.
     void kids(int node, int first, int loop) {
-      _Ints labs = labels.get(node);
+      _Ints labs = _labelsOf(labels, node);
       int base = tree.kidStart[node];
       int count = tree.kidStart[node + 1] - base;
       int rule = tree.rule[node];
@@ -829,7 +855,12 @@ val antlrRuntimeTemplate = `
       } else if (_ALT_CONTEXTS[rule] == 0) {
         p.enterOuterAlt(ctx, 1);
       }
-      contexts.put(node, ctx);
+      contexts[node] = ctx;
+      int count = tree.kidStart[node + 1] - tree.kidStart[node];
+      if (count > 0 && p.getBuildParseTree()) {
+        // Each kid becomes a child: the list need not grow.
+        ctx.children = new ArrayList<>(count);
+      }
       kids(node, 0, -1);
       end(node);
       setException(node, ctx);
@@ -840,7 +871,7 @@ val antlrRuntimeTemplate = `
     // buildRecursive is build for a left-recursive rule: node is the last
     // of a chain of contexts, each the first child of the next.
     ParserRuleContext buildRecursive(int node, int rule) {
-      int[] chain = _chain(tree, node, rule);
+      int[] chain = _chain(tree.kidStart, tree.kidList, tree.rule, node, rule);
       ParserRuleContext parent = p.getContext();
       int parentState = p.getState();
       int start = starts[rule];
@@ -852,14 +883,14 @@ val antlrRuntimeTemplate = `
         ctx = _newAltContext(rule, tree.alt[primary], ctx);
         p.setContext(ctx);
       }
-      contexts.put(primary, ctx);
+      contexts[primary] = ctx;
       // The generated code sets the stop token as the loop begins: after
       // the primary alternative, unless it threw.
       int loop = -1;
-      Integer iter = iterating.get(primary);
-      if (iter != null) {
+      int iter = iterating == null ? -1 : iterating[primary];
+      if (iter >= 0) {
         loop = iter;
-      } else if (!exceptions.containsKey(primary)) {
+      } else if (exceptions[primary] == null) {
         loop = tree.kidStart[primary + 1] - tree.kidStart[primary];
       }
       kids(primary, 0, loop);
@@ -875,7 +906,7 @@ val antlrRuntimeTemplate = `
           _setLabel(p, ctx, rule, left, prev);
         }
         p.pushNewRecursionContext(ctx, start, rule);
-        contexts.put(n, ctx);
+        contexts[n] = ctx;
         kids(n, 1, -1);
         end(n);
         setException(n, ctx);
@@ -883,7 +914,7 @@ val antlrRuntimeTemplate = `
       // The generated code's last state: the loop's, at its last decision,
       // unless an error ended the rule.
       int last = chain[chain.length - 1];
-      if (!exceptions.containsKey(last)) {
+      if (exceptions[last] == null) {
         p.setState(_LOOP_STATES[rule][last != primary ? 1 : 0]);
       }
       p.unrollRecursionContexts(parent);
@@ -1138,27 +1169,36 @@ val antlrRuntimeTemplate = `
   // context, as ANTLR's rule method does.
   private static ParserRuleContext _galopParse(@CLASS@ parser, int rule) {
     Tokens ts = _streamTokens(parser);
+    // The parse builds the contexts as it goes where nothing else sees
+    // them being built.
+    boolean fused = ts.errors.isEmpty() && _DIRECT.get(parser.getClass()) && parser.getParseListeners().isEmpty()
+        && parser.getBuildParseTree();
+    boolean bail = parser.getErrorHandler() instanceof BailErrorStrategy;
     _Parser np = null;
     try {
-      np = _firstPass(ts, rule);
+      // Where the SLL pass fails, the recovering walk parses as the LL pass
+      // would until the first error, so it runs in the LL pass's place.
+      np = bail ? _firstPass(ts, rule, fused ? parser : null) : _onePass(ts, rule, fused ? parser : null);
     } catch (_Stop e) {
       // np stays null: the parse has a syntax error.
     }
-    if (np == null && parser.getErrorHandler() instanceof BailErrorStrategy) {
+    if (np == null && bail) {
       throw _bail(parser, ts, rule);
     }
-    int[] starts = _RULE_STARTS;
-    boolean direct = _DIRECT.get(parser.getClass());
-    if (np != null && ts.errors.isEmpty() && direct && parser.getParseListeners().isEmpty() && parser.getBuildParseTree()) {
-      _Direct d = new _Direct(parser, starts, np._tree(), np.calls.toArray());
-      ParserRuleContext ctx = d.build(np.root, parser.getContext(), parser.getState());
-      parser.matchedEOF = d.matchedEOF;
-      parser.setState(_RECURSIVE[rule] != 0 ? d.state : ctx.invokingState);
+    if (np != null && np.fuse != null) {
+      ParserRuleContext ctx = np.fuse.root(np.root, parser.getContext(), parser.getState());
+      parser.matchedEOF = np.fuse.matchedEOF;
+      // The generated code's last state, after a left-recursive rule: the
+      // loop's, at its last decision (its entry, or its loop back after an
+      // iteration).
+      parser.setState(_RECURSIVE[rule] != 0 ? _LOOP_STATES[rule][np.fuse.chained ? 1 : 0] : ctx.invokingState);
       // The stream is past the tokens the parse consumed, as consume leaves
       // it.
       parser.getInputStream().seek(ts.antlr[np.pos].getTokenIndex());
+      np._release();
       return ctx;
     }
+    int[] starts = _RULE_STARTS;
     List<_Event> events = new ArrayList<>();
     Tree tree;
     int root;
@@ -1170,12 +1210,17 @@ val antlrRuntimeTemplate = `
       tree = np._tree();
       root = np.root;
       calls = np.calls.toArray();
+      np._release();
     } else {
       // The recovering walk, also for a valid parse with lexer errors: it
       // finds where ANTLR reads the token after each.
+      if (np != null) {
+        np._release();
+      }
       _Walk r = new _Walk(ts);
       root = r.recover(rule);
       tree = r.tree();
+      r._release();
       calls = r.nodeCalls.toArray();
       excStates = r.excStates.toArray();
       excNotes = r.excNotes.toArray();
@@ -1212,6 +1257,21 @@ val antlrRuntimeTemplate = `
     ParserRuleContext ctx = b.build(root);
     b.finish();
     return ctx;
+  }
+
+  // _onePass is _firstPass's first pass alone: SLL where _SLL_FIRST allows
+  // it, LL otherwise.
+  private static _Parser _onePass(Tokens tokens, int rule, @CLASS@ fused) {
+    _Parser p = new _Parser(tokens);
+    p._fuse(fused);
+    p.sll = _SLL_FIRST[rule] != 0;
+    try {
+      p.root = _runRule(p, rule);
+    } catch (_Stop e) {
+      p._release();
+      throw e;
+    }
+    return p;
   }
 
   // _lexed adds the event of the next lexer error, at its point.
