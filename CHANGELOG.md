@@ -13,9 +13,9 @@ lists every merged pull request.
   supported yet", or generate a Python or TypeScript module that raised an
   error when loaded. Errors 169 and 147 (a left-recursive rule with no other
   alternative) now also come with the problems ANTLR reports next to them:
-  the grammar's other errors that ANTLR only looks for after its rewrite,
-  such as missing rule arguments or unknown attribute references, are left
-  out, as ANTLR leaves them out.
+  the lexer's are kept, and the parser's that ANTLR only looks for after
+  its rewrite, such as missing rule arguments or unknown attribute
+  references, are left out, as ANTLR leaves them out.
 
 ## 0.18.0
 

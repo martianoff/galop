@@ -250,11 +250,18 @@ what that rewrite means:
   error 169, "rule e is left recursive but doesn't conform to a pattern ANTLR
   can handle", at the rule's name, in every target. A rule whose every
   alternative is binary or suffix is error 147. galop reports both as ANTLR
-  does, in rule order, after its checks of the grammar's lexer and its
-  parser's basic checks and in place of the parser's later ones (missing or
-  unexpected rule arguments, attribute references, implicit tokens: ANTLR
-  stops before them). ANTLR's other causes of error 169 and its error 148
-  are not reported yet.
+  does, in rule order. ANTLR checks a combined grammar's lexer first, and
+  its errors do not stop the parser's checks. In the parser it runs its
+  basic checks, then the rewrite, then the rest, stopping after a step that
+  found an error. So galop reports the rewrite's errors with the lexer's
+  problems and the parser's basic checks' warnings, and leaves out the
+  parser's later checks (missing or unexpected rule arguments, attribute
+  references, implicit tokens, the parser's redefined actions). An error
+  of a basic check (an undefined rule, a label on a block that is not a
+  set) or an invalid escape sequence is reported in place of the rewrite's.
+  One difference remains: an empty literal in a parser rule (error 174)
+  comes with error 169, where ANTLR reports it alone. ANTLR's other causes
+  of error 169 and its error 148 are not reported yet.
 - **Rewrite.**
   `e[_p] : ( {} prefix-and-other alts ) ( {precpred(_ctx, prec)}?<p=prec> op-alt )* ;`
   The loop's alternatives are the binary and suffix ones in their original order,

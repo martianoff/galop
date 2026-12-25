@@ -24,12 +24,28 @@ struct Compiled(
 // reports what only it can find (undecodable literals and sets, literals no
 // lexer rule defines, constructs it does not support) as diagnostics placed
 // at the offending element when g carries positions, and with no file.
-func Compile(g g4.Grammar) Either[Array[diag.Diagnostic], Compiled] {
+func Compile(g g4.Grammar) Either[Array[diag.Diagnostic], Compiled] = CompileByOrigin(g) match {
+    case Left(p) => Left(p.All())
+    case Right(c) => Right(c)
+}
+
+// Problems are what Compile finds, by where it finds them: in the rewrite of
+// left-recursive rules (errors 147 and 169), in the parser's rules, and in
+// the lexer's.
+struct Problems(Rewrite Array[diag.Diagnostic], Parser Array[diag.Diagnostic], Lexer Array[diag.Diagnostic])
+
+// All are p's problems in Compile's order: the rewrite's, the parser's, then
+// the lexer's.
+func (p Problems) All() Array[diag.Diagnostic] = p.Rewrite.AppendAll(p.Parser).AppendAll(p.Lexer)
+
+// CompileByOrigin is Compile with its problems by where it found them.
+func CompileByOrigin(g g4.Grammar) Either[Problems, Compiled] {
     if ImplicitLexerClashes(g) {
         val problem = diag.Unsupported.New(
             "the tokenVocab option in a combined grammar whose lexer defines tokens (lexer rules or parser literals)",
         )
-        return Left(ArrayOf(g4.At(problem, g4.TokenVocabOption(g).Map(_.ValuePos).GetOrElse(g4.NoPos))))
+        val at = g4.At(problem, g4.TokenVocabOption(g).Map(_.ValuePos).GetOrElse(g4.NoPos))
+        return Left(Problems(EmptyArray[diag.Diagnostic](), ArrayOf(at), EmptyArray[diag.Diagnostic]()))
     }
     val vocab = BuildVocabulary(g)
     val parserRules = g.Rules.Filter((r) => !r.IsLexer())
@@ -49,9 +65,9 @@ func Compile(g g4.Grammar) Either[Array[diag.Diagnostic], Compiled] {
     val ruleModes = lexerRules.Map((r) => if (r.Mode == 0) g4.DefaultMode else g.RuleMode(r))
     val modeStarts = modes.Map((m) => lexer.tokensStart(ruleModes.Map(_ == m)))
     lexerRules.ZipWithIndex().ForEach((ri) => lexer.rule(ri.V2, ri.V1))
-    val errors = rewriteErrors.AppendAll(parser.located(g)).AppendAll(lexer.located(g))
-    if errors.NonEmpty() {
-        return Left(errors)
+    val problems = Problems(rewriteErrors, parser.located(g), lexer.located(g))
+    if problems.All().NonEmpty() {
+        return Left(problems)
     }
     val tokenTypes = lexerRules.Map((r) => if (r.Fragment) None[int]() else vocab.TypeOf(r.Name))
     Right(Compiled(
