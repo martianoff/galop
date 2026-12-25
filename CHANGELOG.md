@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.18.0
 
 - **Smaller:** the Go `antlr` flavor's parser of a grammar with code. Such a
   grammar is parsed by the recovering walk, which decides with the ATN
