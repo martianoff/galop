@@ -985,6 +985,33 @@ alone, which does not promise the LL tree, takes 0.2 s. The superClass, contextS
 TokenLabelType options are rejected, since their classes extend ANTLR's
 runtime (see [design](docs/DESIGN.md#code-in-parser-rules)).
 
+The native Java parser runs a grammar's code as ANTLR's Java target does:
+the code is ANTLR's Java translation of it (`$e.v` is
+`((SContext)_localctx).e.v`, `$ID.text` is
+`(((SContext)_localctx).ID!=null?((SContext)_localctx).ID.getText():null)`),
+in the `<Grammar>Parser` class, which holds the `@members`, ANTLR's
+constants and the context classes (`ExprContext`, `AddContext`), built as
+ANTLR's runtime builds them, with the `@header` after the package line.
+The parser members the code calls are there (`_input` with `LT`, `LA`,
+`get`, `getText` and the hidden tokens, `_ctx`, `getState()`,
+`getCurrentToken`, `notifyErrorListeners`, `precpred`,
+`getInvokingContext`, ...), with ANTLR's `Token`. Predicates are evaluated
+where ANTLR's Java runtime evaluates them. `new
+ExprParser(tokens).parseProg(args)` runs the code and returns the tree's
+root (`parser.result` is ANTLR's context); the static `parseProg(tokens,
+args)` does the same with a new parser. It is checked against ANTLR's Java
+target on a grammar with every kind of reference and predicate
+(`differential/java/Code.g4`): what the actions see, the contexts with
+their attributes and labels, and every error, on valid programs and 3,000
+mutants. Such a grammar is parsed in LL mode, ANTLR's default, by galop's
+recovering parse alone. The superClass, contextSuperClass and
+TokenLabelType options are rejected, since their classes extend ANTLR's
+runtime, and so are a few names. A local variable one action declares is
+in scope in the code after it, and the code may name the rule's arguments
+bare, as in ANTLR's rule method; galop keeps such locals in a field, so it
+rejects one that a lambda or a class body names, or that is declared with
+`var` (see [design](docs/DESIGN.md#code-in-parser-rules)).
+
 Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
@@ -995,13 +1022,14 @@ Elsewhere galop rejects the grammar, with a message naming the rules:
 | Python, native | yes | yes | yes |
 | TypeScript, native | yes | yes | yes |
 | TypeScript, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
-| Java, native | no | no | no |
+| Java, native | yes | yes | yes |
 | Java, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
 
 Each module galop generates names which of these it lacks; the native
 Python or TypeScript parser module of a grammar with code it rejects only
 raises an error when loaded, and generation and `-check` say so (warning
-509). A left-recursive rule cannot declare arguments in any target: ANTLR
+509); the native Java target rejects such a grammar (error 505).
+A left-recursive rule cannot declare arguments in any target: ANTLR
 rejects it (error 169), and so does `-check`. ANTLR's errors
 for conflicting names (69-76, 136-143) are not reported yet.
 

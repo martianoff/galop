@@ -18,6 +18,16 @@ package java
 // insides holds _LOCK. A DFA state's answer and edges are read without it:
 // its answer is in final fields, and an edge, once set, never changes, so a
 // warm parse takes no lock.
+//
+// Semantic predicates are collected and evaluated where ANTLR's Java runtime
+// does (see docs/DESIGN.md, "Semantic predicates"); an action is a transition
+// of its own (kind 6), past which a closure collects none, and a predicate
+// kind 5, whose arg is its number. SLL prediction evaluates the predicates it
+// collected without _LOCK; full-context prediction evaluates them inside its
+// closures, as ANTLR's does, which hold it. Lines marked /*P*/ are only in the
+// parser of a grammar with code (see variant in java/code_emit.gala), and
+// lines marked /*p*/ only in the others, which get the predictor they got
+// before code was supported.
 val predictTemplate = `
   private static final int _EMPTY_RET = 0x7fffffff;
 
@@ -86,6 +96,117 @@ val predictTemplate = `
     int[] rets = _CTX_RET.get(ctx);
     return rets[rets.length - 1] == _EMPTY_RET;
   }
+/*P*/
+/*P*/  // Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
+/*P*/  // which keeps each operand once), interned so that equal contexts have
+/*P*/  // equal ids: _SEM_AND holds a context's predicate numbers by id, in the
+/*P*/  // order ANTLR's AND holds and evaluates them (see _and). Context 0 is
+/*P*/  // ANTLR's NONE. Prediction only conjoins them; where it decides, it
+/*P*/  // disjoins an alternative's contexts as a list (see _predAlts). Both are
+/*P*/  // under _LOCK.
+/*P*/  private static final ArrayList<int[]> _SEM_AND = new ArrayList<>(Arrays.asList(new int[0]));
+/*P*/  private static final HashMap<_Key, Integer> _SEM_ID = new HashMap<>();
+/*P*/
+/*P*/  // _and is ANTLR's SemanticContext.and of contexts a and b. ANTLR's AND
+/*P*/  // puts a's operands, then b's, in a java.util.HashSet and evaluates them
+/*P*/  // in its order, which the predicates' hash codes decide; so does _and,
+/*P*/  // with ANTLR's hash codes (see _PredKey).
+/*P*/  private static int _and(int a, int b) {
+/*P*/    if (a == 0 || a == b) {
+/*P*/      return b;
+/*P*/    }
+/*P*/    if (b == 0) {
+/*P*/      return a;
+/*P*/    }
+/*P*/    HashSet<_PredKey> and = new HashSet<>();
+/*P*/    for (int k : _SEM_AND.get(a)) {
+/*P*/      and.add(_PRED_KEYS[k]);
+/*P*/    }
+/*P*/    for (int k : _SEM_AND.get(b)) {
+/*P*/      and.add(_PRED_KEYS[k]);
+/*P*/    }
+/*P*/    return _semId(_inSetOrder(and));
+/*P*/  }
+/*P*/
+/*P*/  // _inSetOrder is the predicate numbers of set, in its iteration order.
+/*P*/  private static int[] _inSetOrder(HashSet<_PredKey> set) {
+/*P*/    int[] ks = new int[set.size()];
+/*P*/    int i = 0;
+/*P*/    for (_PredKey p : set) {
+/*P*/      ks[i++] = p.k;
+/*P*/    }
+/*P*/    return ks;
+/*P*/  }
+/*P*/
+/*P*/  // _PredKey is semantic predicate k as an operand of ANTLR's AND and OR:
+/*P*/  // its hash code is that of ANTLR's SemanticContext.Predicate, a MurmurHash
+/*P*/  // of its rule index, its predicate index (ANTLR's number of it among the
+/*P*/  // parser's predicates and precedence predicates) and whether it is
+/*P*/  // context dependent, so that a java.util.HashSet of them iterates in the
+/*P*/  // order one of ANTLR's does.
+/*P*/  private static final class _PredKey {
+/*P*/    final int k;
+/*P*/    final int hash;
+/*P*/
+/*P*/    _PredKey(int k) {
+/*P*/      this.k = k;
+/*P*/      int h = _murmur(_murmur(_murmur(0, _PRED_RULE[k]), _PRED_INDEX[k]), _PRED_CTXDEP[k] != 0 ? 1 : 0);
+/*P*/      h ^= 3 * 4;
+/*P*/      h ^= h >>> 16;
+/*P*/      h *= 0x85EBCA6B;
+/*P*/      h ^= h >>> 13;
+/*P*/      h *= 0xC2B2AE35;
+/*P*/      this.hash = h ^ (h >>> 16);
+/*P*/    }
+/*P*/
+/*P*/    // _murmur is ANTLR's MurmurHash.update.
+/*P*/    private static int _murmur(int hash, int value) {
+/*P*/      int k = Integer.rotateLeft(value * 0xCC9E2D51, 15) * 0x1B873593;
+/*P*/      return Integer.rotateLeft(hash ^ k, 13) * 5 + 0xE6546B64;
+/*P*/    }
+/*P*/
+/*P*/    @Override
+/*P*/    public int hashCode() {
+/*P*/      return hash;
+/*P*/    }
+/*P*/
+/*P*/    @Override
+/*P*/    public boolean equals(Object o) {
+/*P*/      return o instanceof _PredKey && ((_PredKey) o).k == k;
+/*P*/    }
+/*P*/  }
+/*P*/
+/*P*/  private static final _PredKey[] _PRED_KEYS = new _PredKey[_PRED_RULE.length];
+/*P*/
+/*P*/  static {
+/*P*/    for (int k = 0; k < _PRED_KEYS.length; k++) {
+/*P*/      _PRED_KEYS[k] = new _PredKey(k);
+/*P*/    }
+/*P*/  }
+/*P*/
+/*P*/  // _semOf is the context of predicate k alone.
+/*P*/  private static int _semOf(int k) {
+/*P*/    return _semId(new int[] {k});
+/*P*/  }
+/*P*/
+/*P*/  // _semId is the id of the conjunction of the predicates ks, ascending.
+/*P*/  private static int _semId(int[] ks) {
+/*P*/    _Key key = new _Key(ks);
+/*P*/    Integer id = _SEM_ID.get(key);
+/*P*/    if (id == null) {
+/*P*/      id = _SEM_AND.size();
+/*P*/      _SEM_AND.add(ks);
+/*P*/      _SEM_ID.put(key, id);
+/*P*/    }
+/*P*/    return id;
+/*P*/  }
+/*P*/
+/*P*/  // _semAnd is the predicate numbers of context id.
+/*P*/  private static int[] _semAnd(int id) {
+/*P*/    synchronized (_LOCK) {
+/*P*/      return _SEM_AND.get(id);
+/*P*/    }
+/*P*/  }
 
   // _merge is ANTLR's PredictionContext.merge; wildcard is rootIsWildcard (SLL).
   private static int _merge(int a, int b, boolean wildcard) {
@@ -195,40 +316,50 @@ val predictTemplate = `
   }
 
   // _Config is an ATN configuration: state, alternative, context,
-  // reachesIntoOuterContext and precedenceFilterSuppressed.
+/*p*/  // reachesIntoOuterContext and precedenceFilterSuppressed.
+/*P*/  // reachesIntoOuterContext and precedenceFilterSuppressed, and its semantic
+/*P*/  // context.
   private static final class _Config {
     final int state;
     final int alt;
     int ctx;
     int outer;
     boolean sup;
+/*P*/    final int sem;
 
-    _Config(int state, int alt, int ctx, int outer, boolean sup) {
+/*p*/    _Config(int state, int alt, int ctx, int outer, boolean sup) {
+/*P*/    _Config(int state, int alt, int ctx, int outer, boolean sup, int sem) {
       this.state = state;
       this.alt = alt;
       this.ctx = ctx;
       this.outer = outer;
       this.sup = sup;
+/*P*/      this.sem = sem;
     }
   }
 
   // _Configs is an ATN configuration set (ANTLR's ATNConfigSet): one
-  // configuration per (state, alt), their contexts merged.
+/*p*/  // configuration per (state, alt), their contexts merged.
+/*P*/  // configuration per (state, alt, semantic context), their contexts merged.
   private static final class _Configs {
     final ArrayList<_Config> items = new ArrayList<>();
-    final HashMap<Long, Integer> index = new HashMap<>();
+/*p*/    final HashMap<Long, Integer> index = new HashMap<>();
+/*P*/    final HashMap<_Key, Integer> index = new HashMap<>();
     final boolean full;
 
     _Configs(boolean full) {
       this.full = full;
     }
 
-    void add(int state, int alt, int ctx, int outer, boolean sup) {
-      long key = ((long) state << 32) | (alt & 0xffffffffL);
+/*p*/    void add(int state, int alt, int ctx, int outer, boolean sup) {
+/*p*/      long key = ((long) state << 32) | (alt & 0xffffffffL);
+/*P*/    void add(int state, int alt, int ctx, int outer, boolean sup, int sem) {
+/*P*/      _Key key = new _Key(new int[] {state, alt, sem});
       Integer i = index.get(key);
       if (i == null) {
         index.put(key, items.size());
-        items.add(new _Config(state, alt, ctx, outer, sup));
+/*p*/        items.add(new _Config(state, alt, ctx, outer, sup));
+/*P*/        items.add(new _Config(state, alt, ctx, outer, sup, sem));
         return;
       }
       _Config c = items.get(i);
@@ -242,7 +373,8 @@ val predictTemplate = `
     }
 
     void addConfig(_Config c) {
-      add(c.state, c.alt, c.ctx, c.outer, c.sup);
+/*p*/      add(c.state, c.alt, c.ctx, c.outer, c.sup);
+/*P*/      add(c.state, c.alt, c.ctx, c.outer, c.sup, c.sem);
     }
   }
 
@@ -254,6 +386,13 @@ val predictTemplate = `
     final int prec;
     final boolean loopEntry;
     final int rule;
+/*P*/    // ev evaluates the semantic predicates full-context prediction collects,
+/*P*/    // with the input at token at (the decision's start, where ANTLR's
+/*P*/    // closure seeks the input back to); without it, met notes that one was
+/*P*/    // collected (see _predictFull).
+/*P*/    _Predictor ev;
+/*P*/    int at;
+/*P*/    boolean met;
 
     _Prediction(int decision, int prec) {
       this.decision = decision;
@@ -264,7 +403,8 @@ val predictTemplate = `
   }
 
   // _closure is ANTLR's closureCheckingStopState.
-  private static void _closure(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+/*p*/  private static void _closure(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+/*P*/  private static void _closure(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, int sem, _Configs out,
       HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
     if (_S_STOP[st] != 0) {
       if (ctx != 0) {
@@ -273,22 +413,27 @@ val predictTemplate = `
         for (int i = 0; i < rets.length; i++) {
           if (rets[i] == _EMPTY_RET) {
             if (full) {
-              out.add(st, alt, 0, outer, sup);
+/*p*/              out.add(st, alt, 0, outer, sup);
+/*P*/              out.add(st, alt, 0, outer, sup, sem);
             } else {
-              _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/              _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/              _closureWork(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
             }
             continue;
           }
-          _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
+/*p*/          _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
+/*P*/          _closure(pr, rets[i], alt, pars[i], outer, sup, sem, out, busy, collect, full, depth - 1, eof);
         }
         return;
       }
       if (full) {
-        out.add(st, alt, ctx, outer, sup);
+/*p*/        out.add(st, alt, ctx, outer, sup);
+/*P*/        out.add(st, alt, ctx, outer, sup, sem);
         return;
       }
     }
-    _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/    _closureWork(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/    _closureWork(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
   }
 
   // _closureWork is ANTLR's closure_. Within a rule, what a state reaches
@@ -298,10 +443,12 @@ val predictTemplate = `
   // predicates and a left-recursive rule's loop entry are followed here. A
   // rule's end, and a closure after EOF, where transitions that match EOF
   // count as epsilon, walk the ATN instead (_closureWalk).
-  private static void _closureWork(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+/*p*/  private static void _closureWork(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+/*P*/  private static void _closureWork(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, int sem, _Configs out,
       HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
     if (eof || _S_STOP[st] != 0) {
-      _closureWalk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/      _closureWalk(pr, st, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/      _closureWalk(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
       return;
     }
     int end = _CLOS_START[st + 1];
@@ -310,30 +457,42 @@ val predictTemplate = `
       int target = _CLOS[3 * i + 1];
       int arg = _CLOS[3 * i + 2];
       if (kind == 0) {
-        out.add(target, alt, ctx, outer, sup);
+/*p*/        out.add(target, alt, ctx, outer, sup);
+/*P*/        out.add(target, alt, ctx, outer, sup, sem);
       } else if (kind == 1) {
-        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*p*/        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
             depth >= 0 ? depth + 1 : depth, false);
       } else if (kind == 2) {
-        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*p*/        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false);
       } else if (kind == 3) {
         // A precedence predicate, precpred(_p, arg): see _closureWalk.
         if (collect && depth == 0 && arg < pr.prec) {
           continue;
         }
-        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*p*/        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false);
+/*P*/      } else if (kind == 5) {
+/*P*/        _pred(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false, arg);
+/*P*/      } else if (kind == 6) {
+/*P*/        // Past an action, ANTLR's closure collects no predicate.
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, false, full, depth, false);
       } else {
         // A loop entry, whose first transition _canDrop may skip.
-        _closureWalk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*p*/        _closureWalk(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
+/*P*/        _closureWalk(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, false);
       }
     }
   }
 
   // _closureWalk is ANTLR's closure_ over the state's transitions themselves.
-  private static void _closureWalk(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+/*p*/  private static void _closureWalk(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, _Configs out,
+/*P*/  private static void _closureWalk(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, int sem, _Configs out,
       HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
     if (_S_EPS[st] == 0) {
-      out.add(st, alt, ctx, outer, sup);
+/*p*/      out.add(st, alt, ctx, outer, sup);
+/*P*/      out.add(st, alt, ctx, outer, sup, sem);
     }
     if (_S_STOP[st] != 0) {
       // A rule's end goes on after every call of the rule (ANTLR's rule stop
@@ -343,10 +502,12 @@ val predictTemplate = `
       for (int i = _FOLLOW_START[rule]; i < end; i++) {
         int follow = _FOLLOW[2 * i];
         boolean s = sup || (_FOLLOW[2 * i + 1] != 0 && pr.loopEntry && rule == pr.rule);
-        if (!busy.add(new _Key(new int[] {follow, alt, ctx, s ? 1 : 0}))) {
+/*p*/        if (!busy.add(new _Key(new int[] {follow, alt, ctx, s ? 1 : 0}))) {
+/*P*/        if (!busy.add(new _Key(new int[] {follow, alt, ctx, s ? 1 : 0, sem}))) {
           continue;
         }
-        _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof);
+/*p*/        _closure(pr, follow, alt, ctx, outer + 1, s, out, busy, collect, full, depth - 1, eof);
+/*P*/        _closure(pr, follow, alt, ctx, outer + 1, s, sem, out, busy, collect, full, depth - 1, eof);
       }
       return;
     }
@@ -359,9 +520,11 @@ val predictTemplate = `
       int target = _TRANS[3 * i + 1];
       int arg = _TRANS[3 * i + 2];
       if (kind == 0) {
-        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
       } else if (kind == 1) {
-        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*p*/        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/        _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
             depth >= 0 ? depth + 1 : depth, eof);
       } else if (kind == 4) {
         // A precedence predicate, precpred(_p, arg): evaluated while a start
@@ -369,16 +532,45 @@ val predictTemplate = `
         if (collect && depth == 0 && arg < pr.prec) {
           continue;
         }
-        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
+/*P*/      } else if (kind == 5) {
+/*P*/        _pred(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof, arg);
+/*P*/      } else if (kind == 6) {
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, false, full, depth, eof);
       } else if (eof && (kind == 2 ? arg == -1 : _TSETS[arg].has(-1))) {
-        if (!busy.add(new _Key(new int[] {target, alt, ctx, sup ? 1 : 0}))) {
+/*p*/        if (!busy.add(new _Key(new int[] {target, alt, ctx, sup ? 1 : 0}))) {
+/*P*/        if (!busy.add(new _Key(new int[] {target, alt, ctx, sup ? 1 : 0, sem}))) {
           continue;
         }
-        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*p*/        _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
+/*P*/        _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
       }
     }
   }
 
+/*P*/  // _pred goes on with the closure past semantic predicate k, ANTLR's
+/*P*/  // predTransition. While a start state is computed (collect), a predicate
+/*P*/  // that refers to no attribute, or one met in the decision's own rule
+/*P*/  // invocation (depth 0), whose context it would read, is collected:
+/*P*/  // full-context prediction evaluates it at once and stops the path where
+/*P*/  // it fails; SLL prediction conjoins it to the configuration's semantic
+/*P*/  // context, which is evaluated where the prediction ends. Elsewhere it is
+/*P*/  // epsilon.
+/*P*/  private static void _pred(_Prediction pr, int st, int alt, int ctx, int outer, boolean sup, int sem, _Configs out,
+/*P*/      HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof, int k) {
+/*P*/    if (collect && (_PRED_CTXDEP[k] == 0 || depth == 0)) {
+/*P*/      if (!full) {
+/*P*/        sem = _and(sem, _semOf(k));
+/*P*/      } else if (pr.ev == null) {
+/*P*/        pr.met = true;
+/*P*/      } else if (!pr.ev._evalPred(k, pr.at)) {
+/*P*/        return;
+/*P*/      }
+/*P*/    }
+/*P*/    _closure(pr, st, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
+/*P*/  }
+/*P*/
   // _canDrop is ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule: every
   // return state of ctx leads straight back to the loop entry st.
   private static boolean _canDrop(int st, int ctx) {
@@ -400,7 +592,8 @@ val predictTemplate = `
     int st = _DEC_STATE[pr.decision];
     int first = _TRANS_START[st];
     for (int i = first; i < _TRANS_START[st + 1]; i++) {
-      _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new HashSet<>(), true, full, 0, false);
+/*p*/      _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new HashSet<>(), true, full, 0, false);
+/*P*/      _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, 0, out, new HashSet<>(), true, full, 0, false);
     }
     if (full || !pr.loopEntry) {
       return out;
@@ -441,7 +634,8 @@ val predictTemplate = `
       for (int i = _TRANS_START[st]; i < end; i++) {
         int kind = _TRANS[3 * i];
         if ((kind == 2 && _TRANS[3 * i + 2] == t) || (kind == 3 && _TSETS[_TRANS[3 * i + 2]].has(t))) {
-          intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
+/*p*/          intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
+/*P*/          intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup, c.sem);
         }
       }
     }
@@ -455,7 +649,8 @@ val predictTemplate = `
       reach = new _Configs(full);
       HashSet<_Key> busy = new HashSet<>();
       for (_Config c : intermediate.items) {
-        _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t == EOF);
+/*p*/        _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t == EOF);
+/*P*/        _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, c.sem, reach, busy, false, full, 0, t == EOF);
       }
     }
     if (t == EOF) {
@@ -573,19 +768,100 @@ val predictTemplate = `
     }
     return alt;
   }
+/*P*/
+/*P*/  // _PredAlt is an alternative of a DFA state that ends a prediction, and the
+/*P*/  // disjunction of its configurations' semantic contexts, each a
+/*P*/  // conjunction of predicate numbers, or null where one needs none.
+/*P*/  private static final class _PredAlt {
+/*P*/    final int alt;
+/*P*/    final int[][] ors;
+/*P*/
+/*P*/    _PredAlt(int alt, int[][] ors) {
+/*P*/      this.alt = alt;
+/*P*/      this.ors = ors;
+/*P*/    }
+/*P*/  }
+/*P*/
+/*P*/  // _predAlts is ANTLR's predicateDFAState for a DFA state with
+/*P*/  // configurations items that ends a prediction, all of whose alternatives
+/*P*/  // are in play: by alternative, ascending, the disjunction of its
+/*P*/  // configurations' semantic contexts (getPredsForAmbigAlts,
+/*P*/  // getPredicatePredictions). It is null where no alternative needs one: the
+/*P*/  // state then predicts as it would without predicates. It holds _LOCK.
+/*P*/  private static _PredAlt[] _predAlts(List<_Config> items) {
+/*P*/    boolean any = false;
+/*P*/    BitSet alts = new BitSet();
+/*P*/    for (_Config c : items) {
+/*P*/      any |= c.sem != 0;
+/*P*/      alts.set(c.alt);
+/*P*/    }
+/*P*/    if (!any) {
+/*P*/      return null;
+/*P*/    }
+/*P*/    _PredAlt[] out = new _PredAlt[alts.cardinality()];
+/*P*/    boolean needs = false;
+/*P*/    int n = 0;
+/*P*/    for (int a = alts.nextSetBit(0); a >= 0; a = alts.nextSetBit(a + 1)) {
+/*P*/      ArrayList<Integer> sems = new ArrayList<>();
+/*P*/      for (_Config c : items) {
+/*P*/        if (c.alt != a) {
+/*P*/          continue;
+/*P*/        }
+/*P*/        if (c.sem == 0) {
+/*P*/          sems = null;
+/*P*/          break;
+/*P*/        }
+/*P*/        if (!sems.contains(c.sem)) {
+/*P*/          sems.add(c.sem);
+/*P*/        }
+/*P*/      }
+/*P*/      int[][] ors = null;
+/*P*/      if (sems != null) {
+/*P*/        needs = true;
+/*P*/        ors = new int[sems.size()][];
+/*P*/        boolean single = true;
+/*P*/        for (int i = 0; i < ors.length; i++) {
+/*P*/          ors[i] = _SEM_AND.get(sems.get(i));
+/*P*/          single &= ors[i].length == 1;
+/*P*/        }
+/*P*/        // ANTLR's OR holds its operands in a java.util.HashSet too: where
+/*P*/        // each is one predicate, galop takes its order (see _and). A
+/*P*/        // conjunction's hash code is the AND class's identity hash code, so
+/*P*/        // ANTLR's order of an OR with one varies from run to run; galop
+/*P*/        // keeps the configurations' order there.
+/*P*/        if (single && ors.length > 1) {
+/*P*/          HashSet<_PredKey> or = new HashSet<>();
+/*P*/          for (int[] and : ors) {
+/*P*/            or.add(_PRED_KEYS[and[0]]);
+/*P*/          }
+/*P*/          int[] ks = _inSetOrder(or);
+/*P*/          for (int i = 0; i < ks.length; i++) {
+/*P*/            ors[i] = new int[] {ks[i]};
+/*P*/          }
+/*P*/        }
+/*P*/      }
+/*P*/      out[n++] = new _PredAlt(a, ors);
+/*P*/    }
+/*P*/    return needs ? out : null;
+/*P*/  }
 
   // _DFAState is a state of a decision's SLL DFA: its configurations, its
   // edges by token type + 1, and its answer: alt when one alternative is
   // left, or full on an SLL conflict, where minAlt is the smallest
-  // alternative left (what an SLL first pass takes, see _Predictor). The
-  // answer is final, so a parse reads it without _LOCK; an edge is set once,
-  // under _LOCK.
+/*p*/  // alternative left (what an SLL first pass takes, see _Predictor). The
+/*p*/  // answer is final, so a parse reads it without _LOCK; an edge is set once,
+/*p*/  // under _LOCK.
+/*P*/  // alternative left (what an SLL first pass takes, see _Predictor); preds
+/*P*/  // are the predicates that decide such a state (see _predAlts). The answer
+/*P*/  // is final, so a parse reads it without _LOCK; an edge is set once, under
+/*P*/  // _LOCK.
   private static final class _DFAState {
     final _Configs configs;
     final _DFAState[] edges = new _DFAState[_NUM_EDGES];
     final int alt;
     final boolean full;
     final int minAlt;
+/*P*/    final _PredAlt[] preds;
 
     _DFAState(_Configs configs, boolean answers) {
       this.configs = configs;
@@ -603,6 +879,7 @@ val predictTemplate = `
       this.alt = unique;
       this.full = conflict;
       this.minAlt = min;
+/*P*/      this.preds = unique != 0 || conflict ? _predAlts(items) : null;
     }
   }
 
@@ -620,14 +897,22 @@ val predictTemplate = `
       _Config[] sorted = configs.items.toArray(new _Config[0]);
       Arrays.sort(sorted, (x, y) -> x.state != y.state ? Integer.compare(x.state, y.state)
           : x.alt != y.alt ? Integer.compare(x.alt, y.alt)
-          : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : Boolean.compare(x.sup, y.sup));
-      int[] key = new int[n * 4];
+/*p*/          : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : Boolean.compare(x.sup, y.sup));
+/*P*/          : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : x.sup != y.sup ? Boolean.compare(x.sup, y.sup)
+/*P*/          : Integer.compare(x.sem, y.sem));
+/*p*/      int[] key = new int[n * 4];
+/*P*/      int[] key = new int[n * 5];
       for (int i = 0; i < n; i++) {
         _Config c = sorted[i];
-        key[4 * i] = c.state;
-        key[4 * i + 1] = c.alt;
-        key[4 * i + 2] = c.ctx;
-        key[4 * i + 3] = c.sup ? 1 : 0;
+/*p*/        key[4 * i] = c.state;
+/*p*/        key[4 * i + 1] = c.alt;
+/*p*/        key[4 * i + 2] = c.ctx;
+/*p*/        key[4 * i + 3] = c.sup ? 1 : 0;
+/*P*/        key[5 * i] = c.state;
+/*P*/        key[5 * i + 1] = c.alt;
+/*P*/        key[5 * i + 2] = c.ctx;
+/*P*/        key[5 * i + 3] = c.sup ? 1 : 0;
+/*P*/        key[5 * i + 4] = c.sem;
       }
       _Key k = new _Key(key);
       _DFAState st = states.get(k);
@@ -673,6 +958,11 @@ val predictTemplate = `
   private static final HashMap<_Key, _FullState> _FULL = new HashMap<>();
   private static final HashSet<_Key> _FULL_SEEN = new HashSet<>();
   private static final int _FULL_MAX = 4096;
+/*P*/  // _FULL_PRED holds the keys whose start state collects a semantic
+/*P*/  // predicate: what it holds depends on what the predicate evaluates to, so
+/*P*/  // their prediction is never cached. It holds at most _FULL_MAX keys, is
+/*P*/  // emptied when it is full, and is under _LOCK.
+/*P*/  private static final HashSet<_Key> _FULL_PRED = new HashSet<>();
 
   // _FRESH caches a replay's fallback at a DFA state (see _freshAlt) by the
   // decision and the precedences and tokens of the edges the replay first
@@ -731,6 +1021,62 @@ val predictTemplate = `
     }
 
     abstract int _deadEnd(int decision, int at);
+/*P*/
+/*P*/    // _evalPred evaluates semantic predicate k for prediction, with the
+/*P*/    // input at token at; see _Recovery.
+/*P*/    boolean _evalPred(int k, int at) {
+/*P*/      return true;
+/*P*/    }
+/*P*/
+/*P*/    // _evalPreds is ANTLR's evalSemanticContext over every alternative of
+/*P*/    // preds (see _predAlts), with the input at the decision's first token:
+/*P*/    // how many alternatives the predicates let through (n[0]), and the
+/*P*/    // lowest (n[1]).
+/*P*/    int[] _evalPreds(_PredAlt[] preds) {
+/*P*/      int[] n = new int[2];
+/*P*/      for (_PredAlt p : preds) {
+/*P*/        boolean holds = p.ors == null;
+/*P*/        for (int i = 0; !holds && i < p.ors.length; i++) {
+/*P*/          holds = _evalAnd(p.ors[i]);
+/*P*/        }
+/*P*/        if (holds) {
+/*P*/          n[0]++;
+/*P*/          if (n[1] == 0) {
+/*P*/            n[1] = p.alt;
+/*P*/          }
+/*P*/        }
+/*P*/      }
+/*P*/      return n;
+/*P*/    }
+/*P*/
+/*P*/    // _evalAnd says whether every predicate of the conjunction and holds,
+/*P*/    // with the input at the decision's first token.
+/*P*/    boolean _evalAnd(int[] and) {
+/*P*/      for (int k : and) {
+/*P*/        if (!_evalPred(k, pos)) {
+/*P*/          return false;
+/*P*/        }
+/*P*/      }
+/*P*/      return true;
+/*P*/    }
+/*P*/
+/*P*/    // _finished is getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule:
+/*P*/    // _finishedEntryRule over the configurations whose semantic context
+/*P*/    // holds (with the input at the decision's first token), then over the
+/*P*/    // others.
+/*P*/    int _finished(List<_Config> items) {
+/*P*/      List<_Config> valid = new ArrayList<>();
+/*P*/      List<_Config> invalid = new ArrayList<>();
+/*P*/      for (_Config c : items) {
+/*P*/        if (c.sem == 0 || _evalAnd(_semAnd(c.sem))) {
+/*P*/          valid.add(c);
+/*P*/        } else {
+/*P*/          invalid.add(c);
+/*P*/        }
+/*P*/      }
+/*P*/      int alt = _finishedEntryRule(valid);
+/*P*/      return alt != 0 || invalid.isEmpty() ? alt : _finishedEntryRule(invalid);
+/*P*/    }
 
     int _outerCtx() {
       int ctx = 0;
@@ -778,19 +1124,41 @@ val predictTemplate = `
           peek = i;
         }
         if (nxt == _ERROR) {
-          int alt;
-          synchronized (_LOCK) {
-            alt = fresh == null ? _finishedEntryRule(s.configs.items) : _freshAlt(d, s);
-          }
+/*p*/          int alt;
+/*p*/          synchronized (_LOCK) {
+/*p*/            alt = fresh == null ? _finishedEntryRule(s.configs.items) : _freshAlt(d, s);
+/*p*/          }
+/*P*/          // The fallback evaluates the configurations' predicates, so it is
+/*P*/          // not cached (see _freshAlt); it reads the shared contexts, under
+/*P*/          // _LOCK, as full-context prediction does.
+/*P*/          int alt;
+/*P*/          synchronized (_LOCK) {
+/*P*/            alt = _finished((fresh == null || !fresh.containsKey(s) ? s.configs : _freshConfigs(d, s)).items);
+/*P*/          }
           return alt != 0 ? alt : _deadEnd(d, i);
         }
         if (fresh != null && !fresh.containsKey(nxt)) {
           fresh.put(nxt, new _From(s, t, prec));
         }
         if (nxt.full) {
-          return sll ? nxt.minAlt : _predictFull(new _Prediction(d, prec));
+/*p*/          return sll ? nxt.minAlt : _predictFull(new _Prediction(d, prec));
+/*P*/          // Predicates that let one alternative through settle the conflict.
+/*P*/          if (nxt.preds != null) {
+/*P*/            int[] n = _evalPreds(nxt.preds);
+/*P*/            if (n[0] == 1) {
+/*P*/              return n[1];
+/*P*/            }
+/*P*/          }
+/*P*/          _Prediction fp = new _Prediction(d, prec);
+/*P*/          fp.at = pos;
+/*P*/          return _predictFull(fp);
         }
         if (nxt.alt != 0) {
+/*P*/          // An alternative needs one of its predicates to hold.
+/*P*/          if (nxt.preds != null) {
+/*P*/            int[] n = _evalPreds(nxt.preds);
+/*P*/            return n[0] != 0 ? n[1] : _deadEnd(d, pos);
+/*P*/          }
           return nxt.alt;
         }
         s = nxt;
@@ -858,6 +1226,9 @@ val predictTemplate = `
       k[1] = pr.prec;
       System.arraycopy(stack.a, 0, k, 2, stack.n);
       _Key key = new _Key(k);
+/*P*/      if (_FULL_PRED.contains(key)) {
+/*P*/        return _predictFullStack(pr);
+/*P*/      }
       _FullState cached = _FULL.get(key);
       if (cached == null) {
         if (!_FULL_SEEN.contains(key)) {
@@ -871,7 +1242,18 @@ val predictTemplate = `
           _FULL.clear();
           _FULL_SEEN.clear();
         }
-        cached = new _FullState(_start(pr, _outerCtx(), true));
+/*p*/        cached = new _FullState(_start(pr, _outerCtx(), true));
+/*P*/        // With no evaluator, the start state notes the predicates it
+/*P*/        // collects.
+/*P*/        _Configs start = _start(pr, _outerCtx(), true);
+/*P*/        if (pr.met) {
+/*P*/          if (_FULL_PRED.size() >= _FULL_MAX) {
+/*P*/            _FULL_PRED.clear();
+/*P*/          }
+/*P*/          _FULL_PRED.add(key);
+/*P*/          return _predictFullStack(pr);
+/*P*/        }
+/*P*/        cached = new _FullState(start);
         _FULL.put(key, cached);
       }
       _FullState st = cached;
@@ -910,6 +1292,7 @@ val predictTemplate = `
     // _predictFullStack is execATNWithFullContext from the call stack,
     // uncached.
     private int _predictFullStack(_Prediction pr) {
+/*P*/      pr.ev = this;
       _Configs prev = _start(pr, _outerCtx(), true);
       int[] types = this.types;
       int i = pos;

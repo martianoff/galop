@@ -1,0 +1,1101 @@
+package java
+
+// codeRuntimeTemplate is what the grammar's code (actions, predicates, rule
+// arguments, return values, locals, @init and @after, and the @members) is
+// given in the parser class of a code grammar: the parts of ANTLR 4.13's
+// Java runtime that the code ANTLR's Java target generates reads, with the
+// runtime's behaviour, as classes nested in the parser class. Token,
+// ParserRuleContext, TerminalNode and ErrorNode are the runtime's types,
+// built by the recovering walk (_Recovery) as ANTLR's parser builds them;
+// TokenStream is the parser's _input over the lexer's Tokens, a
+// CommonTokenStream; the parser class has the members of ANTLR's Parser that
+// grammar code calls. A token is made when code first asks for it.
+val codeRuntimeTemplate = `
+  /**
+   * Token is a token as ANTLR's runtime has it for the grammar's code: its
+   * type, channel, start and stop (code point offsets, stop inclusive), index
+   * in the token stream (hidden tokens included; -1 for one error recovery
+   * made up), line, column and text.
+   */
+  public interface Token {
+    int INVALID_TYPE = 0;
+    int EPSILON = -2;
+    int MIN_USER_TOKEN_TYPE = 1;
+    int EOF = -1;
+    int DEFAULT_CHANNEL = 0;
+    int HIDDEN_CHANNEL = 1;
+    int MIN_USER_CHANNEL_VALUE = 2;
+
+    String getText();
+
+    int getType();
+
+    int getLine();
+
+    int getCharPositionInLine();
+
+    int getChannel();
+
+    int getTokenIndex();
+
+    int getStartIndex();
+
+    int getStopIndex();
+  }
+
+  /** CommonToken is the runtime's Token. */
+  public static class CommonToken implements Token {
+    protected int type;
+    protected int line;
+    protected int charPositionInLine;
+    protected int channel;
+    protected String text;
+    protected int index;
+    protected int start;
+    protected int stop;
+
+    public CommonToken(int type, int channel, int start, int stop, int index, int line, int charPositionInLine,
+        String text) {
+      this.type = type;
+      this.channel = channel;
+      this.start = start;
+      this.stop = stop;
+      this.index = index;
+      this.line = line;
+      this.charPositionInLine = charPositionInLine;
+      this.text = text;
+    }
+
+    @Override
+    public int getType() {
+      return type;
+    }
+
+    public void setType(int type) {
+      this.type = type;
+    }
+
+    @Override
+    public String getText() {
+      return text;
+    }
+
+    public void setText(String text) {
+      this.text = text;
+    }
+
+    @Override
+    public int getLine() {
+      return line;
+    }
+
+    public void setLine(int line) {
+      this.line = line;
+    }
+
+    @Override
+    public int getCharPositionInLine() {
+      return charPositionInLine;
+    }
+
+    public void setCharPositionInLine(int charPositionInLine) {
+      this.charPositionInLine = charPositionInLine;
+    }
+
+    @Override
+    public int getChannel() {
+      return channel;
+    }
+
+    public void setChannel(int channel) {
+      this.channel = channel;
+    }
+
+    @Override
+    public int getTokenIndex() {
+      return index;
+    }
+
+    public void setTokenIndex(int index) {
+      this.index = index;
+    }
+
+    @Override
+    public int getStartIndex() {
+      return start;
+    }
+
+    public void setStartIndex(int start) {
+      this.start = start;
+    }
+
+    @Override
+    public int getStopIndex() {
+      return stop;
+    }
+
+    public void setStopIndex(int stop) {
+      this.stop = stop;
+    }
+
+    @Override
+    public String toString() {
+      String txt = text == null ? "<no text>" : text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+      return "[@" + index + "," + start + ":" + stop + "='" + txt + "',<" + type + ">"
+          + (channel > 0 ? ",channel=" + channel : "") + "," + line + ":" + charPositionInLine + "]";
+    }
+  }
+
+  /** Interval is a range of token indexes, a to b inclusive, as ANTLR's. */
+  public static final class Interval {
+    public static final Interval INVALID = new Interval(-1, -2);
+
+    public final int a;
+    public final int b;
+
+    public Interval(int a, int b) {
+      this.a = a;
+      this.b = b;
+    }
+
+    public static Interval of(int a, int b) {
+      return new Interval(a, b);
+    }
+
+    public int length() {
+      return b < a ? 0 : b - a + 1;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      return o instanceof Interval && ((Interval) o).a == a && ((Interval) o).b == b;
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * (713 + a) + b;
+    }
+
+    @Override
+    public String toString() {
+      return a + ".." + b;
+    }
+  }
+
+  /** ParseTree is a node of ANTLR's parse tree: a context or a terminal. */
+  public interface ParseTree {
+    ParseTree getParent();
+
+    ParseTree getChild(int i);
+
+    int getChildCount();
+
+    String getText();
+  }
+
+  /** TerminalNode is a token in ANTLR's parse tree. */
+  public interface TerminalNode extends ParseTree {
+    Token getSymbol();
+  }
+
+  /** ErrorNode is a token error recovery consumed or made up. */
+  public interface ErrorNode extends TerminalNode {
+  }
+
+  /** TerminalNodeImpl is the runtime's TerminalNode. */
+  public static class TerminalNodeImpl implements TerminalNode {
+    public Token symbol;
+    public ParseTree parent;
+
+    public TerminalNodeImpl(Token symbol) {
+      this.symbol = symbol;
+    }
+
+    @Override
+    public Token getSymbol() {
+      return symbol;
+    }
+
+    @Override
+    public ParseTree getParent() {
+      return parent;
+    }
+
+    public void setParent(RuleContext parent) {
+      this.parent = parent;
+    }
+
+    @Override
+    public ParseTree getChild(int i) {
+      return null;
+    }
+
+    @Override
+    public int getChildCount() {
+      return 0;
+    }
+
+    @Override
+    public String getText() {
+      return symbol.getText();
+    }
+
+    @Override
+    public String toString() {
+      return symbol.getType() == Token.EOF ? "<EOF>" : symbol.getText();
+    }
+  }
+
+  /** ErrorNodeImpl is the runtime's ErrorNode. */
+  public static class ErrorNodeImpl extends TerminalNodeImpl implements ErrorNode {
+    public ErrorNodeImpl(Token token) {
+      super(token);
+    }
+  }
+
+  /**
+   * RuleContext is the runtime's: a rule invocation, its parent and the
+   * state it was invoked from (-1 for none).
+   */
+  public static class RuleContext implements ParseTree {
+    public RuleContext parent;
+    public int invokingState = -1;
+
+    public RuleContext() {
+    }
+
+    public RuleContext(RuleContext parent, int invokingState) {
+      this.parent = parent;
+      this.invokingState = invokingState;
+    }
+
+    /** depth is how many contexts there are from this one to the root's. */
+    public int depth() {
+      int n = 0;
+      for (RuleContext p = this; p != null; p = p.parent) {
+        n++;
+      }
+      return n;
+    }
+
+    public boolean isEmpty() {
+      return invokingState == -1;
+    }
+
+    /** toString is ANTLR's: the invoking states up to the root, "[12 4]". */
+    @Override
+    public String toString() {
+      StringBuilder b = new StringBuilder("[");
+      for (RuleContext p = this; p != null; p = p.parent) {
+        if (!p.isEmpty()) {
+          b.append(p.invokingState);
+        }
+        if (p.parent != null && !p.parent.isEmpty()) {
+          b.append(' ');
+        }
+      }
+      return b.append(']').toString();
+    }
+
+    public Interval getSourceInterval() {
+      return Interval.INVALID;
+    }
+
+    public RuleContext getRuleContext() {
+      return this;
+    }
+
+    @Override
+    public RuleContext getParent() {
+      return parent;
+    }
+
+    public void setParent(RuleContext parent) {
+      this.parent = parent;
+    }
+
+    public int getRuleIndex() {
+      return -1;
+    }
+
+    public int getAltNumber() {
+      return 0;
+    }
+
+    public void setAltNumber(int altNumber) {
+    }
+
+    @Override
+    public ParseTree getChild(int i) {
+      return null;
+    }
+
+    @Override
+    public int getChildCount() {
+      return 0;
+    }
+
+    @Override
+    public String getText() {
+      int n = getChildCount();
+      if (n == 0) {
+        return "";
+      }
+      StringBuilder b = new StringBuilder();
+      for (int i = 0; i < n; i++) {
+        b.append(getChild(i).getText());
+      }
+      return b.toString();
+    }
+  }
+
+  /**
+   * ParserRuleContext is a rule's context, as ANTLR's runtime builds it: the
+   * generated &lt;Rule&gt;Context classes extend it with the rule's
+   * arguments, return values, locals and labels.
+   */
+  public static class ParserRuleContext extends RuleContext {
+    public List<ParseTree> children;
+    public Token start;
+    public Token stop;
+    public RecognitionException exception;
+
+    public ParserRuleContext() {
+    }
+
+    public ParserRuleContext(ParserRuleContext parent, int invokingStateNumber) {
+      super(parent, invokingStateNumber);
+    }
+
+    /** copyFrom copies ctx's fields, and its error nodes, the only children it has yet. */
+    public void copyFrom(ParserRuleContext ctx) {
+      this.parent = ctx.parent;
+      this.invokingState = ctx.invokingState;
+      this.start = ctx.start;
+      this.stop = ctx.stop;
+      if (ctx.children != null) {
+        this.children = new ArrayList<>();
+        for (ParseTree child : ctx.children) {
+          if (child instanceof ErrorNode) {
+            addChild((ErrorNode) child);
+          }
+        }
+      }
+    }
+
+    public <T extends ParseTree> T addAnyChild(T t) {
+      if (children == null) {
+        children = new ArrayList<>();
+      }
+      children.add(t);
+      return t;
+    }
+
+    public RuleContext addChild(RuleContext ruleInvocation) {
+      return addAnyChild(ruleInvocation);
+    }
+
+    public TerminalNode addChild(TerminalNode t) {
+      ((TerminalNodeImpl) t).setParent(this);
+      return addAnyChild(t);
+    }
+
+    public ErrorNode addErrorNode(ErrorNode errorNode) {
+      ((TerminalNodeImpl) errorNode).setParent(this);
+      return addAnyChild(errorNode);
+    }
+
+    public void removeLastChild() {
+      if (children != null) {
+        children.remove(children.size() - 1);
+      }
+    }
+
+    @Override
+    public ParserRuleContext getParent() {
+      return (ParserRuleContext) super.getParent();
+    }
+
+    @Override
+    public ParseTree getChild(int i) {
+      return children != null && i >= 0 && i < children.size() ? children.get(i) : null;
+    }
+
+    public <T extends ParseTree> T getChild(Class<? extends T> ctxType, int i) {
+      if (children == null || i < 0 || i >= children.size()) {
+        return null;
+      }
+      int j = -1;
+      for (ParseTree o : children) {
+        if (ctxType.isInstance(o)) {
+          j++;
+          if (j == i) {
+            return ctxType.cast(o);
+          }
+        }
+      }
+      return null;
+    }
+
+    public TerminalNode getToken(int ttype, int i) {
+      if (children == null || i < 0 || i >= children.size()) {
+        return null;
+      }
+      int j = -1;
+      for (ParseTree o : children) {
+        if (o instanceof TerminalNode) {
+          TerminalNode tnode = (TerminalNode) o;
+          if (tnode.getSymbol().getType() == ttype) {
+            j++;
+            if (j == i) {
+              return tnode;
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    public List<TerminalNode> getTokens(int ttype) {
+      if (children == null) {
+        return List.of();
+      }
+      List<TerminalNode> tokens = null;
+      for (ParseTree o : children) {
+        if (o instanceof TerminalNode) {
+          TerminalNode tnode = (TerminalNode) o;
+          if (tnode.getSymbol().getType() == ttype) {
+            if (tokens == null) {
+              tokens = new ArrayList<>();
+            }
+            tokens.add(tnode);
+          }
+        }
+      }
+      return tokens == null ? List.<TerminalNode>of() : tokens;
+    }
+
+    public <T extends ParserRuleContext> T getRuleContext(Class<? extends T> ctxType, int i) {
+      return getChild(ctxType, i);
+    }
+
+    public <T extends ParserRuleContext> List<T> getRuleContexts(Class<? extends T> ctxType) {
+      if (children == null) {
+        return List.of();
+      }
+      List<T> contexts = null;
+      for (ParseTree o : children) {
+        if (ctxType.isInstance(o)) {
+          if (contexts == null) {
+            contexts = new ArrayList<>();
+          }
+          contexts.add(ctxType.cast(o));
+        }
+      }
+      return contexts == null ? List.<T>of() : contexts;
+    }
+
+    @Override
+    public int getChildCount() {
+      return children != null ? children.size() : 0;
+    }
+
+    @Override
+    public Interval getSourceInterval() {
+      if (start == null) {
+        return Interval.INVALID;
+      }
+      if (stop == null || stop.getTokenIndex() < start.getTokenIndex()) {
+        return Interval.of(start.getTokenIndex(), start.getTokenIndex() - 1);
+      }
+      return Interval.of(start.getTokenIndex(), stop.getTokenIndex());
+    }
+
+    public Token getStart() {
+      return start;
+    }
+
+    public Token getStop() {
+      return stop;
+    }
+  }
+
+  /**
+   * RecognitionException is the error that ended a rule, as its context's
+   * exception has it: NoViableAltException, InputMismatchException or
+   * FailedPredicateException, with the parser's state, context and the
+   * offending token where ANTLR's parser made it.
+   */
+  public static class RecognitionException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    private final transient @CLASS@ recognizer;
+    private final transient RuleContext ctx;
+    private final transient Token offendingToken;
+    private final int offendingState;
+
+    RecognitionException(String message, @CLASS@ recognizer, RuleContext ctx, Token offendingToken) {
+      super(message);
+      this.recognizer = recognizer;
+      this.ctx = ctx;
+      this.offendingToken = offendingToken;
+      this.offendingState = recognizer.getState();
+    }
+
+    public int getOffendingState() {
+      return offendingState;
+    }
+
+    public RuleContext getCtx() {
+      return ctx;
+    }
+
+    public Token getOffendingToken() {
+      return offendingToken;
+    }
+
+    public @CLASS@ getRecognizer() {
+      return recognizer;
+    }
+
+    public TokenStream getInputStream() {
+      return recognizer._input;
+    }
+  }
+
+  public static class NoViableAltException extends RecognitionException {
+    private static final long serialVersionUID = 1L;
+
+    NoViableAltException(@CLASS@ recognizer, RuleContext ctx, Token offendingToken) {
+      super(null, recognizer, ctx, offendingToken);
+    }
+  }
+
+  public static class InputMismatchException extends RecognitionException {
+    private static final long serialVersionUID = 1L;
+
+    InputMismatchException(@CLASS@ recognizer, RuleContext ctx, Token offendingToken) {
+      super(null, recognizer, ctx, offendingToken);
+    }
+  }
+
+  public static class FailedPredicateException extends RecognitionException {
+    private static final long serialVersionUID = 1L;
+
+    FailedPredicateException(@CLASS@ recognizer, RuleContext ctx, Token offendingToken, String message) {
+      super(message, recognizer, ctx, offendingToken);
+    }
+  }
+
+  /**
+   * TokenStream is the parser's token stream as ANTLR's TokenStream has it
+   * for the grammar's code: LT, LA, get, index, size and getText. The code
+   * reads the stream; it cannot move in it.
+   */
+  public interface TokenStream {
+    Token LT(int k);
+
+    int LA(int i);
+
+    Token get(int index);
+
+    int index();
+
+    int size();
+
+    String getText();
+
+    String getText(Interval interval);
+
+    String getText(RuleContext ctx);
+
+    String getText(Token start, Token stop);
+  }
+
+  /**
+   * BufferedTokenStream is ANTLR's: a TokenStream over all of the lexer's
+   * tokens, hidden ones included, which it fetches as the parser reads ahead
+   * (index is the current token's, among them all). getTokens and
+   * getHiddenTokensToLeft/Right read them as ANTLR's do.
+   */
+  public static class BufferedTokenStream implements TokenStream {
+    final @CLASS@ _p;
+
+    BufferedTokenStream(@CLASS@ p) {
+      this._p = p;
+    }
+
+    @Override
+    public Token LT(int k) {
+      return _p._lt(k);
+    }
+
+    @Override
+    public int LA(int i) {
+      return LT(i).getType();
+    }
+
+    @Override
+    public Token get(int i) {
+      int n = size();
+      if (i < 0 || i >= n) {
+        throw new IndexOutOfBoundsException("token index " + i + " out of range 0.." + (n - 1));
+      }
+      return _p._rawToken(i);
+    }
+
+    @Override
+    public int index() {
+      return _p._rawIndex[_p._at()];
+    }
+
+    /** size is how many tokens the stream has fetched. */
+    @Override
+    public int size() {
+      return _p._rawIndex[_p._walk.read()] + 1;
+    }
+
+    /** fill fetches every token. */
+    public void fill() {
+      _p._fill();
+    }
+
+    @Override
+    public String getText() {
+      fill();
+      return getText(Interval.of(0, size() - 1));
+    }
+
+    @Override
+    public String getText(Interval interval) {
+      int start = interval.a;
+      int stop = interval.b;
+      if (start < 0 || stop < 0) {
+        return "";
+      }
+      _p._sync(stop);
+      int n = size();
+      if (stop >= n) {
+        stop = n - 1;
+      }
+      StringBuilder b = new StringBuilder();
+      for (int i = start; i <= stop; i++) {
+        Token t = _p._rawToken(i);
+        if (t.getType() == Token.EOF) {
+          break;
+        }
+        b.append(t.getText());
+      }
+      return b.toString();
+    }
+
+    @Override
+    public String getText(RuleContext ctx) {
+      return getText(ctx.getSourceInterval());
+    }
+
+    @Override
+    public String getText(Token start, Token stop) {
+      if (start != null && stop != null) {
+        return getText(Interval.of(start.getTokenIndex(), stop.getTokenIndex()));
+      }
+      return "";
+    }
+
+    /** getTokens are the tokens fetched so far. */
+    public List<Token> getTokens() {
+      List<Token> out = new ArrayList<>();
+      for (int i = 0, n = size(); i < n; i++) {
+        out.add(_p._rawToken(i));
+      }
+      return out;
+    }
+
+    public List<Token> getTokens(int start, int stop) {
+      int n = size();
+      if (start < 0 || stop >= n || stop < 0 || start >= n) {
+        throw new IndexOutOfBoundsException("start " + start + " or stop " + stop + " not in 0.." + (n - 1));
+      }
+      if (start > stop) {
+        return null;
+      }
+      List<Token> out = new ArrayList<>();
+      for (int i = start; i <= stop; i++) {
+        out.add(_p._rawToken(i));
+      }
+      return out.isEmpty() ? null : out;
+    }
+
+    // _next is nextTokenOnChannel for the default channel: the first token
+    // from i on that is on it (or EOF), fetching up to it.
+    int _next(int i) {
+      _p._sync(i);
+      int n = size();
+      if (i >= n) {
+        return n - 1;
+      }
+      int[] raw = _p._raw();
+      while (raw[i] < 0) {
+        i++;
+      }
+      _p._sync(i);
+      return i;
+    }
+
+    // _previous is previousTokenOnChannel for the default channel.
+    int _previous(int i) {
+      _p._sync(i);
+      int n = size();
+      if (i >= n) {
+        return n - 1;
+      }
+      int[] raw = _p._raw();
+      while (i >= 0 && raw[i] < 0) {
+        i--;
+      }
+      return i;
+    }
+
+    private List<Token> _filter(int from, int to, int channel) {
+      List<Token> out = new ArrayList<>();
+      for (int i = from; i <= to; i++) {
+        Token t = _p._rawToken(i);
+        if (channel == -1 ? t.getChannel() != Token.DEFAULT_CHANNEL : t.getChannel() == channel) {
+          out.add(t);
+        }
+      }
+      return out.isEmpty() ? null : out;
+    }
+
+    public List<Token> getHiddenTokensToRight(int tokenIndex, int channel) {
+      int n = size();
+      if (tokenIndex < 0 || tokenIndex >= n) {
+        throw new IndexOutOfBoundsException(tokenIndex + " not in 0.." + (n - 1));
+      }
+      int next = _next(tokenIndex + 1);
+      int to = next == -1 ? size() - 1 : next;
+      return _filter(tokenIndex + 1, to, channel);
+    }
+
+    public List<Token> getHiddenTokensToRight(int tokenIndex) {
+      return getHiddenTokensToRight(tokenIndex, -1);
+    }
+
+    public List<Token> getHiddenTokensToLeft(int tokenIndex, int channel) {
+      int n = size();
+      if (tokenIndex < 0 || tokenIndex >= n) {
+        throw new IndexOutOfBoundsException(tokenIndex + " not in 0.." + (n - 1));
+      }
+      if (tokenIndex == 0) {
+        return null;
+      }
+      int prev = _previous(tokenIndex - 1);
+      if (prev == tokenIndex - 1) {
+        return null;
+      }
+      return _filter(prev + 1, tokenIndex - 1, channel);
+    }
+
+    public List<Token> getHiddenTokensToLeft(int tokenIndex) {
+      return getHiddenTokensToLeft(tokenIndex, -1);
+    }
+  }
+
+  /** CommonTokenStream is the parser's _input: a BufferedTokenStream. */
+  public static class CommonTokenStream extends BufferedTokenStream {
+    CommonTokenStream(@CLASS@ p) {
+      super(p);
+    }
+  }
+
+  // The parse: the tokens, ANTLR's token stream and current context, and
+  // the walk (see _run).
+  final @LEXER@.Tokens _tokens;
+  protected final TokenStream _input;
+  protected ParserRuleContext _ctx;
+  _Recovery _walk;
+  Object[] _args = new Object[0];
+  int _syntaxErrors;
+
+  /** result is the context of the entry rule of the last parse, or null. */
+  public ParserRuleContext result;
+
+  // _toks are the tokens made so far, by index, and _conjured those error
+  // recovery made up; _hiddenToks the hidden ones. _rawOf maps a token
+  // stream index to a token's index (&gt;= 0) or a hidden token's (-1 - its
+  // index); _rawIndex a token's index to its token stream index; _cps a
+  // UTF-16 offset of the source to its code point offset.
+  private Token[] _toks;
+  private final HashMap<Integer, Token> _conjured = new HashMap<>();
+  private Token[] _hiddenToks;
+  private int[] _rawOf;
+  int[] _rawIndex;
+  private int[] _cps;
+
+  /** @CLASS@ makes a parser for tokens of the native lexer. */
+  public @CLASS@(@LEXER@.Tokens tokens) {
+    _checkTokens(tokens);
+    this._tokens = tokens;
+    this._input = new CommonTokenStream(this);
+    this._toks = new Token[tokens.types.length];
+    this._hiddenToks = new Token[tokens.hidden.size()];
+    _raw();
+  }
+
+  /** @CLASS@ makes a parser for the tokens of src, which it lexes. */
+  public @CLASS@(String src) {
+    this(@LEXER@.lex(src));
+  }
+
+  public TokenStream getTokenStream() {
+    return _input;
+  }
+
+  public TokenStream getInputStream() {
+    return _input;
+  }
+
+  public Token getCurrentToken() {
+    return _input.LT(1);
+  }
+
+  public ParserRuleContext getContext() {
+    return _ctx;
+  }
+
+  public ParserRuleContext getRuleContext() {
+    return _ctx;
+  }
+
+  /** getState is ANTLR's ATN state the parser last set, in ANTLR's numbering. */
+  public final int getState() {
+    _Recovery w = _walk;
+    return w == null || w.state < 0 ? -1 : _ANTLR_STATE[w.state];
+  }
+
+  public boolean getBuildParseTree() {
+    return true;
+  }
+
+  public int getNumberOfSyntaxErrors() {
+    return _syntaxErrors;
+  }
+
+  /**
+   * notifyErrorListeners reports a syntax error with message msg at the
+   * current token, as ANTLR's does: it is among the errors
+   * parse&lt;Rule&gt;WithRecovery returns (with kind 0), and the error
+   * parse&lt;Rule&gt; throws if it is the first.
+   */
+  public final void notifyErrorListeners(String msg) {
+    notifyErrorListeners(getCurrentToken(), msg, null);
+  }
+
+  /** notifyErrorListeners reports a syntax error with message msg at offendingToken. */
+  public void notifyErrorListeners(Token offendingToken, String msg, RecognitionException e) {
+    _syntaxErrors++;
+    _walk._notify(msg, offendingToken);
+  }
+
+  /** precpred is ANTLR's: whether precedence is at least the current one. */
+  public boolean precpred(RuleContext localctx, int precedence) {
+    return precedence >= getPrecedence();
+  }
+
+  /** getPrecedence is the precedence of the left-recursive rule being parsed. */
+  public int getPrecedence() {
+    return _walk._codePrec();
+  }
+
+  public ParserRuleContext getInvokingContext(int ruleIndex) {
+    ParserRuleContext p = _ctx;
+    while (p != null) {
+      if (p.getRuleIndex() == ruleIndex) {
+        return p;
+      }
+      p = (ParserRuleContext) p.parent;
+    }
+    return null;
+  }
+
+  public List<String> getRuleInvocationStack() {
+    return getRuleInvocationStack(_ctx);
+  }
+
+  public List<String> getRuleInvocationStack(RuleContext p) {
+    String[] names = getRuleNames();
+    List<String> stack = new ArrayList<>();
+    while (p != null) {
+      int ruleIndex = p.getRuleIndex();
+      stack.add(ruleIndex < 0 ? "n/a" : names[ruleIndex]);
+      p = p.parent;
+    }
+    return stack;
+  }
+
+  // _Walked is a parse's native tree root and errors.
+  static final class _Walked {
+    final Node root;
+    final List<ParseError> errors;
+
+    _Walked(Node root, List<ParseError> errors) {
+      this.root = root;
+      this.errors = errors;
+    }
+  }
+
+  // _recovered is a recovering parse's result, of the entry rule's node
+  // class T.
+  <T extends Node> Recovered<T> _recovered(_Walked w) {
+    return new Recovered<>((T) w.root, w.errors);
+  }
+
+  // _run parses the tokens as rule with args, in LL mode, as ANTLR's default
+  // mode does, stopping at the first syntax error when stop is set (it
+  // throws it), and returns the tree's root and the errors.
+  _Walked _run(int rule, boolean stop, Object[] args) {
+    _Recovery r = new _Recovery(_tokens, this);
+    // The tokens error recovery made up are each parse's own.
+    _conjured.clear();
+    r.stopFirst = stop;
+    _walk = r;
+    _args = args;
+    _syntaxErrors = 0;
+    _ctx = null;
+    result = null;
+    int root;
+    Tree tree;
+    try {
+      root = r.recover(rule);
+      tree = r.tree();
+    } finally {
+      r._release();
+    }
+    result = r.rootCtx;
+    return new _Walked(_node(tree, root), stop ? new ArrayList<>() : r.errors());
+  }
+
+  // _at is where ANTLR's token stream is: the current token, or where
+  // prediction evaluates a predicate.
+  int _at() {
+    _Recovery w = _walk;
+    return w.at >= 0 ? w.at : w.pos;
+  }
+
+  // _cp is the code point offset of UTF-16 offset off in the source.
+  int _cp(int off) {
+    if (_cps == null) {
+      String src = _tokens.src;
+      int[] cps = new int[src.length() + 1];
+      int n = 0;
+      for (int i = 0; i < src.length(); i++) {
+        cps[i] = n;
+        if (!(Character.isHighSurrogate(src.charAt(i)) && i + 1 < src.length())) {
+          n++;
+        }
+      }
+      cps[src.length()] = n;
+      _cps = cps;
+    }
+    return _cps[off];
+  }
+
+  // _raw is, by token stream index, the token there: its index (&gt;= 0) or
+  // a hidden token's (-1 - its index in Tokens.hidden).
+  int[] _raw() {
+    if (_rawOf == null) {
+      @LEXER@.Tokens ts = _tokens;
+      int n = ts.types.length;
+      int[] raw = new int[n + ts.hidden.size()];
+      int[] index = new int[n];
+      int h = 0;
+      int k = 0;
+      for (int i = 0; i < n; i++) {
+        while (h < ts.hidden.size() && ts.hidden.get(h).next <= i) {
+          raw[k++] = -1 - h;
+          h++;
+        }
+        index[i] = k;
+        raw[k++] = i;
+      }
+      _rawOf = raw;
+      _rawIndex = index;
+    }
+    return _rawOf;
+  }
+
+  // _token is token i: one of the Tokens, or past them one error recovery
+  // made up.
+  Token _token(int i) {
+    @LEXER@.Tokens ts = _tokens;
+    int n = ts.types.length;
+    if (i >= n) {
+      Token t = _conjured.get(i);
+      if (t == null) {
+        _Recovery w = _walk;
+        int k = 3 * (i - n);
+        t = new CommonToken(w.conjured.a[k], Token.DEFAULT_CHANNEL, -1, -1, -1, w.conjured.a[k + 1], w.conjured.a[k + 2],
+            w.conjuredText.get(i - n));
+        _conjured.put(i, t);
+      }
+      return t;
+    }
+    Token t = _toks[i];
+    if (t == null) {
+      t = new CommonToken(ts.types[i], Token.DEFAULT_CHANNEL, _cp(ts.starts[i]), _cp(ts.ends[i]) - 1, _rawIndex[i],
+          ts.lines[i], ts.columns[i], ts.text(i));
+      _toks[i] = t;
+    }
+    return t;
+  }
+
+  // _rawToken is the token at token stream index i.
+  Token _rawToken(int i) {
+    int k = _rawOf[i];
+    if (k >= 0) {
+      return _token(k);
+    }
+    int h = -1 - k;
+    Token t = _hiddenToks[h];
+    if (t == null) {
+      @LEXER@.HiddenToken ht = _tokens.hidden.get(h);
+      t = new CommonToken(ht.type, ht.channel, _cp(ht.start), _cp(ht.end) - 1, i, ht.line, ht.column,
+          _tokens.hiddenText(h));
+      _hiddenToks[h] = t;
+    }
+    return t;
+  }
+
+  // _lt is the token stream's LT(k) where the parse is (or where prediction
+  // evaluates a predicate), reading ahead as ANTLR's stream does.
+  Token _lt(int k) {
+    int pos = _at();
+    if (k == 0) {
+      return null;
+    }
+    if (k < 0) {
+      return pos + k < 0 ? null : _token(pos + k);
+    }
+    int j = Math.min(pos + k - 1, _tokens.types.length - 1);
+    _walk._read(j);
+    return _token(j);
+  }
+
+  // _sync fetches the tokens up to token stream index i, as ANTLR's stream
+  // does: the lexer reads up to the token on the default channel at or after
+  // it.
+  void _sync(int i) {
+    int[] raw = _rawOf;
+    if (i >= raw.length) {
+      _fill();
+      return;
+    }
+    int k = raw[i];
+    _walk._read(k >= 0 ? k : _tokens.hidden.get(-1 - k).next);
+  }
+
+  // _fill fetches every token, as the runtime's fill does.
+  void _fill() {
+    _walk._read(_tokens.types.length - 1);
+  }
+`

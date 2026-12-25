@@ -10,7 +10,15 @@
 // parse goes, and record what they saw in trace. The lexer has code too
 // (lexer actions and a predicate), which the parser's code reads through the
 // tokens. The entry rule, file, takes no arguments, so that a test can call
-// it as it calls any grammar's.
+// it as it calls any grammar's. prog's @init declares locals named like the
+// parameters of galop's methods the code runs in, and tag's argument is
+// named like a parameter of galop's static entry methods. Loc, Shadow, Arg,
+// Lim and Blk declare locals in one action that later code in their scope
+// names (actions, a predicate checked in the rule, a fail option, call
+// arguments), some named like a member, which code outside their scope and
+// prediction's evaluation of the predicate read; Arg and tag name their
+// rule's argument by its bare name; expr's @init declares a local its
+// left-recursive alternatives count with.
 grammar Code;
 
 @lexer::members {
@@ -38,6 +46,12 @@ void tr(Object... parts) {
     b.append(p instanceof String ? "\"" + ((String) p).replace("\\", "\\\\").replace("\"", "\\\"") + "\"" : String.valueOf(p));
   }
   trace.add(b.toString());
+}
+
+/** tp records that predicate i was evaluated, and returns r. */
+boolean tp(int i, boolean r) {
+  tr("tp", i, r);
+  return r;
 }
 
 /** txt is a token's text, or null. */
@@ -106,7 +120,7 @@ String where() {
 file : prog[1] ;
 
 prog[int level] returns [int count] locals [int seen = 0]
-@init { tr("prog init", $level, where()); }
+@init { int n = $level; int rule = n + 1; ParserRuleContext ctx = $ctx; tr("prog init", $level, where(), rule, ctx.toString(), ((BufferedTokenStream) _input).getTokens(0, 0).size()); }
 @after { tr("prog after", $count, $seen, txt($stop), $start.getText(), $text); }
     : (s=stmt[$level + 1] {
         $seen++; $count = $count + $s.n; tr("stmt", $s.n, $s.text, txt($s.start), txt($s.stop), $s.ctx.getChildCount(), where());
@@ -149,7 +163,26 @@ stmt[int d] returns [int n = 0]
     | 'dsix' ce 'end' ';' # DSix
     | 'deep' {$d > 1}? ID ';' { notifyErrorListeners("deep z " + $d); } # Deep
     | 'yell' ID ';' { if ("bad".equals($ID.text)) { notifyErrorListeners($ID, "bad y", null); } } # Yell
+    | 'ord' (oa | ID) ';' # Ord
+    | 'ors' (og | ID) ';' # Ors
+    | 'loc' { int k = $d, k0 = 2; String word = "w" + k0; int[] arr = {1, 2}; int m[] = {3}, unused = 0;
+        java.util.Map<String, java.util.List<Integer>> seen = new java.util.HashMap<>();
+        java.util.function.IntUnaryOperator inc = (k1) -> k1 + 1; } ID { k = k + arr[0] + m[0]; seen.put($ID.text, new ArrayList<>()); tr("loc", k, word, arr.length); }
+        (',' { final int j = inc.applyAsInt(k); } ID { seen.computeIfAbsent($ID.text, (x) -> new ArrayList<>()).add(j); tr("loc item", j, k); k++; })* ';'
+        { tr("loc end", k, seen.keySet().size(), word.length()); } # Loc
+    | 'shadow' { boolean plus = false; } ID {!plus}? ';' { tr("shadow", plus); } # Shadow
+    | 'arg' { int base = d * 10; } name[base + 1] ';' { tr("arg", base, $name.size); } # Arg
+    | 'lim' { int lim = 3; } v=INT {num($v.text) < 3}?<fail={"over " + lim}> ';' { tr("lim", lim); } # Lim
+    | 'blk' ( { boolean plus = false; String in = "in"; } ID { tr("blk", in, plus); } )? ';' { tr("blk out", plus); } # Blk
     ;
+
+// Ord's decision conjoins oa's, ob's and oc's predicates, and Ors's
+// disjoins og's: ANTLR's AND and OR evaluate their operands in the order of
+// a hash set, which tp's trace shows.
+oa : {tp(1, plus)}? ob ;
+ob : {tp(2, true)}? oc ;
+oc : {tp(3, !plus)}? ID ;
+og : {tp(4, false)}? ID | {tp(5, plus)}? ID ;
 
 name[int d] returns [int size]
 @init { tr("name init", $d); }
@@ -169,8 +202,8 @@ cd : {!la(1).equals("end")}? ID | ID 'end' ;
 // ce's conflict shows tokens past where it starts.
 ce : {!la(1).equals(";")}? ID ID | ID ID 'end' ;
 
-tag[int k]
-    : {$k > 0}? ID { tr("tag id", $k); }
+tag[int src]
+    : {$src > 0}? ID { tr("tag id", $src, src); }
     | ID INT
     | INT
     ;
@@ -178,10 +211,11 @@ tag[int k]
 list : ID (',' ID)* ;
 
 expr returns [int v = 0]
-    : a=expr op=('*' | '/') b=expr { $v = calc($op.text, $a.v, $b.v);
-        tr("muldiv", $op.text, $a.v, $b.v, precpred(_ctx, 2)); } # MulDiv
-    | a=expr '+' {plus}? b=expr { $v = $a.v + $b.v;
-        tr("add", $a.v, $b.v); } # Add
+@init { int ops = 0; }
+    : a=expr op=('*' | '/') b=expr { $v = calc($op.text, $a.v, $b.v); ops++;
+        tr("muldiv", $op.text, $a.v, $b.v, precpred(_ctx, 2), ops); } # MulDiv
+    | a=expr '+' {plus}? b=expr { $v = $a.v + $b.v; ops++;
+        tr("add", $a.v, $b.v, ops); } # Add
     | a=expr '=' b=expr { notifyErrorListeners("did you mean '=='?"); $v = $b.v; } # Eq
     | 'let' ID expr { $v = $expr.v; } # Let
     | INT { $v = $INT.int; } # Lit

@@ -1323,8 +1323,8 @@ ANTLR copies a grammar's code into its generated parser: embedded actions,
 rule arguments, return values and locals (fields of the rule's context),
 `@init` and `@after`, and attribute references (`$e.v`), which its
 `ActionTranslator` rewrites through the target's templates. galop reads and
-checks all of it, and the Go target's flavors and the native Python and
-TypeScript parsers run it.
+checks all of it, and the Go target's flavors and the native Python,
+TypeScript and Java parsers run it.
 
 **Reading.** In a parser rule, `[...]` is an argument list, read with
 nested brackets and quotes as ANTLR's lexer reads `ARG_ACTION`; in a lexer
@@ -1844,6 +1844,114 @@ example and test files and 2,000 mutants. On `Code.g4`, whose actions
 format strings, the parse takes about 20% longer than ANTLR's in its
 default mode.
 
+**Running it (Java).** The native Java parser of a code grammar is ANTLR's
+Java target as far as the code can see, on a runtime of its own nested in
+the parser class (`java/code_runtime.gala`) that mirrors the parts of
+ANTLR's Java runtime the code reads. It is a port of the TypeScript one:
+
+- The code is ANTLR's Java translation of it (Java.stg): `$x` of an
+  argument, return value or local is `_localctx.x`, a label
+  `((XContext)_localctx).x`, cast to the context class of the code's
+  alternative, `$x.text` of a token `(... .x!=null?... .x.getText():null)`,
+  `$x.int` `Integer.valueOf(...)`, of a rule `_input.getText(...)`, and
+  `$x::y` `((XContext)getInvokingContext(i)).y`. Each action, predicate,
+  fail option, `@init`, `@after` and call's arguments is a case of a method
+  of the parser class (`_galopAction`, `_galopSempred`, ...) that the walk
+  calls where ANTLR's generated code runs it.
+- The parser class is `<Grammar>Parser`, not final, with the `@header`
+  after its package line, ANTLR's `@SuppressWarnings` on the class (the
+  code may make casts `-Xlint` reports, as in ANTLR's parser), the token
+  and rule constants, `ruleNames`, `getRuleNames()`,
+  `getGrammarFileName()`, the `@members`, and the members of ANTLR's
+  `Parser` code calls: `_input` (also `getTokenStream()` and
+  `getInputStream()`), a `CommonTokenStream` whose `LT`, `LA`, `get`,
+  `index`, `size`, `getText` and `getHiddenTokensToLeft/Right` read the
+  tokens as ANTLR's does (hidden tokens included, filling the stream where
+  ANTLR's would); `_ctx`, `getState()` (ANTLR's ATN state number),
+  `getCurrentToken`, `notifyErrorListeners`, `precpred`, `getPrecedence`,
+  `getInvokingContext`, `getRuleInvocationStack`,
+  `getNumberOfSyntaxErrors` and `result`. A token is ANTLR's `Token`, a
+  `CommonToken` with its `toString`.
+- The contexts are classes named and declared as ANTLR's (`ExprContext`
+  and `AddContext extends ExprContext`, with the attributes and labels as
+  fields, ANTLR's getters, constructors and `copyFrom`), on
+  `ParserRuleContext` and `RuleContext` as ANTLR's runtime has them, built
+  as ANTLR's runtime builds them, with their start, stop, invoking state,
+  error nodes and exception (`NoViableAltException`,
+  `InputMismatchException`, `FailedPredicateException`).
+- A parser runs one parse at a time: `new ExprParser(tokens).parseProg(args)`
+  and `parseProgWithRecovery(args)` run the code and return the rule's
+  node (`result` is ANTLR's context), and the static `parseProg(tokens,
+  args)` and `parseProg(src, args)` do the same with a new parser.
+
+The walk, prediction and error recovery are those of grammars without code,
+the same templates with lines marked for code grammars only (`/*P*/`) or
+for the others (`/*p*/`), so that a grammar without code gets the class it
+got before. The walk predicts in LL mode, as ANTLR's default mode does,
+with no SLL pass first. **Rejected** (error 505): the superClass,
+contextSuperClass and TokenLabelType options, a rule or alternative whose
+context class would be `ParserRuleContext` or `RuleContext`, or whose node
+class would be `TerminalNode` or `ErrorNode` (the runtime's), and a token
+whose constant the native class renames (`Node_` for `Node`, see below),
+which the code would name as ANTLR's, and the local variables below that it
+cannot keep.
+
+**Local variables.** ANTLR runs a rule's code in the rule's method, so a
+local variable that an action declares is in scope in the code after it,
+in the same alternative or in a subrule inside it, and `@init`'s in all of
+the rule's code; a rule's arguments are the method's parameters, which the
+code may name bare (`x` for `$x`). galop runs each piece of code in a
+method of its own (`_galopAction`, `_galopInit`, `_galopAfter`, the call
+arguments in `_galopContext`, a predicate checked in the rule in
+`_galopCheck` and its fail option in `_galopFail`). A local that one piece
+declares and a later piece in its scope names, and an argument that the
+code names bare, is a field of a frame object, one per rule invocation
+(`_GalopLocals<rule>`): galop reads the code's tokens, its declaration
+assigns the field (an array initializer as `new T[] {...}`), and the code
+reads and writes the field wherever it names the local. A predicate
+evaluated by prediction runs in `_galopSempred`, where it sees the members
+and not the rule's locals, as in ANTLR's `sempred` method. **Rejected**
+(error 505): a kept local named inside a lambda or a class body (galop's
+field is read when the lambda runs, where Java captures the value when the
+lambda is made, and a class may declare a member of the same name), an
+argument named inside a class body, a kept local used as a `case` label
+(which must be a constant), a kept local declared with `var`, a local class
+that a later piece names, a declaration galop cannot read whose name a
+later piece names (a pattern variable, `o instanceof String s`, among
+them), and code it cannot tokenize. `differential/java`'s
+`Code.g4` keeps locals and arguments this way, and a generator of rules
+that mix strings, chars, text blocks, comments, lambdas, generic and array
+types, `final` and annotations checked galop against ANTLR and javac on
+1,480 rules, each with a callee that names its arguments bare. **Differences from ANTLR:**
+
+- The parser class names the lexer class (`ExprLexer.Tokens`), so the two
+  must be in one package: `-package` puts both there, where a `package` in
+  the `@header` alone, which ANTLR's parser compiles with, does not.
+- `RuleContext.toString()` is ANTLR's (`[12 4]`), but the contexts have no
+  `toStringTree`.
+- A set or wildcard with a list label is appended directly, so its
+  context has no `_tset<n>` field, nor the `_s<type>` fields ANTLR declares
+  and never sets (as in the TypeScript parser).
+- A parser grammar's class is `<Name>Parser` (see below), where ANTLR's is
+  the grammar's name.
+- Full-context prediction evaluates predicates while it holds the class's
+  prediction lock, as it builds the shared DFA: the predictions of other
+  threads' parsers of the grammar wait for it, and a predicate must not wait
+  for another thread's parse of the same grammar.
+- A disjunction of predicates that holds a conjunction (`{a}? {b}? x |
+  {c}? y`, met in one prediction) evaluates its operands in the order
+  prediction met them. ANTLR's Java runtime keeps the operands in a hash
+  set where a conjunction's hash is its object's identity, so its order
+  changes from one run to the next. Conjunctions, and disjunctions of
+  single predicates, are evaluated in the hash set's order, as ANTLR's
+  (see [Semantic predicates](#semantic-predicates)).
+
+`differential/java` compares it with ANTLR's Java target on `Code.g4`
+(`code_test`, `CodeTest.java`), the TypeScript check's grammar with its
+code in Java: the trace, every context with its class, tokens, invoking
+state, exception, attributes and labels, and every error, on its programs
+and 3,000 mutants, and `parse<Rule>`'s first error with the trace up to it.
+
 ### Semantic predicates
 
 A semantic predicate `{...}?` in a parser rule is checked where the parse
@@ -1969,8 +2077,11 @@ ending a binary alternative, showed.
 
 **Differences from ANTLR.** How often a predicate is evaluated can differ:
 ANTLR's closure order and busy set are not galop's, and ANTLR's Go and
-JavaScript runtimes evaluate the predicates of a conjunction in the order of
-a hash set.
+JavaScript runtimes evaluate the predicates of a conjunction in the order
+of a hash set. galop's Java parser takes the order of ANTLR's Java
+runtime's hash set, from the predicates' ANTLR numbers (`_PRED_INDEX`) and
+their hash (`_PredKey`), but for a disjunction that holds a conjunction
+(see [Code in parser rules](#code-in-parser-rules), Running it (Java)).
 Predicates with side effects can therefore see different counts; the
 checks below found none in their grammars.
 
@@ -3460,10 +3571,10 @@ flowchart LR
   in the lexer and the parser class.
 - Both flavors' lexers run lexer code and extend a lexer grammar's
   `superClass` (see [lexer code](#actions-and-predicates-in-lexer-rules)).
-  Embedded actions and semantic predicates in parser rules, and rule
-  arguments, return values, locals, `@init` and `@after`, are galop's
-  error 500 for the native flavor ("galop does not support ... yet"),
-  reported as the target's error 505. The `antlr` flavor's parser of a
+  The native flavor's parser runs code in parser rules (embedded actions,
+  semantic predicates, rule arguments, return values, locals, `@init` and
+  `@after`) as ANTLR's Java parser does (see [Running it
+  (Java)](#code-in-parser-rules)). The `antlr` flavor's parser of a
   grammar with code in its parser rules is ANTLR's own (see
   [below](#the-java-antlr-flavor)).
 

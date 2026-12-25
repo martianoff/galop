@@ -249,12 +249,12 @@ languages: a project needs all of its grammar supported too. Lexer modes,
 `tokenVocab` (split lexer and parser grammars), the `caseInsensitive` option
 (grammar-wide or on a rule), Unicode property escapes (`\p{...}`) and embedded
 actions, predicates, named actions and the `superClass` option in lexers (in the Go,
-Python and TypeScript targets and the Java antlr flavor, see [design](DESIGN.md#actions-and-predicates-in-lexer-rules)
+Python, TypeScript and Java targets, see [design](DESIGN.md#actions-and-predicates-in-lexer-rules)
 and [superclass](DESIGN.md#a-lexers-superclass)) are done; the
 option blocked the most of the first 86 grammar directories of grammars-v4, 22 of
 them, about one in four. Code in parser rules (rule arguments, return values, locals,
 `@init`, `@after` and attribute references) and semantic predicates run in both Go
-flavors and the native Python and TypeScript parsers as ANTLR runs them. A parse of a
+flavors and the native Python, TypeScript and Java parsers as ANTLR runs them. A parse of a
 grammar whose only code is predicates starts with an exact SLL pass, as one without
 does, so galop is faster than ANTLR's SLL-then-LL route on such grammars too, and so
 does a Go native parse of a grammar whose only code is actions that cannot see the

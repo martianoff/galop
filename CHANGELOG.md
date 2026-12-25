@@ -5,6 +5,23 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Java target's native parser runs code in parser rules:
+  embedded actions, semantic predicates, rule arguments, return values,
+  locals, `@init`, `@after`, `@header` and `@members`, as ANTLR's Java
+  parser runs them, in ANTLR's order, each action once, with predicates
+  evaluated where ANTLR's prediction evaluates them. The code is ANTLR's
+  Java translation of it, in the parser class, with ANTLR's context
+  classes (`ExprContext`) and the members of ANTLR's `Parser` and
+  `CommonTokenStream` the code calls; `new XParser(tokens).parseS(args)`
+  runs it. The superClass, contextSuperClass and TokenLabelType options,
+  context classes named like a runtime class, and tokens the native class
+  renames are error 505. A local variable one action declares is in scope
+  in the code after it, and the code names the rule's arguments bare, as
+  in ANTLR's rule method; such a local named inside a lambda or a class
+  body, or declared with `var`, is error 505 (see the design). Predicates
+  of a conjunction are evaluated in the order of ANTLR's Java runtime. A
+  test checks the trace, the contexts and every error against ANTLR's Java
+  parser. Grammars without parser code generate the same parser as before.
 - **Added:** the Java target's native lexer runs lexer code: embedded
   actions and predicates in lexer rules, `@lexer::header` and
   `@lexer::members`, as ANTLR's Java lexer runs them, and extends a lexer
@@ -13,8 +30,7 @@ lists every merged pull request.
   ANTLR's runtime (`getText()`, `setType(t)`, `_channel`, `pushMode(m)`,
   `_input.LA(i)`, ...); `lex(src)` lexes with a new one, and a lexer's own
   `tokenize(src)` keeps what its members record. Texts the actions set are
-  the tokens' texts (`texts`, `hiddenTexts`). Code in parser rules is still
-  error 505 in the native flavor. A test checks the lexer's tokens and what
+  the tokens' texts (`texts`, `hiddenTexts`). A test checks the lexer's tokens and what
   its actions see against ANTLR's Java lexer, with and without a
   superclass, and grammars-v4's PL/SQL lexer, which the Java performance
   gate now times in the native flavor too. Grammars without lexer code
