@@ -253,10 +253,11 @@ ANTLR's lexer galop's is:
 | Python, warm | 358 ms | 76 ms (4.7×) | 162 ms (2.2×) |
 | Python, first pass | 1.64 s | 329 ms (5.0×) | 421 ms (3.9×) |
 | TypeScript (`antlr4`), warm | 40.0 ms | 9.2 ms (4.3×) | 25.9 ms (1.5×) |
-| Java, warm | 3.19 ms | | 2.29 ms (1.4×) |
-| Java, fresh JVM | 257 ms | | 178 ms (1.4×) |
+| Java, warm | 5.07 ms | 3.32 ms (1.5×) | 3.33 ms (1.5×) |
+| Java, fresh JVM | 302 ms | 125 ms (2.4×) | 199 ms (1.5×) |
 
-The native Java flavor doesn't run grammar code yet, so it has no PL/SQL lexer.
+The Java gate times ANTLR's lexer again for each flavor; each ratio is against
+that run.
 
 ## Why
 
