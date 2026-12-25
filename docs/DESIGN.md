@@ -244,6 +244,24 @@ what that rewrite means:
   prefix one. galop reports element options on a call of the rule at the start
   or end of an outer alternative of a rule that starts with itself as
   unsupported (error 500), rather than read the alternative either way.
+- **Errors.** ANTLR's rewrite takes no rule with an argument list
+  (`e[int d]`, even `e[]`): its `LeftRecursiveRuleWalker` leaves arguments out
+  of the rules it reads ("shouldn't allow args, right?"), so ANTLR reports
+  error 169, "rule e is left recursive but doesn't conform to a pattern ANTLR
+  can handle", at the rule's name, in every target. A rule whose every
+  alternative is binary or suffix is error 147. galop reports both as ANTLR
+  does, in rule order. ANTLR checks a combined grammar's lexer first, and
+  its errors do not stop the parser's checks. In the parser it runs its
+  basic checks, then the rewrite, then the rest, stopping after a step that
+  found an error. So galop reports the rewrite's errors with the lexer's
+  problems and the parser's basic checks' warnings, and leaves out the
+  parser's later checks (missing or unexpected rule arguments, attribute
+  references, implicit tokens, the parser's redefined actions). An error
+  of a basic check (an undefined rule, a label on a block that is not a
+  set) or an invalid escape sequence is reported in place of the rewrite's.
+  One difference remains: an empty literal in a parser rule (error 174)
+  comes with error 169, where ANTLR reports it alone. ANTLR's other causes
+  of error 169 and its error 148 are not reported yet.
 - **Rewrite.**
   `e[_p] : ( {} prefix-and-other alts ) ( {precpred(_ctx, prec)}?<p=prec> op-alt )* ;`
   The loop's alternatives are the binary and suffix ones in their original order,
@@ -1382,9 +1400,9 @@ decides with the ATN tables. On
 `differential/attrs`, whose actions format strings and read token text,
 that walk takes about 15% longer than ANTLR's generated parser (14.3 ms
 against 12.4 ms for 500 lines). Semantic predicates are evaluated as the
-next section describes. **Not supported yet:** arguments of a left-recursive
-rule (ANTLR passes them through each recursion context); the Python and
-TypeScript antlr flavors fall back to ANTLR's own parser for such grammars.
+next section describes. A left-recursive rule takes no arguments: ANTLR
+rejects one that declares them (error 169, see "Left-recursive rules"), and
+so does galop, before any target.
 
 `differential/attrs` compares the antlr flavor with ANTLR's Go target on a
 grammar with every kind of reference: what the actions see, in order, the
@@ -1505,7 +1523,7 @@ adding one action, and the performance gate's `gala-actions` and
 `plan-actions` inputs time them. A parser superclass (the `superClass`
 option) is supported, as below. **Rejected:** the contextSuperClass and
 TokenLabelType options (the types they name extend ANTLR's runtime;
-flavor=antlr runs them) and arguments of a left-recursive rule. **Differences
+flavor=antlr runs them). **Differences
 from ANTLR:** the native lexer lexes the whole input before the parse, where
 ANTLR's token stream lexes as its parser reads ahead, so a lexer action runs
 before every parser action rather than between them (the tokens and their
@@ -1685,9 +1703,7 @@ have run code the LL walk runs again. On Quint's 220 specifications, the
 grammar with its code parses in 0.27 s instead of 0.82 s, and ANTLR's
 SLL-then-LL route in 2.0 s. **Rejected:** the superClass and contextSuperClass options (the
 classes they name extend ANTLR's `Parser` and `ParserRuleContext`), the
-TokenLabelType option, arguments of a left-recursive rule (for which
-ANTLR's Python3 target writes a method that does not compile), and a rule
-or alternative whose context class would be `ParserRuleContext` or
+TokenLabelType option, and a rule or alternative whose context class would be `ParserRuleContext` or
 `RuleContext`. An attribute named like a member of every context (`depth`)
 is not rejected: Python lets it replace the member, in ANTLR's contexts as
 in galop's. **Differences from ANTLR:** a set or wildcard with a list label
@@ -1793,8 +1809,7 @@ have run code the LL walk runs again. On Quint's 220 specifications, the
 grammar with its code parses in 0.27 s instead of 0.82 s, and ANTLR's
 SLL-then-LL route in 2.0 s. **Rejected:** the superClass and contextSuperClass options (the
 classes they name extend ANTLR's `Parser` and `ParserRuleContext`), the
-TokenLabelType option, arguments of a left-recursive rule (ANTLR's
-recursion contexts get none), a rule or alternative whose context class
+TokenLabelType option, a rule or alternative whose context class
 would be `ParserRuleContext` or `RuleContext`, and an attribute named like
 a member of every context (`depth`, `start`, `children`, ...), which ANTLR
 generates and TypeScript rejects. **Differences from ANTLR:** a set or

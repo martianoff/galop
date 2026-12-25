@@ -537,6 +537,79 @@ func TestMutualLeftRecursion(t T) T {
         Outcome("", "error(119): M.g4::: The following sets of rules are mutually left-recursive [a, b]\n", 1))
 }
 
+func TestLeftRecursiveRuleWithArguments(t T) T {
+    // ANTLR 4.13.1's error 169 for each left-recursive rule with an argument
+    // list, even an empty one, at the rule's name, in rule order with error
+    // 147, as the ANTLR jar reports them for this grammar in every target.
+    val m = newMemory(("N.g4", "grammar N;\ns : e[1] f[2] h EOF ;\n\n  /** doc */\n  e[int d] : e '+' e | e '*' e ;\n" +
+        "f[int x] : f ID | ID {$x > 0}? ;\ng : g ID | ID ;\nk : k ID ;\nh[] : h ID | ID ;\nID : [a-z]+ ;\n"))
+    val want = "error(169): N.g4:5:2: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+        "error(169): N.g4:6:0: rule f is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+        "error(147): N.g4:8:0: left recursive rule k must contain an alternative which is not left recursive\n" +
+        "error(169): N.g4:9:0: rule h is left recursive but doesn't conform to a pattern ANTLR can handle\n"
+    val t1 = Eq(t, run(m, ArrayOf(fakeGo), "-check N.g4"), Outcome("", want, 1))
+    val t2 = Eq(t1, run(m, ArrayOf(fakeGo), "N.g4"), Outcome("", want, 1))
+    Eq(t2, m.writes, EmptyArray[string]())
+}
+
+// GrammarFile is grammar Name's source, in Name.g4.
+struct GrammarFile(Name string, Src string)
+
+// TestRewriteProblemsInANTLRsOrder checks which other problems come with a
+// failed rewrite of a left-recursive rule, each case as the ANTLR jar
+// reports it. ANTLR rewrites the rules between its checks of a grammar's
+// parser, and stops when the rewrite fails: its later checks (here an
+// implicit token, an attribute reference and missing rule arguments) are not
+// run, but its lexer's are.
+func TestRewriteProblemsInANTLRsOrder(t T) T = RunCases[GrammarFile, string](t,
+    (sub, in, want) => Eq(sub, run(newMemory((in.Name + ".g4", in.Src)), ArrayOf(fakeGo), s"-check ${in.Name}.g4"), Outcome("", want, 1)),
+    Case[GrammarFile, string](
+        Name = "error 147 before the parser's later checks",
+        Input = GrammarFile("A", "grammar A;\ns : e X EOF {$q} ;\ne : e '+' e ;\nID : [a-z]+ ;\n"),
+        Expected = "error(147): A.g4:3:0: left recursive rule e must contain an alternative which is not left recursive\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "the lexer's redefined actions, not the parser's",
+        Input = GrammarFile("B", "grammar B;\n@lexer::members {} @lexer::members {} @parser::members {} @parser::members {} @members {} @members {}\n" +
+            "s : e[1] x=ID {$x = null;} EOF ;\ne[int d] : e '+' ID | ID ;\nID : [a-z]+ ;\n"),
+        Expected = "error(94): B.g4:2:20: redefinition of members action\n" +
+            "error(94): B.g4:2:59: redefinition of members action\n" +
+            "error(94): B.g4:2:79: redefinition of members action\n" +
+            "error(94): B.g4:2:91: redefinition of members action\n" +
+            "error(169): B.g4:4:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an error in the lexer does not stop the parser's rewrite",
+        Input = GrammarFile("C", "grammar C;\n@members {} @members {}\ns : e[1] EOF ;\ne[int d] : e '+' ID | ID ;\nID : [a-z]+ ;\nX : s ;\n"),
+        Expected = "error(160): C.g4:6:4: reference to parser rule s in lexer rule X\n" +
+            "error(169): C.g4:4:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an unknown mode in the lexer does not stop the parser's rewrite",
+        Input = GrammarFile("G4", "grammar G4;\ns : e[1] EOF ;\ne[int d] : e '+' ID | ID ;\nID : [a-z]+ -> mode(Q) ;\n"),
+        Expected = "error(176): G4.g4:4:20: Q is not a recognized mode name\n" +
+            "error(169): G4.g4:3:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an empty literal in the lexer's network does not stop the parser's rewrite",
+        Input = GrammarFile("G1", "grammar G1;\ns : e[1] EOF ;\ne[int d] : e '+' ID | ID ;\nID : [a-z]+ ;\nX : '' ;\n"),
+        Expected = "error(174): G1.g4:5:4: string literals and sets cannot be empty: ''\n" +
+            "error(169): G1.g4:3:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+    ),
+    // ANTLR prints P2.g4:2:9 here, at the label; galop places error 130 at
+    // the block.
+    Case[GrammarFile, string](
+        Name = "a basic check of the parser stops before the rewrite",
+        Input = GrammarFile("P2", "grammar P2;\ns : e[1] x=(ID ID) EOF ;\ne[int d] : e '+' ID | ID ;\nID : [a-z]+ ;\n"),
+        Expected = "error(130): P2.g4:2:11: label x assigned to a block which is not a set\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an undefined rule stops before the rewrite",
+        Input = GrammarFile("D", "grammar D;\ns : e[1] u EOF ;\ne[int d] : e '+' ID | ID ;\nID : [a-z]+ ;\n"),
+        Expected = "error(56): D.g4:2:9: reference to undefined rule: u\n",
+    ),
+)
+
 // directLeftRecursion has two left-recursive alternatives, which the analysis
 // could not finish as written: it runs on the rule ANTLR's rewrite makes.
 val directLeftRecursion = "grammar L;\ns : e EOF ;\ne : e '*' e | e '+' e | X ;\nX : 'x' ;\n"

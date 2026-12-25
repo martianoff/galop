@@ -804,8 +804,7 @@ other than `@init` and `@after`, `throws`, `catch` and `finally`, options at
 the start of an
 alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
-(where they change how ANTLR's rewrite reads it),
-in the Go target, arguments of a left-recursive rule, and the target code
+(where they change how ANTLR's rewrite reads it), and the target code
 listed below.
 
 ### Code in parser rules
@@ -876,8 +875,8 @@ that embedded type and dropping its constructor; its methods compile
 unchanged (see [design](docs/DESIGN.md#code-in-parser-rules), "A parser's
 superclass", for the PostgreSQL grammar's). The contextSuperClass and
 TokenLabelType options are rejected in the native flavor, since the types
-they name extend ANTLR's runtime, and so are arguments of a left-recursive
-rule, in both (see [design](docs/DESIGN.md#code-in-parser-rules)).
+they name extend ANTLR's runtime (see
+[design](docs/DESIGN.md#code-in-parser-rules)).
 
 Semantic predicates (`{...}?`, with `<fail=...>`) decide alternatives
 where ANTLR's prediction evaluates them: at the decision, at the input
@@ -942,8 +941,8 @@ ANTLR's default, by galop's recovering parse alone; on `Code.g4`, whose actions 
 strings, it takes about 25% less time than ANTLR's Python parser (260 ms to
 340 ms for 50 KB). The superClass,
 contextSuperClass and TokenLabelType options are rejected, since their
-classes extend ANTLR's runtime, as are arguments of a left-recursive rule
-(see [design](docs/DESIGN.md#code-in-parser-rules)).
+classes extend ANTLR's runtime (see
+[design](docs/DESIGN.md#code-in-parser-rules)).
 
 The native TypeScript parser runs a grammar's code as ANTLR's TypeScript
 target does, on its `antlr4` runtime: the code is ANTLR's TypeScript
@@ -979,24 +978,24 @@ default mode (40 ms to 34 ms for 50 KB). On Quint's specifications it takes
 antlr4ng) and 16 s for its default mode, which Quint uses; ANTLR's SLL mode
 alone, which does not promise the LL tree, takes 0.2 s. The superClass, contextSuperClass and
 TokenLabelType options are rejected, since their classes extend ANTLR's
-runtime, as are arguments of a left-recursive rule (see
-[design](docs/DESIGN.md#code-in-parser-rules)).
+runtime (see [design](docs/DESIGN.md#code-in-parser-rules)).
 
 Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
 |---|---|---|---|
-| Go, `antlr` flavor | yes | yes, but arguments of left-recursive rules | yes |
-| Go, `native` flavor | yes | yes, but arguments of left-recursive rules | yes |
+| Go, `antlr` flavor | yes | yes | yes |
+| Go, `native` flavor | yes | yes | yes |
 | Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
-| Python, native | yes | yes, but arguments of left-recursive rules | yes |
-| TypeScript, native | yes | yes, but arguments of left-recursive rules | yes |
+| Python, native | yes | yes | yes |
+| TypeScript, native | yes | yes | yes |
 | TypeScript, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
 
 Each module galop generates names which of these it lacks; the native
 Python or TypeScript parser module of a grammar with code it rejects only
 raises an error when loaded, and generation and `-check` say so (warning
-509). ANTLR's errors
+509). A left-recursive rule cannot declare arguments in any target: ANTLR
+rejects it (error 169), and so does `-check`. ANTLR's errors
 for conflicting names (69-76, 136-143) are not reported yet.
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a
@@ -1006,8 +1005,10 @@ generate them, error recovery and the converter included (see
 a grammar with each shape of alternative and on Milvus's, CEL's, SigNoz's and
 Grule's grammars. Mutually left-recursive rules are an error, as in
 ANTLR (error 119), and so is a left-recursive rule with no other alternative
-(147); `-check` does not report ANTLR's errors for left recursion its rewrite
-cannot handle (148, 169).
+(147), and so is one with an argument list (`e[int d] : e '+' e | INT`),
+which ANTLR's rewrite does not take (169); `-check` does not report ANTLR's
+other errors for left recursion its rewrite cannot handle (148, and 169 for
+other causes).
 
 ## Development
 

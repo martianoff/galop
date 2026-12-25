@@ -22,6 +22,13 @@ import (
 // every alternative is binary or suffix has nothing to start from.
 val NoNonLeftRecursiveAlts = diag.Kind(147, diag.Error(), "left recursive rule <arg> must contain an alternative which is not left recursive")
 
+// NonconformingLeftRecursiveRule is ANTLR's error 169: a left-recursive rule
+// its rewrite cannot read. galop reports it for the one shape ANTLR 4.13.1's
+// LeftRecursiveRuleWalker rejects that galop could otherwise rewrite: a rule
+// with an argument list (`e[int d]`, even `e[]`), which the walker's rule
+// pattern leaves out ("shouldn't allow args, right?").
+val NonconformingLeftRecursiveRule = diag.Kind(169, diag.Error(), "rule <arg> is left recursive but doesn't conform to a pattern ANTLR can handle")
+
 // OpKind is how the rewrite reads an outer alternative of a left-recursive
 // rule: Binary `e op… e`, Prefix `op… e`, Suffix `e op…`, or Other.
 sealed type OpKind {
@@ -58,8 +65,13 @@ struct Rewrite(Primary Array[RecAlt], Ops Array[RecAlt])
 func StartsWithItself(r g4.Rule) bool = r.Alts.Exists((a) => isRecurse(a.Elements.HeadOption(), r.Name))
 
 // RewriteOf is the rewrite of r, None when ANTLR leaves r as it is: when no
-// alternative is binary or suffix. Error 147 when every alternative is.
+// alternative is binary or suffix. Error 169 when r has an argument list, as
+// ANTLR's walker fails on it before it reads any alternative; error 147 when
+// every alternative is binary or suffix. Both are at r's name, as in ANTLR.
 func RewriteOf(r g4.Rule) Either[diag.Diagnostic, Option[Rewrite]] {
+    if r.Args().IsDefined() {
+        return Left(g4.At(NonconformingLeftRecursiveRule.New(r.Name), r.Pos))
+    }
     val n = r.Alts.Size()
     val alts = r.Alts.ZipWithIndex().Map((ai) => recAlt(r.Name, ai.V1, ai.V2, n))
     val ops = alts.Filter((a) => isKind(a, Binary())).AppendAll(alts.Filter((a) => isKind(a, Suffix())))
