@@ -986,8 +986,8 @@ Elsewhere galop rejects the grammar, with a message naming the rules:
 
 | Target | Actions | Arguments, return values, locals, `@init`, `@after`, `$` references | Predicates |
 |---|---|---|---|
-| Go, `antlr` flavor | yes | yes | yes |
-| Go, `native` flavor | yes, run in the generated rule functions; not with predicates | not yet | yes, plain Go without `$` references |
+| Go, `antlr` flavor | yes | yes, but arguments of left-recursive rules | yes |
+| Go, `native` flavor | yes | yes, but arguments of left-recursive rules | yes |
 | Python, `antlr` flavor | ANTLR's own parser runs the grammar | same | same |
 | Python, native | yes | yes, but arguments of left-recursive rules | yes |
 | TypeScript, native | yes | yes, but arguments of left-recursive rules | yes |
