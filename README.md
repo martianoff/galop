@@ -1006,8 +1006,11 @@ their attributes and labels, and every error, on valid programs and 3,000
 mutants. Such a grammar is parsed in LL mode, ANTLR's default, by galop's
 recovering parse alone. The superClass, contextSuperClass and
 TokenLabelType options are rejected, since their classes extend ANTLR's
-runtime, and so are a few names; one action's local variables are not in
-the next action's scope (see [design](docs/DESIGN.md#code-in-parser-rules)).
+runtime, and so are a few names. A local variable one action declares is
+in scope in the code after it, and the code may name the rule's arguments
+bare, as in ANTLR's rule method; galop keeps such locals in a field, so it
+rejects one that a lambda or a class body names, or that is declared with
+`var` (see [design](docs/DESIGN.md#code-in-parser-rules)).
 
 Elsewhere galop rejects the grammar, with a message naming the rules:
 

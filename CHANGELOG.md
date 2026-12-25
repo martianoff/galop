@@ -15,10 +15,13 @@ lists every merged pull request.
   `CommonTokenStream` the code calls; `new XParser(tokens).parseS(args)`
   runs it. The superClass, contextSuperClass and TokenLabelType options,
   context classes named like a runtime class, and tokens the native class
-  renames are error 505; one action's local variables are not in the next
-  action's scope (see the design). A test checks the trace, the contexts
-  and every error against ANTLR's Java parser. Grammars without parser
-  code generate the same parser as before.
+  renames are error 505. A local variable one action declares is in scope
+  in the code after it, and the code names the rule's arguments bare, as
+  in ANTLR's rule method; such a local named inside a lambda or a class
+  body, or declared with `var`, is error 505 (see the design). Predicates
+  of a conjunction are evaluated in the order of ANTLR's Java runtime. A
+  test checks the trace, the contexts and every error against ANTLR's Java
+  parser. Grammars without parser code generate the same parser as before.
 - **Added:** the Java target's native lexer runs lexer code: embedded
   actions and predicates in lexer rules, `@lexer::header` and
   `@lexer::members`, as ANTLR's Java lexer runs them, and extends a lexer

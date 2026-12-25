@@ -205,6 +205,61 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
         Expected = ArrayOf("Java target: token names the native parser of a grammar with code declares under another name: Node"),
     ),
     Case[string, Array[string]](
+        Name = "locals shared across actions",
+        Input = "grammar P;\ns @init {int a = 1;} : {int b = a, c[] = {2};} ID {b += c[0];} ({int d = b;} ID {d++;})* EOF {use(a, b);} ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared local in a lambda",
+        Input = "grammar P;\ns : {int a = 1;} ID {run(() -> a);} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: rule s's code names a inside a lambda or a class body, or as a case label, where galop cannot keep it: galop keeps a local that more than one action names, and an argument the code names, in a field"),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared local in a class body",
+        Input = "grammar P;\ns : {int a = 1;} ID {run(new Object() { int f() { return a; } });} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: rule s's code names a inside a lambda or a class body, or as a case label, where galop cannot keep it: galop keeps a local that more than one action names, and an argument the code names, in a field"),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared local as a case label",
+        Input = "grammar P;\ns : {final int a = 1;} ID {switch (n) { case a: break; }} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: rule s's code names a inside a lambda or a class body, or as a case label, where galop cannot keep it: galop keeps a local that more than one action names, and an argument the code names, in a field"),
+    ),
+    Case[string, Array[string]](
+        Name = "an argument in a class body",
+        Input = "grammar P;\ns : r[1] EOF ;\nr[int a] : ID {run(new Object() { int f() { return a; } });} ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: rule r's code names a inside a lambda or a class body, or as a case label, where galop cannot keep it: galop keeps a local that more than one action names, and an argument the code names, in a field"),
+    ),
+    Case[string, Array[string]](
+        Name = "an argument in a lambda",
+        Input = "grammar P;\ns : r[1] EOF ;\nr[int a] : ID {run(() -> a);} ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared local with a generic constructor",
+        Input = "grammar P;\ns : {java.util.Map<String, Integer> m = new java.util.HashMap<String, Integer>(), n = null;} ID {use(m, n);} EOF ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared pattern variable",
+        Input = "grammar P;\ns : {if (!(o instanceof String a)) return;} ID {use(a);} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: galop cannot read the declaration of local a in rule s's code, which another action names"),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared var local",
+        Input = "grammar P;\ns : {var a = 1;} ID {use(a);} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: rule s's code declares `var a` in one action and names it in another: give it a type"),
+    ),
+    Case[string, Array[string]](
+        Name = "a shared local class",
+        Input = "grammar P;\ns : {class L {}} ID {use(new L());} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: rule s's code declares local class L in one action and names it in another: galop runs each action in a method of its own"),
+    ),
+    Case[string, Array[string]](
+        Name = "a declaration galop cannot read",
+        Input = "grammar P;\ns : {java.util.@A List<String> a = null;} ID {use(a);} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: galop cannot read the declaration of local a in rule s's code, which another action names"),
+    ),
+    Case[string, Array[string]](
         Name = "parser grammar",
         Input = "parser grammar P;\noptions { tokenVocab = L; }\ns : A EOF ;\n",
         Expected = EmptyArray[string](),
@@ -525,4 +580,41 @@ func TestCodeClassNamesOnlyItsTypes(t T) T {
     val used = ArrayFromSlice(regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`).FindAllString(bare, -1))
         .Filter((w) => javaTypes.Contains(w)).Distinct().Sorted()
     Eq(t1, used.Filter((w) => !lexgen.JavaGlobals.Contains(w)), EmptyArray[string]())
+}
+
+// TestJavaTokens checks the tokens galop reads Java code as: literals and
+// comments whole, and None for a literal or comment that does not end.
+func TestJavaTokens(t T) T = RunCases(t, (sub, src, want) => Eq(sub, javaTokens(src).Map((ts) => ts.Map(_.Text).MkString(" ")).GetOrElse("none"), want),
+    Case[string, string](Name = "declaration", Input = "final int[] a = {1, 2};", Expected = "final int [ ] a = { 1 , 2 } ;"),
+    Case[string, string](Name = "strings and chars", Input = "s = \"a;\\\"{\" + ';' + '\\'';", Expected = "s = \"a;\\\"{\" + ';' + '\\'' ;"),
+    Case[string, string](Name = "text block", Input = "s = \"\"\"\n  a \"b\" \\\"\"\"\n  \"\"\";", Expected = "s = \"\"\"\n  a \"b\" \\\"\"\"\n  \"\"\" ;"),
+    Case[string, string](Name = "comments", Input = "a /* b; */ c // d\ne", Expected = "a c e"),
+    Case[string, string](Name = "numbers", Input = "x = 0x1FL + 1_000 + 1.5e-3 + .5;", Expected = "x = 0x1FL + 1_000 + 1.5e-3 + .5 ;"),
+    Case[string, string](Name = "operators", Input = "f = (x) -> x++ == y::z;", Expected = "f = ( x ) -> x ++ == y :: z ;"),
+    Case[string, string](Name = "generics", Input = "Map<String, List<X>> m;", Expected = "Map < String , List < X > > m ;"),
+    Case[string, string](Name = "unterminated string", Input = "s = \"a\nb\";", Expected = "none"),
+    Case[string, string](Name = "unterminated comment", Input = "a /* b", Expected = "none"),
+)
+
+// TestKeepLocals checks how a rule's pieces keep the locals later pieces
+// name, and the arguments they name: each piece's text with them, by key.
+func TestKeepLocals(t T) T {
+    val ps = ArrayOf(
+        piece("i", -1, EmptyArray[int](), true, "int n = 1;"),
+        piece("a0", 0, ArrayOf(0), true, "@SuppressWarnings(\"x\") final java.util.Map<String, java.util.List<int[]>> m = new java.util.HashMap<>(), u = null; int a[] = {n}, b = 2; tr(\"n\", b);"),
+        piece("a1", 1, ArrayOf(0, 65536), true, "int k = a[0]; m.put(\"k\", null);"),
+        piece("a2", 2, ArrayOf(0), true, "tr(m, a, x.n, n(), k, arg);"),
+        piece("c5", 3, ArrayOf(0), false, "n + 1"),
+        piece("z", 1 << 30, ArrayOf(-1), true, "tr(n, m);"),
+    )
+    val l = keepLocals("r", ps, ArrayOf(("arg", "int"), ("unused", "int")))
+    val text = (key string) => l.Texts.GetOrElse(key, "unchanged")
+    val t1 = Eq(t, l.Problems, EmptyArray[string]())
+    val t2 = Eq(Eq(t1, l.Args, ArrayOf(("arg$a", "arg"))), l.Fields, ArrayOf(("arg$a", "int"), ("n$0", "int"), ("m$1", "java.util.Map<String, java.util.List<int[]>>"), ("a$1", "int[]")))
+    val t3 = Eq(t2, text("i"), "_galopF.n$0 = 1;")
+    val t4 = Eq(t3, text("a0"), "_galopF.m$1 = new java.util.HashMap<>(); @SuppressWarnings(\"x\") final java.util.Map<String, java.util.List<int[]>> u = null; _galopF.a$1 = new int[] {_galopF.n$0}; int b = 2; tr(\"n\", b);")
+    val t5 = Eq(t4, text("a1"), "int k = _galopF.a$1[0]; _galopF.m$1.put(\"k\", null);")
+    val t6 = Eq(t5, text("a2"), "tr(_galopF.m$1, _galopF.a$1, x.n, n(), k, _galopF.arg$a);")
+    val t7 = Eq(t6, text("c5"), "_galopF.n$0 + 1")
+    Eq(t7, text("z"), "tr(_galopF.n$0, m);")
 }

@@ -1893,13 +1893,37 @@ contextSuperClass and TokenLabelType options, a rule or alternative whose
 context class would be `ParserRuleContext` or `RuleContext`, or whose node
 class would be `TerminalNode` or `ErrorNode` (the runtime's), and a token
 whose constant the native class renames (`Node_` for `Node`, see below),
-which the code would name as ANTLR's. **Differences from ANTLR:**
+which the code would name as ANTLR's, and the local variables below that it
+cannot keep.
 
-- Each action is a case of its own, so a local variable one action
-  declares is not in scope in the next one, where ANTLR's rule method
-  shares it; a rule's local attributes (`locals [...]`) are fields, as in
-  ANTLR. For the same reason code names a rule's arguments as `$x`, not by
-  the bare name of ANTLR's rule method's parameter (`x`).
+**Local variables.** ANTLR runs a rule's code in the rule's method, so a
+local variable that an action declares is in scope in the code after it,
+in the same alternative or in a subrule inside it, and `@init`'s in all of
+the rule's code; a rule's arguments are the method's parameters, which the
+code may name bare (`x` for `$x`). galop runs each piece of code in a
+method of its own (`_galopAction`, `_galopInit`, `_galopAfter`, the call
+arguments in `_galopContext`, a predicate checked in the rule in
+`_galopCheck` and its fail option in `_galopFail`). A local that one piece
+declares and a later piece in its scope names, and an argument that the
+code names bare, is a field of a frame object, one per rule invocation
+(`_GalopLocals<rule>`): galop reads the code's tokens, its declaration
+assigns the field (an array initializer as `new T[] {...}`), and the code
+reads and writes the field wherever it names the local. A predicate
+evaluated by prediction runs in `_galopSempred`, where it sees the members
+and not the rule's locals, as in ANTLR's `sempred` method. **Rejected**
+(error 505): a kept local named inside a lambda or a class body (galop's
+field is read when the lambda runs, where Java captures the value when the
+lambda is made, and a class may declare a member of the same name), an
+argument named inside a class body, a kept local used as a `case` label
+(which must be a constant), a kept local declared with `var`, a local class
+that a later piece names, a declaration galop cannot read whose name a
+later piece names (a pattern variable, `o instanceof String s`, among
+them), and code it cannot tokenize. `differential/java`'s
+`Code.g4` keeps locals and arguments this way, and a generator of rules
+that mix strings, chars, text blocks, comments, lambdas, generic and array
+types, `final` and annotations checked galop against ANTLR and javac on
+1,480 rules, each with a callee that names its arguments bare. **Differences from ANTLR:**
+
 - The parser class names the lexer class (`ExprLexer.Tokens`), so the two
   must be in one package: `-package` puts both there, where a `package` in
   the `@header` alone, which ANTLR's parser compiles with, does not.
@@ -1914,9 +1938,13 @@ which the code would name as ANTLR's. **Differences from ANTLR:**
   prediction lock, as it builds the shared DFA: the predictions of other
   threads' parsers of the grammar wait for it, and a predicate must not wait
   for another thread's parse of the same grammar.
-- The predicates of a conjunction are evaluated in the order of their
-  numbers, where ANTLR's Java runtime takes a hash set's order (see
-  [Semantic predicates](#semantic-predicates)).
+- A disjunction of predicates that holds a conjunction (`{a}? {b}? x |
+  {c}? y`, met in one prediction) evaluates its operands in the order
+  prediction met them. ANTLR's Java runtime keeps the operands in a hash
+  set where a conjunction's hash is its object's identity, so its order
+  changes from one run to the next. Conjunctions, and disjunctions of
+  single predicates, are evaluated in the hash set's order, as ANTLR's
+  (see [Semantic predicates](#semantic-predicates)).
 
 `differential/java` compares it with ANTLR's Java target on `Code.g4`
 (`code_test`, `CodeTest.java`), the TypeScript check's grammar with its
@@ -2049,8 +2077,11 @@ ending a binary alternative, showed.
 
 **Differences from ANTLR.** How often a predicate is evaluated can differ:
 ANTLR's closure order and busy set are not galop's, and ANTLR's Go and
-JavaScript and Java runtimes evaluate the predicates of a conjunction in
-the order of a hash set.
+JavaScript runtimes evaluate the predicates of a conjunction in the order
+of a hash set. galop's Java parser takes the order of ANTLR's Java
+runtime's hash set, from the predicates' ANTLR numbers (`_PRED_INDEX`) and
+their hash (`_PredKey`), but for a disjunction that holds a conjunction
+(see [Code in parser rules](#code-in-parser-rules), Running it (Java)).
 Predicates with side effects can therefore see different counts; the
 checks below found none in their grammars.
 

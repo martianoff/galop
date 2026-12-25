@@ -99,14 +99,18 @@ val predictTemplate = `
 /*P*/
 /*P*/  // Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
 /*P*/  // which keeps each operand once), interned so that equal contexts have
-/*P*/  // equal ids: _SEM_AND holds a context's predicate numbers, ascending, by
-/*P*/  // id. Context 0 is ANTLR's NONE. Prediction only conjoins them; where it
-/*P*/  // decides, it disjoins an alternative's contexts as a list (see
-/*P*/  // _predAlts). Both are under _LOCK.
+/*P*/  // equal ids: _SEM_AND holds a context's predicate numbers by id, in the
+/*P*/  // order ANTLR's AND holds and evaluates them (see _and). Context 0 is
+/*P*/  // ANTLR's NONE. Prediction only conjoins them; where it decides, it
+/*P*/  // disjoins an alternative's contexts as a list (see _predAlts). Both are
+/*P*/  // under _LOCK.
 /*P*/  private static final ArrayList<int[]> _SEM_AND = new ArrayList<>(Arrays.asList(new int[0]));
 /*P*/  private static final HashMap<_Key, Integer> _SEM_ID = new HashMap<>();
 /*P*/
-/*P*/  // _and is ANTLR's SemanticContext.and of contexts a and b.
+/*P*/  // _and is ANTLR's SemanticContext.and of contexts a and b. ANTLR's AND
+/*P*/  // puts a's operands, then b's, in a java.util.HashSet and evaluates them
+/*P*/  // in its order, which the predicates' hash codes decide; so does _and,
+/*P*/  // with ANTLR's hash codes (see _PredKey).
 /*P*/  private static int _and(int a, int b) {
 /*P*/    if (a == 0 || a == b) {
 /*P*/      return b;
@@ -114,19 +118,70 @@ val predictTemplate = `
 /*P*/    if (b == 0) {
 /*P*/      return a;
 /*P*/    }
-/*P*/    java.util.TreeSet<Integer> and = new java.util.TreeSet<>();
+/*P*/    HashSet<_PredKey> and = new HashSet<>();
 /*P*/    for (int k : _SEM_AND.get(a)) {
-/*P*/      and.add(k);
+/*P*/      and.add(_PRED_KEYS[k]);
 /*P*/    }
 /*P*/    for (int k : _SEM_AND.get(b)) {
-/*P*/      and.add(k);
+/*P*/      and.add(_PRED_KEYS[k]);
 /*P*/    }
-/*P*/    int[] ks = new int[and.size()];
+/*P*/    return _semId(_inSetOrder(and));
+/*P*/  }
+/*P*/
+/*P*/  // _inSetOrder is the predicate numbers of set, in its iteration order.
+/*P*/  private static int[] _inSetOrder(HashSet<_PredKey> set) {
+/*P*/    int[] ks = new int[set.size()];
 /*P*/    int i = 0;
-/*P*/    for (int k : and) {
-/*P*/      ks[i++] = k;
+/*P*/    for (_PredKey p : set) {
+/*P*/      ks[i++] = p.k;
 /*P*/    }
-/*P*/    return _semId(ks);
+/*P*/    return ks;
+/*P*/  }
+/*P*/
+/*P*/  // _PredKey is semantic predicate k as an operand of ANTLR's AND and OR:
+/*P*/  // its hash code is that of ANTLR's SemanticContext.Predicate, a MurmurHash
+/*P*/  // of its rule index, its predicate index (ANTLR's number of it among the
+/*P*/  // parser's predicates and precedence predicates) and whether it is
+/*P*/  // context dependent, so that a java.util.HashSet of them iterates in the
+/*P*/  // order one of ANTLR's does.
+/*P*/  private static final class _PredKey {
+/*P*/    final int k;
+/*P*/    final int hash;
+/*P*/
+/*P*/    _PredKey(int k) {
+/*P*/      this.k = k;
+/*P*/      int h = _murmur(_murmur(_murmur(0, _PRED_RULE[k]), _PRED_INDEX[k]), _PRED_CTXDEP[k] != 0 ? 1 : 0);
+/*P*/      h ^= 3 * 4;
+/*P*/      h ^= h >>> 16;
+/*P*/      h *= 0x85EBCA6B;
+/*P*/      h ^= h >>> 13;
+/*P*/      h *= 0xC2B2AE35;
+/*P*/      this.hash = h ^ (h >>> 16);
+/*P*/    }
+/*P*/
+/*P*/    // _murmur is ANTLR's MurmurHash.update.
+/*P*/    private static int _murmur(int hash, int value) {
+/*P*/      int k = Integer.rotateLeft(value * 0xCC9E2D51, 15) * 0x1B873593;
+/*P*/      return Integer.rotateLeft(hash ^ k, 13) * 5 + 0xE6546B64;
+/*P*/    }
+/*P*/
+/*P*/    @Override
+/*P*/    public int hashCode() {
+/*P*/      return hash;
+/*P*/    }
+/*P*/
+/*P*/    @Override
+/*P*/    public boolean equals(Object o) {
+/*P*/      return o instanceof _PredKey && ((_PredKey) o).k == k;
+/*P*/    }
+/*P*/  }
+/*P*/
+/*P*/  private static final _PredKey[] _PRED_KEYS = new _PredKey[_PRED_RULE.length];
+/*P*/
+/*P*/  static {
+/*P*/    for (int k = 0; k < _PRED_KEYS.length; k++) {
+/*P*/      _PRED_KEYS[k] = new _PredKey(k);
+/*P*/    }
 /*P*/  }
 /*P*/
 /*P*/  // _semOf is the context of predicate k alone.
@@ -764,8 +819,25 @@ val predictTemplate = `
 /*P*/      if (sems != null) {
 /*P*/        needs = true;
 /*P*/        ors = new int[sems.size()][];
+/*P*/        boolean single = true;
 /*P*/        for (int i = 0; i < ors.length; i++) {
 /*P*/          ors[i] = _SEM_AND.get(sems.get(i));
+/*P*/          single &= ors[i].length == 1;
+/*P*/        }
+/*P*/        // ANTLR's OR holds its operands in a java.util.HashSet too: where
+/*P*/        // each is one predicate, galop takes its order (see _and). A
+/*P*/        // conjunction's hash code is the AND class's identity hash code, so
+/*P*/        // ANTLR's order of an OR with one varies from run to run; galop
+/*P*/        // keeps the configurations' order there.
+/*P*/        if (single && ors.length > 1) {
+/*P*/          HashSet<_PredKey> or = new HashSet<>();
+/*P*/          for (int[] and : ors) {
+/*P*/            or.add(_PRED_KEYS[and[0]]);
+/*P*/          }
+/*P*/          int[] ks = _inSetOrder(or);
+/*P*/          for (int i = 0; i < ks.length; i++) {
+/*P*/            ors[i] = new int[] {ks[i]};
+/*P*/          }
 /*P*/        }
 /*P*/      }
 /*P*/      out[n++] = new _PredAlt(a, ors);

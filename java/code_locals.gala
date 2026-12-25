@@ -1,0 +1,661 @@
+package java
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+
+    "github.com/martianoff/galop/g4"
+)
+
+// Local variables across actions. ANTLR's Java target runs a rule's code in
+// the rule's method, whose blocks scope the local variables the code
+// declares: a local declared at the top of an action is in scope in the code
+// after it in the same alternative block (an outer alternative or an
+// alternative of a subrule, each a Java block of ANTLR's method) and in the
+// blocks inside that, and @init's locals in all of the rule's code, @after
+// included. galop runs each piece of a rule's code in a method of its own
+// (see parserMembers), so a local that one piece declares and a later piece
+// names is a field of a frame object, one per rule invocation
+// (_GalopLocals<rule>): its declaration assigns the field, and the code reads
+// and writes the field wherever it names the local. A predicate checked in
+// the rule (ANTLR's inline check) sees the rule's locals; evaluated by
+// prediction (ANTLR's sempred method) it sees none, so it is a piece of its
+// own (see _galopCheck). What galop cannot read or keep this way (a local
+// read inside a lambda or a class body, a `var` local, a local class used
+// across actions, code it cannot tokenize) is a problem codeProblems
+// reports.
+
+// jtok is a token of Java code: an identifier or keyword (jIdent), a
+// literal (jLit) or punctuation (jPunct), with its byte offsets in the code.
+struct jtok(Kind int, Text string, Start int, End int)
+
+val jIdent = 0
+val jLit = 1
+val jPunct = 2
+
+// javaPuncts are the punctuation tokens longer than one character that
+// reading declarations and names needs told apart, longest first.
+val javaPuncts = ArrayOf("<<=", "...", "->", "::", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=")
+
+// javaKeywords are Java's reserved words that cannot start a local variable
+// declaration's type.
+val javaKeywords = ArrayOf(
+    "abstract", "assert", "break", "case", "catch", "class", "const", "continue", "default", "do", "else", "enum",
+    "extends", "final", "finally", "for", "goto", "if", "implements", "import", "instanceof", "interface", "native", "new",
+    "package", "private", "protected", "public", "return", "static", "strictfp", "super", "switch", "synchronized",
+    "this", "throw", "throws", "transient", "try", "volatile", "while", "true", "false", "null", "yield",
+)
+
+// bsub is s from byte from up to byte to.
+func bsub(s string, from int, to int) string = ToString(Slice(ToBytes(s), from, to))
+
+func isJavaIdentStart(c byte) bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+
+func isJavaIdentPart(c byte) bool = isJavaIdentStart(c) || (c >= '0' && c <= '9')
+
+// quotedEnd is the offset past the literal quoted by q that starts at i, or
+// -1 where it does not end on its line.
+func quotedEnd(b []byte, i int, q byte) int {
+    var j = i + 1
+    for j < b.Size() {
+        val c = b[j]
+        if c == '\\' {
+            j = j + 2
+        } else if c == q {
+            return j + 1
+        } else if c == '\n' {
+            return -1
+        } else {
+            j = j + 1
+        }
+    }
+    -1
+}
+
+// textBlockEnd is the offset past the text block that starts at i, or -1.
+func textBlockEnd(b []byte, i int) int {
+    var j = i + 3
+    for j < b.Size() {
+        if b[j] == '\\' {
+            j = j + 2
+        } else if b[j] == '"' && j + 2 < b.Size() && b[j + 1] == '"' && b[j + 2] == '"' {
+            return j + 3
+        } else {
+            j = j + 1
+        }
+    }
+    -1
+}
+
+// numberEnd is the offset past the number literal that starts at i.
+func numberEnd(b []byte, i int) int {
+    val hex = b[i] == '0' && i + 1 < b.Size() && (b[i + 1] == 'x' || b[i + 1] == 'X')
+    var j = i
+    for j < b.Size() {
+        val c = b[j]
+        if isJavaIdentPart(c) || c == '.' {
+            j = j + 1
+        } else if (c == '+' || c == '-') && !hex && (b[j - 1] == 'e' || b[j - 1] == 'E') {
+            j = j + 1
+        } else {
+            break
+        }
+    }
+    j
+}
+
+// javaTokens are the tokens of Java code src, comments and white space left
+// out, or None where src has a literal or comment that does not end.
+func javaTokens(src string) Option[Array[jtok]] {
+    val b = ToBytes(src)
+    val n = b.Size()
+    var out = EmptyArray[jtok]()
+    var i = 0
+    for i < n {
+        val c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+            i = i + 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            for i < n && b[i] != '\n' {
+                i = i + 1
+            }
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            val end = strings.Index(bsub(src, i + 2, n), "*/")
+            if end < 0 {
+                return None[Array[jtok]]()
+            }
+            i = i + 2 + end + 2
+        } else if c == '"' || c == '\'' {
+            val end = if (c == '"' && i + 2 < n && b[i + 1] == '"' && b[i + 2] == '"') textBlockEnd(b, i) else quotedEnd(b, i, c)
+            if end < 0 {
+                return None[Array[jtok]]()
+            }
+            out = out.Append(jtok(jLit, bsub(src, i, end), i, end))
+            i = end
+        } else if (c >= '0' && c <= '9') || (c == '.' && i + 1 < n && b[i + 1] >= '0' && b[i + 1] <= '9') {
+            val end = numberEnd(b, i)
+            out = out.Append(jtok(jLit, bsub(src, i, end), i, end))
+            i = end
+        } else if isJavaIdentStart(c) {
+            var j = i + 1
+            for j < n && isJavaIdentPart(b[j]) {
+                j = j + 1
+            }
+            out = out.Append(jtok(jIdent, bsub(src, i, j), i, j))
+            i = j
+        } else {
+            val p = javaPuncts.Find((p) => strings.HasPrefix(bsub(src, i, n), p)).GetOrElse(bsub(src, i, i + 1))
+            out = out.Append(jtok(jPunct, p, i, i + p.ByteSize()))
+            i = i + p.ByteSize()
+        }
+    }
+    Some(out)
+}
+
+// tokText is the text of token i of ts, or "" past its ends.
+func tokText(ts Array[jtok], i int) string = if (i >= 0 && i < ts.Size()) ts.Get(i).Text else ""
+
+func isOpen(t string) bool = t == "(" || t == "[" || t == "{"
+
+func isClose(t string) bool = t == ")" || t == "]" || t == "}"
+
+// closing is the index of the bracket that closes the one at i, or -1.
+func closing(ts Array[jtok], i int) int {
+    var depth = 0
+    var j = i
+    for j < ts.Size() {
+        val t = ts.Get(j)
+        if t.Kind == jPunct && isOpen(t.Text) {
+            depth = depth + 1
+        } else if t.Kind == jPunct && isClose(t.Text) {
+            depth = depth - 1
+            if depth == 0 {
+                return j
+            }
+        }
+        j = j + 1
+    }
+    -1
+}
+
+// opening is the index of the bracket that the one at i closes, or -1.
+func opening(ts Array[jtok], i int) int {
+    var depth = 0
+    var j = i
+    for j >= 0 {
+        val t = ts.Get(j)
+        if t.Kind == jPunct && isClose(t.Text) {
+            depth = depth + 1
+        } else if t.Kind == jPunct && isOpen(t.Text) {
+            depth = depth - 1
+            if depth == 0 {
+                return j
+            }
+        }
+        j = j - 1
+    }
+    -1
+}
+
+// statementStarts are the indexes of ts where a statement of the code's top
+// level may start: the first token, and each after a `;` or a block's `}`
+// at the top level.
+func statementStarts(ts Array[jtok]) Array[int] {
+    var out = EmptyArray[int]()
+    var depth = 0
+    var start = true
+    var i = 0
+    for i < ts.Size() {
+        val t = ts.Get(i)
+        if start && depth == 0 {
+            out = out.Append(i)
+        }
+        start = false
+        if t.Kind == jPunct && isOpen(t.Text) {
+            depth = depth + 1
+        } else if t.Kind == jPunct && isClose(t.Text) {
+            depth = depth - 1
+            start = depth == 0 && t.Text == "}"
+        } else if t.Kind == jPunct && t.Text == ";" && depth == 0 {
+            start = true
+        }
+        i = i + 1
+    }
+    out
+}
+
+// jvar is a local a declaration declares: its name, its token and its type.
+struct jvar(Name string, Tok int, Type string, Init Option[Tuple[int, int]])
+
+// jdecl is a local variable declaration statement, tokens Start up to End
+// (its `;`): its modifiers' and annotations' text, its declared type (Var
+// where `var`) and its variables.
+struct jdecl(Start int, End int, Mods string, Type string, Var bool, Vars Array[jvar])
+
+// skipModifiers is the index past the modifiers and annotations at i.
+func skipModifiers(ts Array[jtok], i int) int {
+    var j = i
+    for j < ts.Size() {
+        val t = tokText(ts, j)
+        if t == "final" || t == "abstract" || t == "static" {
+            j = j + 1
+        } else if t == "@" && tokText(ts, j + 1) != "interface" {
+            j = j + 2
+            for tokText(ts, j) == "." {
+                j = j + 2
+            }
+            if tokText(ts, j) == "(" {
+                val c = closing(ts, j)
+                if c < 0 {
+                    return ts.Size()
+                }
+                j = c + 1
+            }
+        } else {
+            break
+        }
+    }
+    j
+}
+
+// typeArgsEnd is the index past the type arguments `<...>` at i, or -1
+// where they are not type arguments.
+func typeArgsEnd(ts Array[jtok], i int) int {
+    var depth = 0
+    var j = i
+    for j < ts.Size() {
+        val t = ts.Get(j)
+        if t.Text == "<" {
+            depth = depth + 1
+        } else if t.Text == ">" {
+            depth = depth - 1
+            if depth == 0 {
+                return j + 1
+            }
+        } else if !(t.Kind == jIdent || t.Text == "." || t.Text == "," || t.Text == "?" || t.Text == "[" || t.Text == "]" || t.Text == "&" || t.Text == "@") {
+            return -1
+        }
+        j = j + 1
+    }
+    -1
+}
+
+// typeEnd is the index past a type at i (`a.B<C>[]`), or -1.
+func typeEnd(ts Array[jtok], i int) int {
+    if (!ts.GetOption(i).Exists((t) => t.Kind == jIdent && !javaKeywords.Contains(t.Text))) {
+        return -1
+    }
+    var j = i + 1
+    for true {
+        if tokText(ts, j) == "<" {
+            j = typeArgsEnd(ts, j)
+            if j < 0 {
+                return -1
+            }
+        }
+        if !(tokText(ts, j) == "." && ts.GetOption(j + 1).Exists((t) => t.Kind == jIdent)) {
+            break
+        }
+        j = j + 2
+    }
+    for tokText(ts, j) == "[" && tokText(ts, j + 1) == "]" {
+        j = j + 2
+    }
+    j
+}
+
+// initEnd is the index of the `,` or `;` that ends a variable's initializer
+// starting at i, or -1.
+func initEnd(ts Array[jtok], i int) int {
+    var j = i
+    for j < ts.Size() {
+        val t = ts.Get(j)
+        if t.Kind == jPunct && isOpen(t.Text) {
+            val c = closing(ts, j)
+            if c < 0 {
+                return -1
+            }
+            j = c + 1
+        } else if t.Text == "." && tokText(ts, j + 1) == "<" {
+            j = typeArgsEnd(ts, j + 1)
+            if j < 0 {
+                return -1
+            }
+        } else if typeArgsAt(ts, j) {
+            j = typeArgsEnd(ts, j)
+        } else if t.Text == "," || t.Text == ";" {
+            return j
+        } else {
+            j = j + 1
+        }
+    }
+    -1
+}
+
+// typeArgsAt says whether the `<` at i opens the type arguments of a
+// constructor or method reference (`new HashMap<K, V>(`, `List<T>::new`),
+// whose commas do not end an expression.
+func typeArgsAt(ts Array[jtok], i int) bool {
+    if (tokText(ts, i) != "<" || !ts.GetOption(i - 1).Exists((t) => t.Kind == jIdent)) {
+        return false
+    }
+    val end = typeArgsEnd(ts, i)
+    end > 0 && (tokText(ts, end) == "(" || tokText(ts, end) == "::")
+}
+
+// declAt is the local variable declaration statement at i of code src
+// (tokens ts), if there is one.
+func declAt(src string, ts Array[jtok], i int) Option[jdecl] {
+    val ty = skipModifiers(ts, i)
+    val te = typeEnd(ts, ty)
+    val named = te >= 0 && ts.GetOption(te).Exists((t) => t.Kind == jIdent && !javaKeywords.Contains(t.Text))
+    val after = tokText(ts, te + 1)
+    if (!named || !(after == "=" || after == ";" || after == "," || after == "[")) {
+        return None[jdecl]()
+    }
+    val tpe = bsub(src, ts.Get(ty).Start, ts.Get(te - 1).End)
+    var vars = EmptyArray[jvar]()
+    var j = te
+    for j < ts.Size() {
+        if !ts.GetOption(j).Exists((t) => t.Kind == jIdent) {
+            return None[jdecl]()
+        }
+        val name = j
+        j = j + 1
+        var dims = ""
+        for tokText(ts, j) == "[" && tokText(ts, j + 1) == "]" {
+            dims = dims + "[]"
+            j = j + 2
+        }
+        var init = None[Tuple[int, int]]()
+        if tokText(ts, j) == "=" {
+            val end = initEnd(ts, j + 1)
+            if end < 0 {
+                return None[jdecl]()
+            }
+            init = Some((j + 1, end))
+            j = end
+        }
+        vars = vars.Append(jvar(ts.Get(name).Text, name, tpe + dims, init))
+        if tokText(ts, j) == ";" {
+            val mods = if (ty > i) bsub(src, ts.Get(i).Start, ts.Get(ty).Start) else ""
+            return Some(jdecl(i, j, mods, tpe, tpe == "var", vars))
+        }
+        if tokText(ts, j) != "," {
+            return None[jdecl]()
+        }
+        j = j + 1
+    }
+    None[jdecl]()
+}
+
+// localTypeAt is the name of the local class, interface, enum or record
+// declared at statement start i, if one is.
+func localTypeAt(ts Array[jtok], i int) Option[string] {
+    val j = skipModifiers(ts, i)
+    val kw = tokText(ts, j)
+    val name = ts.GetOption(j + 1).Filter((t) => t.Kind == jIdent)
+    if ((kw == "class" || kw == "interface" || kw == "enum") || (kw == "record" && tokText(ts, j + 2) == "(")) name.Map(_.Text)
+    else None[string]()
+}
+
+// isNameUse says whether token i of ts names a local variable: an
+// identifier not after `.`, `::`, `@` or `case`, not called, and not a
+// statement label.
+func isNameUse(ts Array[jtok], i int) bool {
+    val t = ts.Get(i)
+    val prev = tokText(ts, i - 1)
+    val next = tokText(ts, i + 1)
+    t.Kind == jIdent && !javaKeywords.Contains(t.Text) && prev != "." && prev != "::" && prev != "@" && prev != "case" &&
+        next != "(" && !(next == ":" && (i == 0 || prev == ";" || prev == "{" || prev == "}"))
+}
+
+// closure is the token range of a lambda's body or a class body (an
+// anonymous or local class), where a name may be captured or declared again.
+struct closure(Start int, End int, Class bool)
+
+// closureRanges are the closures of ts.
+func closureRanges(ts Array[jtok]) Array[closure] =
+    ArrayTabulate(ts.Size(), (i) => i).FlatMap((i) => {
+        val t = ts.Get(i).Text
+        if (t == "->") {
+            if (tokText(ts, i + 1) == "{") ArrayOf(closure(i + 1, closing(ts, i + 1), false))
+            else ArrayOf(closure(i + 1, lambdaExprEnd(ts, i + 1), false))
+        } else if (t == "{" && i > 0 && isClassBody(ts, i)) ArrayOf(closure(i, closing(ts, i), true))
+        else EmptyArray[closure]()
+    }).Map((r) => if (r.End < 0) r.Copy(End = ts.Size()) else r)
+
+// lambdaExprEnd is the index that ends a lambda's expression body starting
+// at i: the `,`, `;` or closing bracket after it at its level.
+func lambdaExprEnd(ts Array[jtok], i int) int {
+    var j = i
+    for j < ts.Size() {
+        val t = ts.Get(j)
+        if t.Kind == jPunct && isOpen(t.Text) {
+            val c = closing(ts, j)
+            if c < 0 {
+                return ts.Size()
+            }
+            j = c + 1
+        } else if typeArgsAt(ts, j) {
+            j = typeArgsEnd(ts, j)
+        } else if t.Kind == jPunct && (isClose(t.Text) || t.Text == "," || t.Text == ";") {
+            return j
+        } else {
+            j = j + 1
+        }
+    }
+    j
+}
+
+// isClassBody says whether the `{` at i opens a class body: an anonymous
+// class's (`new T(...) {`) or a local class's (`class C ... {`).
+func isClassBody(ts Array[jtok], i int) bool {
+    if (tokText(ts, i - 1) == ")") {
+        val open = opening(ts, i - 1)
+        var j = open - 1
+        for j >= 0 && (ts.Get(j).Kind == jIdent && ts.Get(j).Text != "new" || ArrayOf(".", "<", ">", ",", "?").Contains(ts.Get(j).Text)) {
+            j = j - 1
+        }
+        return j >= 0 && ts.Get(j).Text == "new"
+    }
+    var j = i - 1
+    for j >= 0 && !(ts.Get(j).Kind == jPunct && (ts.Get(j).Text == ";" || isOpen(ts.Get(j).Text) || isClose(ts.Get(j).Text))) {
+        if ArrayOf("class", "interface", "enum").Contains(ts.Get(j).Text) {
+            return true
+        }
+        j = j - 1
+    }
+    false
+}
+
+// piece is one piece of a rule's code as ANTLR's rule method runs it: its
+// key (see parserMembers), its place in the source (Order) and the
+// alternative blocks around it (Path; @init's is empty, @after's [-1]),
+// whether it is statements, which may declare locals, and its Java text.
+struct piece(Key string, Order int, Path Array[int], Stmts bool, Text string)
+
+// visibleIn says whether the locals piece p declares at its top level are in
+// scope in piece q, as in ANTLR's rule method.
+func visibleIn(p piece, q piece) bool =
+    p.Stmts && q.Order > p.Order && (p.Key == "i" || (q.Key != "z" && q.Path.Size() >= p.Path.Size() && q.Path.Take(p.Path.Size()).Zip(p.Path).ForAll((t) => t.V1 == t.V2)))
+
+// hoisted is a local of piece Piece (its index; -1 for an argument of the
+// rule) that later code names: its variable and declaration, and its field
+// in the frame.
+struct hoisted(Piece int, Decl jdecl, Var jvar, Field string)
+
+// ruleLocals is how a rule's code keeps its locals across pieces: the
+// frame's fields (name and type), the arguments it starts with (field and
+// argument), the pieces' texts that name them, by key, and what it cannot
+// keep.
+struct ruleLocals(Fields Array[Tuple[string, string]], Args Array[Tuple[string, string]], Texts HashMap[string, string], Problems Array[string])
+
+// keepLocals keeps the locals rule's pieces (ps) declare and later pieces
+// name in a frame object (see the comment at the top of this file), and the
+// rule's arguments (name and type) its pieces name: ANTLR's rule method's
+// parameters, in scope in all of its code.
+func keepLocals(rule string, ps Array[piece], args Array[Tuple[string, string]]) ruleLocals {
+    val read = ps.Map((p) => javaTokens(p.Text))
+    if (read.Exists(_.IsEmpty())) {
+        return ruleLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
+            ArrayOf(s"Java target: galop cannot read the code of rule $rule, which ANTLR's parser runs in one method"))
+    }
+    val toks = read.Map(_.Get())
+    val starts = ps.ZipWithIndex().Map((pi) => if (pi.V1.Stmts) statementStarts(toks.Get(pi.V2)) else EmptyArray[int]())
+    val decls = ps.ZipWithIndex().Map((pi) => starts.Get(pi.V2).Map((s) => declAt(pi.V1.Text, toks.Get(pi.V2), s)).Collect({ case Some(d) => d }))
+    // A case label counts too, so that a kept local named as one is reported.
+    val names = (q int) => toks.Get(q).ZipWithIndex().Collect({ case (t, i) if isNameUse(toks.Get(q), i) || tokText(toks.Get(q), i - 1) == "case" => t.Text })
+    val used = ArrayTabulate(ps.Size(), names)
+    // A local is kept where a later piece in its scope names it.
+    val keptArgs = args.Collect({ case (n, ty) if used.Exists(_.Contains(n)) =>
+        hoisted(-1, jdecl(-1, -1, "", ty, false, EmptyArray[jvar]()), jvar(n, -1, ty, None[Tuple[int, int]]()), n + "$a") })
+    val kept = keptArgs.AppendAll(ps.ZipWithIndex().FlatMap((pi) => decls.Get(pi.V2).FlatMap((d) => d.Vars.Collect({
+        case v if ps.ZipWithIndex().Exists((qi) => visibleIn(pi.V1, qi.V1) && used.Get(qi.V2).Contains(v.Name)) =>
+            hoisted(pi.V2, d, v, fieldOf(v.Name, pi.V2))
+    }))))
+    val varProblems = kept.Collect({ case h if h.Decl.Var => s"Java target: rule $rule's code declares `var ${h.Var.Name}` in one action and names it in another: give it a type" })
+    // in is the kept local a name in piece q, at token i, refers to.
+    val in = (q int, i int, name string) => kept.Filter((h) => h.Var.Name == name &&
+        (if (h.Piece < 0) true else if (h.Piece == q) i > h.Var.Tok else visibleIn(ps.Get(h.Piece), ps.Get(q))))
+        .SortBy((h) => if (h.Piece < 0) -2 else ps.Get(h.Piece).Order).LastOption()
+    val rewritten = ps.ZipWithIndex().Map((pi) => rewritePiece(pi.V1, pi.V2, toks.Get(pi.V2), kept.Filter(_.Piece == pi.V2), in))
+    val closures = rewritten.Collect({ case r if r.V2.NonEmpty() =>
+        s"Java target: rule $rule's code names ${r.V2.Distinct().MkString(", ")} inside a lambda or a class body, or as a case label, where galop cannot keep it: galop keeps a local that more than one action names, and an argument the code names, in a field"
+    })
+    // A name that looks declared at a piece's top level, where galop read
+    // no declaration of it, and that later code in its scope names.
+    val unread = ps.ZipWithIndex().FlatMap((pi) => if (!pi.V1.Stmts) EmptyArray[string]() else looksDeclared(toks.Get(pi.V2))
+        .Filter((n) => !decls.Get(pi.V2).Exists(_.Vars.Exists(_.Name == n)) && ps.ZipWithIndex().Exists((qi) => visibleIn(pi.V1, qi.V1) && used.Get(qi.V2).Contains(n))))
+        .Distinct().Map((n) => s"Java target: galop cannot read the declaration of local $n in rule $rule's code, which another action names")
+    val texts = rewritten.ZipWithIndex().FoldLeft(EmptyHashMap[string, string](), (m, rq) => if (rq.V1.V1 != ps.Get(rq.V2).Text) m.Put(ps.Get(rq.V2).Key, rq.V1.V1) else m)
+    val lt = localTypeProblems(rule, ps, toks, starts)
+    ruleLocals(kept.Map((h) => (h.Field, h.Var.Type)), keptArgs.Map((h) => (h.Field, h.Var.Name)), texts, varProblems.AppendAll(closures).AppendAll(unread).AppendAll(lt))
+}
+
+// looksDeclared are the names of tokens ts that a declaration may declare:
+// at the top level, an identifier after a type's last token (a name, `>` or
+// `]`) and before `=`, `;`, `,` or `[`; anywhere, a pattern variable
+// (`o instanceof String s`), which may be in scope after its statement.
+func looksDeclared(ts Array[jtok]) Array[string] {
+    var out = EmptyArray[string]()
+    var depth = 0
+    var i = 0
+    for i < ts.Size() {
+        val t = ts.Get(i)
+        if t.Kind == jPunct && isOpen(t.Text) {
+            depth = depth + 1
+        } else if t.Kind == jPunct && isClose(t.Text) {
+            depth = depth - 1
+        } else if t.Text == "instanceof" && typeEnd(ts, skipModifiers(ts, i + 1)) > 0 &&
+            ts.GetOption(typeEnd(ts, skipModifiers(ts, i + 1))).Exists((n) => n.Kind == jIdent) {
+            // A pattern variable may stay in scope after its statement.
+            out = out.Append(ts.Get(typeEnd(ts, skipModifiers(ts, i + 1))).Text)
+        } else if depth == 0 && t.Kind == jIdent && i > 0 {
+            val prev = ts.Get(i - 1)
+            val next = tokText(ts, i + 1)
+            val afterType = (prev.Kind == jIdent && !javaKeywords.Contains(prev.Text) && tokText(ts, i - 2) != "@") || prev.Text == ">" || prev.Text == "]"
+            if afterType && (next == "=" || next == ";" || next == "," || next == "[") {
+                out = out.Append(t.Text)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+// localTypeProblems reports the local classes a piece declares that later
+// pieces in their scope name, which galop cannot keep.
+func localTypeProblems(rule string, ps Array[piece], toks Array[Array[jtok]], starts Array[Array[int]]) Array[string] {
+    val names = ps.ZipWithIndex().FlatMap((pi) => starts.Get(pi.V2).FlatMap((s) => ArrayOf(localTypeAt(toks.Get(pi.V2), s)).Collect({ case Some(n) => n }))
+        .Filter((n) => pi.V1.Stmts && ps.ZipWithIndex().Exists((qi) => visibleIn(pi.V1, qi.V1) && toks.Get(qi.V2).Exists(_.Text == n))))
+    names.Distinct().Map((n) => s"Java target: rule $rule's code declares local class $n in one action and names it in another: galop runs each action in a method of its own")
+}
+
+// fieldOf is the frame's field of local name, declared in piece q.
+func fieldOf(name string, q int) string = name + "$" + s"$q"
+
+// rewritePiece is piece p (index q, tokens ts) with the kept locals it
+// declares (own) assigned to their fields and every name of a kept local
+// (see in) its field, and the names galop cannot keep: a kept local named
+// inside a lambda or a class body, an argument named inside a class body,
+// where a member may hide it (a lambda captures an argument, which Java
+// requires to keep its value, as the field does), and a kept local as a
+// `case` label, which must be a constant.
+func rewritePiece(p piece, q int, ts Array[jtok], own Array[hoisted], in func(int, int, string) Option[hoisted]) Tuple[string, Array[string]] {
+    val closures = closureRanges(ts)
+    val field = (i int) => if (isNameUse(ts, i)) in(q, i, ts.Get(i).Text) else None[hoisted]()
+    val inClosure = ArrayTabulate(ts.Size(), (i) => i).Collect({
+        case i if field(i).Exists((h) => closures.Exists((r) => i >= r.Start && i < r.End && (r.Class || h.Piece >= 0))) => ts.Get(i).Text
+        case i if tokText(ts, i - 1) == "case" && in(q, i, ts.Get(i).Text).IsDefined() => ts.Get(i).Text
+    })
+    // text is tokens from up to to, kept locals named by their fields, with
+    // the code between them as it is.
+    val text = (from int, to int) => ArrayTabulate(to - from, (k) => from + k).FoldLeft("", (out, i) => {
+        val t = ts.Get(i)
+        val gap = if (i + 1 < to) bsub(p.Text, t.End, ts.Get(i + 1).Start) else ""
+        out + field(i).Map((h) => "_galopF." + h.Field).GetOrElse(t.Text) + gap
+    })
+    if (ts.IsEmpty()) {
+        return (p.Text, EmptyArray[string]())
+    }
+    val keptToks = own.Map(_.Var.Tok)
+    val keptAt = own.Map(_.Decl).Distinct()
+    // Each step writes a kept declaration or one token, then the code up to
+    // the next token.
+    var out = bsub(p.Text, 0, ts.Get(0).Start)
+    var i = 0
+    for i < ts.Size() {
+        val last = keptAt.Find(_.Start == i) match {
+            case Some(d) => {
+                out = out + declText(ts, d, keptToks, q, text)
+                d.End
+            }
+            case None() => {
+                out = out + text(i, i + 1)
+                i
+            }
+        }
+        val gapEnd = if (last + 1 < ts.Size()) ts.Get(last + 1).Start else p.Text.ByteSize()
+        out = out + bsub(p.Text, ts.Get(last).End, gapEnd)
+        i = last + 1
+    }
+    (out, inClosure)
+}
+
+// declText is declaration d of piece q with its kept variables (keptToks,
+// by name token) assigned to their fields (an array initializer as
+// `new T[] {...}`) and the others declared as before, in order.
+func declText(ts Array[jtok], d jdecl, keptToks Array[int], q int, text func(int, int) string) string =
+    d.Vars.Map((v) => {
+        val keptVar = keptToks.Contains(v.Tok)
+        val init = v.Init.Map((r) => {
+            val value = text(r.V1, r.V2)
+            if (keptVar && tokText(ts, r.V1) == "{") s"new ${v.Type} $value" else value
+        })
+        if (keptVar) init.Map((value) => s"_galopF.${fieldOf(v.Name, q)} = $value;").GetOrElse("")
+        else s"${d.Mods}${v.Type} ${v.Name}" + init.Map((value) => " = " + value).GetOrElse("") + ";"
+    }).Filter(_ != "").MkString(" ")
+
+// nodePaths is, for each element of r in Nodes order, the alternative
+// blocks around it: its outer alternative's index, then, for each block it
+// is in, the block's node and its alternative's index.
+func nodePaths(r g4.Rule) Array[Array[int]] =
+    r.Alts.ZipWithIndex().FoldLeft(EmptyArray[Array[int]](), (acc, ai) => altPaths(acc, ai.V1, ArrayOf(ai.V2)))
+
+func altPaths(acc Array[Array[int]], a g4.Alt, path Array[int]) Array[Array[int]] =
+    a.Elements.FoldLeft(acc, (out, el) => elementPaths(out, el, path))
+
+func elementPaths(acc Array[Array[int]], e g4.Element, path Array[int]) Array[Array[int]] {
+    val n = acc.Size()
+    val withSelf = acc.Append(path)
+    e match {
+        case g4.Block(alts) => alts.ZipWithIndex().FoldLeft(withSelf, (out, ai) => altPaths(out, ai.V1, path.Append((n + 1) * 65536 + ai.V2)))
+        case g4.Repeat(inner, _) => elementPaths(withSelf, inner, path)
+        case g4.Labeled(_, _, inner) => elementPaths(withSelf, inner, path)
+        case g4.Not(inner) => elementPaths(withSelf, inner, path)
+        case _ => withSelf
+    }
+}
