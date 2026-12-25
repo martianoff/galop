@@ -799,13 +799,15 @@ func javaActionCall(a Action) string = a match {
 
 // javaAntlrAlias is a class named antlrName, the name of ANTLR's lexer class,
 // that extends the lexer class className, so that the grammar's code may name the
-// lexer's constants and static members as ANTLR's (`Calc.BLOCK`).
-func javaAntlrAlias(antlrName string, className string) string =
+// lexer's constants and static members as ANTLR's (`Calc.BLOCK`). Its
+// constructor's body is body: the antlr flavor's passes the superclass's
+// constructor its input.
+func javaAntlrAlias(antlrName string, className string, body string = "\n      super((CharStream) null);\n    ") string =
     s"  // $antlrName is the name of ANTLR's lexer class: a class of that name\n" +
         "  // extends this one, so that the grammar's code may name the lexer's\n" +
         "  // constants and static members through it.\n" +
         s"  private abstract static class $antlrName extends $className {\n" +
-        s"    private $antlrName() {\n      super((CharStream) null);\n    }\n  }\n\n"
+        s"    private $antlrName() {$body}\n  }\n\n"
 
 // javaAntlrCodeFill are the fill pairs of javaAntlrCodeTemplate beyond those
 // of javaAntlrLexerTemplate: the lexer's header and members, its superclass
@@ -818,5 +820,591 @@ func javaAntlrCodeFill(d DFA, named HashMap[string, string], superClass Option[s
         "@MEMBERS@", if (members == "") "" else members + "\n",
         "@BASE@", superClass.GetOrElse("Lexer"),
         "@METHODS@", javaCodeMethods(d) + javaAntlrAlias(antlrName, className),
+    )
+}
+
+// The Java target's native flavor lexer for a grammar with code (embedded
+// actions, predicates or named actions) or a lexer grammar with a superClass
+// option. The class is the native lexer's (javaNativeLexerTemplate) with an
+// instance for the code to run in: the grammar's code is in its action and
+// sempred methods and its members, as in ANTLR's Java lexer, and it offers
+// the members of ANTLR's Java Lexer the code may use that make sense without
+// ANTLR's runtime (javaNativeCodeMembersTemplate). Its scan is the antlr
+// flavor's code scan (javaCodeMatch, javaCodeSimHelpers), with the lexer in
+// place of the antlr flavor's simulator.
+
+// javaNativeCodeLexerTemplate is javaNativeLexerTemplate for a lexer that
+// runs grammar code: the lexer's header before the imports, ANTLR's
+// @SuppressWarnings on a class that may be extended and made, the texts the
+// actions set in Tokens, the lexer's members (@CODE@) and a scanner that
+// evaluates predicates with the lexer. The scanner's own token loop goes:
+// the lexer's tokenize is the loop.
+val javaNativeCodeLexerTemplate = replaceAll(cutBetween(javaNativeLexerTemplate,
+    "    Tokens lex(int line, int column, int mode, boolean stopAtError) {\n",
+    "    // match runs the DFA from code point i in lexer mode mode: ANTLR's\n", ""),
+    "@PACKAGE@import java.util.ArrayList;\n",
+    "@PACKAGE@@HEADER@import java.util.ArrayList;\n",
+    " * <p>Matching runs a DFA computed when the code was generated (@STATS@).\n */\npublic final class @CLASS@ {\n  private @CLASS@() {}\n",
+    " * <p>Matching runs a DFA computed when the code was generated (@STATS@).\n *\n" +
+        " * <p>The grammar's embedded actions and predicates run in a lexer object,\n" +
+        " * in its action and sempred methods, as in ANTLR's lexer: predicates where\n" +
+        " * ANTLR's simulator evaluates them, actions once the token is matched. The\n" +
+        " * object has the members of ANTLR's Java Lexer that make sense without\n" +
+        " * ANTLR's runtime (see tokenize), and the grammar's members. lex(src)\n" +
+        " * lexes with a new one; a lexer's own tokenize(src) lexes with it, keeping\n" +
+        " * what the grammar's members keep. One lexer object lexes on one thread at\n" +
+        " * a time.\n */\n" +
+        javaAntlrSuppress + "public class @CLASS@@EXTENDS@ {\n" +
+        "  /** @CLASS@ makes a lexer, for tokenize. */\n  public @CLASS@() {}\n",
+    "   * <p>A program may change token types before parsing",
+    "   * <p>texts and hiddenTexts hold the texts the grammar's actions set, by\n" +
+        "   * index in the tokens and in hidden; text and hiddenText return them.\n   *\n" +
+        "   * <p>A program may change token types before parsing",
+    "    public final boolean stopped;\n\n    public Tokens(String src, int[] types, int[] starts, int[] ends, int[] lines, int[] columns,\n" +
+        "        List<HiddenToken> hidden, List<LexError> errors, int[] errorAt, boolean stopped) {\n",
+    "    public final boolean stopped;\n    public final java.util.Map<Integer, String> texts;\n    public final java.util.Map<Integer, String> hiddenTexts;\n\n" +
+        "    public Tokens(String src, int[] types, int[] starts, int[] ends, int[] lines, int[] columns,\n" +
+        "        List<HiddenToken> hidden, List<LexError> errors, int[] errorAt, boolean stopped,\n" +
+        "        java.util.Map<Integer, String> texts, java.util.Map<Integer, String> hiddenTexts) {\n",
+    "      this.stopped = stopped;\n",
+    "      this.stopped = stopped;\n      this.texts = texts;\n      this.hiddenTexts = hiddenTexts;\n",
+    "    public String text(int i) {\n      if (types[i] == EOF && starts[i] == ends[i]) {\n",
+    "    public String text(int i) {\n      String set = texts.get(i);\n      if (set != null) {\n        return set;\n      }\n" +
+        "      if (types[i] == EOF && starts[i] == ends[i]) {\n",
+    "      HiddenToken h = hidden.get(i);\n      return src.substring(h.start, h.end);\n",
+    "      String set = hiddenTexts.get(i);\n      if (set != null) {\n        return set;\n      }\n" +
+        "      HiddenToken h = hidden.get(i);\n      return src.substring(h.start, h.end);\n",
+    "   * LexerModeError.\n   */\n  public static Tokens lex(String src, int line, int column, int mode, boolean stopAtError) {\n" +
+        "    return new _Scanner(src).lex(line, column, mode, stopAtError);\n  }\n",
+    "   * LexerModeError. It lexes with a new @CLASS@, which runs the grammar's\n" +
+        "   * actions and predicates (see tokenize).\n   */\n" +
+        "  public static Tokens lex(String src, int line, int column, int mode, boolean stopAtError) {\n" +
+        "    return new @CLASS@().tokenize(src, line, column, mode, stopAtError);\n  }\n",
+    "  private static final int _SKIP = -3;\n",
+    "@CODE@\n  private static final int _SKIP = -3;\n",
+    "    int[] mOps = _MODE_OPS[0];\n\n    // The constructor computes the input classes.",
+    "    int[] mOps = _MODE_OPS[0];\n    int[] mActs = _NO_ACTS;\n    // The lexer that evaluates predicates.\n    final @CLASS@ sim;\n\n" +
+        "    // The constructor computes the input classes.",
+    "    _Scanner(String text) {\n      src = text;\n",
+    "    _Scanner(String text, @CLASS@ sim) {\n      this.sim = sim;\n      src = text;\n",
+    "    // LexerATNSimulator.execATN. It leaves its result in mEnd, mType,\n    // mChannel, mStop and mOps.\n",
+    "    // LexerATNSimulator.execATN, evaluating predicates with the lexer. It\n" +
+        "    // leaves its result in mEnd, mType, mChannel, mStop, mOps and mActs.\n",
+)
+
+// cutBetween is s with the text from the first from up to the first to
+// after it replaced by with; s when either is missing.
+func cutBetween(s string, from string, to string, with string) string {
+    val (before, after, found) = gostrings.Cut(s, from)
+    val (_, rest, ok) = gostrings.Cut(after, to)
+    return if (found && ok) before + with + to + rest else s
+}
+
+// javaNativeCodeMembersTemplate is the lexer object of a native lexer that
+// runs grammar code. @CLASS@ is the lexer class, @STATICS@ the constants of
+// ANTLR's Lexer a grammar constant does not hide.
+val javaNativeCodeMembersTemplate = `  // What ANTLR's Lexer declares and a token, channel or mode of the same
+  // name does not hide, as it hides ANTLR's.
+@STATICS@
+  // _EmptyStack is what popMode throws when it finds no saved mode.
+  private static final class _EmptyStack extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    _EmptyStack() {
+      super("Empty Stack", null, false, false);
+    }
+  }
+
+  /**
+   * CharStream is the input as ANTLR's CharStream offers it to the grammar's
+   * code: LA, index, size and getText, in code points.
+   */
+  public static final class CharStream {
+    private final String src;
+    private final int[] off;
+    private final int size;
+    int index;
+
+    CharStream(String src, int[] off, int size) {
+      this.src = src;
+      this.off = off;
+      this.size = size;
+    }
+
+    /**
+     * LA is the code point i code points ahead (1 is the next one, -1 the one
+     * before), or EOF past either end.
+     */
+    public int LA(int i) {
+      if (i == 0) {
+        return 0;
+      }
+      if (i < 0) {
+        i++;
+      }
+      int pos = index + i - 1;
+      if (pos < 0 || pos >= size) {
+        return EOF;
+      }
+      return src.codePointAt(off == null ? pos : off[pos]);
+    }
+
+    /** index is the input position: a code-point index. */
+    public int index() {
+      return index;
+    }
+
+    /** size is the number of code points. */
+    public int size() {
+      return size;
+    }
+
+    /** getText is the text of code points interval.a through interval.b. */
+    public String getText(Interval interval) {
+      int start = interval.a;
+      int stop = Math.min(interval.b, size - 1);
+      if (start < 0 || start >= size || stop < start) {
+        return "";
+      }
+      return src.substring(off == null ? start : off[start], off == null ? stop + 1 : off[stop + 1]);
+    }
+  }
+
+  /** Interval is a range of indexes, a through b, as ANTLR's. */
+  public static final class Interval {
+    public final int a;
+    public final int b;
+
+    public Interval(int a, int b) {
+      this.a = a;
+      this.b = b;
+    }
+
+    /** of is the interval a through b. */
+    public static Interval of(int a, int b) {
+      return new Interval(a, b);
+    }
+
+    /** length is the number of indexes in the interval. */
+    public int length() {
+      return b < a ? 0 : b - a + 1;
+    }
+  }
+
+  /** IntegerStack is a stack of ints, as ANTLR's: the saved lexer modes. */
+  public static final class IntegerStack {
+    private int[] a = new int[4];
+    private int n;
+
+    public void push(int v) {
+      if (n == a.length) {
+        a = Arrays.copyOf(a, 2 * n);
+      }
+      a[n++] = v;
+    }
+
+    public int pop() {
+      return a[--n];
+    }
+
+    public int peek() {
+      return a[n - 1];
+    }
+
+    public int size() {
+      return n;
+    }
+
+    public boolean isEmpty() {
+      return n == 0;
+    }
+
+    public void clear() {
+      n = 0;
+    }
+  }
+
+  /** _input is the input, where the code reads it. */
+  public CharStream _input = new CharStream("", null, 0);
+  /** _type is the type the token's actions set so far (0 for none). */
+  public int _type;
+  /** _channel is the token's channel. */
+  public int _channel;
+  /** _text is the text the token's actions set, or null. */
+  public String _text;
+  /** _mode is the lexer mode. */
+  public int _mode;
+  /** _modeStack holds the modes pushMode saved. */
+  public final IntegerStack _modeStack = new IntegerStack();
+  /** _tokenStartCharIndex is the token's first code-point index. */
+  public int _tokenStartCharIndex;
+  /** _tokenStartLine is the token's line, from 1. */
+  public int _tokenStartLine;
+  /** _tokenStartCharPositionInLine is the token's column, from 0. */
+  public int _tokenStartCharPositionInLine;
+  private int _line = 1;
+  private int _column;
+  // The scanner of the input, and where the current match started: its
+  // index, line and column, and the index in the scanner's newlines of the
+  // first newline at or past it.
+  private _Scanner _galopScanner;
+  private int _galopFrom;
+  private int _galopFromLine = 1;
+  private int _galopFromColumn;
+  private int _galopNl;
+  // _galopUncached is set when a closure of the scanner's matchATN evaluated
+  // a predicate or noted an embedded action's offset.
+  boolean _galopUncached;
+
+  /**
+   * getText is the text of the current match up to the input position (after
+   * a more command, from where that command left off), or what was set.
+   */
+  public String getText() {
+    return _text != null ? _text : _galopScanner.slice(_galopFrom, _input.index);
+  }
+
+  public void setText(String text) {
+    _text = text;
+  }
+
+  public int getType() {
+    return _type;
+  }
+
+  public void setType(int ttype) {
+    _type = ttype;
+  }
+
+  public int getChannel() {
+    return _channel;
+  }
+
+  public void setChannel(int channel) {
+    _channel = channel;
+  }
+
+  /** getLine is the current line, from 1. */
+  public int getLine() {
+    return _line;
+  }
+
+  public void setLine(int line) {
+    _line = line;
+  }
+
+  /** getCharPositionInLine is the current column, in code points from 0. */
+  public int getCharPositionInLine() {
+    return _column;
+  }
+
+  public void setCharPositionInLine(int charPositionInLine) {
+    _column = charPositionInLine;
+  }
+
+  /** getCharIndex is the input position: a code-point index. */
+  public int getCharIndex() {
+    return _input.index;
+  }
+
+  public CharStream getInputStream() {
+    return _input;
+  }
+
+  public void skip() {
+    _type = _SKIP;
+  }
+
+  public void more() {
+    _type = _MORE;
+  }
+
+  public void mode(int m) {
+    _mode = m;
+  }
+
+  public void pushMode(int m) {
+    _modeStack.push(_mode);
+    mode(m);
+  }
+
+  /**
+   * popMode returns to the last mode saved; with none, lexing stops with a
+   * LexerModeError (ANTLR's runtime throws EmptyStackException).
+   */
+  public int popMode() {
+    if (_modeStack.isEmpty()) {
+      throw new _EmptyStack();
+    }
+    mode(_modeStack.pop());
+    return _mode;
+  }
+
+  /** tokenize lexes src as lex(src) does, with this lexer. */
+  public Tokens tokenize(String src) {
+    return tokenize(src, 1, 0, 0, false);
+  }
+
+  /**
+   * tokenize lexes src as lex(src, line, column, mode, stopAtError) does,
+   * with this lexer: the grammar's actions and predicates run on it. While a
+   * predicate runs, the input position, line and column are where the
+   * predicate is met; while an action runs, the line and column are at the
+   * token's end and the input position where the action was met.
+   */
+  public Tokens tokenize(String src, int line, int column, int mode, boolean stopAtError) {
+    _Scanner sc = new _Scanner(src, this);
+    _galopScanner = sc;
+    int n = sc.n;
+    int[] newlines = sc.newlines;
+    int nls = sc.nls;
+    int nl = 0;
+    _input = new CharStream(src, sc.off, n);
+    _mode = mode;
+    _modeStack.clear();
+    _Ints types = new _Ints(16 + n / 4);
+    _Ints starts = new _Ints(16 + n / 4);
+    _Ints ends = new _Ints(16 + n / 4);
+    _Ints lines = new _Ints(16 + n / 4);
+    _Ints columns = new _Ints(16 + n / 4);
+    List<HiddenToken> hidden = new ArrayList<>();
+    List<LexError> errors = new ArrayList<>();
+    _Ints errorAt = new _Ints(4);
+    // The texts the grammar's actions set, by token index.
+    java.util.Map<Integer, String> texts = new java.util.HashMap<>();
+    java.util.Map<Integer, String> hiddenTexts = new java.util.HashMap<>();
+    int at = 0;
+    while (at < n) {
+      int start = at;
+      int startLine = line;
+      int startColumn = column;
+      _channel = DEFAULT_CHANNEL;
+      _text = null;
+      _tokenStartCharIndex = start;
+      _tokenStartLine = startLine;
+      _tokenStartCharPositionInLine = startColumn;
+      int ttype = _MORE;
+      while (ttype == _MORE) {
+        _galopFrom = at;
+        _galopFromLine = line;
+        _galopFromColumn = column;
+        _galopNl = nl;
+        // A predicate sees no type yet, as in ANTLR's nextToken.
+        _type = 0;
+        sc.match(at, _mode);
+        int end = sc.mEnd;
+        ttype = sc.mType;
+        if (end >= 0) {
+          int channel = sc.mChannel;
+          int[] ops = sc.mOps;
+          int[] acts = sc.mActs;
+          // Count lines as ANTLR's lexer does: one after each "\n".
+          int last = -1;
+          while (nl < nls && newlines[nl] < end) {
+            line++;
+            last = newlines[nl++];
+          }
+          if (last >= 0) {
+            column = end - last - 1;
+          } else {
+            column += end - at;
+          }
+          // popMode with no saved mode ends lexing, as in ANTLR, but located,
+          // with the errors met before it.
+          try {
+            if (acts.length > 0) {
+              _line = line;
+              _column = column;
+              ttype = _galopRun(acts, at, end, ttype);
+            } else {
+              if (channel >= 0) {
+                _channel = channel;
+              }
+              for (int k = 0; k < ops.length; k += 2) {
+                int kind = ops[k];
+                if (kind == 1) {
+                  mode(ops[k + 1]);
+                } else if (kind == 2) {
+                  pushMode(ops[k + 1]);
+                } else {
+                  popMode();
+                }
+              }
+            }
+          } catch (_EmptyStack e) {
+            errors.add(new LexError(startLine, startColumn,
+                "popMode with no saved mode at: '" + _escape(sc.slice(start, end)) + "'"));
+            throw new LexerModeError(errors);
+          }
+          at = end;
+          continue;
+        }
+        if (sc.mStop >= n && sc.mStop == at) {
+          // A "more" token ran into the end of the input: ANTLR emits EOF
+          // from where that token started.
+          types.add(EOF);
+          starts.add(sc.offset(start));
+          ends.add(sc.offset(at));
+          lines.add(startLine);
+          columns.add(startColumn);
+          return new Tokens(src, types.toArray(), starts.toArray(), ends.toArray(), lines.toArray(),
+              columns.toArray(), hidden, errors, errorAt.toArray(), false, texts, hiddenTexts);
+        }
+        // ANTLR reports the text from the token's start through the code
+        // point the scan stopped at, then skips that one.
+        int stop = sc.mStop;
+        errors.add(new LexError(startLine, startColumn,
+            "token recognition error at: '" + _escape(sc.slice(start, Math.min(stop + 1, n))) + "'"));
+        errorAt.add(types.n);
+        if (stopAtError) {
+          int o = sc.offset(start);
+          types.add(EOF);
+          starts.add(o);
+          ends.add(o);
+          lines.add(startLine);
+          columns.add(startColumn);
+          List<LexError> first = new ArrayList<>();
+          first.add(errors.get(errors.size() - 1));
+          return new Tokens(src, types.toArray(), starts.toArray(), ends.toArray(), lines.toArray(),
+              columns.toArray(), hidden, first, errorAt.toArray(), true, texts, hiddenTexts);
+        }
+        end = stop < n ? stop + 1 : stop;
+        ttype = _SKIP;
+        int last = -1;
+        while (nl < nls && newlines[nl] < end) {
+          line++;
+          last = newlines[nl++];
+        }
+        if (last >= 0) {
+          column = end - last - 1;
+        } else {
+          column += end - at;
+        }
+        at = end;
+      }
+      if (ttype == _SKIP) {
+        continue;
+      }
+      if (_channel == DEFAULT_CHANNEL) {
+        if (_text != null) {
+          texts.put(types.n, _text);
+        }
+        types.add(ttype);
+        starts.add(sc.offset(start));
+        ends.add(sc.offset(at));
+        lines.add(startLine);
+        columns.add(startColumn);
+      } else {
+        if (_text != null) {
+          hiddenTexts.put(hidden.size(), _text);
+        }
+        hidden.add(new HiddenToken(ttype, sc.offset(start), sc.offset(at), startLine, startColumn, _channel, types.n));
+      }
+    }
+    int o = sc.offset(at);
+    types.add(EOF);
+    starts.add(o);
+    ends.add(o);
+    lines.add(line);
+    columns.add(column);
+    return new Tokens(src, types.toArray(), starts.toArray(), ends.toArray(), lines.toArray(),
+        columns.toArray(), hidden, errors, errorAt.toArray(), false, texts, hiddenTexts);
+  }
+
+  // _galopRun runs the actions of the token matched from start to end, acts
+  // as id, offset pairs, as ANTLR's LexerActionExecutor runs them: in order,
+  // with the line and column at the token's end and the input there, or, for
+  // an embedded action met before the end, offset code points past start. It
+  // returns the token's type: what the actions set, or ttype.
+  private int _galopRun(int[] acts, int start, int end, int ttype) {
+    _type = 0;
+    for (int k = 0; k < acts.length; k += 2) {
+      _input.index = acts[k + 1] < 0 ? end : start + acts[k + 1];
+      _galopAct(acts[k]);
+    }
+    _input.index = end;
+    return _type == 0 ? ttype : _type;
+  }
+
+  // _galopPred evaluates predicate p with the input, line and column at
+  // index at, for the match that started at _galopFrom, as ANTLR's simulator
+  // evaluates it.
+  boolean _galopPred(int p, int at) {
+    _Scanner sc = _galopScanner;
+    int line = _galopFromLine;
+    int last = -1;
+    for (int k = _galopNl; k < sc.nls && sc.newlines[k] < at; k++) {
+      line++;
+      last = sc.newlines[k];
+    }
+    _line = line;
+    _column = last >= 0 ? at - last - 1 : _galopFromColumn + at - _galopFrom;
+    _input.index = at;
+    return sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
+  }
+
+@METHODS@`
+
+// javaNativeStatics are the constants of ANTLR's Lexer the native lexer
+// class declares, with their values.
+val javaNativeStatics = ArrayOf(
+    ("DEFAULT_MODE", "0"), ("MORE", "-2"), ("SKIP", "-3"), ("DEFAULT_TOKEN_CHANNEL", "0"), ("HIDDEN", "1"),
+    ("MIN_CHAR_VALUE", "0"), ("MAX_CHAR_VALUE", "0x10FFFF"),
+)
+
+// javaNativeCodeMethods are the native lexer class's methods that run d's
+// code: javaCodeMethods with an Object as ANTLR's RuleContext, and
+// Recognizer's action and sempred, which do nothing, where the grammar has
+// no action or predicate; and, when ANTLR's lexer class is named antlrName
+// rather than className, a class of that name (see javaAntlrAlias).
+func javaNativeCodeMethods(d DFA, antlrName string, className string) string {
+    val methods = replaceAll(javaCodeMethods(d),
+        "  @Override\n  public void action(RuleContext _localctx", "  public void action(Object _localctx",
+        "  @Override\n  public boolean sempred(RuleContext _localctx", "  public boolean sempred(Object _localctx",
+        "_action(RuleContext _localctx", "_action(Object _localctx",
+        "_sempred(RuleContext _localctx", "_sempred(Object _localctx",
+    )
+    val m = d.Model
+    val noAction = if (ruleCode(m, false).NonEmpty()) "" else
+        "  /** action runs no action: the grammar has none. */\n  public void action(Object _localctx, int ruleIndex, int actionIndex) {}\n\n"
+    val noPred = if (m.Preds.NonEmpty()) "" else
+        "  /** sempred holds: the grammar has no predicate. */\n  public boolean sempred(Object _localctx, int ruleIndex, int predIndex) {\n    return true;\n  }\n\n"
+    val alias = if (antlrName == className) "" else javaAntlrAlias(antlrName, className, "")
+    methods + noAction + noPred + alias
+}
+
+// javaNativeCodeScan is the scan of a native lexer that runs code, from the
+// antlr flavor's (template), with the lexer class className in place of its
+// simulator.
+func javaNativeCodeScan(template string, className string) string = replaceAll(template,
+    "_GalopSimulator", className,
+    "sim.pred(", "sim._galopPred(",
+    "sim.uncached", "sim._galopUncached",
+)
+
+// javaNativeCodeFill are the fill pairs of javaNativeCodeLexerTemplate beyond
+// those of javaNativeLexerTemplate, for DFA d of the grammar named grammar,
+// the lexer class className: the lexer's header, members and superclass, and
+// the lexer object. constants are the names the class declares constants
+// of.
+func javaNativeCodeFill(
+    d DFA,
+    grammar string,
+    className string,
+    combined bool,
+    constants Array[string],
+    named HashMap[string, string],
+    superClass Option[string],
+) Array[string] {
+    val statics = javaNativeStatics.Collect({ case (name, value) if !constants.Contains(name) =>
+        s"  public static final int $name = $value;"
+    }).MkString("\n") + "\n"
+    val members = namedAction(named, "members", "  ")
+    val antlrName = if (combined) grammar + "Lexer" else grammar
+    ArrayOf(
+        "@HEADER@", namedAction(named, "header", ""),
+        "@EXTENDS@", superClass.Map((base) => s" extends $base").GetOrElse(""),
+        "@CODE@", (if (members == "") "" else members + "\n") +
+            fill(javaNativeCodeMembersTemplate, "@STATICS@", statics, "@METHODS@", javaNativeCodeMethods(d, antlrName, className)),
     )
 }

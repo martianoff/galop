@@ -1,5 +1,6 @@
 load("@rules_java//java:java_library.bzl", "java_library")
-load(":defs.bzl", "java_antlr_flavor", "java_flavor_lexer_test", "java_flavor_lexers", "java_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
+load("@rules_java//java:java_test.bzl", "java_test")
+load(":defs.bzl", "java_antlr_flavor", "java_flavor_lexer_test", "java_flavor_lexers", "java_lexer_test", "java_native_lexer_test", "java_parser_test", "java_parsers", "java_perfgate")
 
 # Globals.g4 is also one of //targets:targets_test's grammars.
 exports_files(["Globals.g4"])
@@ -195,8 +196,8 @@ java_parser_test(
 ]]
 
 # The antlr flavor's parser in front of its lexer of a lexer grammar with
-# code and a superclass (JavaCodeLexer.g4, JavaActionsBase), which the native
-# flavor rejects.
+# code and a superclass (JavaCodeLexer.g4, JavaActionsBase), a subclass of
+# ANTLR's Lexer, which a native lexer does not extend.
 java_parser_test(
     name = "javacode_parser",
     native_flavor = False,
@@ -252,9 +253,9 @@ java_parser_test(
 
 # grammars-v4's PlSqlLexer.g4 (testdata/grammars), a large lexer the gate
 # times, as is: its predicates' code is Java. Its superclass,
-# PlSqlLexerBase, is given to both tools by its package's name. galop's
-# native Java lexer does not take a grammar's code yet: the gate times the
-# antlr flavor.
+# PlSqlLexerBase, is given to both tools by its package's name; galop's
+# native lexer extends PlSqlLexerMembers, which has no ANTLR lexer to build
+# on (plsql_native).
 java_library(
     name = "plsql_base",
     srcs = ["PlSqlLexerBase.java"],
@@ -269,6 +270,60 @@ java_flavor_lexers(
     grammar_name = "PlSqlLexer",
 )
 
+genrule(
+    name = "plsql_native_java",
+    srcs = [
+        "//cmd/galop",
+        "//testdata/grammars:PlSqlLexer.g4",
+    ],
+    outs = ["plsql_native/galop/PlSqlLexer.java"],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/plsql_native/galop_out
+        $(location //cmd/galop) -Dlanguage=Java -package galopgen -DsuperClass=galopdiff.PlSqlLexerMembers \
+            -Xexact-output-dir -o "$$out" $(location //testdata/grammars:PlSqlLexer.g4)
+        grep -v '^@SuppressWarnings({"all"' "$$out"/PlSqlLexer.java > $@
+        rm -rf "$$out"
+    """,
+)
+
+# galop's native lexer of PlSqlLexer.g4 and its superclass, which reads the
+# lexer's members through the lexer class: one library, compiled with every
+# javac lint warning an error.
+java_library(
+    name = "plsql_native_lib",
+    srcs = [
+        "PlSqlLexerMembers.java",
+        ":plsql_native_java",
+    ],
+    javacopts = [
+        "-Xlint:all",
+        "-Werror",
+    ],
+)
+
+# The native lexer's tokens against ANTLR's lexer's, on the gate's PL/SQL
+# input, its mutants and joins (TokensTest.java), with the antlr flavor's.
+java_test(
+    name = "plsql_native_test",
+    size = "medium",
+    args = [
+        "antlrgen.PlSqlLexer",
+        "galopgen.PlSqlLexer",
+        "galopgen.PlSqlGalopLexer",
+        "json:$(rlocationpath //differential/plsql:inputs)",
+    ],
+    data = ["//differential/plsql:inputs"],
+    main_class = "galopdiff.TokensTest",
+    use_testrunner = False,
+    runtime_deps = [
+        ":harness",
+        ":plsql_antlr_lib",
+        ":plsql_galop_antlr_lib",
+        ":plsql_native_lib",
+    ],
+)
+
 # The Java performance gate (see PerfGate.java and docs/FUZZ_AND_PERF.md):
 #   bazel run //differential/java:perfgate                 # report against the baseline
 #   bazel run //differential/java:perfgate -- --enforce=true
@@ -280,7 +335,8 @@ java_flavor_lexers(
 # expressions with syntax errors, parsed recovering (parse-signoz-errors).
 # The antlr flavor's lexer and parser against ANTLR's, parsing the same
 # (antlrflavor-...). And the Go gate's PL/SQL input (see //differential/plsql)
-# lexed with PlSqlLexer.g4's lexers, galop's the antlr flavor (plsql).
+# lexed with PlSqlLexer.g4's lexers: galop's native lexer (plsql-native) and
+# antlr flavor (plsql).
 java_perfgate(
     name = "perfgate",
     baseline = "//differential/perf:java_baseline.json",
@@ -289,6 +345,7 @@ java_perfgate(
         "gala_bench",
     ],
     lexers = ["plsql"],
+    libs = [":plsql_native_lib"],
     parsers = [
         "filterquery_bench",
         "gala_bench",
@@ -305,6 +362,7 @@ java_perfgate(
         ("antlrflavor-signoz-1k", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "join:1000:100://differential/signoz:exprs.json"),
         ("antlrflavor-gala", "antlrgen.gala#sourceFile", "flavor:antlrflavor.galaGalop#sourceFile", "nth:3://differential:corpus"),
         ("antlrflavor-signoz-errors", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "mutants:300:json://differential/signoz:exprs.json"),
+        ("plsql-native", "antlrgen.PlSqlLexer", "galopgen.PlSqlLexer", "json://differential/plsql:inputs"),
         ("plsql", "antlrgen.PlSqlLexer", "galopgen.PlSqlGalopLexer", "json://differential/plsql:inputs"),
     ],
 )
@@ -334,4 +392,29 @@ java_library(
     ("javaactions_superclass", "JavaActions.g4", "JavaActions", "//differential/actions:actions_inputs.txt", "actions", ["lexerDepth=2"], "galopdiff.JavaActionsBase"),
     ("javaseek", "JavaSeek.g4", "JavaSeek", ":seek_inputs.txt", "seek", [], None),
     ("javaseek_superclass", "JavaSeek.g4", "JavaSeek", ":seek_inputs.txt", "seek", [], "galopdiff.JavaActionsBase"),
+]]
+
+# JavaActionsMembers, the superclass of the native superclass test's lexer.
+java_library(
+    name = "actions_members",
+    srcs = ["JavaActionsMembers.java"],
+)
+
+# galop's native Java lexers of JavaActions.g4 against ANTLR's Java lexer
+# (see ActionsTest.java), without and with a superclass, JavaActionsMembers,
+# which only adds members: a native lexer's superclass has no ANTLR lexer to
+# build on. JavaSeek.g4's actions move the input with the runtime's seek,
+# which a native lexer does not offer.
+[java_native_lexer_test(
+    name = name,
+    alphabet = "actions",
+    base = base,
+    base_deps = deps,
+    defines = ["lexerDepth=2"],
+    grammar = "JavaActions.g4",
+    grammar_name = "JavaActions",
+    inputs = "//differential/actions:actions_inputs.txt",
+) for name, base, deps in [
+    ("javaactions_native", None, []),
+    ("javaactions_native_superclass", "galopdiff.JavaActionsMembers", [":actions_members"]),
 ]]

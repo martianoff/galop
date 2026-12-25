@@ -443,8 +443,9 @@ galop options:
   reports. The tree has a class per rule and labeled alternative with
   ANTLR's getters, a listener and, with `-visitor`, a visitor. Any number of
   threads may lex and parse at once. Both compile with
-  `javac -Xlint:all -Werror` for Java 11 and later. A grammar with actions
-  or predicates is an error (see [design](docs/DESIGN.md#the-java-target)).
+  `javac -Xlint:all -Werror` for Java 11 and later. The lexer runs the
+  grammar's lexer actions and predicates and extends its `superClass`; code
+  in parser rules is an error (see [design](docs/DESIGN.md#the-java-target)).
   `-Dflavor=antlr` writes `<base>GalopLexer.java` and `<base>GalopParser.java`
   (`CalcGalopLexer`, `CalcGalopParser`), subclasses of ANTLR's Java
   runtime's `Lexer` and `Parser` that stand in for the classes ANTLR
@@ -481,8 +482,8 @@ galop options:
   (a warning, as in ANTLR) tokens used but never defined. It also reports
   everything code generation for the chosen target (`-Dlanguage`, Go by
   default) and flavor would reject, as error 505 with generation's message
-  and position: lexer code in the Java target's native flavor, code in
-  parser rules (predicates included) a target or flavor does not run (see
+  and position: code in parser rules (predicates included) a target or
+  flavor does not run (see
   [below](#code-in-parser-rules)), rules whose generated names clash, a parser grammar
   without the `tokenVocab` option its native parser needs, a bad
   `lexerDepth` or `nativePackage` option, a lexer whose start state needs
@@ -774,13 +775,12 @@ sources for a `go_library`.
 - lexer modes: `mode NAME;` sections and the `mode(X)`, `pushMode(X)` and `popMode`
   commands, in the Go and Python lexers of both flavors
 - embedded actions and predicates in lexer rules, and the lexer's named actions
-  (`@lexer::header`, `@lexer::members`), in the Go, Python and TypeScript
-  targets, every flavor, and the Java target's `antlr` flavor: the code is
+  (`@lexer::header`, `@lexer::members`), in every target and flavor: the code is
   the target language's, run as ANTLR runs it, and the native lexers give it the
   members of ANTLR's lexer (`text`, `type`, `line`, `column`, `pushMode`, the
   input's `LA`, ...; see
   [design](docs/DESIGN.md#actions-and-predicates-in-lexer-rules))
-- a lexer grammar's `superClass` option, in the same targets: the lexer extends
+- a lexer grammar's `superClass` option, in every target and flavor: the lexer extends
   the class, as ANTLR's does; in the `antlr` flavors the superclass may override
   `NextToken`/`nextToken` and the other lexer methods, and in the native flavors
   it adds members for the grammar's code (see

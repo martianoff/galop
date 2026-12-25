@@ -167,17 +167,22 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "lexer action and predicate",
         Input = "lexer grammar L;\nA : 'a' {n++;} ;\nB : {p}? 'b' ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules A, B) yet"),
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "parser action",
         Input = "grammar P;\ns : ID {n++;} EOF ;\ne : {p}? ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules s, e) yet"),
+        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules s, e) yet"),
     ),
     Case[string, Array[string]](
         Name = "rule arguments and @init",
         Input = "grammar P;\ns : e[1] EOF ;\ne[int n] : ID ;\nf @init {x();} : ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target (rules s, e, f) yet"),
+        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules s, e, f) yet"),
+    ),
+    Case[string, Array[string]](
+        Name = "lexer code and parser code",
+        Input = "grammar P;\ns : ID {n++;} EOF ;\nID : [a-z]+ {n++;} ;\n",
+        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules s) yet"),
     ),
     Case[string, Array[string]](
         Name = "parser grammar",
@@ -234,26 +239,65 @@ func TestGetterName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, GetterName
 func TestParserGrammarReadsVocabLexer(t T) T =
     IsTrue(t, strings.Contains(fileOf("parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", "ExprParser.java"), "public static SNode parseS(ExprLexer.Tokens tokens) {\n"))
 
-// TestSuperClassUnsupported checks that Check rejects a lexer grammar's
-// superClass option, from the grammar (which the command line passes as a
-// define) or a -D option, and not a combined grammar's, which is its
-// parser's.
-func TestSuperClassUnsupported(t T) T = RunCases[string, Array[string]](t,
+// TestNativeLexerCode checks the native lexer of a grammar with code or a
+// superclass: Check accepts it, and the class runs the code in ANTLR's
+// action and sempred methods on a lexer object, with the lexer's header and
+// members and ANTLR's Lexer constants and members, extends the superclass,
+// and names ANTLR's lexer class where its own name differs. A combined
+// grammar's superClass is its parser's: its lexer has none.
+func TestNativeLexerCode(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
         val (g, c) = grammartest.Compile(src)
-        Eq(sub, Target().Check(g, c, codegen.Options(Defines = g.Options)), want)
+        val opts = codegen.Options(Defines = g.Options, Package = "p")
+        val code = generateWith(src, opts).V2.Fold((_) => "", (files) => files.Head().Content)
+        want.FoldLeft(Eq(sub, Target().Check(g, c, opts), EmptyArray[string]()), (acc, w) => IsTrue(acc, strings.Contains(code, w)))
     },
     Case[string, Array[string]](
-        Name = "lexer grammar",
-        Input = "lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n",
-        Expected = ArrayOf("galop does not support a lexer's superClass option (Base) in the Java target's native flavor yet"),
+        Name = "actions, predicates and members",
+        Input = "lexer grammar L;\n@header {import java.util.Map;}\n@members {int n;}\nA : 'a' {n++;} ;\nB : {n > 0}? 'b' ;\n",
+        Expected = ArrayOf(
+            "package p;\n\nimport java.util.Map;\nimport java.util.ArrayList;\n",
+            "public class LLexer {\n  /** LLexer makes a lexer, for tokenize. */\n  public LLexer() {}\n",
+            "  int n;\n",
+            "  public void action(Object _localctx, int ruleIndex, int actionIndex) {\n",
+            "  private void A_action(Object _localctx, int actionIndex) {\n    switch (actionIndex) {\n    case 0:\n      n++;\n",
+            "  public boolean sempred(Object _localctx, int ruleIndex, int predIndex) {\n",
+            "      return n > 0;\n",
+            "  public static final int SKIP = -3;\n",
+            "    return new LLexer().tokenize(src, line, column, mode, stopAtError);\n",
+            "  private abstract static class L extends LLexer {\n",
+            "    final LLexer sim;\n",
+        ),
     ),
     Case[string, Array[string]](
-        Name = "combined grammar",
-        Input = "grammar C;\noptions { superClass = Base; }\ns : A EOF ;\nA : 'a' ;\n",
-        Expected = EmptyArray[string](),
+        Name = "no predicate",
+        Input = "lexer grammar L;\nA : 'a' {skip();} ;\n",
+        Expected = ArrayOf("  public boolean sempred(Object _localctx, int ruleIndex, int predIndex) {\n    return true;\n  }\n"),
+    ),
+    Case[string, Array[string]](
+        Name = "a token hides a constant of ANTLR's Lexer",
+        Input = "lexer grammar L;\nSKIP : [a] {n++;} ;\n",
+        Expected = ArrayOf("  public static final int SKIP = 1;\n", "  public static final int MORE = -2;\n"),
+    ),
+    Case[string, Array[string]](
+        Name = "superclass",
+        Input = "lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n",
+        Expected = ArrayOf("public class LLexer extends Base {\n", "  public void action(Object _localctx, int ruleIndex, int actionIndex) {}\n"),
+    ),
+    Case[string, Array[string]](
+        Name = "combined grammar, no alias",
+        Input = "grammar C;\noptions { superClass = Base; }\ns : A EOF ;\nA : 'a' {n++;} ;\n",
+        Expected = ArrayOf("public class CLexer {\n"),
     ),
 )
+
+// TestNativeLexerWithoutCode checks that a lexer without code keeps its
+// class: final, made by no one, lexing in its scanner.
+func TestNativeLexerWithoutCode(t T) T {
+    val code = fileOf("lexer grammar L;\nA : 'a' ;\n", "LLexer.java")
+    IsTrue(IsTrue(IsTrue(t, strings.Contains(code, "public final class LLexer {\n  private LLexer() {}\n")),
+        strings.Contains(code, "    return new _Scanner(src).lex(line, column, mode, stopAtError);\n")), !strings.Contains(code, "tokenize"))
+}
 
 // antlrOptions pick the antlr flavor.
 val antlrOptions = codegen.Options(Defines = ArrayOf(g4.OptionEntry("flavor", "antlr")))

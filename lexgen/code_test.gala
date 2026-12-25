@@ -241,7 +241,9 @@ func TestEmitWithoutCodeLeavesNoPlaceholder(t T) T {
     val goSrc = EmitGo(d, "k", "K", "kLexer")
     val pySrc = EmitPython(d, "K", "KLexer", EmptyArray[string](), false)
     val tsSrc = EmitNativeTypeScript(d, "K", EmptyArray[string]())
-    val t1 = IsFalse(t, strings.Contains(goSrc, "@") || strings.Contains(goSrc, "galopRun"))
+    val javaSrc = EmitNativeJava(d, "K", EmptyArray[string](), "", "KLexer")
+    val t0 = IsFalse(t, strings.Contains(javaSrc, "@HEADER@") || strings.Contains(javaSrc, "@CODE@") || strings.Contains(javaSrc, "tokenize"))
+    val t1 = IsFalse(t0, strings.Contains(goSrc, "@") || strings.Contains(goSrc, "galopRun"))
     val t2 = IsFalse(t1, strings.Contains(pySrc, "@CODEIMPORTS@") || strings.Contains(pySrc, "_galop_run"))
     IsFalse(t2, strings.Contains(tsSrc, "@HEADER@") || strings.Contains(tsSrc, "_galopRun"))
 }
@@ -283,6 +285,32 @@ func TestEmitNativeTypeScriptWithCode(t T) T {
     // A combined grammar's lexer class is named as ANTLR names it.
     val t8 = IsTrue(t7, strings.Contains(src, "export class CodeLexer {"))
     IsTrue(t8, strings.Contains(src, "  MEMBERS_MARK\n"))
+}
+
+func TestEmitNativeJavaWithCode(t T) T {
+    val named = EmptyHashMap[string, string]().Put("header", "HEADER_MARK").Put("members", "MEMBERS_MARK")
+    val src = EmitNativeJava(dfaOf(codeGrammar), "Code", EmptyArray[string](), "p", "CodeLexer", named, true)
+    // Every change javaNativeCodeLexerTemplate and javaNativeCodeScan make took.
+    RunCases(t, (sub, part, want) => Eq(sub, strings.Contains(src, part), want),
+        Case[string, bool](Name = "header", Input = "package p;\n\nHEADER_MARK\nimport java.util.ArrayList;\n", Expected = true),
+        Case[string, bool](Name = "class", Input = "public class CodeLexer {\n  /** CodeLexer makes a lexer, for tokenize. */\n", Expected = true),
+        Case[string, bool](Name = "suppress", Input = "@SuppressWarnings({\"all\"", Expected = true),
+        Case[string, bool](Name = "texts doc", Input = "   * <p>texts and hiddenTexts hold the texts", Expected = true),
+        Case[string, bool](Name = "texts fields", Input = "    public final java.util.Map<Integer, String> hiddenTexts;\n", Expected = true),
+        Case[string, bool](Name = "texts parameters", Input = "        java.util.Map<Integer, String> texts, java.util.Map<Integer, String> hiddenTexts) {\n", Expected = true),
+        Case[string, bool](Name = "texts set", Input = "      this.hiddenTexts = hiddenTexts;\n", Expected = true),
+        Case[string, bool](Name = "text", Input = "      String set = texts.get(i);\n", Expected = true),
+        Case[string, bool](Name = "hidden text", Input = "      String set = hiddenTexts.get(i);\n", Expected = true),
+        Case[string, bool](Name = "lex", Input = "    return new CodeLexer().tokenize(src, line, column, mode, stopAtError);\n", Expected = true),
+        Case[string, bool](Name = "members", Input = "  MEMBERS_MARK\n", Expected = true),
+        Case[string, bool](Name = "scanner", Input = "    final CodeLexer sim;\n", Expected = true),
+        Case[string, bool](Name = "scanner constructor", Input = "    _Scanner(String text, CodeLexer sim) {\n      this.sim = sim;\n", Expected = true),
+        Case[string, bool](Name = "match doc", Input = "    // LexerATNSimulator.execATN, evaluating predicates with the lexer.", Expected = true),
+        Case[string, bool](Name = "predicates", Input = "sim._galopPred(", Expected = true),
+        Case[string, bool](Name = "no scanner loop", Input = "    Tokens lex(int line", Expected = false),
+        Case[string, bool](Name = "no simulator", Input = "_GalopSimulator", Expected = false),
+        Case[string, bool](Name = "no placeholder", Input = "@CODE@", Expected = false),
+    )
 }
 
 // TestPyBlock checks how action code is laid out as a Python block: its lines
