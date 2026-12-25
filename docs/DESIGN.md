@@ -1860,7 +1860,7 @@ runs as before. `differential/typescript`'s `Code.g4` keeps locals and
 arguments this way, and a generator of rules that mix strings, templates,
 regular expressions and divisions, comments, arrow and function
 expressions, generic, array, union and function types, object literals and
-shadowing checked galop against ANTLR, `tsc --strict` and node on 190
+shadowing checked galop against ANTLR, `tsc --strict` and node on 260
 grammars of three rules and a left-recursive one: each grammar galop
 accepted gave ANTLR's trace, and each it rejected had a construct above.
 
