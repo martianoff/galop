@@ -6,7 +6,7 @@ import (
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/go_interop"
 
-    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/codegen"
 )
 
 // Local variables across actions. ANTLR's Java target runs a rule's code in
@@ -471,17 +471,6 @@ func isClassBody(ts Array[jtok], i int) bool {
     false
 }
 
-// piece is one piece of a rule's code as ANTLR's rule method runs it: its
-// key (see parserMembers), its place in the source (Order) and the
-// alternative blocks around it (Path; @init's is empty, @after's [-1]),
-// whether it is statements, which may declare locals, and its Java text.
-struct piece(Key string, Order int, Path Array[int], Stmts bool, Text string)
-
-// visibleIn says whether the locals piece p declares at its top level are in
-// scope in piece q, as in ANTLR's rule method.
-func visibleIn(p piece, q piece) bool =
-    p.Stmts && q.Order > p.Order && (p.Key == "i" || (q.Key != "z" && q.Path.Size() >= p.Path.Size() && q.Path.Take(p.Path.Size()).Zip(p.Path).ForAll((t) => t.V1 == t.V2)))
-
 // hoisted is a local of piece Piece (its index; -1 for an argument of the
 // rule) that later code names: its variable and declaration, and its field
 // in the frame.
@@ -497,7 +486,7 @@ struct ruleLocals(Fields Array[Tuple[string, string]], Args Array[Tuple[string, 
 // name in a frame object (see the comment at the top of this file), and the
 // rule's arguments (name and type) its pieces name: ANTLR's rule method's
 // parameters, in scope in all of its code.
-func keepLocals(rule string, ps Array[piece], args Array[Tuple[string, string]]) ruleLocals {
+func keepLocals(rule string, ps Array[codegen.CodePiece], args Array[Tuple[string, string]]) ruleLocals {
     val read = ps.Map((p) => javaTokens(p.Text))
     if (read.Exists(_.IsEmpty())) {
         return ruleLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
@@ -513,13 +502,13 @@ func keepLocals(rule string, ps Array[piece], args Array[Tuple[string, string]])
     val keptArgs = args.Collect({ case (n, ty) if used.Exists(_.Contains(n)) =>
         hoisted(-1, jdecl(-1, -1, "", ty, false, EmptyArray[jvar]()), jvar(n, -1, ty, None[Tuple[int, int]]()), n + "$a") })
     val kept = keptArgs.AppendAll(ps.ZipWithIndex().FlatMap((pi) => decls.Get(pi.V2).FlatMap((d) => d.Vars.Collect({
-        case v if ps.ZipWithIndex().Exists((qi) => visibleIn(pi.V1, qi.V1) && used.Get(qi.V2).Contains(v.Name)) =>
+        case v if ps.ZipWithIndex().Exists((qi) => codegen.VisibleIn(pi.V1, qi.V1) && used.Get(qi.V2).Contains(v.Name)) =>
             hoisted(pi.V2, d, v, fieldOf(v.Name, pi.V2))
     }))))
     val varProblems = kept.Collect({ case h if h.Decl.Var => s"Java target: rule $rule's code declares `var ${h.Var.Name}` in one action and names it in another: give it a type" })
     // in is the kept local a name in piece q, at token i, refers to.
     val in = (q int, i int, name string) => kept.Filter((h) => h.Var.Name == name &&
-        (if (h.Piece < 0) true else if (h.Piece == q) i > h.Var.Tok else visibleIn(ps.Get(h.Piece), ps.Get(q))))
+        (if (h.Piece < 0) true else if (h.Piece == q) i > h.Var.Tok else codegen.VisibleIn(ps.Get(h.Piece), ps.Get(q))))
         .SortBy((h) => if (h.Piece < 0) -2 else ps.Get(h.Piece).Order).LastOption()
     val rewritten = ps.ZipWithIndex().Map((pi) => rewritePiece(pi.V1, pi.V2, toks.Get(pi.V2), kept.Filter(_.Piece == pi.V2), in))
     val closures = rewritten.Collect({ case r if r.V2.NonEmpty() =>
@@ -528,7 +517,7 @@ func keepLocals(rule string, ps Array[piece], args Array[Tuple[string, string]])
     // A name that looks declared at a piece's top level, where galop read
     // no declaration of it, and that later code in its scope names.
     val unread = ps.ZipWithIndex().FlatMap((pi) => if (!pi.V1.Stmts) EmptyArray[string]() else looksDeclared(toks.Get(pi.V2))
-        .Filter((n) => !decls.Get(pi.V2).Exists(_.Vars.Exists(_.Name == n)) && ps.ZipWithIndex().Exists((qi) => visibleIn(pi.V1, qi.V1) && used.Get(qi.V2).Contains(n))))
+        .Filter((n) => !decls.Get(pi.V2).Exists(_.Vars.Exists(_.Name == n)) && ps.ZipWithIndex().Exists((qi) => codegen.VisibleIn(pi.V1, qi.V1) && used.Get(qi.V2).Contains(n))))
         .Distinct().Map((n) => s"Java target: galop cannot read the declaration of local $n in rule $rule's code, which another action names")
     val texts = rewritten.ZipWithIndex().FoldLeft(EmptyHashMap[string, string](), (m, rq) => if (rq.V1.V1 != ps.Get(rq.V2).Text) m.Put(ps.Get(rq.V2).Key, rq.V1.V1) else m)
     val lt = localTypeProblems(rule, ps, toks, starts)
@@ -568,9 +557,9 @@ func looksDeclared(ts Array[jtok]) Array[string] {
 
 // localTypeProblems reports the local classes a piece declares that later
 // pieces in their scope name, which galop cannot keep.
-func localTypeProblems(rule string, ps Array[piece], toks Array[Array[jtok]], starts Array[Array[int]]) Array[string] {
+func localTypeProblems(rule string, ps Array[codegen.CodePiece], toks Array[Array[jtok]], starts Array[Array[int]]) Array[string] {
     val names = ps.ZipWithIndex().FlatMap((pi) => starts.Get(pi.V2).FlatMap((s) => ArrayOf(localTypeAt(toks.Get(pi.V2), s)).Collect({ case Some(n) => n }))
-        .Filter((n) => pi.V1.Stmts && ps.ZipWithIndex().Exists((qi) => visibleIn(pi.V1, qi.V1) && toks.Get(qi.V2).Exists(_.Text == n))))
+        .Filter((n) => pi.V1.Stmts && ps.ZipWithIndex().Exists((qi) => codegen.VisibleIn(pi.V1, qi.V1) && toks.Get(qi.V2).Exists(_.Text == n))))
     names.Distinct().Map((n) => s"Java target: rule $rule's code declares local class $n in one action and names it in another: galop runs each action in a method of its own")
 }
 
@@ -584,7 +573,7 @@ func fieldOf(name string, q int) string = name + "$" + s"$q"
 // where a member may hide it (a lambda captures an argument, which Java
 // requires to keep its value, as the field does), and a kept local as a
 // `case` label, which must be a constant.
-func rewritePiece(p piece, q int, ts Array[jtok], own Array[hoisted], in func(int, int, string) Option[hoisted]) Tuple[string, Array[string]] {
+func rewritePiece(p codegen.CodePiece, q int, ts Array[jtok], own Array[hoisted], in func(int, int, string) Option[hoisted]) Tuple[string, Array[string]] {
     val closures = closureRanges(ts)
     val field = (i int) => if (isNameUse(ts, i)) in(q, i, ts.Get(i).Text) else None[hoisted]()
     val inClosure = ArrayTabulate(ts.Size(), (i) => i).Collect({
@@ -638,24 +627,3 @@ func declText(ts Array[jtok], d jdecl, keptToks Array[int], q int, text func(int
         if (keptVar) init.Map((value) => s"_galopF.${fieldOf(v.Name, q)} = $value;").GetOrElse("")
         else s"${d.Mods}${v.Type} ${v.Name}" + init.Map((value) => " = " + value).GetOrElse("") + ";"
     }).Filter(_ != "").MkString(" ")
-
-// nodePaths is, for each element of r in Nodes order, the alternative
-// blocks around it: its outer alternative's index, then, for each block it
-// is in, the block's node and its alternative's index.
-func nodePaths(r g4.Rule) Array[Array[int]] =
-    r.Alts.ZipWithIndex().FoldLeft(EmptyArray[Array[int]](), (acc, ai) => altPaths(acc, ai.V1, ArrayOf(ai.V2)))
-
-func altPaths(acc Array[Array[int]], a g4.Alt, path Array[int]) Array[Array[int]] =
-    a.Elements.FoldLeft(acc, (out, el) => elementPaths(out, el, path))
-
-func elementPaths(acc Array[Array[int]], e g4.Element, path Array[int]) Array[Array[int]] {
-    val n = acc.Size()
-    val withSelf = acc.Append(path)
-    e match {
-        case g4.Block(alts) => alts.ZipWithIndex().FoldLeft(withSelf, (out, ai) => altPaths(out, ai.V1, path.Append((n + 1) * 65536 + ai.V2)))
-        case g4.Repeat(inner, _) => elementPaths(withSelf, inner, path)
-        case g4.Labeled(_, _, inner) => elementPaths(withSelf, inner, path)
-        case g4.Not(inner) => elementPaths(withSelf, inner, path)
-        case _ => withSelf
-    }
-}

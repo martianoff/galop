@@ -9,7 +9,12 @@
 // full-context prediction). Actions change what the predicates read as the
 // parse goes, and record what they saw in trace. The lexer has code too
 // (lexer actions and a predicate), which the parser's code reads through the
-// tokens.
+// tokens. Locals the code declares in one action are in scope in the code
+// after it in the same block, as in ANTLR's rule method: read by later
+// actions, a predicate checked in the rule, a fail option and a call's
+// arguments, shadowing a name of the @header, declared again in a subrule's
+// block, and declared in @init and read in a left-recursive rule's
+// alternatives; the code names the rule's arguments bare too.
 grammar Code;
 
 @header {
@@ -23,6 +28,15 @@ function tr(...parts: unknown[]): void {
 function hidden(ts: { text: string | undefined }[] | null): string {
   return ts == null ? "null" : ts.map((t) => t.text).join("|");
 }
+
+/**
+ * shade, count and k are names the code's locals and arguments shadow. A
+ * predicate that names them reads these where prediction evaluates it, in
+ * ANTLR's sempred method, which has no locals.
+ */
+const shade = "header";
+const count = -1;
+const k = -1;
 
 function calc(op: string | undefined, a: number, b: number): number {
   if (op === "*") {
@@ -116,12 +130,35 @@ stmt[d: number] returns [n: number = 0]
     | 'yell' ID ';' { if ($ID.text === "bad") { this.notifyErrorListeners("bad y", $ID, null); } } # Yell
     | 'ord' (oa | ID) ';' # Ord
     | 'ors' (og | ID) ';' # Ors
+    | 'loc' { let shade = "local"; let count = d; const seen: string[] = []; } ID { count++; seen.push($ID.text ?? ""); tr("loc", shade, count, d, $d); }
+      ( ',' { let shade = "loop " + count; } ID { seen.push(shade); tr("loop", shade); } )*
+      { tr("after loop", shade, seen.join("|")); d = d * 10; } {count > 2}?<fail={"count " + count + " " + shade}> ';' name[count + d] { tr("loc name", $name.size, count, d, $d); } # Local
+    | 'sum' sum ';' { tr("summed", $sum.v); } # Summed
+    | 'bare' bare[$d] ';' # Bared
+    ;
+
+// sum's @init local is in scope in all of its alternatives, the left
+// operand's and the binary ones'.
+sum returns [v: number = 0]
+@init { let depth = 0; let first = shade; }
+@after { tr("sum after", depth, first); }
+    : a=sum '+' b=sum { depth++; $v = $a.v + $b.v; tr("sum", depth, $v, first); }
+    | INT { depth += 10; first = "int"; $v = $INT.int; tr("sum int", depth); }
+    ;
+
+// bare's code names its argument bare (the rule method's parameter in
+// ANTLR's code), which it can change apart from $k.
+bare[k: number]
+@init { tr("bare init", k); k = k * 2; }
+@after { tr("bare after", k, $k); }
+    : ID { k++; tr("bare", k, $k); } (',' {k > 3}? { let shade = "more " + k; } ID { k += 10; tr("bare more", k, shade); })*
+      { tr("bare end", shade); }
     ;
 
 // Ord's decision conjoins oa's, ob's and oc's predicates, and Ors's
 // disjoins og's: ANTLR's AND and OR evaluate their operands in the order of
 // a hash set of its JavaScript runtime, which tp's trace shows (ob's, oa's,
-// oc's; og's second, first, third: the order of the predicates' hash codes,
+// oc's; og's second, third, first: the order of the predicates' hash codes,
 // from their rule and ANTLR's number of them, which the rules' order sets).
 og : {this.tp(4, false)}? ID | {this.tp(5, this.plus)}? ID | {this.tp(6, false)}? ID ;
 oa : {this.tp(1, this.plus)}? ob ;

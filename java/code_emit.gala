@@ -382,77 +382,18 @@ func namedActions(g g4.Grammar, name string) string = g.Actions.Filter((a) => a.
 func caseBlock(key string, v string, cls string, body string) string =
     s"      case $key: {\n        $cls _localctx = ($cls) $v;\n$body\n      }"
 
-// codeSite is a piece of code of an outer alternative and the node of the
-// rule it is at.
-struct codeSite(Site atn.CodeSite, Number int, Node int)
-
-// sitesAt pairs code sites (with their numbers) with the nodes of rule's
-// elements that are code of the same kind (isKind): the sites of an outer
-// alternative, in the order the network was built, are its such nodes in
-// source order. It is None where the counts differ.
-func (c codeEnv) sitesAt(rule int, sites Array[Tuple[atn.CodeSite, int]], isKind func(g4.Element) bool) Option[Array[codeSite]] {
-    val r = c.grammarRule(rule)
-    val located = r.Located()
-    val starts = g4.AltStarts(r.Alts, 0).Append(r.Nodes().Size())
-    val perAlt = ArrayTabulate(r.Alts.Size(), (alt) => {
-        val nodes = ArrayTabulate(starts.Get(alt + 1) - starts.Get(alt), (k) => starts.Get(alt) + k).Filter((n) => isKind(located.Get(n).Element))
-        val own = sites.Filter((sn) => sn.V1.Rule == rule && sn.V1.Alt == alt)
-        When(nodes.Size() == own.Size(), own.Zip(nodes).Map((t) => codeSite(t.V1.V1, t.V1.V2, t.V2)))
-    })
-    val total = sites.Count((sn) => sn.V1.Rule == rule)
-    When(perAlt.ForAll(_.IsDefined()) && perAlt.FoldLeft(0, (n, o) => n + o.Get().Size()) == total, perAlt.FlatMap(_.Get()))
-}
-
-func isAction(el g4.Element) bool = el match {
-    case g4.Action(_) => true
-    case _ => false
-}
-
-func isPredicate(el g4.Element) bool = el match {
-    case g4.Predicate(_) => true
-    case _ => false
-}
-
-// numbered are the code sites of a's actions (predicate false) or
-// predicates, with their numbers.
-func numbered(a atn.ATN, predicate bool) Array[Tuple[atn.CodeSite, int]] = a.Codes.Filter(_.Predicate == predicate).ZipWithIndex()
-
 // pieces are rule's pieces of code, as ANTLR's rule method runs them (see
-// keepLocals): @init ("i"), each action ("a<n>"), predicate checked in the
-// rule ("p<k>") and fail option's code ("f<k>"), each call's arguments
-// ("c<state>"), and @after ("z"). It is None where galop cannot place the
-// rule's actions or predicates.
-func (c codeEnv) pieces(rule int) Option[Array[piece]] =
-    (c.sitesAt(rule, numbered(c.parser, false), isAction), c.sitesAt(rule, numbered(c.parser, true), isPredicate)) match {
-        case (Some(actions), Some(preds)) => Some(c.placedPieces(rule, actions, preds))
-        case _ => None[Array[piece]]()
-    }
-
-// placedPieces are rule's pieces of code, with its actions and predicates at
-// their nodes.
-func (c codeEnv) placedPieces(rule int, actions Array[codeSite], preds Array[codeSite]) Array[piece] {
+// keepLocals and codegen.RulePieces). It is None where galop cannot place
+// the rule's actions or predicates.
+func (c codeEnv) pieces(rule int) Option[Array[codegen.CodePiece]] {
     val r = c.grammarRule(rule)
     val cls = contextName(c.rules.Get(rule).Name)
-    val paths = nodePaths(r)
-    val named = (name string, key string, order int, path Array[int]) =>
-        r.Actions().Find(_.Name == name).Map((act) => piece(key, order, path, true, c.javaCode(rule, g4.RuleScope(r), cls, act.Body)))
-    val code = actions.Map((s) => piece(s"a${s.Number}", s.Node, paths.Get(s.Node), true, c.siteCode(s.Site, s.Site.Body)))
-    val checks = preds.FlatMap((s) => {
-        val check = piece(s"p${s.Number}", s.Node, paths.Get(s.Node), false, c.siteCode(s.Site, s.Site.Body))
-        val fail = failCode(r.OptionsOf(s.Node).FlatMap((o) => o.Options.Find(_.Name == "fail")).Map(_.Value))
-            .Map((f) => piece(s"f${s.Number}", s.Node, paths.Get(s.Node), false, c.siteCode(s.Site, f)))
-        ArrayOf(Some(check), fail).Collect({ case Some(p) => p })
-    })
-    val calls = callSites(c).Filter(_.Rule == rule).Map((k) =>
-        piece(s"c${k.State}", k.Node, paths.Get(k.Node), false, c.javaCode(rule, c.codeScope(rule, k.Alt), c.altClass(rule, k.Alt), k.Args.Text)))
-    ArrayOf(named("init", "i", -1, EmptyArray[int]())).Collect({ case Some(p) => p })
-        .AppendAll(code).AppendAll(checks).AppendAll(calls)
-        .AppendAll(ArrayOf(named("after", "z", 1 << 30, ArrayOf(-1))).Collect({ case Some(p) => p }))
+    codegen.RulePieces(r, rule, c.parser, callSites(c), codegen.PieceCode(
+        (body) => c.javaCode(rule, g4.RuleScope(r), cls, body),
+        (site, text) => c.siteCode(site, text),
+        (k) => c.javaCode(rule, c.codeScope(rule, k.Alt), c.altClass(rule, k.Alt), k.Args.Text),
+    ))
 }
-
-// failCode is the code of a fail option's value, where it is code
-// (`{...}`) rather than a string.
-func failCode(fail Option[string]) Option[string] = fail.Filter((v) => !strings.HasPrefix(v, "'")).Map((v) => strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
 
 // rulesLocals is each rule's ruleLocals (see keepLocals), or the problem of
 // a rule whose code galop cannot place.
@@ -477,7 +418,7 @@ func parserMembers(e penv) string {
     val frame = (rule int, key string) =>
         if (locals.Get(rule).Texts.Contains(key)) s"        _GalopLocals$rule _galopF = (_GalopLocals$rule) _galopL;\n" else ""
     val text = (rule int, key string, orig string) => locals.Get(rule).Texts.GetOrElse(key, orig)
-    val actions = numbered(a, false).Map((ci) => {
+    val actions = codegen.NumberedCodes(a, false).Map((ci) => {
         val (site, n) = ci
         caseBlock(s"$n", "_galopCtx", ruleCls(site.Rule),
             frame(site.Rule, s"a$n") + "        " + text(site.Rule, s"a$n", e.siteCode(site, site.Body)) + "\n        break;")
@@ -620,37 +561,8 @@ val codeEntryTemplate = `  /**
   }
 `
 
-// callSite is a rule call written with arguments: the state its transition
-// leaves, the calling rule and outer alternative, and the arguments.
-struct callSite(State int, Rule int, Alt int, Node int, Args g4.ArgAction)
-
-// callSites pairs each call written with arguments with its state, as the Go
-// target's callSites does: the calls of each outer alternative, in source
-// order, are its rule call states in the order they were built (a binary or
-// suffix alternative of a left-recursive rule drops its leading call).
-func callSites(e codeEnv) Array[callSite] = e.rules.FlatMap((ir) => {
-    val r = e.grammarRule(ir.Index)
-    val calls = e.parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
-        case atn.RuleCall(_, _, _) => true
-        case _ => false
-    }))
-    val located = r.Located()
-    val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
-    val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
-    r.Alts.ZipWithIndex().FlatMap((ai) => {
-        val nodes = ArrayTabulate(sizes.Get(ai.V2), (k) => starts.Get(ai.V2) + k)
-        val dropped = e.recursive(ir.Index) && ai.V1.Elements.HeadOption().Exists((h) => g4.ElementNodes(h).Exists((n) => n match {
-            case g4.RuleRef(name) => name == r.Name
-            case _ => false
-        }))
-        val refs = nodes.Filter((n) => located.Get(n).Element match {
-            case g4.RuleRef(_) => true
-            case _ => false
-        }).Drop(if (dropped) 1 else 0)
-        val states = calls.Filter((st) => e.parser.OuterAlts.Get(st.Id) == ai.V2)
-        refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => callSite(st.Id, ir.Index, ai.V2, n, r.ArgsOf(n).Get()) })
-    })
-})
+// callSites are the calls written with arguments (see codegen.ArgCalls).
+func callSites(e codeEnv) Array[codegen.ArgCall] = codegen.ArgCalls(e.parser, e.rules, e.grammarRule)
 
 // calleeOf is the rule state s calls.
 func calleeOf(e penv, s int) int = e.parser.States.Get(s).Out.Collect({ case atn.RuleCall(_, r, _) => r }).HeadOption().GetOrElse(-1)

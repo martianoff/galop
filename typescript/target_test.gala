@@ -597,3 +597,117 @@ func TestCodeParserSLLPass(t T) T = RunCases(t, (sub, src, want) => {
     Case[string, string](Name = "actions and predicates", Input = "grammar C;\ns : e EOF ;\ne : {this.ok()}? ID {console.log(1);} | ID ID ;\nID : [a-z]+ ;\n", Expected = "0"),
     Case[string, string](Name = "no EOF", Input = "grammar C;\ns : e ;\ne : ID {console.log(1);} ;\nID : [a-z]+ ;\n", Expected = "0"),
 )
+
+// TestTsTokens checks the tokens galop reads TypeScript code as: strings,
+// templates, regular expressions and comments whole, a template's
+// substitutions as code, `/` as a division after an operand, and None for a
+// literal, template or comment that does not end.
+func TestTsTokens(t T) T = RunCases(t, (sub, src, want) => Eq(sub, tsTokens(src).Map((ts) => ts.Map(_.Text).MkString(" ")).GetOrElse("none"), want),
+    Case[string, string](Name = "declaration", Input = "let a: number[] = [1, 2];", Expected = "let a : number [ ] = [ 1 , 2 ] ;"),
+    Case[string, string](Name = "strings", Input = "s = \"a;\\\"{\" + 'b\\'}';", Expected = "s = \"a;\\\"{\" + 'b\\'}' ;"),
+    Case[string, string](Name = "template", Input = "t = `a ${x + `b ${y}`} {c}`;", Expected = "t = `a  ${ x + `b  ${ y }$ ` }$  {c}` ;"),
+    Case[string, string](Name = "template object", Input = "`${ {a: 1}.a }`", Expected = "` ${ { a : 1 } . a }$ `"),
+    Case[string, string](Name = "regex and division", Input = "a = b / c / d; r = /x\\/[/]y/g.test(s); if (q) /z/.exec(s);", Expected = "a = b / c / d ; r = /x\\/[/]y/g . test ( s ) ; if ( q ) /z/ . exec ( s ) ;"),
+    Case[string, string](Name = "regex after keyword", Input = "return /a}/.source", Expected = "return /a}/ . source"),
+    Case[string, string](Name = "comments", Input = "a /* b; */ c // d\ne", Expected = "a c e"),
+    Case[string, string](Name = "numbers", Input = "x = 0x1F + 1_000 + 1.5e-3 + .5 + 10n;", Expected = "x = 0x1F + 1_000 + 1.5e-3 + .5 + 10n ;"),
+    Case[string, string](Name = "operators", Input = "f = (x) => x?.y ?? z === w >>>= 1;", Expected = "f = ( x ) => x ?. y ?? z === w >>>= 1 ;"),
+    Case[string, string](Name = "generics", Input = "let m: Map<string, Array<number>> = new Map();", Expected = "let m : Map < string , Array < number > > = new Map ( ) ;"),
+    Case[string, string](Name = "private name", Input = "this.#n = 1;", Expected = "this . #n = 1 ;"),
+    Case[string, string](Name = "regex after a block", Input = "if (a) {} /x/.test(s); f({}) / 2", Expected = "if ( a ) { } /x/ . test ( s ) ; f ( { } ) / 2"),
+    Case[string, string](Name = "regex after a function body", Input = "g = () => {}\n/x/g.exec(s)", Expected = "g = ( ) => { } /x/g . exec ( s )"),
+    Case[string, string](Name = "unterminated string", Input = "s = \"a\nb\";", Expected = "none"),
+    Case[string, string](Name = "unterminated template", Input = "s = `a ${b}", Expected = "none"),
+    Case[string, string](Name = "unterminated comment", Input = "a /* b", Expected = "none"),
+)
+
+// tsPieces are pieces of a rule's code for the tests below: @init, actions
+// in the outer alternative and in a subrule's, a predicate, a call's
+// arguments and @after.
+func tsPieces(init string, a0 string, a1 string, a2 string, p string, c string, z string) Array[codegen.CodePiece] = ArrayOf(
+    codegen.CodePiece("i", -1, EmptyArray[int](), true, init),
+    codegen.CodePiece("a0", 0, ArrayOf(0), true, a0),
+    codegen.CodePiece("a1", 1, ArrayOf(0, 65536), true, a1),
+    codegen.CodePiece("a2", 2, ArrayOf(0), true, a2),
+    codegen.CodePiece("p0", 3, ArrayOf(0), false, p),
+    codegen.CodePiece("c5", 4, ArrayOf(0), false, c),
+    codegen.CodePiece("z", 1 << 30, ArrayOf(-1), true, z),
+)
+
+// TestKeepTsLocals checks how a rule's pieces keep the locals later pieces
+// name, and the arguments they name: each piece's text with them, by key.
+func TestKeepTsLocals(t T) T {
+    val ps = tsPieces(
+        "let n = 1;",
+        "let m: Map<string, number[]> = new Map<string, number[]>(), u = null; const a = [n], b = `${n}`\nlet w; tr(\"n\", b, { a: 1 }, w);",
+        "let k = a[0]; m.set(\"k\", [k]); let y = 2; { let m = 1; tr(m); } tr([1].map((m) => m), (function (m: number) { return m; })(1)); for (let m = 0; m < 1; m++) tr(m); try { tr(1); } catch (m) { tr(m); }",
+        "tr(m, { a }, x.n, n(), k, arg, `${y}`, /n/.test(\"n\"), y / 2); w = 3;",
+        "n > 0 && w > 1",
+        "n + arg",
+        "tr(n, m);",
+    )
+    val l = keepTsLocals("r", ps, ArrayTabulate(ps.Size(), (k) => false), ArrayOf(("arg", "number"), ("unused", "number")))
+    val text = (key string) => l.Texts.GetOrElse(key, "unchanged")
+    val t1 = Eq(t, l.Problems, EmptyArray[string]())
+    val t2 = Eq(Eq(t1, l.Args, ArrayOf(("arg$a", "arg"))), l.Fields, ArrayOf(("arg$a", "number"), ("n$0", "any"), ("m$1", "Map<string, number[]>"), ("a$1", "any"), ("w$1", "any")))
+    val t3 = Eq(t2, text("i"), "_galopF.n$0 = 1;")
+    val t4 = Eq(t3, text("a0"), "_galopF.m$1 = new Map<string, number[]>(); let u = null; _galopF.a$1 = [_galopF.n$0]; const b = `${_galopF.n$0}`;\n_galopF.w$1 = undefined!; tr(\"n\", b, { a: 1 }, _galopF.w$1);")
+    val t5 = Eq(t4, text("a1"), "let k = _galopF.a$1[0]; _galopF.m$1.set(\"k\", [k]); let y = 2; { let m = 1; tr(m); } tr([1].map((m) => m), (function (m: number) { return m; })(1)); for (let m = 0; m < 1; m++) tr(m); try { tr(1); } catch (m) { tr(m); }")
+    val t6 = Eq(t5, text("a2"), "tr(_galopF.m$1, { a: _galopF.a$1 }, x.n, _galopF.n$0(), k, _galopF.arg$a, `${y}`, /n/.test(\"n\"), y / 2); _galopF.w$1 = 3;")
+    val t7 = Eq(t6, text("p0"), "_galopF.n$0 > 0 && _galopF.w$1 > 1")
+    val t8 = Eq(t7, text("c5"), "_galopF.n$0 + _galopF.arg$a")
+    Eq(t8, text("z"), "tr(_galopF.n$0, m);")
+}
+
+// TestTsLocalsKeptAsWritten checks code whose locals no other piece names:
+// galop runs it as it is.
+func TestTsLocalsKeptAsWritten(t T) T {
+    val ps = tsPieces("", "let x = 1; tr(x);", "{ let x = 2; tr(x); }", "tr([1].map((x) => x));", "", "", "let q = 1; tr(q);")
+    val l = keepTsLocals("r", ps, ArrayTabulate(ps.Size(), (k) => false), EmptyArray[Tuple[string, string]]())
+    Eq(Eq(Eq(t, l.Problems, EmptyArray[string]()), l.Fields, EmptyArray[Tuple[string, string]]()), l.Texts.Size(), 0)
+}
+
+// TestTsLocalProblems checks the code whose locals galop cannot keep as
+// ANTLR's rule method does: each is a problem, never a silent difference.
+func TestTsLocalProblems(t T) T = RunCases(t, (sub, ps, want) => {
+    val l = keepTsLocals("r", ps, ArrayTabulate(ps.Size(), (k) => k == 1), ArrayOf(("n", "number")))
+    IsTrue(sub, l.Problems.Exists((p) => strings.Contains(p, want)))
+},
+    Case[Array[codegen.CodePiece], string](Name = "arrow function", Input = tsPieces("", "let x = 1;", "", "tr(() => x);", "", "", ""), Expected = "names x inside a function or class"),
+    Case[Array[codegen.CodePiece], string](Name = "function expression", Input = tsPieces("", "let x = 1;", "", "tr(function () { return x; });", "", "", ""), Expected = "names x inside a function or class"),
+    Case[Array[codegen.CodePiece], string](Name = "object method", Input = tsPieces("", "let x = 1;", "", "tr({ m() { return x; } });", "", "", ""), Expected = "names x inside a function or class"),
+    Case[Array[codegen.CodePiece], string](Name = "class body", Input = tsPieces("", "", "", "tr(class { v = n; });", "", "", ""), Expected = "names n inside a class"),
+    Case[Array[codegen.CodePiece], string](Name = "nested declaration", Input = tsPieces("", "", "", "tr(n); for (let n = 0; n < 1; n++) if (n) tr(n);", "", "", ""), Expected = "declares or names n where galop cannot tell"),
+    Case[Array[codegen.CodePiece], string](Name = "type named like a kept local", Input = tsPieces("", "let x = 1;", "", "let y: typeof x = x;", "", "", ""), Expected = "declares or names x where galop cannot tell"),
+    Case[Array[codegen.CodePiece], string](Name = "before its declaration", Input = tsPieces("", "tr(x);", "", "let x = 1;", "", "", ""), Expected = "names x before its declaration"),
+    Case[Array[codegen.CodePiece], string](Name = "after's local", Input = tsPieces("", "tr(x);", "", "", "", "", "let x = 1;"), Expected = "names x before its declaration"),
+    Case[Array[codegen.CodePiece], string](Name = "destructuring", Input = tsPieces("", "let { x, y: [z] } = o;", "", "tr(z);", "", "", ""), Expected = "declares z with a destructuring pattern"),
+    Case[Array[codegen.CodePiece], string](Name = "const assigned", Input = tsPieces("", "const x = 1;", "", "x += 1;", "", "", ""), Expected = "assigns const x"),
+    Case[Array[codegen.CodePiece], string](Name = "const in a destructuring assignment", Input = tsPieces("", "const x = 1;", "", "[x] = [2];", "", "", ""), Expected = "assigns const x"),
+    Case[Array[codegen.CodePiece], string](Name = "const in a nested destructuring assignment", Input = tsPieces("", "const x = 1;", "", "[[x]] = [[2]];", "", "", ""), Expected = "assigns const x"),
+    Case[Array[codegen.CodePiece], string](Name = "var across pieces", Input = tsPieces("", "var v = 1;", "", "tr(v);", "", "", ""), Expected = "declares var v"),
+    Case[Array[codegen.CodePiece], string](Name = "var read before set in a loop", Input = tsPieces("", "var v; v = (v ?? 0) + 1;", "", "", "", "", ""), Expected = "declares var v"),
+    Case[Array[codegen.CodePiece], string](Name = "twice in one block", Input = tsPieces("", "let x = 1;", "", "let x = 2;", "", "", ""), Expected = "declares x twice in one block"),
+    Case[Array[codegen.CodePiece], string](Name = "argument in @init", Input = tsPieces("let n = 1;", "", "", "", "", "", ""), Expected = "@init declares its argument n again"),
+    Case[Array[codegen.CodePiece], string](Name = "local function", Input = tsPieces("", "function f() { return 1; }", "", "tr(f());", "", "", ""), Expected = "declares f as a function, class or type"),
+    Case[Array[codegen.CodePiece], string](Name = "unread declaration", Input = tsPieces("", "let x = 1 as Map<string, number>;", "", "tr(x);", "", "", ""), Expected = "cannot read the declaration of local x"),
+    Case[Array[codegen.CodePiece], string](Name = "untokenizable code", Input = tsPieces("", "let s = \"a", "", "tr(s);", "", "", ""), Expected = "cannot read the code of rule r"),
+)
+
+// TestTsLocalsRead checks code galop must read as TypeScript does to keep
+// its locals: a regular expression after a block, a conditional expression
+// before `> (`, an object literal that starts a call's arguments, and a type
+// annotation a line break ends.
+func TestTsLocalsRead(t T) T = RunCases(t, (sub, ps, want) => {
+    val l = keepTsLocals("r", ps, ArrayTabulate(ps.Size(), (k) => false), EmptyArray[Tuple[string, string]]())
+    Eq(sub, ArrayOf("a0", "a2", "c5").Map((k) => l.Texts.GetOrElse(k, "unchanged")).MkString(" | ") + l.Problems.MkString(""), want)
+},
+    Case[Array[codegen.CodePiece], string](Name = "regex after a block", Input = tsPieces("", "let x = 1;", "", "if (x) {} /x/.test(\"x\");", "", "", ""),
+        Expected = "_galopF.x$1 = 1; | if (_galopF.x$1) {} /x/.test(\"x\"); | unchanged"),
+    Case[Array[codegen.CodePiece], string](Name = "conditional before a parenthesis", Input = tsPieces("", "let n = 5;", "", "tr(i < n ? \"lt\" : \"ge\" > (0));", "", "", ""),
+        Expected = "_galopF.n$1 = 5; | tr(i < _galopF.n$1 ? \"lt\" : \"ge\" > (0)); | unchanged"),
+    Case[Array[codegen.CodePiece], string](Name = "object in call arguments", Input = tsPieces("", "let d = 5;", "", "", "", "{d}", ""),
+        Expected = "_galopF.d$1 = 5; | unchanged | {d: _galopF.d$1}"),
+    Case[Array[codegen.CodePiece], string](Name = "type ended by a line break", Input = tsPieces("", "let x: number\n[1, 2].forEach((v) => tr(v));", "", "x = 3;", "", "", ""),
+        Expected = "_galopF.x$1 = undefined!;\n[1, 2].forEach((v) => tr(v)); | _galopF.x$1 = 3; | unchanged"),
+)

@@ -1,0 +1,1291 @@
+package typescript
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+
+    "github.com/martianoff/galop/codegen"
+)
+
+// Local variables across actions. ANTLR's TypeScript target runs a rule's
+// code in the rule's method, whose blocks scope the `let` and `const` locals
+// the code declares: @init's code is at the method's top, @after's in the
+// try block around the alternatives, and the code of an alternative in the
+// alternative's block (an outer alternative's, or a subrule alternative's
+// inside it). A local is in scope in the whole of its block, and the code
+// before its declaration that names it reads it in its temporal dead zone,
+// which throws. galop runs each piece of a rule's code in a method of its
+// own (see parserClass), so a local that one piece declares and a later
+// piece in its block names is a field of a frame object, one per rule
+// invocation (_GalopLocals<rule>): its declaration assigns the field, and the
+// code reads and writes the field wherever it names the local. The code may
+// name the rule's arguments bare, the method's parameters in ANTLR's code:
+// those it names are fields of the frame too, set from the context. A
+// predicate checked in the rule sees the rule's locals (_galopCheck);
+// evaluated by prediction (ANTLR's sempred method) it sees none.
+//
+// What galop cannot keep exactly is a problem codeProblems reports: a kept
+// local named inside a function or class (a closure captures the local's
+// binding, which ANTLR's code makes each time its block runs), declared by a
+// destructuring pattern, declared again or named in a type, a local named
+// before its declaration in its block, an assignment to a kept const, a
+// `var` (scoped to ANTLR's whole method) that another piece names or that a
+// repeated piece reads before it sets it, a local function, class or type
+// another piece names, and code galop cannot read.
+
+// ttok is a token of TypeScript code: an identifier or keyword (tIdent), a
+// literal (tLit: a string, number, regular expression or a template's text)
+// or punctuation (tPunct; a template's `${` and the `}` that closes it,
+// "}$"), with its byte offsets in the code, and whether a line break comes
+// before it.
+struct ttok(Kind int, Text string, Start int, End int, NL bool)
+
+val tIdent = 0
+val tLit = 1
+val tPunct = 2
+
+// tsPuncts are the punctuation tokens longer than one character, longest
+// first. `>>` and `>>>` are two and three `>`, which close type arguments.
+val tsPuncts = ArrayOf(">>>=", "...", "===", "!==", "**=", "<<=", ">>=", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=",
+    "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<")
+
+// tsKeywords are JavaScript's reserved words in strict mode code, which no
+// variable can be named.
+val tsKeywords = ArrayOf(
+    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+    "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in", "instanceof", "interface",
+    "let", "new", "null", "package", "private", "protected", "public", "return", "static", "super", "switch", "this", "throw",
+    "true", "try", "typeof", "var", "void", "while", "with", "yield",
+)
+
+// regexAfter are the keywords after which `/` starts a regular expression.
+val regexAfter = ArrayOf("return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await")
+
+// tsAssignOps are the operators that assign to their left operand.
+val tsAssignOps = ArrayOf("=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??=", "++", "--")
+
+func isTsIdentStart(c byte) bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+
+func isTsIdentPart(c byte) bool = isTsIdentStart(c) || (c >= '0' && c <= '9')
+
+func isTsOpen(t string) bool = t == "(" || t == "[" || t == "{" || t == "${"
+
+func isTsClose(t string) bool = t == ")" || t == "]" || t == "}" || t == "}$"
+
+// tsCloser is the token that closes opening bracket t.
+func tsCloser(t string) string = if (t == "(") ")" else if (t == "[") "]" else if (t == "{") "}" else "}$"
+
+// tsQuotedEnd is the offset past the string quoted by q that starts at i, or
+// -1 where it does not end on its line.
+func tsQuotedEnd(b []byte, i int, q byte) int {
+    var j = i + 1
+    for j < b.Size() {
+        val c = b[j]
+        if c == '\\' {
+            j = j + 2
+        } else if c == q {
+            return j + 1
+        } else if c == '\n' || c == '\r' {
+            return -1
+        } else {
+            j = j + 1
+        }
+    }
+    -1
+}
+
+// templateEnd is the offset past a template's text starting at from (after
+// its "`" or after the `}` of a substitution), and whether a substitution
+// (`${`) rather than the template's end ends it; -1 where it does not end.
+func templateEnd(b []byte, from int) Tuple[int, bool] {
+    var j = from
+    for j < b.Size() {
+        val c = b[j]
+        if c == '\\' {
+            j = j + 2
+        } else if c == '`' {
+            return (j + 1, false)
+        } else if c == '$' && j + 1 < b.Size() && b[j + 1] == '{' {
+            return (j + 2, true)
+        } else {
+            j = j + 1
+        }
+    }
+    (-1, false)
+}
+
+// regexEnd is the offset past the regular expression literal, flags
+// included, that starts at i, or -1 where it does not end on its line.
+func regexEnd(b []byte, i int) int {
+    var j = i + 1
+    var inClass = false
+    for j < b.Size() {
+        val c = b[j]
+        if c == '\\' {
+            j = j + 2
+        } else if c == '\n' || c == '\r' {
+            return -1
+        } else if c == '[' {
+            inClass = true
+            j = j + 1
+        } else if c == ']' {
+            inClass = false
+            j = j + 1
+        } else if c == '/' && !inClass {
+            j = j + 1
+            for j < b.Size() && isTsIdentPart(b[j]) {
+                j = j + 1
+            }
+            return j
+        } else {
+            j = j + 1
+        }
+    }
+    -1
+}
+
+// tsNumberEnd is the offset past the number literal that starts at i.
+func tsNumberEnd(b []byte, i int) int {
+    val hex = b[i] == '0' && i + 1 < b.Size() && (b[i + 1] == 'x' || b[i + 1] == 'X')
+    var j = i
+    for j < b.Size() {
+        val c = b[j]
+        if isTsIdentPart(c) || c == '.' {
+            j = j + 1
+        } else if (c == '+' || c == '-') && !hex && (b[j - 1] == 'e' || b[j - 1] == 'E') {
+            j = j + 1
+        } else {
+            break
+        }
+    }
+    j
+}
+
+// regexAllowed says whether a `/` after the tokens out starts a regular
+// expression rather than a division; parenKw says whether the last `)`
+// closed the condition of an `if`, `while`, `for` or `with`.
+func regexAllowed(out Array[ttok], parenKw bool, blockEnd bool) bool = out.LastOption() match {
+    case None() => true
+    case Some(t) if t.Kind == tLit => false
+    case Some(t) if t.Kind == tIdent => regexAfter.Contains(t.Text)
+    case Some(t) if t.Text == ")" => parenKw
+    case Some(t) if t.Text == "}" => blockEnd
+    case Some(t) => !(t.Text == "]" || t.Text == "++" || t.Text == "--")
+}
+
+// blockBrace says whether a `{` after the tokens out opens a block (a
+// statement's, a function's or a class's body) rather than an object
+// literal: after nothing, `;`, `{`, `}`, `)`, `=>`, `else`, `try`,
+// `finally`, `do` or a name.
+func blockBrace(out Array[ttok]) bool = out.LastOption() match {
+    case None() => true
+    case Some(t) if t.Kind == tPunct => ArrayOf(";", "{", "}", ")", "=>").Contains(t.Text)
+    case Some(t) if t.Kind == tIdent => !ArrayOf("return", "typeof", "case", "in", "of", "yield", "await", "throw", "void", "delete", "new", "instanceof").Contains(t.Text)
+    case _ => false
+}
+
+// tsTokens are the tokens of TypeScript code src, comments and white space
+// left out, or None where src has a literal, template or comment that does
+// not end.
+func tsTokens(src string) Option[Array[ttok]] {
+    val b = ToBytes(src)
+    val n = b.Size()
+    var out = EmptyArray[ttok]()
+    // braces are the open `{` (false) and `${` (true); parens the open `(`,
+    // whether each follows `if`, `while`, `for` or `with`.
+    var braces = EmptyArray[bool]()
+    // blocks are the open `{`, whether each opens a block (see blockBrace),
+    // and blockEnd whether the last `}` closed one: a `/` after it starts
+    // a regular expression.
+    var blocks = EmptyArray[bool]()
+    var blockEnd = false
+    var parens = EmptyArray[bool]()
+    var parenKw = false
+    var nl = false
+    var i = 0
+    for i < n {
+        val c = b[i]
+        if c == '\n' || c == '\r' {
+            nl = true
+            i = i + 1
+        } else if c == ' ' || c == '\t' || c == '\f' || c == '\v' {
+            i = i + 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            for i < n && b[i] != '\n' && b[i] != '\r' {
+                i = i + 1
+            }
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            val end = strings.Index(bsub(src, i + 2, n), "*/")
+            if end < 0 {
+                return None[Array[ttok]]()
+            }
+            if strings.ContainsAny(bsub(src, i + 2, i + 2 + end), "\n\r") {
+                nl = true
+            }
+            i = i + 2 + end + 2
+        } else if c == '`' || (c == '}' && braces.LastOption().GetOrElse(false)) {
+            // A template's text, after its "`" or a substitution's end.
+            var from = i
+            if c == '}' {
+                braces = braces.Init()
+                out = out.Append(ttok(tPunct, "}$", i, i + 1, nl))
+                nl = false
+                from = i + 1
+            }
+            val te = templateEnd(b, if (c == '`') i + 1 else i + 1)
+            if te.V1 < 0 {
+                return None[Array[ttok]]()
+            }
+            if te.V2 {
+                out = out.Append(ttok(tLit, bsub(src, from, te.V1 - 2), from, te.V1 - 2, nl)).Append(ttok(tPunct, "${", te.V1 - 2, te.V1, false))
+                braces = braces.Append(true)
+            } else {
+                out = out.Append(ttok(tLit, bsub(src, from, te.V1), from, te.V1, nl))
+            }
+            nl = false
+            i = te.V1
+        } else if c == '"' || c == '\'' {
+            val end = tsQuotedEnd(b, i, c)
+            if end < 0 {
+                return None[Array[ttok]]()
+            }
+            out = out.Append(ttok(tLit, bsub(src, i, end), i, end, nl))
+            nl = false
+            i = end
+        } else if (c >= '0' && c <= '9') || (c == '.' && i + 1 < n && b[i + 1] >= '0' && b[i + 1] <= '9') {
+            val end = tsNumberEnd(b, i)
+            out = out.Append(ttok(tLit, bsub(src, i, end), i, end, nl))
+            nl = false
+            i = end
+        } else if isTsIdentStart(c) || (c == '#' && i + 1 < n && isTsIdentStart(b[i + 1])) {
+            var j = i + 1
+            for j < n && isTsIdentPart(b[j]) {
+                j = j + 1
+            }
+            out = out.Append(ttok(tIdent, bsub(src, i, j), i, j, nl))
+            nl = false
+            i = j
+        } else if c == '/' && regexAllowed(out, parenKw, blockEnd) {
+            val end = regexEnd(b, i)
+            if end < 0 {
+                return None[Array[ttok]]()
+            }
+            out = out.Append(ttok(tLit, bsub(src, i, end), i, end, nl))
+            nl = false
+            i = end
+        } else {
+            val rest = bsub(src, i, n)
+            val long = tsPuncts.Find((p) => strings.HasPrefix(rest, p) && !(p == "?." && i + 2 < n && b[i + 2] >= '0' && b[i + 2] <= '9'))
+            val p = long.GetOrElse(bsub(src, i, i + 1))
+            if p == "{" {
+                braces = braces.Append(false)
+                blocks = blocks.Append(blockBrace(out))
+            } else if p == "}" && braces.NonEmpty() {
+                braces = braces.Init()
+                blockEnd = blocks.LastOption().GetOrElse(true)
+                blocks = blocks.Init()
+            } else if p == "(" {
+                parens = parens.Append(out.LastOption().Exists((t) => t.Kind == tIdent && (t.Text == "if" || t.Text == "while" || t.Text == "for" || t.Text == "with")))
+            } else if p == ")" {
+                parenKw = parens.LastOption().GetOrElse(false)
+                if parens.NonEmpty() {
+                    parens = parens.Init()
+                }
+            }
+            out = out.Append(ttok(tPunct, p, i, i + p.ByteSize(), nl))
+            nl = false
+            i = i + p.ByteSize()
+        }
+    }
+    Some(out)
+}
+
+// tsRead is TypeScript code read: its tokens, each bracket's partner (-1 for
+// other tokens) and the opening bracket each token is in (-1 at the top).
+struct tsRead(Src string, Toks Array[ttok], Pair Array[int], Enc Array[int])
+
+// readTs reads code src, or None where its tokens or brackets do not.
+func readTs(src string) Option[tsRead] = tsTokens(src).FlatMap((ts) => tsPairs(ts).Map((pe) => tsRead(src, ts, pe.V1, pe.V2)))
+
+// tsPairs are the partners and the enclosing brackets of tokens ts (see
+// tsRead), or None where its brackets do not match.
+func tsPairs(ts Array[ttok]) Option[Tuple[Array[int], Array[int]]] {
+    var pair = ArrayTabulate(ts.Size(), (k) => -1)
+    var enc = ArrayTabulate(ts.Size(), (k) => -1)
+    var stack = EmptyArray[int]()
+    var i = 0
+    for i < ts.Size() {
+        val t = ts.Get(i)
+        val top = stack.LastOption().GetOrElse(-1)
+        if t.Kind == tPunct && isTsOpen(t.Text) {
+            enc = enc.Updated(i, top)
+            stack = stack.Append(i)
+        } else if t.Kind == tPunct && isTsClose(t.Text) {
+            if top < 0 || tsCloser(ts.Get(top).Text) != t.Text {
+                return None[Tuple[Array[int], Array[int]]]()
+            }
+            stack = stack.Init()
+            enc = enc.Updated(i, stack.LastOption().GetOrElse(-1))
+            pair = pair.Updated(top, i).Updated(i, top)
+        } else {
+            enc = enc.Updated(i, top)
+        }
+        i = i + 1
+    }
+    if stack.NonEmpty() {
+        return None[Tuple[Array[int], Array[int]]]()
+    }
+    Some((pair, enc))
+}
+
+func (r tsRead) size() int = r.Toks.Size()
+
+// text is the text of token i, or "" past the ends.
+func (r tsRead) text(i int) string = if (i >= 0 && i < r.Toks.Size()) r.Toks.Get(i).Text else ""
+
+// isName says whether token i is an identifier that may name a variable.
+func (r tsRead) isName(i int) bool = r.Toks.GetOption(i).Exists((t) => t.Kind == tIdent && !tsKeywords.Contains(t.Text) && !strings.HasPrefix(t.Text, "#"))
+
+func (r tsRead) isOpenAt(i int) bool = r.Toks.GetOption(i).Exists((t) => t.Kind == tPunct && isTsOpen(t.Text))
+
+func (r tsRead) isCloseAt(i int) bool = r.Toks.GetOption(i).Exists((t) => t.Kind == tPunct && isTsClose(t.Text))
+
+// canEnd says whether token t can end an expression.
+func canEnd(t ttok) bool =
+    (t.Kind == tIdent && (!tsKeywords.Contains(t.Text) || t.Text == "this" || t.Text == "super" || t.Text == "null" || t.Text == "true" || t.Text == "false")) ||
+        t.Kind == tLit || (t.Kind == tPunct && (t.Text == ")" || t.Text == "]" || t.Text == "}" || t.Text == "++" || t.Text == "--"))
+
+// asiBreak says whether JavaScript ends a statement between tokens prev and
+// t, on different lines, where t cannot continue the expression prev ends.
+func asiBreak(prev ttok, t ttok) bool = t.NL && canEnd(prev) && (
+    (t.Kind == tIdent && t.Text != "in" && t.Text != "instanceof") ||
+        (t.Kind == tLit && !strings.HasPrefix(t.Text, "`")) ||
+        (t.Kind == tPunct && (t.Text == "++" || t.Text == "--" || t.Text == "!" || t.Text == "~" || t.Text == "{" || t.Text == "@")))
+
+// angleEnd is the index past the type arguments or parameters `<...>` at i,
+// or -1 where they are not.
+func (r tsRead) angleEnd(i int) int {
+    var depth = 0
+    // A `?` or `:` is a conditional type's only after `extends`.
+    var conditional = false
+    var j = i
+    for j < r.size() {
+        val t = r.Toks.Get(j)
+        if t.Text == "<" {
+            depth = depth + 1
+            j = j + 1
+        } else if t.Text == ">" {
+            depth = depth - 1
+            if depth == 0 {
+                return j + 1
+            }
+            j = j + 1
+        } else if r.isOpenAt(j) && t.Text != "${" {
+            j = r.Pair.Get(j) + 1
+        } else if (t.Text == "?" || t.Text == ":") && t.Kind == tPunct && !conditional {
+            return -1
+        } else if t.Kind == tIdent || t.Kind == tLit || ArrayOf(".", ",", "[", "]", "|", "&", "=>", "?", ":", "...", "-").Contains(t.Text) {
+            if t.Kind == tIdent && t.Text == "extends" {
+                conditional = true
+            }
+            j = j + 1
+        } else {
+            return -1
+        }
+    }
+    -1
+}
+
+// typeArgsAt says whether the `<` at i opens the type arguments of a call
+// (`f<T>(x)`, `new Map<K, V>()`), whose commas do not end an expression.
+func (r tsRead) typeArgsAt(i int) bool {
+    if (r.text(i) != "<" || !r.Toks.GetOption(i - 1).Exists((t) => t.Kind == tIdent && (!tsKeywords.Contains(t.Text) || t.Text == "this"))) {
+        return false
+    }
+    val end = r.angleEnd(i)
+    end > 0 && (r.text(end) == "(" || r.Toks.GetOption(end).Exists((t) => t.Kind == tLit && strings.HasPrefix(t.Text, "`")))
+}
+
+// exprEnd is the index of the token that ends the expression starting at
+// i: a `,` or `;` at its level, the bracket that closes the one it is in, a
+// line break where JavaScript inserts a semicolon, or the end.
+func (r tsRead) exprEnd(i int) int {
+    var j = i
+    for j < r.size() {
+        val t = r.Toks.Get(j)
+        if j > i && asiBreak(r.Toks.Get(j - 1), t) {
+            return j
+        }
+        if r.isOpenAt(j) {
+            j = r.Pair.Get(j) + 1
+        } else if r.isCloseAt(j) || (t.Kind == tPunct && (t.Text == "," || t.Text == ";")) {
+            return j
+        } else if r.typeArgsAt(j) {
+            j = r.angleEnd(j)
+        } else {
+            j = j + 1
+        }
+    }
+    j
+}
+
+// loopBodyEnd is the index of the last token of a for loop's body that
+// starts at i: a block, or an expression statement ended by `;`. None for
+// another statement, whose end galop does not look for.
+func (r tsRead) loopBodyEnd(i int) Option[int] {
+    if i >= r.size() {
+        return None[int]()
+    }
+    if r.text(i) == "{" {
+        return Some(r.Pair.Get(i))
+    }
+    val t = r.Toks.Get(i)
+    if t.Kind != tIdent || tsKeywords.Contains(t.Text) {
+        return None[int]()
+    }
+    val end = r.exprEnd(i)
+    if (end < r.size() && r.text(end) == ";") Some(end) else None[int]()
+}
+
+// arrowEnd is the index of the token that ends an arrow function's
+// expression body starting at i: as exprEnd, or a `:` of the conditional
+// expression the arrow function is in.
+func (r tsRead) arrowEnd(i int) int {
+    var open = 0
+    var j = i
+    for j < r.size() {
+        val t = r.Toks.Get(j)
+        if j > i && asiBreak(r.Toks.Get(j - 1), t) {
+            return j
+        }
+        if r.isOpenAt(j) {
+            j = r.Pair.Get(j) + 1
+        } else if r.isCloseAt(j) || (t.Kind == tPunct && (t.Text == "," || t.Text == ";")) {
+            return j
+        } else if t.Kind == tPunct && t.Text == ":" && open == 0 {
+            return j
+        } else if r.typeArgsAt(j) {
+            j = r.angleEnd(j)
+        } else {
+            if t.Kind == tPunct && t.Text == "?" {
+                open = open + 1
+            } else if t.Kind == tPunct && t.Text == ":" {
+                open = open - 1
+            }
+            j = j + 1
+        }
+    }
+    j
+}
+
+// Type modes of typeEnd: a declaration's or parameter's annotation, an
+// arrow function's return type (which `=>` ends), a function's return type
+// (which its body's `{` ends), and the type after `as` or `satisfies`
+// (which an operator ends).
+val typeAnnot = 0
+val typeArrow = 1
+val typeBody = 2
+val typeAs = 3
+
+// typeOps are the operators that end a type after `as`.
+val typeOps = ArrayOf("+", "-", "*", "/", "%", "**", "&&", "||", "??", "==", "===", "!=", "!==", "<=", ">=", "?", ":", "=>", "instanceof", "in")
+
+// typeEnd is the index past the type starting at i, read in mode (see
+// typeAnnot), or i where there is none.
+func (r tsRead) typeEnd(i int, mode int) int {
+    var angle = 0
+    var j = i
+    for j < r.size() {
+        val t = r.Toks.Get(j)
+        val prev = r.text(j - 1)
+        if j > i && angle == 0 && t.NL && r.Toks.GetOption(j - 1).Exists((p) => canEnd(p) || p.Text == ">") && (t.Kind == tIdent || t.Kind == tLit || t.Text == "[" || t.Text == "(") {
+            return j
+        }
+        if t.Text == "{" && mode == typeBody && angle == 0 && j > i && !ArrayOf("|", "&", "<", ",", ":", "=>", "keyof", "typeof").Contains(prev) {
+            return j
+        }
+        if r.isOpenAt(j) {
+            if t.Text == "${" {
+                return j
+            }
+            j = r.Pair.Get(j) + 1
+        } else if r.isCloseAt(j) {
+            return j
+        } else if t.Text == "<" {
+            angle = angle + 1
+            j = j + 1
+        } else if t.Text == ">" {
+            if angle == 0 {
+                return j
+            }
+            angle = angle - 1
+            j = j + 1
+        } else if angle > 0 {
+            if t.Text == ";" || t.Text == "=" {
+                return j
+            }
+            j = j + 1
+        } else if t.Text == "=" || t.Text == "," || t.Text == ";" {
+            return j
+        } else if t.Text == "=>" && mode == typeArrow {
+            return j
+        } else if mode == typeAs && typeOps.Contains(t.Text) {
+            return j
+        } else {
+            j = j + 1
+        }
+    }
+    j
+}
+
+// tsVar is one variable a declaration declares (Tok its name's token; Name
+// "" for a destructuring pattern), with its type annotation's and
+// initializer's tokens, and its tokens From up to To.
+struct tsVar(Name string, Tok int, Type Option[Tuple[int, int]], Init Option[Tuple[int, int]], From int, To int)
+
+// tsDecl is a `let`, `const` or `var` declaration, tokens Start up to End
+// (its `;` where it has one): its keyword, its variables, the tokens of the
+// names it binds (those in destructuring patterns in Patterns) and of its
+// type annotations.
+struct tsDecl(Kw string, Start int, End int, Vars Array[tsVar], Binders Array[int], Patterns Array[int], Types Array[Tuple[int, int]])
+
+// declAt is the declaration whose keyword is token k, if galop can read it.
+func (r tsRead) declAt(k int) Option[tsDecl] {
+    var vars = EmptyArray[tsVar]()
+    var binders = EmptyArray[int]()
+    var patterns = EmptyArray[int]()
+    var types = EmptyArray[Tuple[int, int]]()
+    var j = k + 1
+    for j < r.size() {
+        val from = j
+        var name = ""
+        var tok = -1
+        if r.isName(j) {
+            name = r.text(j)
+            tok = j
+            binders = binders.Append(j)
+            j = j + 1
+        } else if r.text(j) == "{" || r.text(j) == "[" {
+            val bs = r.patternBinders(j)
+            if bs.IsEmpty() {
+                return None[tsDecl]()
+            }
+            binders = binders.AppendAll(bs.Get())
+            patterns = patterns.AppendAll(bs.Get())
+            j = r.Pair.Get(j) + 1
+        } else {
+            return None[tsDecl]()
+        }
+        if r.text(j) == "!" {
+            j = j + 1
+        }
+        var tpe = None[Tuple[int, int]]()
+        if r.text(j) == ":" {
+            val te = r.typeEnd(j + 1, typeAnnot)
+            if te <= j + 1 {
+                return None[tsDecl]()
+            }
+            tpe = Some((j + 1, te))
+            types = types.Append((j + 1, te))
+            j = te
+        }
+        var init = None[Tuple[int, int]]()
+        if r.text(j) == "=" {
+            val e = r.exprEnd(j + 1)
+            if e <= j + 1 {
+                return None[tsDecl]()
+            }
+            init = Some((j + 1, e))
+            j = e
+        }
+        vars = vars.Append(tsVar(name, tok, tpe, init, from, j))
+        if r.text(j) == "," {
+            j = j + 1
+        } else if r.text(j) == ";" {
+            return Some(tsDecl(r.text(k), k, j, vars, binders, patterns, types))
+        } else if j == r.size() || r.Toks.Get(j).NL || r.isCloseAt(j) || r.text(j) == "of" || r.text(j) == "in" {
+            return Some(tsDecl(r.text(k), k, j - 1, vars, binders, patterns, types))
+        } else {
+            return None[tsDecl]()
+        }
+    }
+    None[tsDecl]()
+}
+
+// elements are the token ranges of the elements of the bracket that opens
+// at open, split at its commas.
+func (r tsRead) elements(open int) Array[Tuple[int, int]] {
+    val close = r.Pair.Get(open)
+    var out = EmptyArray[Tuple[int, int]]()
+    var start = open + 1
+    var j = open + 1
+    for j < close {
+        if r.isOpenAt(j) {
+            j = r.Pair.Get(j) + 1
+        } else if r.text(j) == "," {
+            out = out.Append((start, j))
+            start = j + 1
+            j = j + 1
+        } else {
+            j = j + 1
+        }
+    }
+    if close > start {
+        out = out.Append((start, close))
+    }
+    out
+}
+
+// patternBinders are the tokens of the names the destructuring pattern
+// that opens at open binds, or None where galop cannot read it.
+func (r tsRead) patternBinders(open int) Option[Array[int]] {
+    val obj = r.text(open) == "{"
+    r.elements(open).FoldLeft(Some(EmptyArray[int]()), (acc, el) => acc.FlatMap((out) => {
+        var k = el.V1
+        if r.text(k) == "..." {
+            k = k + 1
+        }
+        if obj && r.text(k + 1) == ":" && r.Toks.GetOption(k).Exists((t) => t.Kind == tIdent || t.Kind == tLit) {
+            k = k + 2
+        } else if obj && r.text(k) == "[" && r.text(r.Pair.Get(k) + 1) == ":" {
+            k = r.Pair.Get(k) + 2
+        }
+        // The target: a name or a pattern, then a default value or nothing.
+        val target = if (r.isName(k)) Some((ArrayOf(k), k + 1))
+            else if (r.text(k) == "{" || r.text(k) == "[") r.patternBinders(k).Map((bs) => (bs, r.Pair.Get(k) + 1))
+            else None[Tuple[Array[int], int]]()
+        target.Filter((t) => t.V2 == el.V2 || r.text(t.V2) == "=").Map((t) => out.AppendAll(t.V1))
+    }))
+}
+
+// tsParams are what parameter lists and functions galop finds in code:
+// the names functions and classes are declared with (Binders), the
+// parameters' names with the tokens they are in scope in (Scoped), the
+// tokens of the parameters' types and of type
+// arguments (Types), the functions, methods and classes, as token ranges
+// [from, to] (Closures; class bodies also in Classes), and whether some code
+// is beyond what galop reads (Unsure).
+struct tsFuncs(Binders Array[int], Scoped Array[Tuple[int, Tuple[int, int]]], Types Array[Tuple[int, int]], Closures Array[Tuple[int, int]], Classes Array[Tuple[int, int]], Unsure bool)
+
+// paramList reads the parameter list that opens at open: its names and the
+// tokens of their types, or None where galop cannot read it.
+func (r tsRead) paramList(open int) Option[Tuple[Array[int], Array[Tuple[int, int]]]] =
+    r.elements(open).FoldLeft(Some((EmptyArray[int](), EmptyArray[Tuple[int, int]]())), (acc, el) => acc.FlatMap((out) => {
+        var k = el.V1
+        for k < el.V2 && ArrayOf("public", "private", "protected", "readonly", "override", "...").Contains(r.text(k)) && k + 1 < el.V2 {
+            k = k + 1
+        }
+        val target = if (r.isName(k)) Some((ArrayOf(k), k + 1))
+            else if (r.text(k) == "this") Some((EmptyArray[int](), k + 1))
+            else if (r.text(k) == "{" || r.text(k) == "[") r.patternBinders(k).Map((bs) => (bs, r.Pair.Get(k) + 1))
+            else None[Tuple[Array[int], int]]()
+        target.FlatMap((t) => {
+            var j = t.V2
+            if r.text(j) == "?" {
+                j = j + 1
+            }
+            var types = out.V2
+            if r.text(j) == ":" {
+                val te = r.typeEnd(j + 1, typeAnnot)
+                types = types.Append((j + 1, te))
+                j = te
+            }
+            if (j == el.V2 || r.text(j) == "=") Some((out.V1.AppendAll(t.V1), types)) else None[Tuple[Array[int], Array[Tuple[int, int]]]]()
+        })
+    }))
+
+// funcs finds the parameter lists and functions of code r, whose
+// declarations' type annotations are the tokens declTypes says.
+func (r tsRead) funcs(declTypes Array[bool], kinds Array[int]) tsFuncs {
+    var binders = EmptyArray[int]()
+    var scoped = EmptyArray[Tuple[int, Tuple[int, int]]]()
+    var types = EmptyArray[Tuple[int, int]]()
+    var closures = EmptyArray[Tuple[int, int]]()
+    var classes = EmptyArray[Tuple[int, int]]()
+    var unsure = false
+    var j = 0
+    for j < r.size() {
+        val t = r.Toks.Get(j)
+        // params is the parameter list found at j, if any, and scope the
+        // tokens its names are in scope in.
+        var params = -1
+        var scope = (-1, -1)
+        if t.Kind == tPunct && t.Text == "=>" && !declTypes.Get(j) {
+            var start = -1
+            var single = -1
+            if r.isName(j - 1) {
+                single = j - 1
+                start = j - 1
+            } else if r.text(j - 1) == ")" {
+                params = r.Pair.Get(j - 1)
+                start = params
+            } else {
+                // A return type: `(a): T => ...`.
+                var k = j - 1
+                var found = -1
+                for k >= 0 && r.Enc.Get(k) == r.Enc.Get(j) {
+                    if r.isCloseAt(k) {
+                        k = r.Pair.Get(k) - 1
+                    } else if r.text(k) == ":" && r.text(k - 1) == ")" {
+                        found = k
+                        break
+                    } else if ArrayOf(";", "=", "=>").Contains(r.text(k)) {
+                        break
+                    } else {
+                        k = k - 1
+                    }
+                }
+                if found > 0 {
+                    params = r.Pair.Get(found - 1)
+                    start = params
+                    types = types.Append((found + 1, j))
+                } else {
+                    unsure = true
+                }
+            }
+            if start >= 0 {
+                if r.text(start - 1) == "async" {
+                    start = start - 1
+                }
+                val end = if (r.text(j + 1) == "{") r.Pair.Get(j + 1) else r.arrowEnd(j + 1) - 1
+                closures = closures.Append((start, end))
+                scope = (start, end)
+                if single >= 0 {
+                    scoped = scoped.Append((single, scope))
+                }
+            }
+        } else if t.Kind == tIdent && t.Text == "function" {
+            var k = j + 1
+            if r.text(k) == "*" {
+                k = k + 1
+            }
+            if r.isName(k) {
+                binders = binders.Append(k)
+                k = k + 1
+            }
+            if r.text(k) == "<" {
+                val e = r.angleEnd(k)
+                if e > k {
+                    types = types.Append((k, e))
+                    k = e
+                }
+            }
+            if r.text(k) == "(" {
+                params = k
+                k = r.Pair.Get(k) + 1
+                if r.text(k) == ":" {
+                    val te = r.typeEnd(k + 1, typeBody)
+                    types = types.Append((k + 1, te))
+                    k = te
+                }
+            }
+            if params >= 0 && r.text(k) == "{" {
+                scope = (if (r.text(j - 1) == "async") j - 1 else j, r.Pair.Get(k))
+                closures = closures.Append(scope)
+            } else {
+                unsure = true
+            }
+        } else if t.Kind == tIdent && t.Text == "class" {
+            if r.isName(j + 1) && r.text(j + 1) != "extends" && r.text(j + 1) != "implements" {
+                binders = binders.Append(j + 1)
+            }
+            var k = j + 1
+            var body = -1
+            for k < r.size() {
+                if r.text(k) == "{" {
+                    body = k
+                    break
+                } else if r.isOpenAt(k) {
+                    k = r.Pair.Get(k) + 1
+                } else if r.isCloseAt(k) || r.text(k) == ";" {
+                    break
+                } else {
+                    k = k + 1
+                }
+            }
+            if body > 0 {
+                closures = closures.Append((j, r.Pair.Get(body)))
+                classes = classes.Append((j, r.Pair.Get(body)))
+            } else {
+                unsure = true
+            }
+        } else if t.Kind == tIdent && t.Text == "catch" && r.text(j + 1) == "(" {
+            params = j + 1
+            if r.text(r.Pair.Get(j + 1) + 1) == "{" {
+                scope = (j + 1, r.Pair.Get(r.Pair.Get(j + 1) + 1))
+            }
+        } else if t.Kind == tPunct && t.Text == "(" && r.Enc.Get(j) >= 0 && kinds.Get(r.Enc.Get(j)) == braceObject && r.methodName(j) {
+            // A method of an object literal.
+            params = j
+            var k = r.Pair.Get(j) + 1
+            if r.text(k) == ":" {
+                k = r.typeEnd(k + 1, typeBody)
+            }
+            if r.text(k) == "{" {
+                scope = (j, r.Pair.Get(k))
+                closures = closures.Append(scope)
+            } else {
+                unsure = true
+            }
+        }
+        if params >= 0 {
+            r.paramList(params) match {
+                case Some(pt) => {
+                    if scope.V1 >= 0 {
+                        scoped = scoped.AppendAll(pt.V1.Map((b) => (b, scope)))
+                    } else {
+                        binders = binders.AppendAll(pt.V1)
+                    }
+                    types = types.AppendAll(pt.V2)
+                }
+                case None() => {
+                    unsure = true
+                }
+            }
+        }
+        j = j + 1
+    }
+    tsFuncs(binders, scoped, types, closures, classes, unsure)
+}
+
+// methodName says whether the `(` at j follows the name of a method of an
+// object literal: a name or computed key at the start of a property, after
+// get, set, async or `*`.
+func (r tsRead) methodName(j int) bool {
+    val name = if (r.text(j - 1) == "]") r.Pair.Get(j - 1) else j - 1
+    if (name < 0 || !(r.Toks.Get(name).Kind == tIdent || r.Toks.Get(name).Kind == tLit || r.text(name) == "[")) {
+        return false
+    }
+    var k = name - 1
+    for ArrayOf("get", "set", "async", "*").Contains(r.text(k)) {
+        k = k - 1
+    }
+    r.text(k) == "{" || r.text(k) == ","
+}
+
+// Brace kinds: a block, an object literal, a class body.
+val braceBlock = 0
+val braceObject = 1
+val braceClass = 2
+
+// braceKinds is the kind of each `{` of code r (braceBlock for other
+// tokens), by the token before it; a first `{` opens a block where the
+// code is statements (stmts), an object where it is an expression.
+func (r tsRead) braceKinds(stmts bool) Array[int] = ArrayTabulate(r.size(), (j) => j).FoldLeft(EmptyArray[int](), (kinds, j) => {
+    val t = r.Toks.Get(j)
+    if (t.Text != "{" || t.Kind != tPunct) kinds.Append(braceBlock)
+    else if (r.classHead(j)) kinds.Append(braceClass)
+    else {
+        val prev = r.Toks.GetOption(j - 1)
+        val kind = prev match {
+            case None() => if (stmts) braceBlock else braceObject
+            case Some(p) if p.Kind == tPunct && ArrayOf(";", "{", "}", ")", "=>").Contains(p.Text) => braceBlock
+            case Some(p) if p.Kind == tPunct && p.Text == ":" => r.colonKind(j - 1, kinds)
+            case Some(p) if p.Kind == tPunct => braceObject
+            case Some(p) if p.Kind == tIdent && ArrayOf("return", "typeof", "case", "in", "of", "yield", "await", "throw", "void", "delete", "new", "instanceof").Contains(p.Text) => braceObject
+            case _ => braceBlock
+        }
+        kinds.Append(kind)
+    }
+})
+
+// classHead says whether the `{` at j opens a class body: `class` comes
+// before it in its expression.
+func (r tsRead) classHead(j int) bool {
+    var k = j - 1
+    for k >= 0 {
+        val t = r.text(k)
+        if r.isCloseAt(k) {
+            k = r.Pair.Get(k) - 1
+        } else if t == "class" {
+            return true
+        } else if r.isOpenAt(k) || ArrayOf(";", "=", "=>", ":", "?", "return").Contains(t) {
+            return false
+        } else {
+            k = k - 1
+        }
+    }
+    false
+}
+
+// colonKind is the kind of a `{` after the `:` at c: an object literal
+// after a property's key or in a conditional expression, a block after a
+// label or a case.
+func (r tsRead) colonKind(c int, kinds Array[int]) int {
+    val enc = r.Enc.Get(c)
+    if (enc >= 0 && r.text(enc) == "{" && kinds.Get(enc) == braceObject) {
+        return braceObject
+    }
+    var k = c - 1
+    for k >= 0 && r.Enc.Get(k) == enc {
+        val t = r.text(k)
+        if r.isCloseAt(k) {
+            k = r.Pair.Get(k) - 1
+        } else if t == "?" {
+            return braceObject
+        } else if t == ";" || t == "case" || t == "default" {
+            return braceBlock
+        } else {
+            k = k - 1
+        }
+    }
+    braceBlock
+}
+
+// Kinds of an identifier's occurrence: a property name after `.`, an
+// object literal's key, a label, a name the code reads or writes, a
+// shorthand property (`{x}`, which reads x), a name a declaration or
+// parameter binds whose scope galop does not know, a name in a type, one
+// galop cannot tell, and a name a parameter or a nested declaration binds in
+// a scope galop knows (see tsPiece's Shadows).
+val occProp = 0
+val occKey = 1
+val occLabel = 2
+val occUse = 3
+val occShort = 4
+val occBinder = 5
+val occType = 6
+val occUnsure = 7
+val occScoped = 8
+
+// tsPiece is a piece of a rule's code read: the code, each token's
+// occurrence kind (for identifiers), the closures and class bodies, the
+// declarations at its top level that galop reads (Decls), the names of those
+// it cannot (Net), the names parameters and nested declarations bind with
+// the tokens they are in scope in (Shadows), the functions, classes and types it declares at its top
+// level, and the `var` declarations outside its functions.
+struct tsPiece(Read tsRead, Occ Array[int], Shadows Array[Tuple[int, Tuple[int, int]]], Closures Array[Tuple[int, int]], Classes Array[Tuple[int, int]], Decls Array[tsDecl], Net Array[string], Types Array[Tuple[string, int]], VarDecls Array[tsDecl], Unsure bool)
+
+// inRanges says whether token i is in one of ranges (from, to exclusive).
+func inRanges(ranges Array[Tuple[int, int]], i int) bool = ranges.Exists((r) => i >= r.V1 && i < r.V2)
+
+// inClosure says whether token i is in one of the closures ([from, to]).
+func inClosure(closures Array[Tuple[int, int]], i int) bool = closures.Exists((r) => i >= r.V1 && i <= r.V2)
+
+// readPiece reads piece code r, whose top level is statements (stmts).
+func readPiece(r tsRead, stmts bool) tsPiece {
+    val kinds = r.braceKinds(stmts)
+    val declKws = ArrayTabulate(r.size(), (j) => j).Filter((j) => r.Toks.Get(j).Kind == tIdent && (r.text(j) == "let" || r.text(j) == "const" || r.text(j) == "var") &&
+        r.text(j - 1) != "." && r.text(j - 1) != "?." && r.text(j + 1) != "enum")
+    val decls = declKws.Map((k) => (k, r.declAt(k)))
+    val read = decls.Collect({ case (_, Some(d)) => d })
+    val declTypes = read.FlatMap(_.Types)
+    val declTypeMarks = ArrayTabulate(r.size(), (j) => inRanges(declTypes, j))
+    val f = r.funcs(declTypeMarks, kinds)
+    // Types after `as` and `satisfies`, type arguments of calls, and type,
+    // interface and enum declarations.
+    val otherTypes = ArrayTabulate(r.size(), (j) => j).FlatMap((j) => {
+        val t = r.text(j)
+        if ((t == "as" || t == "satisfies") && r.Toks.GetOption(j - 1).Exists(canEnd)) ArrayOf((j, r.typeEnd(j + 1, typeAs)))
+        else if (r.typeArgsAt(j)) ArrayOf((j, r.angleEnd(j)))
+        else if (t == "type" && r.isName(j + 1) && (r.text(j + 2) == "=" || r.text(j + 2) == "<") && r.text(j - 1) != ".") {
+            val eq = if (r.text(j + 2) == "<") r.angleEnd(j + 2) else j + 2
+            if (eq > 0 && r.text(eq) == "=") ArrayOf((j, r.typeEnd(eq + 1, typeAnnot))) else ArrayOf((j, r.exprEnd(j)))
+        } else if ((t == "interface" || t == "enum") && r.isName(j + 1)) {
+            val body = ArrayTabulate(r.size() - j, (k) => j + k).Find((k) => r.text(k) == "{")
+            ArrayOf((j, body.Map((b) => r.Pair.Get(b) + 1).GetOrElse(r.size())))
+        } else EmptyArray[Tuple[int, int]]()
+    })
+    val types = declTypes.AppendAll(f.Types).AppendAll(otherTypes)
+    // Declarations galop cannot read: their tokens up to their statement's
+    // end are beyond what it reads.
+    val unread = decls.Collect({ case (k, None()) => (k, r.exprEnd(k)) })
+    val starts = if (stmts) r.statementStarts(kinds) else EmptyArray[int]()
+    val top = read.Filter((d) => starts.Contains(d.Start) && d.Kw != "var")
+    // A nested declaration's names are in scope in its block (a for loop's
+    // with its body), a var's in its function; galop does not know the scope
+    // of another's.
+    val nested = read.Filter((d) => !top.Exists(_.Start == d.Start)).Map((d) => {
+        val e = r.Enc.Get(d.Start)
+        val fn = f.Closures.Filter((c) => d.Start > c.V1 && d.Start < c.V2).SortBy(_.V1).LastOption()
+        val scope = if (d.Kw == "var") fn
+            else if (e >= 0 && r.text(e) == "{") Some((e, r.Pair.Get(e)))
+            else if (e >= 0 && r.text(e) == "(" && r.text(e - 1) == "for") r.loopBodyEnd(r.Pair.Get(e) + 1).Map((end) => (e, end))
+            else None[Tuple[int, int]]()
+        (d, scope)
+    })
+    val shadows = f.Scoped.AppendAll(nested.FlatMap((ds) => ds.V2.Map((sc) => ds.V1.Binders.Map((b) => (b, sc))).GetOrElse(EmptyArray[Tuple[int, Tuple[int, int]]]())))
+    val binders = HashSetFromSlice(top.FlatMap(_.Binders).AppendAll(nested.Filter(_.V2.IsEmpty()).FlatMap(_.V1.Binders)).AppendAll(f.Binders).ToGoSlice())
+    val scopedSet = HashSetFromSlice(shadows.Map(_.V1).ToGoSlice())
+    val occ = ArrayTabulate(r.size(), (j) => r.occurrence(j, kinds, types, binders, scopedSet, unread, f.Unsure))
+    // The names after a let, const or var at the top level that galop did
+    // not read as a declaration's.
+    val net = declKws.Filter((k) => r.Enc.Get(k) < 0 && !top.Exists(_.Start == k) && !read.Exists((d) => d.Start == k && d.Kw == "var" && starts.Contains(k)))
+        .FlatMap((k) => ArrayTabulate(r.exprEnd(k) - k, (i) => k + i).Filter((i) => r.isName(i) && (i == k + 1 || r.text(i - 1) == "," || r.Enc.Get(i) != r.Enc.Get(k))).Map(r.text))
+    val localTypes = starts.Map(r.localTypeAt).Collect({ case Some(nt) => nt })
+    val vars = read.Filter((d) => d.Kw == "var" && !inClosure(f.Closures, d.Start))
+    tsPiece(r, occ, shadows, f.Closures, f.Classes, top, net, localTypes, vars, f.Unsure)
+}
+
+// occurrence is the kind of token j's occurrence (occProp for tokens that
+// are not names; see occUse).
+func (r tsRead) occurrence(j int, kinds Array[int], types Array[Tuple[int, int]], binders HashSet[int], scoped HashSet[int], unread Array[Tuple[int, int]], unsure bool) int {
+    val prev = r.text(j - 1)
+    val next = r.text(j + 1)
+    val enc = r.Enc.Get(j)
+    val inObject = enc >= 0 && r.text(enc) == "{" && kinds.Get(enc) == braceObject
+    val propStart = inObject && (prev == "{" || prev == ",")
+    val modStart = inObject && ArrayOf("get", "set", "async", "*").Contains(prev) && ArrayOf("{", ",").Contains(r.text(j - 2))
+    if (!r.isName(j) || prev == "." || prev == "?.") occProp
+    else if (unsure || unread.Exists((u) => j > u.V1 && j < u.V2)) occUnsure
+    else if (inRanges(types, j) && (next == ":" || next == "?") && ArrayOf("{", ";", ",", "(").Contains(prev)) occKey
+    else if (inRanges(types, j)) occType
+    else if (binders.Contains(j)) occBinder
+    else if (scoped.Contains(j)) occScoped
+    else if ((propStart || modStart) && (next == ":" || next == "(")) occKey
+    else if (propStart && (next == "," || next == "}")) occShort
+    else if (propStart || modStart) occUnsure
+    else if (next == ":" && !inObject && (j == 0 || prev == ";" || prev == "{" || prev == "}")) occLabel
+    else if (prev == "break" || prev == "continue") occLabel
+    else occUse
+}
+
+// statementStarts are the indexes of r's tokens where a statement of its
+// top level may start: the first token, and each after a `;`, after a
+// block's `}` or on a new line where JavaScript ends the statement before.
+func (r tsRead) statementStarts(kinds Array[int]) Array[int] =
+    ArrayTabulate(r.size(), (j) => j).Filter((j) => r.Enc.Get(j) < 0 && (j == 0 || r.endsStatement(j - 1, kinds)))
+
+// endsStatement says whether a statement of the top level ends at token j
+// (see statementStarts).
+func (r tsRead) endsStatement(j int, kinds Array[int]) bool {
+    val prev = r.Toks.Get(j)
+    prev.Text == ";" || (prev.Text == "}" && prev.Kind == tPunct && kinds.Get(r.Pair.Get(j)) != braceObject) || asiBreak(prev, r.Toks.Get(j + 1))
+}
+
+// localTypeAt is the name of the function, class, enum, type or interface
+// declared at statement start s, if one is.
+func (r tsRead) localTypeAt(s int) Option[Tuple[string, int]] {
+    var k = s
+    if r.text(k) == "async" || r.text(k) == "abstract" || r.text(k) == "declare" || (r.text(k) == "const" && r.text(k + 1) == "enum") {
+        k = k + 1
+    }
+    val kw = r.text(k)
+    var name = k + 1
+    if kw == "function" && r.text(name) == "*" {
+        name = name + 1
+    }
+    if (ArrayOf("function", "class", "enum", "interface", "type").Contains(kw) && r.isName(name) && (kw != "type" || r.text(name + 1) == "=" || r.text(name + 1) == "<"))
+        Some((r.text(name), name))
+    else None[Tuple[string, int]]()
+}
+
+// tsDef is a local a rule's code may keep in the frame: a top-level `let` or
+// `const` variable of piece Piece (Tok its name's token), or a rule argument
+// (Piece -1); Field is its field, Type its type there. Pattern says a
+// destructuring pattern declares it, Local that it is a function, class or
+// type.
+struct tsDef(Piece int, Name string, Tok int, Field string, Type string, Const bool, Pattern bool, Local bool)
+
+// tsLocals is how a rule's code keeps its locals across pieces: the frame's
+// fields (name and type), the arguments it starts with (field and the
+// context's member), the pieces' texts that name them, by key, and what it
+// cannot keep.
+struct tsLocals(Fields Array[Tuple[string, string]], Args Array[Tuple[string, string]], Texts HashMap[string, string], Problems Array[string])
+
+// inScope says whether the top-level locals of piece p are in scope in
+// piece q in ANTLR's rule method, before or after their declaration: @init's
+// in all of the code, @after's in all but @init (the try block around the
+// alternatives), another piece's in its block.
+func inScope(p codegen.CodePiece, q codegen.CodePiece) bool =
+    p.Key == "i" || (p.Key == "z" && q.Key != "i") || (q.Key != "i" && q.Key != "z" && codegen.PathWithin(q.Path, p.Path))
+
+// scopeDepth is how deep the block of piece p's top-level locals is.
+func scopeDepth(p codegen.CodePiece) int = if (p.Key == "i") 0 else if (p.Key == "z") 1 else 1 + p.Path.Size()
+
+// tsUse is an occurrence of a name in piece Piece, at token Tok, that reads
+// or writes local Def (its index).
+struct tsUse(Piece int, Tok int, Def int)
+
+// keepTsLocals keeps the locals rule's pieces (ps) declare and later pieces
+// name in a frame object (see the comment at the top of this file), and the
+// rule's arguments (name and type) its pieces name.
+// repeats says which pieces may run more than once in one invocation.
+func keepTsLocals(rule string, ps Array[codegen.CodePiece], repeats Array[bool], args Array[Tuple[string, string]]) tsLocals {
+    val reads = ps.Map((p) => readTs(p.Text))
+    if (reads.Exists(_.IsEmpty())) {
+        return tsLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
+            ArrayOf(s"galop cannot read the code of rule $rule, which ANTLR's parser runs in one method"))
+    }
+    val pcs = ps.ZipWithIndex().Map((pi) => readPiece(reads.Get(pi.V2).Get(), pi.V1.Stmts))
+    // The types the code declares, which a field's type cannot name.
+    val localTypes = pcs.FlatMap((pc) => pc.Types.Map(_.V1)).Distinct()
+    // defs are the arguments, then the pieces' top-level locals.
+    // fieldType is the type of a kept local's field: its declaration's
+    // annotation, unless that names a type the code declares or uses typeof.
+    val fieldType = (pc tsPiece, v tsVar) string => v.Type.Map((tr) => pc.Read.slice(tr.V1, tr.V2))
+        .Filter((ty) => !readTs(ty).Exists((tr) => tr.Toks.Exists((t) => t.Text == "typeof" || localTypes.Contains(t.Text)))).GetOrElse("any")
+    val argDefs = args.Map((a) => tsDef(-1, a.V1, -1, a.V1 + "$a", a.V2, false, false, false))
+    val defs = argDefs.AppendAll(pcs.ZipWithIndex().FlatMap((pi) => {
+        val (pc, p) = pi
+        if (pc.Unsure) EmptyArray[tsDef]()
+        else pc.Decls.FlatMap((d) => d.Vars.Collect({ case v if v.Name != "" =>
+            tsDef(p, v.Name, v.Tok, v.Name + "$" + s"$p", fieldType(pc, v), d.Kw == "const", false, false)
+        }).AppendAll(d.Patterns.Map((b) => tsDef(p, pc.Read.text(b), b, "", "", d.Kw == "const", true, false))))
+            .AppendAll(pc.Types.Map((nt) => tsDef(p, nt.V1, nt.V2, "", "", false, false, true)))
+    }))
+    // resolve is the local a name in piece q, at token j, refers to: the
+    // innermost top-level local in scope, or an argument.
+    val resolve = (q int, j int, name string) => defs.ZipWithIndex()
+        .Filter((di) => di.V1.Name == name && di.V1.Piece >= 0 && inScope(ps.Get(di.V1.Piece), ps.Get(q)))
+        .SortBy((di) => scopeDepth(ps.Get(di.V1.Piece))).LastOption().Map(_.V2)
+        .OrElse(defs.ZipWithIndex().Find((di) => di.V1.Piece < 0 && di.V1.Name == name).Map(_.V2))
+    val uses = pcs.ZipWithIndex().FlatMap((pi) => {
+        val (pc, q) = pi
+        ArrayTabulate(pc.Read.size(), (j) => j).Filter((j) => (pc.Occ.Get(j) == occUse || pc.Occ.Get(j) == occShort) &&
+            !pc.Shadows.Exists((bs) => pc.Read.text(bs.V1) == pc.Read.text(j) && j >= bs.V2.V1 && j <= bs.V2.V2))
+            .Map((j) => resolve(q, j, pc.Read.text(j)).Map((d) => tsUse(q, j, d))).Collect({ case Some(u) => u })
+    })
+    // early says whether use u comes before its local's declaration.
+    val early = (u tsUse) bool => {
+        val d = defs.Get(u.Def)
+        d.Piece >= 0 && (if (d.Piece == u.Piece) u.Tok < d.Tok else ps.Get(d.Piece).Order > ps.Get(u.Piece).Order)
+    }
+    val kept = defs.ZipWithIndex().Map((di) => {
+        val (d, i) = di
+        !d.Pattern && !d.Local && uses.Exists((u) => u.Def == i && (d.Piece < 0 || (u.Piece != d.Piece && !early(u))))
+    })
+    val name = (i int) => defs.Get(i).Name
+    val problems = ArrayOf(
+        uses.Collect({ case u if u.Piece != defs.Get(u.Def).Piece && defs.Get(u.Def).Local =>
+            s"rule $rule's code declares ${name(u.Def)} as a function, class or type in one action and names it in another: galop runs each action in a method of its own" }),
+        uses.Collect({ case u if u.Piece != defs.Get(u.Def).Piece && defs.Get(u.Def).Pattern =>
+            s"rule $rule's code declares ${name(u.Def)} with a destructuring pattern in one action and names it in another: declare it on its own" }),
+        uses.Collect({ case u if (kept.Get(u.Def) || u.Piece != defs.Get(u.Def).Piece) && early(u) =>
+            s"rule $rule's code names ${name(u.Def)} before its declaration in the same block, where ANTLR's parser throws" }),
+        uses.Collect({ case u if kept.Get(u.Def) && defs.Get(u.Def).Piece >= 0 && inClosure(pcs.Get(u.Piece).Closures, u.Tok) =>
+            s"rule $rule's code names ${name(u.Def)} inside a function or class, where galop cannot keep it: galop keeps a local that more than one action names in a field" }),
+        uses.Collect({ case u if kept.Get(u.Def) && inClosure(pcs.Get(u.Piece).Classes, u.Tok) =>
+            s"rule $rule's code names ${name(u.Def)} inside a class, where galop cannot keep it" }),
+        uses.Collect({ case u if kept.Get(u.Def) && defs.Get(u.Def).Const && pcs.Get(u.Piece).Read.assigns(u.Tok) =>
+            s"rule $rule's code assigns const ${name(u.Def)}, which ANTLR's parser rejects" }),
+        // Another occurrence of a kept local's name in its scope, which galop
+        // cannot tell from the local, or a name galop cannot read where a
+        // local is in scope.
+        defs.ZipWithIndex().FlatMap((di) => {
+            val (d, i) = di
+            pcs.ZipWithIndex().Filter((qi) => d.Piece < 0 || inScope(ps.Get(d.Piece), ps.Get(qi.V2))).FlatMap((qi) => {
+                val (pc, q) = qi
+                ArrayTabulate(pc.Read.size(), (j) => j).Collect({
+                    case j if pc.Read.text(j) == d.Name && !defs.Exists((o) => o.Piece == q && o.Tok == j) && (
+                        (kept.Get(i) && (pc.Occ.Get(j) == occBinder || pc.Occ.Get(j) == occType || pc.Occ.Get(j) == occUnsure)) ||
+                            (d.Piece >= 0 && q != d.Piece && pc.Occ.Get(j) == occUnsure)) =>
+                        s"rule $rule's code declares or names ${d.Name} where galop cannot tell it from the local it keeps across actions"
+                })
+            })
+        }),
+        // Two declarations of a name in one block.
+        defs.ZipWithIndex().FlatMap((di) => {
+            val (d, i) = di
+            defs.ZipWithIndex().Collect({
+                case (o, k) if k > i && d.Piece >= 0 && o.Piece >= 0 && o.Name == d.Name && (d.Piece != o.Piece || kept.Get(i) || kept.Get(k)) &&
+                    inScope(ps.Get(d.Piece), ps.Get(o.Piece)) && scopeDepth(ps.Get(d.Piece)) == scopeDepth(ps.Get(o.Piece)) =>
+                    s"rule $rule's code declares ${d.Name} twice in one block"
+            }).AppendAll(if (d.Piece >= 0 && ps.Get(d.Piece).Key == "i" && args.Exists(_.V1 == d.Name)) ArrayOf(s"rule $rule's @init declares its argument ${d.Name} again") else EmptyArray[string]())
+        }),
+        // A var is scoped to ANTLR's whole method.
+        pcs.ZipWithIndex().FlatMap((pi) => {
+            val (pc, p) = pi
+            pc.VarDecls.FlatMap((d) => d.Binders.Collect({
+                case b if varProblem(pc, d, b, repeats.Get(p)) || args.Exists(_.V1 == pc.Read.text(b)) ||
+                    pcs.ZipWithIndex().Exists((qi) => qi.V2 != p && qi.V1.Read.Toks.ZipWithIndex().Exists((tj) => tj.V1.Text == pc.Read.text(b) && qi.V1.Occ.Get(tj.V2) != occProp)) =>
+                    s"rule $rule's code declares var ${pc.Read.text(b)}, which ANTLR's parser shares across the rule's code: declare it with let"
+            }))
+        }),
+        // A name galop cannot read the declaration of, named in its scope.
+        pcs.ZipWithIndex().FlatMap((pi) => {
+            val (pc, p) = pi
+            val net = if (pc.Unsure) pc.Decls.FlatMap(_.Binders.Map(pc.Read.text)).AppendAll(pc.Net) else pc.Net
+            net.Filter((n) => pcs.ZipWithIndex().Exists((qi) => qi.V2 != p && inScope(ps.Get(p), ps.Get(qi.V2)) &&
+                qi.V1.Read.Toks.ZipWithIndex().Exists((tj) => tj.V1.Text == n && qi.V1.Occ.Get(tj.V2) != occProp)))
+                .Map((n) => s"galop cannot read the declaration of local $n in rule $rule's code, which another action names")
+        }),
+    ).FlatMap((a) => a).Distinct()
+    val keptDefs = defs.ZipWithIndex().Filter((di) => kept.Get(di.V2))
+    val texts = pcs.ZipWithIndex().FoldLeft(EmptyHashMap[string, string](), (m, pi) => {
+        val (pc, q) = pi
+        val own = uses.Filter((u) => u.Piece == q && kept.Get(u.Def) && !early(u))
+        val decls = keptDefs.Collect({ case (d, _) if d.Piece == q => d })
+        if (own.IsEmpty() && decls.IsEmpty()) m else m.Put(ps.Get(q).Key, rewriteTs(pc, own, defs, decls))
+    })
+    tsLocals(keptDefs.Map((di) => (di.V1.Field, di.V1.Type)), keptDefs.Collect({ case (d, _) if d.Piece < 0 => (d.Field, d.Name) }), texts, problems)
+}
+
+// varProblem says whether var binder b of declaration d in piece pc may
+// read a value an earlier run of the piece left, which ANTLR's method keeps
+// and galop's does not: the piece repeats, and the name's first occurrence
+// in it is not its declaration at the piece's top level that sets it.
+func varProblem(pc tsPiece, d tsDecl, b int, repeats bool) bool {
+    val r = pc.Read
+    val first = ArrayTabulate(r.size(), (j) => j).Find((j) => r.text(j) == r.text(b) && pc.Occ.Get(j) != occProp)
+    val forHead = r.text(d.Start - 1) == "(" && r.text(d.Start - 2) == "for" && r.Enc.Get(d.Start - 2) < 0
+    val sets = (r.Enc.Get(d.Start) < 0 && d.Vars.Exists((v) => v.Tok == b && v.Init.IsDefined())) || forHead
+    repeats && !(first.Exists(_ == b) && sets)
+}
+
+// assigns says whether the name at token j is assigned: before an
+// assignment operator, after `++` or `--`, as a for-in or for-of loop's
+// variable, or in a destructuring assignment's pattern.
+func (r tsRead) assigns(j int) bool {
+    val next = r.text(j + 1)
+    val enc = r.Enc.Get(j)
+    tsAssignOps.Contains(next) || r.text(j - 1) == "++" || r.text(j - 1) == "--" ||
+        ((next == "of" || next == "in") && enc >= 0 && r.text(enc - 1) == "for") || r.inPattern(enc)
+}
+
+// inPattern says whether the bracket at enc is an array or object pattern
+// that is assigned to, or nested in one (`[[x]] = ...`).
+func (r tsRead) inPattern(enc int) bool =
+    enc >= 0 && (r.text(enc) == "[" || r.text(enc) == "{") && (r.text(r.Pair.Get(enc) + 1) == "=" || r.inPattern(r.Enc.Get(enc)))
+
+// slice is the code of tokens from up to to (exclusive).
+func (r tsRead) slice(from int, to int) string =
+    if (to <= from) "" else bsub(r.Src, r.Toks.Get(from).Start, r.Toks.Get(to - 1).End)
+
+// rewriteTs is piece pc with the kept locals it declares (own) assigned to
+// their fields and each of uses naming its local's field.
+func rewriteTs(pc tsPiece, uses Array[tsUse], defs Array[tsDef], own Array[tsDef]) string {
+    val r = pc.Read
+    val field = HashMapFromSlice(uses.Map((u) => (u.Tok, defs.Get(u.Def).Field)).ToGoSlice())
+    // tok is token i's text with a kept local's field for its name.
+    val tok = (i int) => field.Get(i) match {
+        case Some(f) if pc.Occ.Get(i) == occShort => s"${r.text(i)}: _galopF.$f"
+        case Some(f) => "_galopF." + f
+        case None() => r.slice(i, i + 1)
+    }
+    // text is tokens from up to to, with the code between them as it is.
+    val text = (from int, to int) => ArrayTabulate(to - from, (k) => from + k).FoldLeft("", (out, i) => {
+        val gap = if (i + 1 < to) bsub(r.Src, r.Toks.Get(i).End, r.Toks.Get(i + 1).Start) else ""
+        out + tok(i) + gap
+    })
+    if (r.size() == 0) {
+        return r.Src
+    }
+    val keptDecls = pc.Decls.Filter((d) => d.Vars.Exists((v) => own.Exists(_.Tok == v.Tok)))
+    var out = bsub(r.Src, 0, r.Toks.Get(0).Start)
+    var i = 0
+    for i < r.size() {
+        val last = keptDecls.Find(_.Start == i) match {
+            case Some(d) => {
+                out = out + d.Vars.Map((v) => own.Find(_.Tok == v.Tok) match {
+                    case Some(k) => "_galopF." + k.Field + " = " + v.Init.Map((ir) => text(ir.V1, ir.V2)).GetOrElse("undefined!") + ";"
+                    case None() => d.Kw + " " + text(v.From, v.To) + ";"
+                }).MkString(" ")
+                d.End
+            }
+            case None() => {
+                out = out + tok(i)
+                i
+            }
+        }
+        val gapEnd = if (last + 1 < r.size()) r.Toks.Get(last + 1).Start else r.Src.ByteSize()
+        out = out + bsub(r.Src, r.Toks.Get(last).End, gapEnd)
+        i = last + 1
+    }
+    out
+}
+
+// bsub is s from byte from up to byte to.
+func bsub(s string, from int, to int) string = ToString(Slice(ToBytes(s), from, to))

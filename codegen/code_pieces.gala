@@ -1,0 +1,191 @@
+package codegen
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/g4"
+)
+
+// Pieces of a rule's code. ANTLR's Java and TypeScript targets run a rule's
+// code in the rule's method: @init at its top, each action, predicate check,
+// fail option and call's arguments where its element is, in the block of its
+// outer alternative or of the subrule alternative it is in, and @after once
+// the alternative ends. A target whose parser runs each piece in a method of
+// its own reads the pieces with their places (Order and Path) to work out
+// which locals one piece declares and a later one names.
+
+// CodePiece is one piece of a rule's code as ANTLR's rule method runs it:
+// its key (@init "i", action "a<n>", predicate checked in the rule "p<k>",
+// fail option "f<k>", call arguments "c<state>", @after "z"), its place in
+// the source (Order: its node; @init's -1, @after's 1 << 30) and the
+// alternative blocks around it (Path, see NodePaths; @init's is empty,
+// @after's [-1]), whether it is statements, which may declare locals, and
+// its text in the target's language.
+struct CodePiece(Key string, Order int, Path Array[int], Stmts bool, Text string)
+
+// VisibleIn says whether the locals piece p declares at its top level are in
+// scope in piece q in a Java rule method: q comes later, and p is @init or
+// q is in p's block and is not @after.
+func VisibleIn(p CodePiece, q CodePiece) bool =
+    p.Stmts && q.Order > p.Order && (p.Key == "i" || (q.Key != "z" && PathWithin(q.Path, p.Path)))
+
+// PathWithin says whether path q is in the block of path p: p is a prefix
+// of q.
+func PathWithin(q Array[int], p Array[int]) bool =
+    q.Size() >= p.Size() && q.Take(p.Size()).Zip(p).ForAll((t) => t.V1 == t.V2)
+
+// NodePaths is, for each element of r in Nodes order, the alternative
+// blocks around it: its outer alternative's index, then, for each block it
+// is in, the block's node and its alternative's index ((node + 1) * 65536 +
+// alternative).
+func NodePaths(r g4.Rule) Array[Array[int]] =
+    r.Alts.ZipWithIndex().FoldLeft(EmptyArray[Array[int]](), (acc, ai) => altPaths(acc, ai.V1, ArrayOf(ai.V2)))
+
+func altPaths(acc Array[Array[int]], a g4.Alt, path Array[int]) Array[Array[int]] =
+    a.Elements.FoldLeft(acc, (out, el) => elementPaths(out, el, path))
+
+func elementPaths(acc Array[Array[int]], e g4.Element, path Array[int]) Array[Array[int]] {
+    val n = acc.Size()
+    val withSelf = acc.Append(path)
+    e match {
+        case g4.Block(alts) => alts.ZipWithIndex().FoldLeft(withSelf, (out, ai) => altPaths(out, ai.V1, path.Append((n + 1) * 65536 + ai.V2)))
+        case g4.Repeat(inner, _) => elementPaths(withSelf, inner, path)
+        case g4.Labeled(_, _, inner) => elementPaths(withSelf, inner, path)
+        case g4.Not(inner) => elementPaths(withSelf, inner, path)
+        case _ => withSelf
+    }
+}
+
+// NodeLoops says, for each element of r in Nodes order, whether it is in a
+// loop of the rule (a `*` or `+` subrule), where its code may run more than
+// once in one invocation of the rule.
+func NodeLoops(r g4.Rule) Array[bool] =
+    r.Alts.FoldLeft(EmptyArray[bool](), (acc, a) => altLoops(acc, a, false))
+
+func altLoops(acc Array[bool], a g4.Alt, loop bool) Array[bool] =
+    a.Elements.FoldLeft(acc, (out, el) => elementLoops(out, el, loop))
+
+func elementLoops(acc Array[bool], e g4.Element, loop bool) Array[bool] {
+    val withSelf = acc.Append(loop)
+    e match {
+        case g4.Block(alts) => alts.FoldLeft(withSelf, (out, a) => altLoops(out, a, loop))
+        case g4.Repeat(inner, q) => elementLoops(withSelf, inner, loop || (q match {
+            case g4.Optional(_) => false
+            case _ => true
+        }))
+        case g4.Labeled(_, _, inner) => elementLoops(withSelf, inner, loop)
+        case g4.Not(inner) => elementLoops(withSelf, inner, loop)
+        case _ => withSelf
+    }
+}
+
+// CodeNode is a piece of code of an outer alternative, its number among the
+// network's code of its kind, and the node of the rule it is at.
+struct CodeNode(Site atn.CodeSite, Number int, Node int)
+
+// SitesAt pairs the code sites of rule (its index; r is its grammar rule),
+// with their numbers, with the nodes of r's elements that are code of the
+// same kind (isKind): the sites of an outer alternative, in the order the
+// network was built, are its such nodes in source order. It is None where
+// the counts differ.
+func SitesAt(r g4.Rule, rule int, sites Array[Tuple[atn.CodeSite, int]], isKind func(g4.Element) bool) Option[Array[CodeNode]] {
+    val located = r.Located()
+    val starts = g4.AltStarts(r.Alts, 0).Append(r.Nodes().Size())
+    val perAlt = ArrayTabulate(r.Alts.Size(), (alt) => {
+        val nodes = ArrayTabulate(starts.Get(alt + 1) - starts.Get(alt), (k) => starts.Get(alt) + k).Filter((n) => isKind(located.Get(n).Element))
+        val own = sites.Filter((sn) => sn.V1.Rule == rule && sn.V1.Alt == alt)
+        When(nodes.Size() == own.Size(), own.Zip(nodes).Map((t) => CodeNode(t.V1.V1, t.V1.V2, t.V2)))
+    })
+    val total = sites.Count((sn) => sn.V1.Rule == rule)
+    When(perAlt.ForAll(_.IsDefined()) && perAlt.FoldLeft(0, (n, o) => n + o.Get().Size()) == total, perAlt.FlatMap(_.Get()))
+}
+
+// IsAction says whether el is an embedded action.
+func IsAction(el g4.Element) bool = el match {
+    case g4.Action(_) => true
+    case _ => false
+}
+
+// IsPredicate says whether el is a semantic predicate.
+func IsPredicate(el g4.Element) bool = el match {
+    case g4.Predicate(_) => true
+    case _ => false
+}
+
+// NumberedCodes are the code sites of a's actions (predicate false) or
+// predicates, with their numbers.
+func NumberedCodes(a atn.ATN, predicate bool) Array[Tuple[atn.CodeSite, int]] = a.Codes.Filter(_.Predicate == predicate).ZipWithIndex()
+
+// FailCode is the code of a fail option's value, where it is code (`{...}`)
+// rather than a string.
+func FailCode(fail Option[string]) Option[string] = fail.Filter((v) => !strings.HasPrefix(v, "'")).Map((v) => strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
+
+// ArgCall is a rule call written with arguments: the state its transition
+// leaves, the calling rule and outer alternative, its node and the
+// arguments.
+struct ArgCall(State int, Rule int, Alt int, Node int, Args g4.ArgAction)
+
+// ArgCalls pairs each call written with arguments with its state, as the Go
+// target's callSites does: the calls of each outer alternative, in source
+// order, are its rule call states in the order they were built (a binary or
+// suffix alternative of a left-recursive rule drops its leading call).
+// grammarRule is the grammar rule of a rule index.
+func ArgCalls(parser atn.ATN, rules Array[atn.RuleIR], grammarRule func(int) g4.Rule) Array[ArgCall] = rules.FlatMap((ir) => {
+    val r = grammarRule(ir.Index)
+    val calls = parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
+        case atn.RuleCall(_, _, _) => true
+        case _ => false
+    }))
+    val located = r.Located()
+    val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
+    val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
+    r.Alts.ZipWithIndex().FlatMap((ai) => {
+        val nodes = ArrayTabulate(sizes.Get(ai.V2), (k) => starts.Get(ai.V2) + k)
+        val dropped = ir.Rewrite.IsDefined() && ai.V1.Elements.HeadOption().Exists((h) => g4.ElementNodes(h).Exists((n) => n match {
+            case g4.RuleRef(name) => name == r.Name
+            case _ => false
+        }))
+        val refs = nodes.Filter((n) => located.Get(n).Element match {
+            case g4.RuleRef(_) => true
+            case _ => false
+        }).Drop(if (dropped) 1 else 0)
+        val states = calls.Filter((st) => parser.OuterAlts.Get(st.Id) == ai.V2)
+        refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => ArgCall(st.Id, ir.Index, ai.V2, n, r.ArgsOf(n).Get()) })
+    })
+})
+
+// PieceCode translates the code of a rule's pieces to the target's language:
+// a rule action's body (@init, @after), code at a site, and a call's
+// arguments.
+struct PieceCode(Named func(string) string, Site func(atn.CodeSite, string) string, Call func(ArgCall) string)
+
+// RulePieces are the pieces of code of rule (its index; r is its grammar
+// rule), as ANTLR's rule method runs them, translated by code: @init, each
+// action, each predicate and its fail option's code, the arguments of each
+// of calls of the rule, and @after. It is None where the network's actions
+// or predicates of the rule cannot be placed at r's elements (see SitesAt).
+func RulePieces(r g4.Rule, rule int, parser atn.ATN, calls Array[ArgCall], code PieceCode) Option[Array[CodePiece]] =
+    (SitesAt(r, rule, NumberedCodes(parser, false), IsAction), SitesAt(r, rule, NumberedCodes(parser, true), IsPredicate)) match {
+        case (Some(actions), Some(preds)) => Some(placedPieces(r, rule, actions, preds, calls, code))
+        case _ => None[Array[CodePiece]]()
+    }
+
+func placedPieces(r g4.Rule, rule int, actions Array[CodeNode], preds Array[CodeNode], calls Array[ArgCall], code PieceCode) Array[CodePiece] {
+    val paths = NodePaths(r)
+    val named = (name string, key string, order int, path Array[int]) =>
+        r.Actions().Find(_.Name == name).Map((act) => CodePiece(key, order, path, true, code.Named(act.Body)))
+    val acts = actions.Map((s) => CodePiece(s"a${s.Number}", s.Node, paths.Get(s.Node), true, code.Site(s.Site, s.Site.Body)))
+    val checks = preds.FlatMap((s) => {
+        val check = CodePiece(s"p${s.Number}", s.Node, paths.Get(s.Node), false, code.Site(s.Site, s.Site.Body))
+        val fail = FailCode(r.OptionsOf(s.Node).FlatMap((o) => o.Options.Find(_.Name == "fail")).Map(_.Value))
+            .Map((f) => CodePiece(s"f${s.Number}", s.Node, paths.Get(s.Node), false, code.Site(s.Site, f)))
+        ArrayOf(Some(check), fail).Collect({ case Some(p) => p })
+    })
+    val args = calls.Collect({ case k if k.Rule == rule => CodePiece(s"c${k.State}", k.Node, paths.Get(k.Node), false, code.Call(k)) })
+    ArrayOf(named("init", "i", -1, EmptyArray[int]())).Collect({ case Some(p) => p })
+        .AppendAll(acts).AppendAll(checks).AppendAll(args)
+        .AppendAll(ArrayOf(named("after", "z", 1 << 30, ArrayOf(-1))).Collect({ case Some(p) => p }))
+}

@@ -1823,6 +1823,47 @@ compile with type checks); the parser has `tokenStream` and
 `<fail='...'>` message is the text ANTLR's template writes for it, its
 escapes kept as text (`too\tsmall`), as in ANTLR.
 
+**Local variables (TypeScript).** As in Java (see below), ANTLR runs a
+rule's code in the rule's method: a `let` or `const` that an action
+declares is in scope in the code after it, in the same alternative or in a
+subrule inside it, `@init`'s in all of the rule's code, and the code may
+name the rule's arguments bare (`n` for `$n`). galop runs each piece of
+code in a method of its own (`_galopAction`, `_galopInit`, `_galopAfter`,
+`_galopContext` for a call's arguments, `_galopCheck` for a predicate
+checked in the rule and `_galopFail` for its fail option). A local that one
+piece declares and a later piece in its scope names, and an argument the
+code names bare, is a field of a frame object, one per rule invocation
+(`_GalopLocals<rule>`, its fields typed as the declaration's annotation,
+or `any`): galop reads the code's tokens (strings, template literals with
+their substitutions, regular expressions told from divisions, comments),
+its declaration assigns the field, and the code reads and writes the field
+wherever it names the local, a shorthand property `{x}` as `{x: ...}`. A
+name that a parameter, a nested block's `let` or a `for` loop's binds in a
+scope galop finds is that name, not the field. A predicate evaluated by
+prediction runs in `_galopSempred`, where it sees the members and not the
+rule's locals, as in ANTLR's `sempred` method. **Rejected** (error 505,
+the module throws and galop warns 509): a kept local or an argument named
+inside a function or a class (galop's field is read when the function
+runs, where JavaScript reads the binding the function closes over, which
+ANTLR's method makes anew for each block it runs), a kept local's name
+where galop cannot tell which binding it is (a parameter or nested
+declaration whose scope galop does not find, `typeof x` in a type), a name
+used before its `let` in the same block (ANTLR's parser throws there; its
+`@after` runs in an enclosing block, so naming `@after`'s local in an
+action is rejected too), a kept `const` assigned, a kept local declared with
+a destructuring pattern, twice in one block, or by `@init` with an
+argument's name, a `var` that more than one piece names (JavaScript's
+`var` is in scope in the whole method), a local function, class or type
+that a later piece names, and code galop cannot tokenize or a declaration
+it cannot read whose name a later piece names. Code without such locals
+runs as before. `differential/typescript`'s `Code.g4` keeps locals and
+arguments this way, and a generator of rules that mix strings, templates,
+regular expressions and divisions, comments, arrow and function
+expressions, generic, array, union and function types, object literals and
+shadowing checked galop against ANTLR, `tsc --strict` and node on 190
+grammars of three rules and a left-recursive one: each grammar galop
+accepted gave ANTLR's trace, and each it rejected had a construct above.
+
 A grammar may have code in its lexer rules too: the native lexer runs it
 (see [actions and predicates in lexer
 rules](#actions-and-predicates-in-lexer-rules)),
@@ -1831,7 +1872,7 @@ parser.
 
 `differential/typescript` compares it with ANTLR's TypeScript target on
 `Code.g4`, a grammar with every kind of reference, actions that record
-what they see, `notifyErrorListeners`, lexer code (an action that rewrites
+what they see, locals shared across actions, `notifyErrorListeners`, lexer code (an action that rewrites
 a token's text and type, a predicate on the column), and predicates of
 every kind (on
 members, the next tokens, attributes and state that actions change, with

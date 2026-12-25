@@ -87,6 +87,20 @@ lists every merged pull request.
   the lexer's are kept, and the parser's that ANTLR only looks for after
   its rewrite, such as missing rule arguments or unknown attribute
   references, are left out, as ANTLR leaves them out.
+- **Fixed:** in the TypeScript target's native flavor, a local variable that
+  one action of a parser rule declares (`{ let x = 1; } A { tr(x); }`) is
+  now in scope in the code after it, as in ANTLR's rule method: later
+  actions, a predicate checked in the rule, its fail option, a call's
+  arguments and `@after`, and `@init`'s in all of the rule's code; the code
+  may name the rule's arguments bare (`n` for `$n`). galop used to run each
+  action in a method of its own, where such a name was the `@header`'s or
+  the module's (`x=5` where ANTLR prints `x=1`), or did not compile. Such a
+  local named inside a function or a class, declared with `var` or a
+  destructuring pattern, a `const` assigned, or a local galop cannot tell
+  from another binding of its name is error 505 (the module throws when
+  imported, with warning 509), never a silent difference (see the design).
+  Grammars without code in parser rules generate the same module as
+  before.
 
 ## 0.18.0
 
