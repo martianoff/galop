@@ -5,6 +5,11 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the native TypeScript and Python parsers of a grammar with
+  predicates no longer grow without bound in full-context prediction: the
+  set of call stacks whose prediction collects a predicate holds at most
+  4,096, as the other prediction caches do, and is emptied when full (as
+  the Java parser's is).
 - **Added:** the Java target's native parser runs code in parser rules:
   embedded actions, semantic predicates, rule arguments, return values,
   locals, `@init`, `@after`, `@header` and `@members`, as ANTLR's Java
