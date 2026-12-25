@@ -7,7 +7,6 @@ import (
 
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
-    "github.com/martianoff/galop/diag"
     "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/lexgen"
 )
@@ -121,18 +120,19 @@ func parserFile(in codegen.Input, opts codegen.Options, lexerClass string) Array
             analysis = an,
             listener = opts.Listener,
             visitor = opts.Visitor,
+            code = if (HasCode(in.Grammar, p)) Some(in.Grammar) else None[g4.Grammar](),
         ))))
         case _ => EmptyArray[codegen.OutputFile]()
     }
 
-// Check lists what Generate rejects: in the native flavor, code in the
-// parser's rules (embedded actions, semantic predicates, rule arguments,
-// return values, locals, @init and @after); what the lexer uses that
-// galop's lexers do not support (lexgen.Problems); a parser grammar without
-// the tokenVocab option; and names the parser class would declare twice
-// (apiClashes). Both flavors' lexers run the lexer's code and extend its
-// superclass. The antlr flavor checks only the lexer: its parser of a
-// grammar with code is ANTLR's.
+// Check lists what Generate rejects: in the native flavor, what a grammar
+// with code in its parser rules has that its parser cannot run as ANTLR's
+// does (codeProblems); what the lexer uses that galop's lexers do not
+// support (lexgen.Problems); a parser grammar without the tokenVocab option;
+// and names the parser class would declare twice (apiClashes). Both
+// flavors' lexers run the lexer's code and extend its superclass. The antlr
+// flavor checks only the lexer: its parser of a grammar with code is
+// ANTLR's.
 func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
     if (!antlrFlavor(opts)) nativeCheck(g, c, opts)
     else if (c.Lexer.IsDefined()) lexgen.Problems(c, g.Channels, opts)
@@ -140,10 +140,9 @@ func (t javaTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Ar
 
 // nativeCheck is Check for the native flavor.
 func nativeCheck(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
-    val code = parserCodeRules(g, c)
-    val clashes = if (c.Parser.IsDefined()) apiClashes(c, opts) else EmptyArray[string]()
-    if (code.NonEmpty()) ArrayOf(actionsUnsupported(code))
-    else c.Lexer match {
+    val code = c.Parser.Filter((p) => HasCode(g, p)).Map((_) => codeProblems(g, c.Vocab, c.Rules)).GetOrElse(EmptyArray[string]())
+    val clashes = if (c.Parser.IsDefined()) code.AppendAll(apiClashes(c, opts)) else EmptyArray[string]()
+    c.Lexer match {
         case Some(_) => lexgen.Problems(c, g.Channels, opts).AppendAll(clashes)
         case None() if vocabLexerClass(g).IsEmpty() => ArrayOf(noVocab)
         case None() => clashes
@@ -169,11 +168,6 @@ func isCode(s atn.Step) bool = s match {
     case atn.CheckPredicate(_, _) => true
     case _ => false
 }
-
-// actionsUnsupported is the native flavor's error for parser rules with
-// code (see parserCodeRules): diag.Unsupported's message (error 500).
-func actionsUnsupported(rules Array[string]) string =
-    diag.Unsupported.New(s"embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules ${rules.MkString(", ")})").Message
 
 // entryClashes says which rules would get entry methods of the same name:
 // rule x's are parseX and parseXWithRecovery, so rules x and xWithRecovery

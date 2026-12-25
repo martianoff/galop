@@ -18,6 +18,14 @@ package java
 // (_DISPLAY), as its error messages do; and "no viable alternative", whose
 // message lexes no further than the offending token (the JavaScript runtime
 // lexes the whole input for it, and so reports every lexer error first).
+//
+// In the parser of a grammar with code, the walk is the whole parse, and
+// runs the code where ANTLR's generated code runs it: it builds ANTLR's
+// contexts (ctxs) beside its own tree, as ANTLR's parser builds them, and
+// calls the generated parser class (p) for actions, predicates, @init,
+// @after, the contexts of rule calls and labels. Lines marked /*P*/ are only
+// in that parser, and lines marked /*p*/ only in the others (see variant in
+// java/code_emit.gala).
 val recoveryTemplate = `
   // _Frame is a rule being parsed: its rule, invoking state, first token,
   // the start of its kids and of its labels, its serial (its node's index in
@@ -32,6 +40,10 @@ val recoveryTemplate = `
     int serial;
     int alt;
     int[] iter;
+/*P*/    // parent and parentState are ANTLR's _parentctx and _parentState: the
+/*P*/    // caller's context and the state it called from.
+/*P*/    ParserRuleContext parent;
+/*P*/    int parentState = -1;
 
     _Frame(int rule, int invoking, int start, int kids, int labs, int serial, int alt) {
       this.rule = rule;
@@ -56,6 +68,8 @@ val recoveryTemplate = `
     final int serial;
     final int kids;
     final int lexed;
+/*P*/    // tok is the offending token of an error the code reported.
+/*P*/    Token tok;
 
     _Err(int at, String msg, int start, int read, int serial, int kids, int lexed) {
       this.at = at;
@@ -115,12 +129,116 @@ val recoveryTemplate = `
     // ended before they made a context (see Tree.openIterations), four
     // numbers each: serial, kids, errors, lexer points.
     final _Ints iters = new _Ints(4);
+/*P*/    // p runs the grammar's code; ctxs are ANTLR's contexts of the rules
+/*P*/    // being parsed, innermost last (p._ctx is the last), and rootCtx the
+/*P*/    // entry rule's once it is done. stopFirst stops the parse at the first
+/*P*/    // syntax error, which it throws as a ParseError. at, while prediction
+/*P*/    // evaluates a predicate, is where ANTLR's token stream is then (-1
+/*P*/    // otherwise). matchedEOF is ANTLR's parser's: whether a match took EOF,
+/*P*/    // which then ends every context exitRule ends.
+/*P*/    final @CLASS@ p;
+/*P*/    final ArrayList<ParserRuleContext> ctxs = new ArrayList<>();
+/*P*/    ParserRuleContext rootCtx;
+/*P*/    boolean stopFirst;
+/*P*/    int at = -1;
+/*P*/    boolean matchedEOF;
 
-    _Recovery(@LEXER@.Tokens ts) {
-      super(ts);
+/*p*/    _Recovery(@LEXER@.Tokens ts) {
+/*p*/      super(ts);
+/*P*/    _Recovery(@LEXER@.Tokens ts, @CLASS@ p) {
+/*P*/      super(ts);
+/*P*/      this.p = p;
       kidStart.add(0);
       lexAt = ts.errorAt;
     }
+/*P*/
+/*P*/    ParserRuleContext _top() {
+/*P*/      return ctxs.get(ctxs.size() - 1);
+/*P*/    }
+/*P*/
+/*P*/    // _setTop makes ctx the context of the rule being parsed.
+/*P*/    void _setTop(ParserRuleContext ctx) {
+/*P*/      ctxs.set(ctxs.size() - 1, ctx);
+/*P*/      p._ctx = ctx;
+/*P*/    }
+/*P*/
+/*P*/    // _read notes that the code read token j, as ANTLR's token stream reads
+/*P*/    // ahead (and lexes, reporting the lexer's errors on the way).
+/*P*/    void _read(int j) {
+/*P*/      if (j > peek) {
+/*P*/        peek = j;
+/*P*/        if (lexI < lexAt.length) {
+/*P*/          _reachLex(j, 0);
+/*P*/        }
+/*P*/      }
+/*P*/    }
+/*P*/
+/*P*/    // _evalPred evaluates predicate k for prediction, with ANTLR's token
+/*P*/    // stream at token at, in the context of the rule being parsed if the
+/*P*/    // predicate reads attributes (ANTLR's isCtxDependent), or none.
+/*P*/    @Override
+/*P*/    boolean _evalPred(int k, int at) {
+/*P*/      int saved = this.at;
+/*P*/      this.at = at;
+/*P*/      try {
+/*P*/        return p._galopSempred(k, _PRED_CTXDEP[k] != 0 ? _top() : null);
+/*P*/      } finally {
+/*P*/        this.at = saved;
+/*P*/      }
+/*P*/    }
+/*P*/
+/*P*/    // _codePrec is the precedence ANTLR's parser has on top of its stack:
+/*P*/    // that of the innermost left-recursive rule being parsed, or 0.
+/*P*/    int _codePrec() {
+/*P*/      for (int i = frames.size() - 1; i >= 0; i--) {
+/*P*/        if (_RULE_REC[frames.get(i).rule] != 0) {
+/*P*/          return i > 0 ? precs.a[i - 1] : 0;
+/*P*/        }
+/*P*/      }
+/*P*/      return 0;
+/*P*/    }
+/*P*/
+/*P*/    // _notify reports an error the code reports (notifyErrorListeners), in
+/*P*/    // or out of error recovery mode.
+/*P*/    void _notify(String msg, Token tok) {
+/*P*/      int[] raw = p._raw();
+/*P*/      int i = tok.getTokenIndex();
+/*P*/      int at = i >= 0 && i < raw.length && raw[i] >= 0 ? raw[i] : -1;
+/*P*/      if (stopFirst) {
+/*P*/        ParseError e = new ParseError(tok.getLine(), tok.getCharPositionInLine(), msg, at, -1, -1, true);
+/*P*/        e.notified = true;
+/*P*/        throw e;
+/*P*/      }
+/*P*/      _Frame f = frames.get(frames.size() - 1);
+/*P*/      _Err e = new _Err(at, msg, -1, read(), f.serial, kids.n - f.kids, lexPoints.n / 3);
+/*P*/      e.tok = tok;
+/*P*/      errs.add(e);
+/*P*/    }
+/*P*/
+/*P*/    // _outerAlt makes the rule being parsed its labeled alternative alt, as
+/*P*/    // ANTLR's generated code does before enterOuterAlt, which puts the new
+/*P*/    // context in its parent's children in place of the old one.
+/*P*/    void _outerAlt(int alt) {
+/*P*/      ParserRuleContext old = _top();
+/*P*/      ParserRuleContext ctx = p._galopAlt(old.getRuleIndex(), alt, old);
+/*P*/      if (ctx != old && old.parent != null) {
+/*P*/        ParserRuleContext parent = (ParserRuleContext) old.parent;
+/*P*/        parent.removeLastChild();
+/*P*/        parent.addChild(ctx);
+/*P*/      }
+/*P*/      _setTop(ctx);
+/*P*/    }
+/*P*/
+/*P*/    // _after runs the @after action of the rule being parsed, as it ends
+/*P*/    // without an error, once its context's stop token is set.
+/*P*/    void _after() {
+/*P*/      _Frame f = frames.get(frames.size() - 1);
+/*P*/      if (_HAS_AFTER[f.rule] != 0) {
+/*P*/        ParserRuleContext ctx = _top();
+/*P*/        ctx.stop = p._lt(-1);
+/*P*/        p._galopAfter(f.rule, ctx);
+/*P*/      }
+/*P*/    }
 
     // _release gives the walk's buffers back, once nothing reads its nodes.
     void _release() {
@@ -190,6 +308,11 @@ val recoveryTemplate = `
         kidErr.add(kids.n);
       }
       kids.add(-1 - i);
+/*P*/      if (isErr) {
+/*P*/        _top().addErrorNode(new ErrorNodeImpl(p._token(i)));
+/*P*/      } else {
+/*P*/        _top().addChild(new TerminalNodeImpl(p._token(i)));
+/*P*/      }
       if (types[i] != EOF) {
         pos = i + 1;
         if (lexI < lexAt.length) {
@@ -204,6 +327,10 @@ val recoveryTemplate = `
       if (recovering) {
         return;
       }
+/*P*/      if (stopFirst) {
+/*P*/        throw new ParseError(ts.lines[err.at], ts.columns[err.at], err.msg, err.at, err.start, -1, true);
+/*P*/      }
+/*P*/      p._syntaxErrors++;
       recovering = true;
       _Frame f = frames.get(frames.size() - 1);
       errs.add(new _Err(err.at, err.msg, err.start, read(), f.serial, kids.n - f.kids, lexPoints.n / 3));
@@ -227,6 +354,7 @@ val recoveryTemplate = `
       if (add) {
         kidErr.add(kids.n);
         kids.add(-1 - ref);
+/*P*/        _top().addErrorNode(new ErrorNodeImpl(p._token(ref)));
       }
       return ref;
     }
@@ -309,6 +437,24 @@ val recoveryTemplate = `
     void _enter(int rule, int invoking) {
       frames.add(new _Frame(rule, invoking, pos, kids.n, labs.n, nodeOf.n, _RULE_ALT[rule]));
       nodeOf.add(-1);
+/*P*/      // The rule's context, made by the caller (which evaluates the call's
+/*P*/      // arguments), starts at the current token and joins its parent's
+/*P*/      // children (a left-recursive rule's, when it ends); @init runs next.
+/*P*/      _Frame f = frames.get(frames.size() - 1);
+/*P*/      f.parent = ctxs.isEmpty() ? null : _top();
+/*P*/      f.parentState = invoking >= 0 ? _ANTLR_STATE[invoking] : -1;
+/*P*/      ParserRuleContext ctx = p._galopContext(rule, f.parent, f.parentState, invoking);
+/*P*/      ctx.start = p._lt(1);
+/*P*/      if (f.parent != null && _RULE_REC[rule] == 0) {
+/*P*/        f.parent.addChild(ctx);
+/*P*/      }
+/*P*/      ctxs.add(ctx);
+/*P*/      p._ctx = ctx;
+/*P*/      state = _RULE_START[rule];
+/*P*/      p._galopInit(rule, ctx);
+/*P*/      if (_RULE_ALT[rule] != 0) {
+/*P*/        _outerAlt(_RULE_ALT[rule]);
+/*P*/      }
     }
 
     // _finishFrame adds the node of frame f, ending at the token before the
@@ -359,7 +505,15 @@ val recoveryTemplate = `
     int _exit() {
       _Frame f = frames.remove(frames.size() - 1);
       int node = _finishFrame(f);
+/*P*/      // exitRule, whose stop is EOF once a match took it, or a
+/*P*/      // left-recursive rule's unrollRecursionContexts, which adds the
+/*P*/      // context to its parent and leaves the state as it was.
+/*P*/      boolean rec = _RULE_REC[f.rule] != 0;
+/*P*/      ParserRuleContext ctx = ctxs.remove(ctxs.size() - 1);
+/*P*/      ctx.stop = matchedEOF && !rec ? p._lt(1) : p._lt(-1);
+/*P*/      p._ctx = ctxs.isEmpty() ? null : _top();
       if (frames.isEmpty()) {
+/*P*/        rootCtx = ctx;
         root = node;
         return -1;
       }
@@ -368,7 +522,18 @@ val recoveryTemplate = `
       if (label != 0) {
         _lab(label, node, -1);
       }
-      state = f.invoking;
+/*p*/      state = f.invoking;
+/*P*/      if (rec) {
+/*P*/        ctx.parent = f.parent;
+/*P*/        if (f.parent != null) {
+/*P*/          f.parent.addChild(ctx);
+/*P*/        }
+/*P*/      } else {
+/*P*/        state = f.invoking;
+/*P*/      }
+/*P*/      if (_S_SET[f.invoking] != 0) {
+/*P*/        p._galopSet(f.invoking, _top(), null, ctx);
+/*P*/      }
       precs.pop();
       return stack.pop();
     }
@@ -381,6 +546,12 @@ val recoveryTemplate = `
       excs.add(err.at);
       excs.add(_exceptionKind(err.msg));
       excs.add(err.start);
+/*P*/      // The context's exception, as ANTLR makes it where it throws.
+/*P*/      int kind = _exceptionKind(err.msg);
+/*P*/      Token tok = p._token(err.at);
+/*P*/      _top().exception = kind == NO_VIABLE_ALT ? new NoViableAltException(p, _top(), tok)
+/*P*/          : kind == FAILED_PREDICATE ? new FailedPredicateException(p, _top(), tok, err.msg.substring(err.msg.indexOf(' ', 5) + 1))
+/*P*/          : new InputMismatchException(p, _top(), tok);
       if (f.iter != null) {
         iters.add(f.serial);
         iters.add(f.iter[0]);
@@ -404,7 +575,8 @@ val recoveryTemplate = `
 
     // _contextStep is a rule's step that makes a new context
     // (_S_CONTEXT_STEP).
-    void _contextStep(int k) {
+/*p*/    void _contextStep(int k) {
+/*P*/    void _contextStep(int k, int s) {
       boolean push = _CONTEXT_STEPS[k] != 0;
       int alt = _CONTEXT_STEPS[k + 1];
       int left = _CONTEXT_STEPS[k + 2];
@@ -412,6 +584,8 @@ val recoveryTemplate = `
       if (!push) {
         // copyFrom keeps the error nodes, the only children the rule has yet.
         f.alt = alt;
+/*P*/        // The alternative's context, not among the parent's children yet.
+/*P*/        _setTop(p._galopAlt(f.rule, alt, _top()));
         return;
       }
       // pushNewRecursionContext: the node so far is the new one's first
@@ -425,6 +599,17 @@ val recoveryTemplate = `
       f.serial = nodeOf.n;
       nodeOf.add(-1);
       f.alt = alt;
+/*P*/      // The op alternative's new context, made from the rule's parent and
+/*P*/      // invoking state, whose left label gets the context so far; then
+/*P*/      // pushNewRecursionContext.
+/*P*/      ParserRuleContext prev = _top();
+/*P*/      ParserRuleContext ctx = p._galopRecursion(s, f.parent, f.parentState, prev);
+/*P*/      prev.parent = ctx;
+/*P*/      prev.invokingState = _ANTLR_STATE[_RULE_START[f.rule]];
+/*P*/      prev.stop = p._lt(-1);
+/*P*/      ctx.start = prev.start;
+/*P*/      ctx.addChild(prev);
+/*P*/      _setTop(ctx);
     }
 
     // recover parses from the first token as rule; it returns the root's
@@ -439,6 +624,7 @@ val recoveryTemplate = `
         back = false;
         try {
           if (_S_STOP[s] != 0) {
+/*P*/            _after();
             s = _exit();
             if (s < 0) {
               return root;
@@ -459,6 +645,10 @@ val recoveryTemplate = `
               s = after;
               continue;
             }
+/*P*/            // A left-recursive rule's primary part ends its context there.
+/*P*/            if (_DEC_LOOP_ENTRY[d] != 0 && !fromBack) {
+/*P*/              _top().stop = p._lt(-1);
+/*P*/            }
             int alt = _decide(d, s, fromBack);
             if (alt == 1 && _DEC_LOOP_ENTRY[d] != 0) {
               // The generated code tells the listeners the context so far
@@ -469,6 +659,7 @@ val recoveryTemplate = `
             int[] outer = _DEC_OUTER[d];
             if (outer.length > 0) {
               frames.get(frames.size() - 1).alt = outer[alt - 1];
+/*P*/              _outerAlt(outer[alt - 1]);
             }
             back = _DEC_KIND[d] == 3 && alt == _DEC_LOOP_ALT[d];
             s = _TRANS[3 * (_TRANS_START[s] + alt - 1) + 1];
@@ -485,7 +676,8 @@ val recoveryTemplate = `
           }
           int step = _S_CONTEXT_STEP[s];
           if (step != 0) {
-            _contextStep(3 * (step - 1));
+/*p*/            _contextStep(3 * (step - 1));
+/*P*/            _contextStep(3 * (step - 1), s);
           }
           int i = _TRANS_START[s];
           int kind = _TRANS[3 * i];
@@ -501,14 +693,34 @@ val recoveryTemplate = `
               state = s;
               throw new _Report(pos, "rule " + RULE_NAMES.get(_S_RULE[s]) + " failed predicate: {precpred(_ctx, " + arg + ")}?");
             }
+/*P*/          } else if (kind == 5) {
+/*P*/            // A semantic predicate, checked where the generated code checks
+/*P*/            // it.
+/*P*/            state = s;
+/*P*/            if (!p._galopSempred(arg, _top())) {
+/*P*/              String fail = p._galopFail(arg, _top());
+/*P*/              throw new _Report(pos, "rule " + RULE_NAMES.get(_S_RULE[s]) + " "
+/*P*/                  + (fail != null ? fail : "failed predicate: {" + _PRED_TEXT.get(arg) + "}?"));
+/*P*/            }
+/*P*/          } else if (kind == 6) {
+/*P*/            if (arg >= 0) {
+/*P*/              p._galopAction(arg, _top());
+/*P*/            }
           } else if (kind == 2 || kind == 3) {
             state = s;
             int t = types[pos];
             boolean wildcard = _S_WILDCARD[s] != 0;
             int label = _S_LABEL[s];
             int tok;
+/*P*/            // A set match stores the current token in its labels first.
+/*P*/            if (kind == 3 && !wildcard && _S_SET[s] != 0) {
+/*P*/              p._galopSet(-1 - s, _top(), p._lt(1), null);
+/*P*/            }
             if (wildcard ? t != EOF : (kind == 2 ? t == arg : _TSETS[arg].has(t))) {
               _reportMatch();
+/*P*/              if (kind == 2 && !wildcard && arg == EOF) {
+/*P*/                matchedEOF = true;
+/*P*/              }
               tok = _take(false);
             } else if (kind == 3 && !wildcard && label != 0) {
               // A set match's label is set to the current token first: it
@@ -527,6 +739,9 @@ val recoveryTemplate = `
             if (label != 0 && tok >= 0) {
               _lab(label, -1, tok);
             }
+/*P*/            if (_S_SET[s] != 0) {
+/*P*/              p._galopSet(s, _top(), p._token(tok), null);
+/*P*/            }
           }
           s = target;
         } catch (_Report e) {
@@ -567,6 +782,13 @@ val recoveryTemplate = `
     List<ParseError> errors() {
       List<ParseError> out = new ArrayList<>(errs.size());
       for (_Err e : errs) {
+/*P*/        if (e.tok != null) {
+/*P*/          ParseError n = new ParseError(e.tok.getLine(), e.tok.getCharPositionInLine(), e.msg, e.at, -1, e.read, false,
+/*P*/              nodeOf.a[e.serial], e.kids, e.lexed);
+/*P*/          n.notified = true;
+/*P*/          out.add(n);
+/*P*/          continue;
+/*P*/        }
         out.add(new ParseError(ts.lines[e.at], ts.columns[e.at], e.msg, e.at, e.start, e.read, false,
             nodeOf.a[e.serial], e.kids, e.lexed));
       }

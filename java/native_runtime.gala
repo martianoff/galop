@@ -27,9 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * as ANTLR's default error strategy does. It needs no runtime, and any number
  * of threads may parse at once.
  */
-public final class @CLASS@ {
-  private @CLASS@() {}
-
+@DECL@
   private static final int EOF = @LEXER@.EOF;
 `
 
@@ -73,6 +71,9 @@ val treeTemplate = `
     final int node;
     final int kids;
     final int lexed;
+/*P*/    // notified says the grammar's code reported the error
+/*P*/    // (notifyErrorListeners).
+/*P*/    boolean notified;
 
     // trace is false for the errors parse<Rule>WithRecovery returns: a
     // stack trace would show only the parser, and cost more than the rest.
@@ -96,7 +97,8 @@ val treeTemplate = `
 
     /** kind is the RecognitionException ANTLR reports the error with. */
     public int kind() {
-      return _exceptionKind(msg);
+/*p*/      return _exceptionKind(msg);
+/*P*/      return notified ? 0 : _exceptionKind(msg);
     }
   }
 
@@ -574,9 +576,8 @@ val setsTemplate = `
   }
 `
 
-// parserTemplate is the parser's state and the helpers every rule uses; the
-// rules' and decisions' methods follow, and close the class.
-val parserTemplate = `
+// buffersTemplate is the buffers the parses build their nodes in.
+val buffersTemplate = `
   // _Buffers are the arrays a parse builds its nodes in. Each thread keeps
   // one set between parses (_BUFFERS), which a parse takes and gives back
   // once it has copied or read the nodes, so that a short parse allocates
@@ -632,7 +633,11 @@ val parserTemplate = `
     b.calls.n = 0;
     return b;
   }
+`
 
+// parserTemplate is the parser's state and the helpers every rule uses; the
+// rules' and decisions' methods follow, and close the class.
+val parserTemplate = `
   // _Parser is the state of one parse. stack holds the follow states of the
   // rule calls being parsed, for full-context prediction.
   private static final class _Parser extends _Predictor {
@@ -809,14 +814,18 @@ val entryTemplate = `
   }
 `
 
-// parseTemplate is the methods every entry calls.
-val parseTemplate = `
+// checkTokensTemplate checks that a parse's tokens end with EOF.
+val checkTokensTemplate = `
   private static void _checkTokens(@LEXER@.Tokens ts) {
     if (ts.types.length == 0 || ts.types[ts.types.length - 1] != EOF) {
       throw new ParseError(1, 0, "the tokens do not end with EOF", -1, -1, -1, true);
     }
   }
+`
 
+// parseTemplate is the methods the entries of a grammar without code call,
+// beyond checkTokensTemplate and recoveredTemplate.
+val parseTemplate = `
   private static Node _parse(@LEXER@.Tokens ts, int rule) {
     _checkTokens(ts);
     _Parser p;
@@ -829,7 +838,10 @@ val parseTemplate = `
     p._release();
     return _node(tree, p.root);
   }
+`
 
+// recoveredTemplate is what a recovering parse returns, and mergeErrors.
+val recoveredTemplate = `
   /**
    * Recovered is what parse&lt;Rule&gt;WithRecovery returns: the root of the
    * tree ANTLR's recovery builds, and the syntax errors ANTLR reports, in
@@ -873,7 +885,11 @@ val parseTemplate = `
   private static ParseError _lexError(@LEXER@.LexError e) {
     return new ParseError(e.line, e.column, e.msg, -1, -1, -1, false);
   }
+`
 
+// parseWithRecoveryTemplate is _parseWithRecovery, which the entries of a
+// grammar without code call.
+val parseWithRecoveryTemplate = `
   private static <T extends Node> Recovered<T> _parseWithRecovery(@LEXER@.Tokens ts, int rule, Class<T> c) {
     _checkTokens(ts);
     _Parser p = new _Parser(ts);

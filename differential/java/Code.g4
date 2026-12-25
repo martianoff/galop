@@ -10,7 +10,9 @@
 // parse goes, and record what they saw in trace. The lexer has code too
 // (lexer actions and a predicate), which the parser's code reads through the
 // tokens. The entry rule, file, takes no arguments, so that a test can call
-// it as it calls any grammar's.
+// it as it calls any grammar's. prog's @init declares locals named like the
+// parameters of galop's methods the code runs in, and tag's argument is
+// named like a parameter of galop's static entry methods.
 grammar Code;
 
 @lexer::members {
@@ -106,7 +108,7 @@ String where() {
 file : prog[1] ;
 
 prog[int level] returns [int count] locals [int seen = 0]
-@init { tr("prog init", $level, where()); }
+@init { int n = $level; int rule = n + 1; ParserRuleContext ctx = $ctx; tr("prog init", $level, where(), rule, ctx.toString(), ((BufferedTokenStream) _input).getTokens(0, 0).size()); }
 @after { tr("prog after", $count, $seen, txt($stop), $start.getText(), $text); }
     : (s=stmt[$level + 1] {
         $seen++; $count = $count + $s.n; tr("stmt", $s.n, $s.text, txt($s.start), txt($s.stop), $s.ctx.getChildCount(), where());
@@ -169,8 +171,8 @@ cd : {!la(1).equals("end")}? ID | ID 'end' ;
 // ce's conflict shows tokens past where it starts.
 ce : {!la(1).equals(";")}? ID ID | ID ID 'end' ;
 
-tag[int k]
-    : {$k > 0}? ID { tr("tag id", $k); }
+tag[int src]
+    : {$src > 0}? ID { tr("tag id", $src); }
     | ID INT
     | INT
     ;

@@ -172,17 +172,37 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "parser action",
         Input = "grammar P;\ns : ID {n++;} EOF ;\ne : {p}? ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules s, e) yet"),
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "rule arguments and @init",
         Input = "grammar P;\ns : e[1] EOF ;\ne[int n] : ID ;\nf @init {x();} : ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules s, e, f) yet"),
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "lexer code and parser code",
         Input = "grammar P;\ns : ID {n++;} EOF ;\nID : [a-z]+ {n++;} ;\n",
-        Expected = ArrayOf("galop does not support embedded actions, semantic predicates, rule arguments, return values, locals, @init and @after in the Java target's native parser (rules s) yet"),
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "parser code with the superClass option",
+        Input = "grammar P;\noptions { superClass = Base; }\ns : ID {n++;} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: the superClass option is not supported in the native parser of a grammar with code: the classes it names extend ANTLR's runtime"),
+    ),
+    Case[string, Array[string]](
+        Name = "parser code and a context named like a runtime class",
+        Input = "grammar P;\ns : parserRule EOF {} ;\nparserRule : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: classes named like a class of the native parser's runtime: ParserRuleContext"),
+    ),
+    Case[string, Array[string]](
+        Name = "parser code and a node named like a runtime class",
+        Input = "grammar P;\ns : terminal EOF {} ;\nterminal : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: classes named like a class of the native parser's runtime: TerminalNode"),
+    ),
+    Case[string, Array[string]](
+        Name = "parser code and a token the native parser renames",
+        Input = "grammar P;\ns : Node EOF {} ;\nNode : [a-z]+ ;\n",
+        Expected = ArrayOf("Java target: token names the native parser of a grammar with code declares under another name: Node"),
     ),
     Case[string, Array[string]](
         Name = "parser grammar",
@@ -445,3 +465,64 @@ func TestJavaQualify(t T) T = RunCases(t, (sub, code, want) => Eq(sub, javaQuali
     Case[string, string](Name = "line comment", Input = "// ANTLR's Math.max\nMath.max(a, b);", Expected = "// ANTLR's Math.max\njava.lang.Math.max(a, b);"),
     Case[string, string](Name = "block comment", Input = "/* it's\n Math.max */ Math.max(a, b);", Expected = "/* it's\n Math.max */ java.lang.Math.max(a, b);"),
 )
+
+// codeGrammar has code in its parser rules: arguments, return values,
+// locals, @init and @after, labels, actions, a predicate with a fail option,
+// left recursion with labeled alternatives, and @header and @members.
+val codeGrammar = "grammar K;\n@header { import java.util.ArrayList; }\n@members { int count = 0; }\n" +
+    "s[int n] returns [int r] locals [int k = 1]\n@init { count++; }\n@after { System.out.println($text); }\n" +
+    "  : x=ID ids+=ID* e { $r = $e.v + $n; } {$k > 0}?<fail='bad\\tk'> EOF ;\n" +
+    "e returns [int v] : a=e '+' b=e { $v = $a.v + $b.v; } # Add | INT { $v = $INT.int; } # Lit ;\n" +
+    "ID : [a-z]+ ;\nINT : [0-9]+ ;\nWS : ' '+ -> skip ;\n"
+
+// TestCodeGrammarParser checks the parser of a code grammar: a class the
+// code runs in, ANTLR's context classes, the grammar's @header and @members
+// where ANTLR puts them, and the code translated as ANTLR's Java target
+// translates it.
+func TestCodeGrammarParser(t T) T {
+    val code = generateWith(codeGrammar, codegen.Options(Package = "p")).V2.Fold((_) => "", (files) => files.Find(_.Name == "KParser.java").Map(_.Content).GetOrElse(""))
+    RunCases(t, (sub, want, present) => Eq(sub, strings.Contains(code, want), present),
+        Case[string, bool](Name = "header", Input = "package p;\n\n import java.util.ArrayList; \nimport java.util.ArrayList;\n", Expected = true),
+        Case[string, bool](Name = "parser class", Input = "\"this-escape\"})\npublic class KParser {\n", Expected = true),
+        Case[string, bool](Name = "members", Input = " int count = 0; \n", Expected = true),
+        Case[string, bool](Name = "rule context", Input = "  public static class SContext extends ParserRuleContext {\n", Expected = true),
+        Case[string, bool](Name = "argument", Input = "    public int n;\n", Expected = true),
+        Case[string, bool](Name = "local with its value", Input = "    public int k = 1;\n", Expected = true),
+        Case[string, bool](Name = "token label", Input = "    public Token x;\n", Expected = true),
+        Case[string, bool](Name = "list label", Input = "    public List<Token> ids = new ArrayList<Token>();\n", Expected = true),
+        Case[string, bool](Name = "getter", Input = "    public List<TerminalNode> ID() {\n", Expected = true),
+        Case[string, bool](Name = "constructor with arguments", Input = "    public SContext(ParserRuleContext parent, int invokingState, int n) {\n", Expected = true),
+        Case[string, bool](Name = "copyFrom", Input = "    public void copyFrom(EContext ctx) {\n", Expected = true),
+        Case[string, bool](Name = "alternative context", Input = "  public static class AddContext extends EContext {\n", Expected = true),
+        Case[string, bool](Name = "return value", Input = "((SContext)_localctx).r =  ((SContext)_localctx).e.v + _localctx.n;", Expected = true),
+        Case[string, bool](Name = "labeled alternative", Input = "((AddContext)_localctx).v =  ((AddContext)_localctx).a.v + ((AddContext)_localctx).b.v;", Expected = true),
+        Case[string, bool](Name = "token property", Input = "(((LitContext)_localctx).INT!=null?Integer.valueOf(((LitContext)_localctx).INT.getText()):0)", Expected = true),
+        Case[string, bool](Name = "rule text", Input = "_input.getText(_localctx.start, _input.LT(-1))", Expected = true),
+        Case[string, bool](Name = "predicate", Input = "return (_localctx.k > 0);", Expected = true),
+        Case[string, bool](Name = "fail message", Input = "return \"bad\\\\tk\";", Expected = true),
+        Case[string, bool](Name = "entry method", Input = "  public SNode parseS(int n) {\n", Expected = true),
+        Case[string, bool](Name = "static entry", Input = "  public static SNode parseS(KLexer.Tokens _tokens, int n) {\n", Expected = true),
+        Case[string, bool](Name = "no rule methods", Input = "class _Parser ", Expected = false),
+    )
+}
+
+// TestPlainGrammarHasNoCode checks that a grammar without code gets no code
+// runtime.
+func TestPlainGrammarHasNoCode(t T) T {
+    val code = fileOf("grammar E;\ns : ID EOF ;\nID : [a-z]+ ;\n", "EParser.java")
+    IsTrue(IsTrue(t, strings.Contains(code, "class _Parser ")), !strings.Contains(code, "ParserRuleContext"))
+}
+
+// TestCodeClassNamesOnlyItsTypes checks that a code grammar's parser class,
+// but for the grammar's own code, names no type besides lexgen.JavaGlobals
+// (see TestClassesNameOnlyTheirTypes).
+func TestCodeClassNamesOnlyItsTypes(t T) T {
+    val src = "grammar E;\ns[int n] : e {true}? ('x' | 'y')+ EOF {} ;\ne : e '*' e | e '+' e | x=ID | '(' e ')' ;\nID : [a-z]+ ;\n"
+    val code = generateWith(src, codegen.Options(Visitor = true)).V2.Fold((_) => "", (files) => files.Map(_.Content).MkString("\n"))
+    val t1 = IsTrue(t, strings.Contains(code, "ParserRuleContext"))
+    val bare = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"`).ReplaceAllString(
+        regexp.MustCompile(`//[^\n]*`).ReplaceAllString(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(code, ""), ""), "")
+    val used = ArrayFromSlice(regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`).FindAllString(bare, -1))
+        .Filter((w) => javaTypes.Contains(w)).Distinct().Sorted()
+    Eq(t1, used.Filter((w) => !lexgen.JavaGlobals.Contains(w)), EmptyArray[string]())
+}

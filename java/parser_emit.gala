@@ -9,6 +9,7 @@ import (
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/lexgen"
     "github.com/martianoff/galop/repair"
 )
@@ -20,12 +21,15 @@ import (
 // predicted at runtime as ANTLR's Java runtime predicts them in its default
 // LL mode (predictTemplate). On a syntax error it throws ParseError with the
 // first error ANTLR reports (errorsTemplate);
-// parse<Rule>WithRecovery recovers as ANTLR does (recoveryTemplate).
+// parse<Rule>WithRecovery recovers as ANTLR does (recoveryTemplate). A
+// grammar with code in its parser rules is parsed by that recovering walk
+// alone, which runs the code (see code_emit.gala).
 
 // penv is what emitting one grammar's parser needs; listener and visitor
 // add the typed API's listener and visitor (see typedAPI); antlr says the
 // parser is the antlr flavor's, which records the state of each rule call
-// in ANTLR's numbers.
+// in ANTLR's numbers; and code is the grammar of a code grammar (see
+// HasCode), never the antlr flavor's (see antlrParserFile).
 struct penv(
     grammar string,
     lexerClass string,
@@ -39,6 +43,7 @@ struct penv(
     listener bool = false,
     visitor bool = false,
     antlr bool = false,
+    code Option[g4.Grammar] = None[g4.Grammar](),
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -60,18 +65,25 @@ func (e penv) decideCall(d int) string = if (e.precedenceDecision(d)) s"_d$d(_p)
 // first letter in upper case (`parseQuery` for `query`).
 func EntryName(name string) string = "parse" + galastrings.S(name).Capitalize().ToString()
 
-// nativeParser renders the parser class.
+// nativeParser renders the parser class. A code grammar's has its @header
+// after the package line, as ANTLR's, and is a class the grammar's code runs
+// in: its parse<Rule> methods parse with a new parser object, which has the
+// grammar's members.
 func nativeParser(e penv) string = fill(
     headerTemplate,
     "@GRAMMAR@", e.grammar,
     "@GRAMMARFILE@", e.grammar + ".g4",
-    "@PACKAGE@", lexgen.JavaPackage(e.pkg),
+    "@PACKAGE@", lexgen.JavaPackage(e.pkg) + e.code.Map((g) => namedActions(g, "header")).GetOrElse(""),
+    "@DECL@", if (e.hasCode()) lexgen.JavaAntlrSuppress + s"public class ${e.parserClass} {\n" else s"public final class ${e.parserClass} {\n  private ${e.parserClass}() {}\n",
     "@CLASS@", e.parserClass,
     "@LEXER@", e.lexerClass,
 ) + parserBody(e) + "}\n"
 
-// parserBody is the parser class after its header, up to its closing brace.
-func parserBody(e penv) string {
+// parserBody is the parser class after its header, up to its closing brace;
+// a code grammar's is codeParserBody.
+func parserBody(e penv) string = if (e.hasCode()) codeParserBody(e) else plainParserBody(e)
+
+func plainParserBody(e penv) string {
     val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
         .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
     val setKeys = setDefs.Map(_.String())
@@ -104,8 +116,10 @@ func parserBody(e penv) string {
     val head = if (e.antlr) ruleNames else "  // The token types, as the lexer declares them.\n" + tokens + "\n\n" + ruleConsts + "\n\n" + ruleNames
     val nodes = if (e.antlr) plainNodes else typedAPI(e)
     val parse = if (e.antlr) fill(firstPassTemplate, "@FUSEPARAM@", ", @CLASS@ fused", "@FUSESET@", "\n    p._fuse(fused);")
-        else parseTemplate + fill(firstPassTemplate, "@FUSEPARAM@", "", "@FUSESET@", "") + entries
-    val text = head + treeTemplate + nodes + setsTemplate + tables + predictTemplate + errorsCode(e) + recoveryTemplate + parserCode(e) +
+        else checkTokensTemplate + parseTemplate + recoveredTemplate + parseWithRecoveryTemplate +
+            fill(firstPassTemplate, "@FUSEPARAM@", "", "@FUSESET@", "") + entries
+    val text = head + variant(treeTemplate, false) + nodes + setsTemplate + tables + variant(predictTemplate, false) + errorsCode(e) +
+        variant(recoveryTemplate, false) + buffersTemplate + parserCode(e) +
         rulesCode + "\n" + decisionsCode + "  }\n\n" + ruleSwitch + "\n" + parse
     strings.ReplaceAll(text, "@LEXER@", e.lexerClass)
 }
@@ -461,7 +475,11 @@ func javaSets(name string, sets Array[atn.IntervalSet], doc string) string =
         s"  // $name $doc\n  private static final _TSet[] $name = _tsets(${name}_LISTS);\n"
 
 // atnTables renders the parser ATN for runtime prediction, as the
-// TypeScript target's atnTables does.
+// TypeScript target's atnTables does. In a code grammar's parser a semantic
+// predicate is a transition of kind 5, whose argument is its number, and an
+// action one of kind 6, whose argument is its number (-1 for the action
+// with no code a left-recursive rule's rewrite keeps), and the static
+// closures stop at both; elsewhere both are epsilon transitions.
 func atnTables(e penv) string {
     val a = e.parser
     val states = a.States
@@ -469,6 +487,8 @@ func atnTables(e penv) string {
         if (acc.Exists(_.String() == set.String())) acc else acc.Append(set))
     val setKeys = sets.Map(_.String())
     val callers = ArrayTabulate(a.RuleNames.Size(), (r) => a.Callers(r))
+    val preds = if (e.hasCode()) codegen.PredicateNumbers(a) else EmptyHashMap[int, int]()
+    val actions = actionIndex(a)
     val trans = states.Map((st) => st.Out.Map((t) => t match {
         case atn.Epsilon(target) => ArrayOf(0, target, 0)
         case atn.RuleCall(target, _, follow) => ArrayOf(1, target, follow)
@@ -476,6 +496,8 @@ func atnTables(e penv) string {
         case atn.SetMatch(target, set) => ArrayOf(3, target, setKeys.IndexOf(set.String()))
         case atn.PrecedencePredicate(target, _, level) => ArrayOf(4, target, level)
         case atn.LexerActions(target, _) => ArrayOf(0, target, 0)
+        case atn.Predicate(target, _, _) if e.hasCode() => ArrayOf(5, target, preds.GetOrElse(st.Id, -1))
+        case atn.Action(target, _, _) if e.hasCode() => ArrayOf(6, target, actions.GetOrElse(st.Id, -1))
         case atn.Predicate(target, _, _) => ArrayOf(0, target, 0)
         case atn.Action(target, _, _) => ArrayOf(0, target, 0)
     }))
@@ -486,7 +508,7 @@ func atnTables(e penv) string {
         ArrayOf(c.Follow, if (e.recursive(ci.V2) && a.CallPrecedence.Get(c.From) == 0) 1 else 0)))
     val loops = a.Decisions.Collect({ case d if d.Precedence => d.State })
     val loopSet = HashSetFromSlice(loops.ToGoSlice())
-    val closures = states.Map((st) => codegen.StaticClosure(a, loopSet, st.Id).FlatMap((c) => ArrayOf(c.Kind, c.State, c.Arg)))
+    val closures = states.Map((st) => codegen.StaticClosure(a, loopSet, st.Id, preds).FlatMap((c) => ArrayOf(c.Kind, c.State, c.Arg)))
     ArrayOf(
         "  // The parser ATN, for runtime prediction (see atnTables in galop's\n  // java/parser_emit.gala).\n",
         lexgen.JavaInts("_S_RULE", states.Map(_.Rule), ""),
@@ -502,18 +524,22 @@ func atnTables(e penv) string {
         lexgen.JavaInts("_DEC_STATE", a.Decisions.Map(_.State), ""),
         javaBools("_DEC_LOOP_ENTRY", a.Decisions.Map(_.Precedence)),
         javaBools("_S_PREC_LOOP", states.Map((st) => loops.Contains(st.Id))),
-        lexgen.JavaInts("_LOOP_RETURN", states.Map((st) => loopReturn(a, loops, st.Id, states.Size())), ""),
+        lexgen.JavaInts("_LOOP_RETURN", states.Map((st) => loopReturn(a, loops, st.Id, states.Size(), e.hasCode())), ""),
     ).MkString("")
 }
 
 // loopReturn is the loop entry of a left-recursive rule that state s leads
 // straight back to over single epsilon transitions, or -1 (the Go target's
-// PFXStateLoopReturn, for canDrop).
-func loopReturn(a atn.ATN, loops Array[int], s int, limit int) int = a.State(s).Out match {
+// PFXStateLoopReturn, for canDrop). In a code grammar's parser (code), an
+// action or a predicate on the path breaks ANTLR's shapes: the loop entry
+// edge is kept.
+func loopReturn(a atn.ATN, loops Array[int], s int, limit int, code bool) int = a.State(s).Out match {
     case Array(t) if limit > 0 => t match {
         case atn.RuleCall(_, _, _) => -1
+        case atn.Action(_, _, _) if code => -1
+        case atn.Predicate(_, _, _) if code => -1
         case _ if t.IsEpsilon() =>
-            if (loops.Contains(t.Target())) t.Target() else loopReturn(a, loops, t.Target(), limit - 1)
+            if (loops.Contains(t.Target())) t.Target() else loopReturn(a, loops, t.Target(), limit - 1, code)
         case _ => -1
     }
     case _ => -1

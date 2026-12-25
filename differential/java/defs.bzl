@@ -643,3 +643,40 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
             ":" + name + "_flavor_galop_lib",
         ],
     )
+
+def java_code_test(name, grammar, grammar_name, start, samples, mutants = 3000):
+    """Checks galop's native Java parser of a grammar with code against ANTLR's.
+
+    It generates and compiles ANTLR 4.13.1's Java lexer and parser and
+    galop's native ones (java_parsers), and runs CodeTest.java over the
+    programs and mutants of them as `<name>_test`: the code's trace, the
+    contexts and the errors must be ANTLR's.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the combined grammar's label.
+      grammar_name: the name the grammar declares.
+      start: the entry rule, which takes no arguments.
+      samples: a galop-sample file of programs.
+      mutants: how many mutants of the programs to parse too.
+    """
+    java_parsers(name, grammar, grammar_name)
+    java_test(
+        name = name + "_test",
+        size = "medium",
+        main_class = "galopdiff.CodeTest",
+        use_testrunner = False,
+        args = [
+            ANTLR_PACKAGE + "." + grammar_name,
+            GALOP_PACKAGE + "." + grammar_name,
+            start,
+            "samples:$(rlocationpath " + samples + ")",
+            str(mutants),
+        ],
+        data = [samples],
+        runtime_deps = [
+            ":harness",
+            ":" + name + "_antlr_lib",
+            ":" + name + "_galop_lib",
+        ],
+    )
