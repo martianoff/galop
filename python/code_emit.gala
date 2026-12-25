@@ -463,9 +463,10 @@ func parserClass(e penv) string {
 // alternatives' classes (by alternative number, from 1) and its generator;
 // the states of rule calls with arguments and of predicates with a fail
 // option; the label setters; the left-recursive rules' new contexts, by
-// state; and each predicate's text and whether it reads attributes (ANTLR's
+// state; and each predicate's text, whether it reads attributes (ANTLR's
 // isCtxDependent: prediction evaluates it only in the decision's own rule
-// invocation).
+// invocation), its rule and ANTLR's number of it (which ANTLR's Predicate
+// hashes: see _and in python/predict_runtime.gala).
 func codeTables(e penv) string {
     val p = ParserClass(e.code.Get())
     val a = e.parser
@@ -501,7 +502,10 @@ func codeTables(e penv) string {
         "_S_RECURSION = {\n" + recursions.MkString("\n") + "\n}\n",
         pyInts("_PRED_CTXDEP", preds.Map((pi) => if (g4.UsesAttributes(pi.Site.Body)) 1 else 0)),
         "_PRED_TEXT = (\n" + preds.Map((pi) => "    " + pyString(pi.Site.Body) + ",").MkString("\n") + "\n)\n",
-    ).MkString("\n")
+    ).AppendAll(if (preds.IsEmpty()) EmptyArray[string]() else ArrayOf(
+        pyInts("_PRED_RULE", preds.Map(_.Site.Rule)),
+        pyInts("_PRED_INDEX", a.ANTLRPredIndexes()),
+    )).MkString("\n")
 }
 
 // codeEntryMethods are a code grammar's parser's methods for one rule.
@@ -582,15 +586,20 @@ func callSites(e penv) Array[callSite] = e.rules.FlatMap((ir) => {
 
 // variant keeps the lines of template for a code grammar's parser (code) or
 // another's: a line marked /*P*/ is only in the first, one marked /*p*/ only
-// in the second, without the mark.
-func variant(template string, code bool) string {
-    val keep = if (code) "/*P*/" else "/*p*/"
-    val drop = if (code) "/*p*/" else "/*P*/"
+// in the second, without the mark. Of a code grammar's, a line marked /*Q*/
+// is only in the parser of one with semantic predicates (preds), and one
+// marked /*q*/ only in the others, which get the lines they got before
+// galop ordered predicates as ANTLR's runtime does.
+func variant(template string, code bool, preds bool = false) string {
+    val keep = if (!code) ArrayOf("/*p*/") else if (preds) ArrayOf("/*P*/", "/*Q*/") else ArrayOf("/*P*/", "/*q*/")
     ArrayFromSlice(strings.Split(template, "\n")).Collect({
-        case l if strings.HasPrefix(l, keep) => strings.TrimPrefix(l, keep)
-        case l if !strings.HasPrefix(l, drop) => l
+        case l if !variantMarks.Exists((m) => strings.HasPrefix(l, m)) => l
+        case l if keep.Exists((m) => strings.HasPrefix(l, m)) => strings.TrimPrefix(strings.TrimPrefix(l, keep.Head()), keep.Last())
     }).MkString("\n")
 }
+
+// variantMarks are the marks of lines in only some variants (see variant).
+val variantMarks = ArrayOf("/*P*/", "/*p*/", "/*Q*/", "/*q*/")
 
 // codeParserBody is a code grammar's parser module after its header: the
 // code runtime, the grammar's @header, the tables, prediction, the walk and
@@ -600,6 +609,6 @@ func codeParserBody(e penv) string {
     val ruleNames = "RULE_NAMES = [\n" + e.rules.Grouped(8).Map((row) => "    " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n]\n"
     codeRuntimeTemplate + "\n\n" + headerCode(e.code.Get()) + "\n" + ruleConsts + "\n\n" + ruleNames + "\n" +
         variant(treeTemplate, true) + "\n" + typedAPI(e) + "\n" +
-        atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + variant(predictTemplate, true) + errorsCode(e) +
+        atnTables(e) + errorTables(e) + recoveryTables(e) + "\n" + variant(predictTemplate, true, e.parser.Codes.Exists(_.Predicate)) + errorsCode(e) +
         variant(recoveryTemplate, true) + "\n\n" + parserClass(e) + codeTables(e) + mergeErrorsTemplate + codeEntries(e)
 }

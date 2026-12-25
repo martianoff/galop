@@ -10,6 +10,21 @@ lists every merged pull request.
   set of call stacks whose prediction collects a predicate holds at most
   4,096, as the other prediction caches do, and is emptied when full (as
   the Java parser's is).
+- **Fixed:** the native TypeScript and Python parsers evaluated the
+  semantic predicates of a conjunction that prediction evaluates in
+  ascending order, and those of a disjunction in the order of the
+  configurations, where ANTLR's runtimes take the order of their hash sets;
+  with predicates that have side effects, ANTLR's parser and galop's
+  evaluated different predicates. They now take the order of
+  ANTLR's JavaScript runtime (the `antlr4` package, 4.13.2) and Python
+  runtime, from ANTLR's numbers of the predicates and its hash codes. The
+  JavaScript runtime's order of a disjunction that holds a conjunction
+  changes from one run to the next, and galop keeps the configurations'
+  order there; the Python parser takes ANTLR's order in that case too, as
+  it would be in the same interpreter. ANTLR's Go runtime evaluates them in
+  the order of a Go map, which changes on every run, so the Go target is
+  unchanged (see the design's "Semantic predicates"). Grammars without
+  predicates generate the same parsers as before.
 - **Added:** the Java target's native parser runs code in parser rules:
   embedded actions, semantic predicates, rule arguments, return values,
   locals, `@init`, `@after`, `@header` and `@members`, as ANTLR's Java
