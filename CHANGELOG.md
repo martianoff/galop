@@ -5,6 +5,12 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Smaller:** the Go `antlr` flavor's parser of a grammar with code. Such a
+  grammar is parsed by the recovering walk, which decides with the ATN
+  tables, yet the parser still had a function for every decision; it no
+  longer does. sq's SQLite parser goes from 1.5 MB to 0.81 MB (ANTLR's is
+  0.76 MB), grammars-v4's PostgreSQL parser from 5.3 MB to 3.8 MB (ANTLR's
+  is 4.5 MB).
 - **Smaller:** the Go parsers of grammars whose decisions see long token
   lists, such as keywords that can also be names. A lookahead case with
   more than 8 tokens now tests a bitset, shared by every decision with the

@@ -1377,7 +1377,8 @@ prediction (ANTLR's default mode): the first pass's guessing, the repair and
 the LL rerun after an SLL failure would each run code a second time. The
 rule methods take the rule's arguments; `Parse<Rule>` stops at the first
 syntax error, after the code ANTLR runs before reporting it has run. The
-generated parser has no rule functions of its own then. On
+generated parser has no rule or decision functions of its own then: the walk
+decides with the ATN tables. On
 `differential/attrs`, whose actions format strings and read token text,
 that walk takes about 15% longer than ANTLR's generated parser (14.3 ms
 against 12.4 ms for 500 lines). Semantic predicates are evaluated as the
