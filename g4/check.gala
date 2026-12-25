@@ -81,13 +81,19 @@ func repeatedSections(g Grammar) Array[diag.Diagnostic] =
 // which keeps those not scoped to the lexer. A duplicate both see is reported
 // twice, as ANTLR reports it.
 func actionRedefinitions(g Grammar) Array[diag.Diagnostic] = g.Kind match {
-    case LexerOnly() => actionPass(g.Actions, "lexer")
+    case LexerOnly() => LexerActionRedefinitions(g)
     case ParserOnly() => actionPass(g.Actions, "parser")
-    case Combined() => {
-        val hasLexer = g.Rules.Exists(_.IsLexer()) || ImplicitLiterals(g).NonEmpty()
-        val inLexer = if (hasLexer) actionPass(g.Actions, "lexer") else EmptyArray[diag.Diagnostic]()
-        inLexer.AppendAll(actionPass(g.Actions.Filter((a) => a.Scope.GetOrElse("") != "lexer"), "parser"))
-    }
+    case Combined() => LexerActionRedefinitions(g)
+        .AppendAll(actionPass(g.Actions.Filter((a) => a.Scope.GetOrElse("") != "lexer"), "parser"))
+}
+
+// LexerActionRedefinitions are the errors 94 of actionRedefinitions that ANTLR
+// finds checking g's lexer: a lexer grammar, or the lexer it extracts from a
+// combined grammar that has lexer rules or literals.
+func LexerActionRedefinitions(g Grammar) Array[diag.Diagnostic] = g.Kind match {
+    case LexerOnly() => actionPass(g.Actions, "lexer")
+    case Combined() if g.Rules.Exists(_.IsLexer()) || ImplicitLiterals(g).NonEmpty() => actionPass(g.Actions, "lexer")
+    case _ => EmptyArray[diag.Diagnostic]()
 }
 
 // actionPass reports each action whose scope and name an earlier one has. As

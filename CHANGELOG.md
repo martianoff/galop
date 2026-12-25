@@ -3,6 +3,20 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** a left-recursive rule with an argument list (`e[int d] : e '+'
+  e | INT`, even `e[]`) is now ANTLR's error 169, "rule e is left recursive
+  but doesn't conform to a pattern ANTLR can handle", at the rule's name, as
+  ANTLR 4.13.1 reports it: ANTLR's rewrite does not take such a rule. galop
+  used to pass the grammar and then reject it in the Go target as "not
+  supported yet", or generate a Python or TypeScript module that raised an
+  error when loaded. Errors 169 and 147 (a left-recursive rule with no other
+  alternative) now also come with the problems ANTLR reports next to them:
+  the grammar's other errors that ANTLR only looks for after its rewrite,
+  such as missing rule arguments or unknown attribute references, are left
+  out, as ANTLR leaves them out.
+
 ## 0.18.0
 
 - **Smaller:** the Go `antlr` flavor's parser of a grammar with code. Such a

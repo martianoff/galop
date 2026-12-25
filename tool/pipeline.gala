@@ -185,7 +185,7 @@ func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab
     // first, then each imported file's.
     val inOrder = (ds Array[diag.Diagnostic]) => diag.InFileOrder(ds, (d) => importFiles.IndexOf(d.File) + 1)
     val options = optionProblems(g).FlatMap(inOrder)
-    val ordered = inOrder(nameProblems(path, g)).AppendAll(options).AppendAll(vocab.Problems).AppendAll(inOrder(g4.Check(g)))
+    val ordered = inOrder(nameProblems(path, g)).AppendAll(options).AppendAll(vocab.Problems).AppendAll(checksAndRewrites(g, inOrder))
     val problems = importProblems.AppendAll(ordered).Map((d) => located(d, path))
     val stop = diag.HasErrors(problems) || (stage.Werror && problems.NonEmpty())
     if stop {
@@ -218,6 +218,42 @@ func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab
     }
     val placed = rest.Result.Copy(Diagnostics = rest.Result.Diagnostics.Map((d) => located(d, path)))
     FrontEnd(problemsOnly(problems).Then(placed), rest.Ready)
+}
+
+// rewriteProblems are ANTLR's errors for the grammar's directly
+// left-recursive rules that its rewrite cannot read (169, 147), in rule
+// order, as atn.RewriteOf finds them.
+func rewriteProblems(g g4.Grammar) Array[diag.Diagnostic] =
+    g.Rules.Filter((r) => !r.IsLexer() && atn.StartsWithItself(r))
+        .FlatMap((r) => atn.RewriteOf(r).Fold((d) => ArrayOf(d), (_) => EmptyArray[diag.Diagnostic]()))
+
+// afterRewrite are the kinds of check problem ANTLR 4.13.1 looks for in a
+// grammar's parser only after it rewrites left-recursive rules: arguments of
+// rule references (79, 80), attribute references (57, 63-67), assignments to
+// list labels (135), redefined named actions (94), token definitions (108,
+// 125) and, galop's own, references to fragment rules (501).
+val afterRewrite = ArrayOf(57, 63, 64, 65, 66, 67, 79, 80, 94, 108, 125, 135, 501)
+
+// checksAndRewrites are g's semantic check problems and the problems of its
+// left-recursive rules' rewrite (rewriteProblems), as ANTLR reports them,
+// with inOrder sorting the checks'. ANTLR checks a combined grammar's lexer
+// first, then its parser: it runs its basic checks, rewrites left-recursive
+// rules, then runs the rest of its checks, and stops after any of these
+// steps that found an error. So when the rewrite fails, the parser's checks
+// after it are left out, but not the lexer's (its errors 94, unless a
+// reference to a parser rule, error 160, stopped it earlier). When a check
+// before the rewrite fails, the rewrite's problems are left out, and galop
+// reports every check's problems, as for a grammar without them.
+func checksAndRewrites(g g4.Grammar, inOrder func(Array[diag.Diagnostic]) Array[diag.Diagnostic]) Array[diag.Diagnostic] {
+    val checks = inOrder(g4.Check(g))
+    val rewrites = rewriteProblems(g)
+    val before = checks.Filter((d) => !afterRewrite.Contains(d.Code))
+    val inLexer = diag.ParserRuleRefInLexerRule.Code
+    if (rewrites.IsEmpty() || before.Exists((d) => d.IsError() && d.Code != inLexer)) checks
+    else {
+        val lexer = if (before.Exists(_.Code == inLexer)) EmptyArray[diag.Diagnostic]() else g4.LexerActionRedefinitions(g)
+        inOrder(before.AppendAll(lexer)).AppendAll(rewrites)
+    }
 }
 
 // leftRecursionProblem is ANTLR's error 119 for the grammar's mutually
