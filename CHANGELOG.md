@@ -5,6 +5,13 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Changed:** the Java target's `antlr` flavor no longer warns (509) about a
+  grammar with code in its parser rules. Its parser class for such a
+  grammar is ANTLR's parser, unchanged, which runs the code as ANTLR does,
+  as in the Python and TypeScript `antlr` flavors: it is the flavor's
+  design, not output left out. Such a parser runs at ANTLR's speed; only
+  the lexer is galop's. A test checks it, behind galop's lexer, on a grammar
+  with code of every kind in its parser and lexer rules.
 - **Faster:** the Java target's `antlr` flavor parser. Where it builds ANTLR's
   contexts without the parser's methods, it now builds them as the parse
   finishes each node rather than after it; the parse's buffers are reused by

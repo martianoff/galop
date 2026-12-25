@@ -3453,7 +3453,8 @@ flowchart LR
   rule arguments, return values, locals, `@init` and `@after`, are galop's
   error 500 for the native flavor ("galop does not support ... yet"),
   reported as the target's error 505, and so is a lexer grammar's
-  `superClass` option. The `antlr` flavor runs lexer code (see
+  `superClass` option. The `antlr` flavor runs lexer code, and its parser
+  of a grammar with code in its parser rules is ANTLR's own (see
   [below](#the-java-antlr-flavor)).
 
 The parser class is a port of the TypeScript target's parser module, and
@@ -3681,8 +3682,15 @@ flowchart LR
   does, and the lexer class does not compile.
 - A grammar whose parser rules have code (actions, predicates, arguments,
   return values, locals, `@init`, `@after`) gets `CalcGalopParser extends
-  CalcParser`, ANTLR's parser unchanged, with the reasons in its comment;
-  `-check` reports that as the flavor's shortfall.
+  CalcParser`, ANTLR's parser unchanged, with the rules in its comment, as
+  the Python and TypeScript antlr flavors do: ANTLR's parser runs the code,
+  on the runtime's contexts that the flavor's callers and the code expect.
+  So the parser of such a grammar is ANTLR's, at ANTLR's speed, and only
+  its lexer is galop's. It is the flavor's design, not a shortfall, and
+  `-check` reports nothing for it. `code_parser_antlr_test` checks it on
+  `differential/java/Code.g4`, the TypeScript check's `Code.g4` with its
+  code in Java, whose lexer has code too: galop's lexer in front of the
+  class against ANTLR's lexer and parser, as below.
 
 `//differential/java`'s lexer tests check the lexer beside the native lexer
 (`TokensTest.java`): on every input, the same tokens as ANTLR's lexer
