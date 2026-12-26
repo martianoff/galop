@@ -238,9 +238,9 @@ file being typed: cut off, a bracket left open or removed, a line half written) 
 18,000 mutants of six test grammars, it reports every error ANTLR reports, in
 order, and builds the error-recovered tree ANTLR builds, more than 10 times faster.
 
-In Rust, the native lexers (the Rust target writes no parser yet) against
-ANTLR 4.13's Go lexers for the same grammars, which run at their fastest (no
-error listener, the DFA cache shared as ANTLR shares it): warm (the median of
+In Rust, the native lexers against ANTLR 4.13's Go lexers for the same
+grammars, which run at their fastest (no error listener, the DFA cache shared
+as ANTLR shares it): warm (the median of
 seven rounds, after a second of passes) and in a fresh process (one pass, the
 median of seven processes). These are the Rust performance gate's CI measures
 (ubuntu-latest, one run, as its baseline holds them), from
@@ -252,6 +252,17 @@ times faster than ANTLR's lexer galop's is:
 | SigNoz filter expressions (845 inputs, 31 KB) | 1.73 ms | 0.15 ms (12×) | 5.3 ms | 0.21 ms (25×) |
 | SigNoz, 1 KB queries (100 inputs, 103 KB) | 5.03 ms | 0.38 ms (13×) | 8.4 ms | 0.51 ms (16×) |
 | GALA compiler corpus, every third file (241 inputs, 560 KB) | 24.7 ms | 2.72 ms (9.1×) | 27.6 ms | 2.93 ms (9.4×) |
+
+And the native parsers against ANTLR's Go parsers, lexing and parsing,
+ANTLR's at its fastest (SLL prediction first, LL again only where SLL reports
+an error, its DFAs shared as ANTLR shares them), on the inputs ANTLR's parser
+accepts, measured the same way:
+
+| Lex + parse | ANTLR 4.13 (Go), warm | galop (Rust), warm | ANTLR 4.13 (Go), fresh process | galop (Rust), fresh process |
+|---|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 5.19 ms | 0.59 ms (8.9×) | 9.7 ms | 0.79 ms (12×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 15.3 ms | 0.93 ms (16×) | 19.3 ms | 1.10 ms (18×) |
+| GALA compiler corpus, every third file (240 inputs, 560 KB) | 296 ms | 11.2 ms (26×) | 1,183 ms | 338 ms (3.5×) |
 
 **A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
 2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
