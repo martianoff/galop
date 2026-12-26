@@ -1,6 +1,6 @@
 load("@rules_go//go:def.bzl", "go_binary")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
-load(":defs.bzl", "EDITION", "rust_lexer_test")
+load(":defs.bzl", "EDITION", "rust_lexer_test", "rust_parser_test")
 
 exports_files(["dump.rs"])
 
@@ -88,6 +88,95 @@ rust_lexer_test(
     ("voc", "//differential/vocab:VocLexer.g4", "VocLexer", "//differential/vocab:voc_inputs.txt"),
 ]]
 
+# galop's Rust parsers against ANTLR's Go parsers (see rustparse/rustparse.go),
+# on the grammars and inputs the Java parsers are checked on: galop-sample's
+# sentences, mutants of them, the sentences in pairs, and the GALA corpus;
+# the trees, the typed API, walks and visits, and the first syntax error.
+# Each crate is also linted with Clippy (<name>_clippy) and its parser
+# checked with rustfmt.
+[rust_parser_test(
+    name = name + "_parser",
+    grammar = grammar,
+    grammar_name = grammar_name,
+    sample_flags = flags,
+    start = start,
+) for name, grammar, grammar_name, start, flags in [
+    ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery", "query", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("having", "//testdata/grammars:HavingExpression.g4", "HavingExpression", "query", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("plan", "//testdata/grammars:Plan.g4", "Plan", "expr", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("cel", "//testdata/grammars:CEL.g4", "CEL", "start", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("grule", "//testdata/grammars:grulev3.g4", "grulev3", "grl", "-n 200 -seed 1 -nesting 3 -tokens 300"),
+    ("fileseq", "//testdata/grammars:fileseq.g4", "fileseq", "input", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("lolcode", "//testdata/grammars:lolcode.g4", "lolcode", "program", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("expr", "//differential/convert:grammars/Expr.g4", "Expr", "prog", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("calc", "//differential/convert:grammars/Calc.g4", "Calc", "prog", "-n 300 -seed 1 -nesting 4 -tokens 300"),
+    ("labels", "//differential/convert:grammars/Labels.g4", "Labels", "prog", "-n 300 -seed 1 -nesting 3 -tokens 200"),
+    ("lines", "//differential/convert:grammars/Lines.g4", "Lines", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("recovery", "//differential/convert:grammars/Recovery.g4", "Recovery", "prog", "-n 300 -seed 1 -nesting 3 -tokens 200"),
+    ("shapes", "//differential/convert:grammars/Shapes.g4", "Shapes", "prog", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("text", "//differential/convert:grammars/Text.g4", "Text", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("stops", "//differential/convert:grammars/Stops.g4", "Stops", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("errors", "//differential/errors:Errors.g4", "Errors", "prog", "-n 300 -seed 1 -nesting 3 -tokens 300"),
+    ("repair", "//differential/repair:Repair.g4", "Repair", "s3", "-n 300 -seed 1 -nesting 4 -tokens 200"),
+    ("tails", "//differential/tails:Tails.g4", "Tails", "s1", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("globals", "//differential/java:Globals.g4", "Globals", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("literals", "//differential/java:Literals.g4", "Literals", "s", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+]]
+
+# Neg.g4, which the Java parsers are checked on too, is left out: ANTLR
+# 4.13.1's Go runtime computes the complement of its ~ sets wrongly (see
+# "Reporting syntax errors as ANTLR does" in docs/DESIGN.md), so its parser
+# is no reference there.
+
+# Expected.g4's hand-written inputs: errors whose expected tokens come from
+# the rule's follow set and from a loop's exit.
+rust_parser_test(
+    name = "expected_parser",
+    grammar = "//differential/java:Expected.g4",
+    grammar_name = "Expected",
+    samples = "//differential/java:Expected.samples",
+    start = "s",
+)
+
+rust_parser_test(
+    name = "jsonquery_parser",
+    grammar = "//testdata/grammars:JsonQuery.g4",
+    grammar_name = "JsonQuery",
+    imports = ["//testdata/grammars:SemverGrammar.g4"],
+    sample_flags = "-n 300 -seed 1 -nesting 4 -tokens 200 -separator ''",
+    start = "query",
+)
+
+# Split grammars: a parser grammar and the lexer grammar its tokenVocab
+# option names (omegaconf's, whose interpolation lexer has modes; More,
+# whose lexer can end the input inside a more command); and Voc.g4, a
+# combined grammar without lexer rules whose tokenVocab option names
+# VocLexer.g4.
+[rust_parser_test(
+    name = name + "_parser",
+    grammar = grammar,
+    grammar_name = grammar_name,
+    lexer = lexer,
+    lexer_name = lexer_name,
+    parser_grammar = parser_grammar,
+    samples = samples,
+    start = start,
+) for name, grammar, grammar_name, parser_grammar, lexer, lexer_name, samples, start in [
+    ("omegaconf", "//testdata/grammars:OmegaConfGrammarParser.g4", "OmegaConfGrammarParser", True, "//testdata/grammars:OmegaConfGrammarLexer.g4", "OmegaConfGrammarLexer", "//differential/omegaconf:omegaconf_inputs.txt", "configValue"),
+    ("voc", "//differential/vocab:Voc.g4", "Voc", False, "//differential/vocab:VocLexer.g4", "VocLexer", "//differential/vocab:voc_inputs.txt", "prog"),
+    ("more", "//differential/more:MoreParser.g4", "MoreParser", True, "//differential/more:MoreLexer.g4", "MoreLexer", "//differential/more:more_inputs.txt", "prog"),
+]]
+
+# gala.g4 on the GALA corpus too: 723 files, 1.8 MB.
+rust_parser_test(
+    name = "gala_parser",
+    corpus = "//differential:corpus",
+    grammar = "//testdata/grammars:gala.g4",
+    grammar_name = "gala",
+    sample_flags = "-n 200 -seed 1 -nesting 3 -tokens 200",
+    start = "sourceFile",
+)
+
 # What ANTLR's lexer has no counterpart for (see api_test.rs), on Modes.g4's
 # lexer: input too large for the tokens' 32-bit positions, at the boundary;
 # popMode with no saved mode; token_name, hidden_before and LexError's
@@ -134,13 +223,41 @@ _RELEASE = [
     "gala",
 ]]
 
+# The same for the parsers: their crates in release, and bench.rs with the
+# feature "parse", timing parse_start.
+[rust_library(
+    name = name + "_parser_release",
+    srcs = [":" + name + "_parser_rs"],
+    crate_name = name + "_parser",
+    crate_root = name + "_parser/lib.rs",
+    edition = EDITION,
+    rustc_flags = _RELEASE,
+) for name in [
+    "filterquery",
+    "gala",
+]]
+
+[rust_binary(
+    name = name + "_parse_bench",
+    srcs = ["bench.rs"],
+    aliases = {":" + name + "_parser_release": "grammar"},
+    crate_features = ["parse"],
+    edition = EDITION,
+    rustc_flags = _RELEASE,
+    deps = [":" + name + "_parser_release"],
+) for name in [
+    "filterquery",
+    "gala",
+]]
+
 # The Rust performance gate (see perfgate/main.go and docs/FUZZ_AND_PERF.md):
 #   bazel run //differential/rust:perfgate                 # report against the baseline
 #   bazel run //differential/rust:perfgate -- -enforce
 #   bazel run //differential/rust:perfgate -- -update=differential/perf/rust_baseline.json
-# galop's native Rust lexers against ANTLR's Go lexers, warm and in fresh
-# processes: SigNoz's filter expressions, alone and joined into 1 KB
-# queries, and every third file of the GALA corpus.
+# galop's native Rust lexers and parsers against ANTLR's Go lexers and
+# parsers (SLL first), warm and in fresh processes: SigNoz's filter
+# expressions, alone and joined into 1 KB queries, and every third file of
+# the GALA corpus.
 go_binary(
     name = "perfgate",
     srcs = ["perfgate/main.go"],
@@ -150,10 +267,15 @@ go_binary(
         "-workload=signoz,filterquery,$(rlocationpath :filterquery_bench),json:$(rlocationpath //differential/signoz:exprs.json)",
         "-workload=signoz-1k,filterquery,$(rlocationpath :filterquery_bench),join:1000:100:$(rlocationpath //differential/signoz:exprs.json)",
         "-workload=gala,gala,$(rlocationpath :gala_bench),nth:3:$(rlocationpath //differential:corpus)",
+        "-workload=parse-signoz,parse:filterquery,$(rlocationpath :filterquery_parse_bench),json:$(rlocationpath //differential/signoz:exprs.json)",
+        "-workload=parse-signoz-1k,parse:filterquery,$(rlocationpath :filterquery_parse_bench),join:1000:100:$(rlocationpath //differential/signoz:exprs.json)",
+        "-workload=parse-gala,parse:gala,$(rlocationpath :gala_parse_bench),nth:3:$(rlocationpath //differential:corpus)",
     ],
     data = [
         ":filterquery_bench",
+        ":filterquery_parse_bench",
         ":gala_bench",
+        ":gala_parse_bench",
         "//differential:corpus",
         "//differential/cmd/perfjudge",
         "//differential/perf:rust_baseline.json",
@@ -161,7 +283,9 @@ go_binary(
     ],
     deps = [
         ":filterquery_antlr",
+        ":filterquery_parser_antlr",
         ":gala_antlr",
+        ":gala_parser_antlr",
         "//differential/corpus",
         "//differential/perf",
         "@com_github_antlr4_go_antlr_v4//:antlr",

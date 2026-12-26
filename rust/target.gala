@@ -16,15 +16,15 @@ import (
 // Rust target, so the name is galop's.
 struct rustTarget()
 
-// Target is the Rust code generator: lexers in the native flavor, a module
-// that needs only Rust's standard library. Parsers are not written yet.
+// Target is the Rust code generator, in the native flavor: a lexer module
+// and a parser module that need only Rust's standard library.
 func Target() codegen.Target = rustTarget()
 
 func (t rustTarget) Language() string = "Rust"
 
 // RustFlavors are the values of the Rust target's `flavor` option: only
-// `native`, galop's own tokens with no runtime crate, as ANTLR has no
-// maintained Rust runtime to build an `antlr` flavor on.
+// `native`, galop's own tokens and tree with no runtime crate, as ANTLR has
+// no maintained Rust runtime to build an `antlr` flavor on.
 val RustFlavors = ArrayOf("native")
 
 func (t rustTarget) Flavors() Array[string] = RustFlavors
@@ -38,47 +38,111 @@ func LexerModule(g g4.Grammar) string = strings.ToLower(g.Kind match {
     case _ => g.Name
 }) + "_lexer"
 
-// FileNames lists the lexer module's file, for a grammar with lexer rules.
-func (t rustTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    c.Lexer.Map((_) => ArrayOf(LexerModule(g) + ".rs")).GetOrElse(EmptyArray[string]())
+// ParserModule names the parser module of grammar g as LexerModule names its
+// lexer's: `calc_parser` for both `grammar Calc;` and `parser grammar
+// CalcParser;`.
+func ParserModule(g g4.Grammar) string = strings.ToLower(g.Kind match {
+    case g4.ParserOnly() if g.Name != "Parser" => strings.TrimSuffix(g.Name, "Parser")
+    case _ => g.Name
+}) + "_parser"
 
-// Generate writes the lexer of a lexer or combined grammar. The `-package`
-// option does not apply: a Rust module's path is where the crate declares
-// it.
+// vocabLexerModule names the lexer module of the lexer grammar a parser
+// grammar's tokenVocab option names, as LexerModule names it.
+func vocabLexerModule(g g4.Grammar) Option[string] = g4.TokenVocabName(g).Map((name) =>
+    strings.ToLower(if (name != "Lexer") strings.TrimSuffix(name, "Lexer") else name) + "_lexer")
+
+// lexerModuleOf is the module of the lexer whose tokens g's parser reads:
+// its own, or its tokenVocab's.
+func lexerModuleOf(g g4.Grammar, c atn.Compiled) Option[string] =
+    if (c.Lexer.IsDefined()) Some(LexerModule(g)) else vocabLexerModule(g)
+
+// FileNames lists the lexer module's file, for a grammar with lexer rules,
+// and the parser module's, for a combined grammar or a parser grammar with
+// the tokenVocab option.
+func (t rustTarget) FileNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = ArrayOf(
+    c.Lexer.Map((_) => LexerModule(g) + ".rs"),
+    c.Parser.Filter((_) => lexerModuleOf(g, c).IsDefined()).Map((_) => ParserModule(g) + ".rs"),
+).Collect((n) => n)
+
+// Generate writes the lexer of a lexer or combined grammar and the parser of
+// a combined or parser grammar, which reads the native lexer's tokens (a
+// parser grammar's, those of the lexer grammar its tokenVocab option names).
+// The `-package` option does not apply: a Rust module's path is where the
+// crate declares it.
 func (t rustTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
     t.Check(in.Grammar, in.Compiled, opts) match {
-        case Array() => lexgen.NativeRustLexerFile(in, opts, LexerModule(in.Grammar) + ".rs").Map((f) => ArrayOf(f))
+        case Array() => {
+            val parser = parserFile(in, opts)
+            in.Compiled.Lexer match {
+                case Some(_) => lexgen.NativeRustLexerFile(in, opts, LexerModule(in.Grammar) + ".rs").Map((f) => ArrayOf(f).AppendAll(parser))
+                case None() => Right(parser)
+            }
+        }
         case problems => Left(problems)
     }
 
-// Check lists what Generate rejects: a grammar without lexer rules, whose
-// parser the target cannot write yet; code in the lexer (embedded actions,
-// semantic predicates, the lexer's named actions and a lexer grammar's
-// superClass), which it cannot run yet; and what the lexer uses that
-// galop's lexers do not support (lexgen.Problems).
-func (t rustTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = c.Lexer match {
-    case Some(lexer) => lexerCode(g, lexer, opts) match {
-        case Array() => lexgen.Problems(c, g.Channels, opts)
-        case code => ArrayOf(diag.Unsupported.New(s"code in lexers in the Rust target (${code.MkString(", ")})").Message)
+// parserFile is the parser module of a grammar with parser rules; none
+// otherwise.
+func parserFile(in codegen.Input, opts codegen.Options) Array[codegen.OutputFile] =
+    (in.Compiled.Parser, in.Analysis, lexerModuleOf(in.Grammar, in.Compiled)) match {
+        case (Some(p), Some(an), Some(lexer)) => ArrayOf(codegen.OutputFile(ParserModule(in.Grammar) + ".rs", nativeParser(penv(
+            grammar = in.Grammar.Name,
+            lexerModule = lexer,
+            vocab = in.Compiled.Vocab,
+            parser = p,
+            rules = in.Compiled.Rules,
+            plans = an.Plans,
+            analysis = an,
+            listener = opts.Listener,
+            visitor = opts.Visitor,
+        ))))
+        case _ => EmptyArray[codegen.OutputFile]()
     }
-    case None() => ArrayOf(noLexer)
+
+// Check lists what Generate rejects: code, which the Rust target cannot run
+// yet: in the lexer (embedded actions, semantic predicates, the lexer's
+// named actions and a lexer grammar's superClass) and in parser rules
+// (embedded actions, semantic predicates, arguments, return values, locals,
+// @init and @after); what the lexer uses that galop's lexers do not
+// support (lexgen.Problems); a parser grammar without the tokenVocab
+// option; and names the parser module would declare twice (apiClashes).
+func (t rustTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
+    val lexerCode = c.Lexer.Map((l) => lexerCodeOf(g, l, opts)).GetOrElse(EmptyArray[string]())
+    val code = codeRules(g, c).Map((r) => "rule " + r).AppendAll(lexerCode)
+    if (code.NonEmpty()) {
+        return ArrayOf(diag.Unsupported.New(s"code in the Rust target (${code.MkString(", ")})").Message)
+    }
+    val clashes = if (c.Parser.IsDefined()) apiClashes(g, c, opts) else EmptyArray[string]()
+    c.Lexer match {
+        case Some(_) => lexgen.Problems(c, g.Channels, opts).AppendAll(clashes)
+        case None() if vocabLexerModule(g).IsEmpty() => ArrayOf(noVocab)
+        case None() => clashes
+    }
 }
 
-// Shortfalls is, for a grammar with parser rules, that the Rust target
-// writes only its lexer so far: generation writes it and warns (warning
-// 509).
-func (t rustTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] =
-    if (c.Lexer.IsDefined() && c.Parser.IsDefined()) ArrayOf(s"Rust target: no parser for ${g.Name}: the Rust target writes only lexers so far")
-    else EmptyArray[string]()
+// Shortfalls is empty: the target writes all of a grammar it accepts.
+func (t rustTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = EmptyArray[string]()
 
-// noLexer is Check's error for a grammar without lexer rules.
-val noLexer = "Rust target: the grammar has no lexer rules, and the Rust target writes only lexers so far"
+// noVocab is Check's error for a parser grammar without the tokenVocab
+// option.
+val noVocab = "Rust target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"
 
-// lexerCode names the code in the lexer that the Rust lexer cannot run yet:
-// the rules with embedded actions or semantic predicates, the named actions
-// ANTLR gives only the lexer (those scoped to it, and a lexer grammar's),
-// and a lexer grammar's superClass option.
-func lexerCode(g g4.Grammar, lexer atn.ATN, opts codegen.Options) Array[string] {
+// codeRules are the parser rules with embedded actions or semantic
+// predicates, or with arguments, return values, locals, @init or @after.
+func codeRules(g g4.Grammar, c atn.Compiled) Array[string] =
+    c.Rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) || g.Rules.Exists((q) => q.Name == r.Name && q.HasCode()) => r.Name })
+
+func isCode(s atn.Step) bool = s match {
+    case atn.RunAction(_, _) => true
+    case atn.CheckPredicate(_, _) => true
+    case _ => false
+}
+
+// lexerCodeOf names the code in the lexer that the Rust lexer cannot run
+// yet: the rules with embedded actions or semantic predicates, the named
+// actions ANTLR gives only the lexer (those scoped to it, and a lexer
+// grammar's), and a lexer grammar's superClass option.
+func lexerCodeOf(g g4.Grammar, lexer atn.ATN, opts codegen.Options) Array[string] {
     val rules = lexer.States.FlatMap((st) => st.Out.Collect({
         case atn.Predicate(_, rule, _) => "rule " + lexer.RuleNames.Get(rule)
         case atn.Action(_, rule, _) => "rule " + lexer.RuleNames.Get(rule)

@@ -1,0 +1,484 @@
+package rust
+
+// errorsTemplate reports a failed parse's syntax error as ANTLR 4.13.1's Go
+// runtime does: its first error, at the same token, with the same message.
+// After the native parse fails, Replay replays ANTLR's generated Go parser
+// from the first token over the module's ATN, up to the first error ANTLR
+// reports (see errorsSource in galop's golang/errors_go.gala, which this
+// follows):
+//
+//   - each decision is made the way ANTLR's code generator makes it: an
+//     LL(1) switch where the alternatives' lookahead sets are disjoint (with
+//     ANTLR's errors for those), adaptive prediction otherwise, which
+//     predicts as ANTLR does afresh (see Predictor);
+//   - sync runs where the generated code calls it, with ANTLR's single-token
+//     deletion and its mismatch;
+//   - a token match recovers with ANTLR's RecoverInline (extraneous input,
+//     missing token, mismatched input);
+//   - the Go target's errors that are set but only reported at its next
+//     error check: a failed set match or sync leaves the error pending, a
+//     successful prediction clears it, and the end of a rule reports it;
+//   - a failed prediction reports ANTLR's "no viable alternative": from the
+//     decision's first token to the token where SLL prediction found no
+//     viable configuration, or at the first token when full-context
+//     prediction failed (the Go runtime rewinds the input before it builds
+//     that error).
+val errorsTemplate = `
+    // Report is an error ANTLR reports: its kind and message, at token at;
+    // start is a failed prediction's first token.
+    struct Report {
+        kind: ParseErrorKind,
+        at: usize,
+        msg: String,
+        start: Option<usize>,
+    }
+
+    // Fix is how ANTLR's RecoverInline and Sync recover (see inline_fix and
+    // sync_fix): the current token is deleted, the missing token is
+    // inserted (RecoverInline only), the input is skipped to what can follow
+    // (Sync at a loop back), or a mismatch is left pending.
+    #[derive(PartialEq, Eq)]
+    enum Fix {
+        Delete,
+        Insert,
+        Skip,
+        Mismatch,
+    }
+
+    // quote is ANTLR's escapeWSAndQuote.
+    fn quote(s: &str) -> String {
+        let s = s
+            .replace('\t', "\\t")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        format!("'{s}'")
+    }
+
+    // Expected is a set of token types, EOF included, being collected for an
+    // error message, by type + 1.
+    struct Expected(Vec<bool>);
+
+    impl Expected {
+        fn add(&mut self, set: usize) {
+            for (b, x) in self.0.iter_mut().enumerate() {
+                if (SETS[set * SET_WORDS + b / 64] >> (b % 64)) & 1 != 0 {
+                    *x = true;
+                }
+            }
+        }
+
+        fn has(&self, t: i32) -> bool {
+            let b = t.wrapping_add(1) as usize;
+            b < self.0.len() && self.0[b]
+        }
+
+        // name renders the set as ANTLR's IntervalSet.StringVerbose: one
+        // name, or names in type order between braces.
+        fn name(&self) -> String {
+            let names: Vec<&str> = (0..self.0.len())
+                .filter(|&b| self.0[b])
+                .map(|b| if b == 0 { "<EOF>" } else { DISPLAY[b - 1] })
+                .collect();
+            if names.len() == 1 {
+                names[0].to_string()
+            } else {
+                format!("{{{}}}", names.join(", "))
+            }
+        }
+    }
+
+    // Replay is a replay of ANTLR's generated parser over the tokens of a
+    // parse; see errorsTemplate in galop's rust/errors_runtime.gala. Its
+    // predictor's stack holds the follow states of the rule calls being
+    // parsed, as the parser's does, and precs the precedences they were
+    // called with. pending is the error the Go target's code has set but not
+    // reported yet.
+    struct Replay<'a, 'src> {
+        pr: Predictor<'a, 'src>,
+        precs: Vec<i32>,
+        pending: Option<Report>,
+    }
+
+    impl Replay<'_, '_> {
+        fn kind(&self, i: usize) -> i32 {
+            let toks = &self.pr.ts.tokens;
+            toks.get(i).unwrap_or(&toks[toks.len() - 1]).kind
+        }
+
+        fn la(&self, i: usize) -> i32 {
+            self.kind(self.pr.pos + i - 1)
+        }
+
+        // prec is the precedence of the innermost rule call, 0 in the start
+        // rule.
+        fn prec(&self) -> i32 {
+            self.precs.last().copied().unwrap_or(0)
+        }
+
+        fn consume(&mut self) {
+            if self.la(1) != token::EOF {
+                self.pr.pos += 1;
+            }
+        }
+
+        // expected is ANTLR's getExpectedTokens at state s: what can follow
+        // s, through the rules being parsed while their ends can be reached,
+        // and EOF past the outermost.
+        fn expected(&self, s: usize) -> Expected {
+            let mut x = Expected(vec![false; NUM_EDGES]);
+            x.add(S_NEXT[s] as usize);
+            let mut reaches = S_END[s];
+            for &f in self.pr.stack.iter().rev() {
+                if !reaches {
+                    break;
+                }
+                x.add(S_NEXT[f as usize] as usize);
+                reaches = S_END[f as usize];
+            }
+            if reaches {
+                x.0[0] = true;
+            }
+            x
+        }
+
+        // display is token i as ANTLR's error messages show it: its text, or
+        // its type for an empty token.
+        fn display(&self, i: usize) -> String {
+            match self.pr.ts.text(i) {
+                "" => format!("<{}>", self.pr.ts.tokens[i].kind),
+                text => text.to_string(),
+            }
+        }
+
+        // report is ANTLR's "<what> input <token> expecting <set>" at the
+        // current token.
+        fn report(&self, kind: ParseErrorKind, what: &str, exp: &Expected) -> Report {
+            let pos = self.pr.pos;
+            Report {
+                kind,
+                at: pos,
+                msg: format!(
+                    "{what} input {} expecting {}",
+                    quote(&self.display(pos)),
+                    exp.name()
+                ),
+                start: None,
+            }
+        }
+
+        // no_viable is ANTLR's "no viable alternative" for a prediction from
+        // token start that failed at token at: the tokens' text with the
+        // off-channel tokens between them, as ANTLR's token stream gives it.
+        fn no_viable(&self, start: usize, at: usize) -> Report {
+            let ts = self.pr.ts;
+            let mut input = String::new();
+            if ts.tokens[start].kind == token::EOF {
+                input.push_str("<EOF>");
+            } else {
+                for i in start..=at {
+                    if i > start {
+                        for h in ts.hidden_before(i) {
+                            input.push_str(&ts.src[h.token.span()]);
+                        }
+                    }
+                    if ts.tokens[i].kind == token::EOF {
+                        break;
+                    }
+                    input.push_str(ts.text(i));
+                }
+            }
+            Report {
+                kind: ParseErrorKind::NoViableAlt,
+                at,
+                msg: format!("no viable alternative at input {}", quote(&input)),
+                start: Some(start),
+            }
+        }
+
+        // inline_fix is how ANTLR's RecoverInline recovers at match state s,
+        // whose transition leads to next, and the error it reports or, for a
+        // mismatch, sets.
+        fn inline_fix(&self, s: usize, next: usize) -> (Fix, Report) {
+            let exp = self.expected(s);
+            if exp.has(self.la(2)) {
+                return (
+                    Fix::Delete,
+                    self.report(ParseErrorKind::ExtraneousInput, "extraneous", &exp),
+                );
+            }
+            if self.expected(next).has(self.la(1)) {
+                let pos = self.pr.pos;
+                let msg = format!("missing {} at {}", exp.name(), quote(&self.display(pos)));
+                return (
+                    Fix::Insert,
+                    Report {
+                        kind: ParseErrorKind::MissingToken,
+                        at: pos,
+                        msg,
+                        start: None,
+                    },
+                );
+            }
+            (
+                Fix::Mismatch,
+                self.report(ParseErrorKind::InputMismatch, "mismatched", &exp),
+            )
+        }
+
+        // sync_fix is how ANTLR's Sync recovers at s, a block start or a loop
+        // back (outside error recovery mode), like inline_fix; None where the
+        // token passes.
+        fn sync_fix(&self, s: usize, block_start: bool) -> Option<(Fix, Report)> {
+            if S_END[s] || has(S_NEXT[s] as usize, self.la(1)) {
+                return None;
+            }
+            let exp = self.expected(s);
+            Some(if !block_start {
+                (
+                    Fix::Skip,
+                    self.report(ParseErrorKind::ExtraneousInput, "extraneous", &exp),
+                )
+            } else if exp.has(self.la(2)) {
+                (
+                    Fix::Delete,
+                    self.report(ParseErrorKind::ExtraneousInput, "extraneous", &exp),
+                )
+            } else {
+                (
+                    Fix::Mismatch,
+                    self.report(ParseErrorKind::InputMismatch, "mismatched", &exp),
+                )
+            })
+        }
+
+        // recover_inline is ANTLR's RecoverInline at match state s, whose
+        // transition leads to next: an error it reports is returned, a
+        // mismatch it only sets becomes pending.
+        fn recover_inline(&mut self, s: usize, next: usize) -> Result<(), Report> {
+            match self.inline_fix(s, next) {
+                (Fix::Mismatch, err) => {
+                    self.pending = Some(err);
+                    Ok(())
+                }
+                (_, err) => Err(err),
+            }
+        }
+
+        // sync is ANTLR's Sync at s, of a block start or a loop back,
+        // followed by the generated code's error check if check is set: an
+        // error it reports is returned; a mismatch becomes pending.
+        fn sync(&mut self, s: usize, block_start: bool, check: bool) -> Result<(), Report> {
+            match self.sync_fix(s, block_start) {
+                None => {}
+                Some((Fix::Mismatch, err)) => self.pending = Some(err),
+                Some((_, err)) => return Err(err),
+            }
+            match self.pending.take() {
+                Some(err) if check => Err(err),
+                pending => {
+                    self.pending = pending;
+                    Ok(())
+                }
+            }
+        }
+
+        // ll1_alt is the alternative of decision d whose lookahead has LA(1),
+        // or 0.
+        fn ll1_alt(&self, d: usize) -> i32 {
+            let t = self.la(1);
+            let looks = &ALT_LOOK[ALT_LOOK_START[d] as usize..ALT_LOOK_START[d + 1] as usize];
+            match looks.iter().position(|&set| has(set as usize, t)) {
+                Some(k) => k as i32 + 1,
+                None => 0,
+            }
+        }
+
+        // decide makes decision d at state s as ANTLR's generated code does;
+        // from_back says the walk came from the loop back of a star loop,
+        // which synced already.
+        fn decide(&mut self, d: usize, s: usize, from_back: bool) -> Result<i32, Report> {
+            let pos = self.pr.pos;
+            let ll1 = DEC_LL1[d];
+            // A token an alternative takes passes Sync too: an LL(1) answer
+            // with no error pending needs no Sync.
+            if ll1 && self.pending.is_none() {
+                let alt = self.ll1_alt(d);
+                if alt > 0 {
+                    return Ok(alt);
+                }
+            }
+            match DEC_KIND[d] {
+                0 => self.sync(s, true, true)?,
+                // Adaptive prediction follows Sync with no error check.
+                1 => self.sync(s, true, ll1)?,
+                2 => {
+                    if !from_back {
+                        self.sync(s, true, true)?;
+                    }
+                }
+                _ => self.sync(s, false, ll1)?,
+            }
+            if !ll1 {
+                return self.predict(d);
+            }
+            let alt = self.ll1_alt(d);
+            if alt > 0 {
+                return Ok(alt);
+            }
+            // An LL(1) choice fails; an optional block or a loop exits.
+            if DEC_KIND[d] == 0 {
+                return Err(self.no_viable(pos, pos));
+            }
+            Ok((ALT_LOOK_START[d + 1] - ALT_LOOK_START[d]) as i32)
+        }
+
+        // predict is ANTLR's AdaptivePredict for decision d, which sets the
+        // parser's error to its outcome: a failure is returned, a success
+        // clears any pending error.
+        fn predict(&mut self, d: usize) -> Result<i32, Report> {
+            let pos = self.pr.pos;
+            match self.pr.adaptive(d, self.prec()) {
+                Ok(alt) => {
+                    self.pending = None;
+                    Ok(alt)
+                }
+                // A failed full-context stage rewinds the input before the Go
+                // runtime builds its error, so the error is at the decision's
+                // first token.
+                Err(dead) if dead.full => Err(self.no_viable(pos, pos)),
+                Err(dead) => Err(self.no_viable(pos, dead.at)),
+            }
+        }
+
+        // failed_predicate is the error ANTLR reports when the precedence
+        // predicate of level at state s fails, in the Go target's words.
+        fn failed_predicate(&mut self, s: usize, level: i32) -> Report {
+            if let Some(err) = self.pending.take() {
+                return err;
+            }
+            Report {
+                kind: ParseErrorKind::FailedPredicate,
+                at: self.pr.pos,
+                msg: format!(
+                    "rule {} failed predicate: {{p.Precpred(p.GetParserRuleContext(), {level})}}?",
+                    RULE_NAMES[S_RULE[s] as usize]
+                ),
+                start: None,
+            }
+        }
+
+        // run replays ANTLR from state s, a rule's start, and returns the
+        // first error it reports.
+        fn run(&mut self, mut s: usize) -> Result<(), Report> {
+            // back says the walk just left a loop back, which synced already:
+            // a loop's next iteration does not sync at its start.
+            let mut back = false;
+            loop {
+                let from_back = back;
+                back = false;
+                if S_STOP[s] {
+                    // The end of a rule function checks for an error.
+                    if let Some(err) = self.pending.take() {
+                        return Err(err);
+                    }
+                    let Some(follow) = self.pr.stack.pop() else {
+                        return Ok(());
+                    };
+                    self.precs.pop();
+                    s = follow as usize;
+                    continue;
+                }
+                if S_DEC[s] >= 0 {
+                    let d = S_DEC[s] as usize;
+                    // ANTLR matches the alternatives of a set decision as one
+                    // set.
+                    if DEC_SET_AFTER[d] >= 0 {
+                        let after = DEC_SET_AFTER[d] as usize;
+                        if self.ll1_alt(d) > 0 {
+                            self.consume();
+                        } else {
+                            self.recover_inline(s, after)?;
+                        }
+                        s = after;
+                        continue;
+                    }
+                    let alt = self.decide(d, s, from_back)?;
+                    back = DEC_KIND[d] == 3 && alt == DEC_LOOP_ALT[d];
+                    s = TRANS[3 * (TRANS_START[s] as usize + alt as usize - 1) + 1] as usize;
+                    continue;
+                }
+                match S_SYNC[s] {
+                    2 => {
+                        self.sync(s, false, true)?;
+                        back = true;
+                    }
+                    1 if !from_back => self.sync(s, true, true)?,
+                    _ => {}
+                }
+                let i = TRANS_START[s] as usize;
+                let (kind, target, arg) =
+                    (TRANS[3 * i], TRANS[3 * i + 1] as usize, TRANS[3 * i + 2]);
+                match kind {
+                    1 => {
+                        self.pr.stack.push(arg);
+                        self.precs.push(S_CALL_PREC[s]);
+                    }
+                    // The generated code checks precpred and fails the rule.
+                    4 if arg < self.prec() => return Err(self.failed_predicate(s, arg)),
+                    2 | 3 => {
+                        let t = self.la(1);
+                        if (kind == 2 && t == arg) || (kind == 3 && has(arg as usize, t)) {
+                            self.consume();
+                        } else {
+                            self.recover_inline(s, target)?;
+                        }
+                        // The generated code checks for an error after a
+                        // token match, not after a set match.
+                        if kind == 2 {
+                            if let Some(err) = self.pending.take() {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                s = target;
+            }
+        }
+    }
+
+    // syntax_error is the ParseError of ANTLR's first syntax error parsing
+    // tokens as rule, replayed with cache.
+    fn syntax_error(cache: &mut Cache, tokens: &Tokens<'_>, rule: usize) -> ParseError {
+        let mut pr = Predictor::new(cache, tokens, false);
+        pr.fresh = Some(HashMap::new());
+        let mut replay = Replay {
+            pr,
+            precs: Vec::new(),
+            pending: None,
+        };
+        match replay.run(RULE_START[rule] as usize) {
+            Err(r) => {
+                let t = tokens.tokens[r.at];
+                ParseError {
+                    kind: r.kind,
+                    line: t.line,
+                    column: t.column,
+                    message: r.msg,
+                    token_index: Some(r.at),
+                    start_index: r.start,
+                }
+            }
+            // The replay found no error where the native parse found one: a
+            // bug in galop.
+            Ok(()) => ParseError {
+                kind: ParseErrorKind::Internal,
+                line: 1,
+                column: 0,
+                message: "galop: no syntax error found where the parse failed".to_string(),
+                token_index: None,
+                start_index: None,
+            },
+        }
+    }
+`
