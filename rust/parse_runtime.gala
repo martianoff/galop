@@ -1,0 +1,274 @@
+package rust
+
+// impTemplate starts the imp module: the tree's data, the parser's state and
+// the helpers every rule uses, and the parse every entry calls. @MATCHSET@
+// is matchSetMethod for a parser whose rules match token sets, and
+// @AUTOMATON@ automatonMethod for a parser with lookahead automata. The predictor,
+// the replay, the rules' and decisions' functions and run follow; parserCode
+// closes the module.
+val impTemplate = `
+// imp is the parser's machinery: the tree's data, the parse, runtime
+// prediction and the replay that finds ANTLR's first syntax error. Its items
+// shadow the typed API's names it imports.
+mod imp {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    // Data is a parse tree: its tokens and its nodes, children before
+    // parents, in parallel vectors. Node i's children are
+    // kid_list[kid_start[i]..kid_start[i + 1]]: a node's number, or -1 - a
+    // token's index. end is the index of the token after the node's last one
+    // (ANTLR's stop is the token before it); label is the number of the label
+    // a node is stored under in its parent's rule, 0 for none; token_labels
+    // lists the labeled tokens, by node: node, token index, label number.
+    #[derive(Clone, Debug)]
+    pub(super) struct Data<'src> {
+        pub(super) tokens: Tokens<'src>,
+        pub(super) rule: Vec<u16>,
+        pub(super) alt: Vec<u16>,
+        pub(super) start: Vec<u32>,
+        pub(super) end: Vec<u32>,
+        pub(super) kid_start: Vec<u32>,
+        pub(super) kid_list: Vec<i32>,
+        #[allow(dead_code)]
+        pub(super) label: Vec<u16>,
+        #[allow(dead_code)]
+        pub(super) token_labels: Vec<(u32, u32, u16)>,
+        pub(super) root: u32,
+        parents: OnceLock<Vec<u32>>,
+    }
+
+    impl Data<'_> {
+        // parent is node i's parent, computed for every node the first time.
+        pub(super) fn parent(&self, i: usize) -> Option<u32> {
+            let parents = self.parents.get_or_init(|| {
+                let mut ps = vec![u32::MAX; self.rule.len()];
+                for (n, w) in self.kid_start.windows(2).enumerate() {
+                    for &k in &self.kid_list[w[0] as usize..w[1] as usize] {
+                        if k >= 0 {
+                            ps[k as usize] = n as u32;
+                        }
+                    }
+                }
+                ps
+            });
+            match parents[i] {
+                u32::MAX => None,
+                p => Some(p),
+            }
+        }
+
+        // kids are node i's children.
+        pub(super) fn kids(&self, i: usize) -> &[i32] {
+            &self.kid_list[self.kid_start[i] as usize..self.kid_start[i + 1] as usize]
+        }
+    }
+
+    // Stop says the parse stopped at a syntax error; parse then reports
+    // ANTLR's.
+    pub(super) struct Stop;
+
+    // R is what a rule's function returns: its node.
+    type R = Result<u32, Stop>;
+
+    // has says whether token set s has type t.
+    fn has(s: usize, t: i32) -> bool {
+        let b = t.wrapping_add(1) as usize;
+        b < NUM_EDGES && (SETS[s * SET_WORDS + b / 64] >> (b % 64)) & 1 != 0
+    }
+
+    // Nodes are the nodes of a tree being built, as Data has them.
+    struct Nodes {
+        rule: Vec<u16>,
+        alt: Vec<u16>,
+        start: Vec<u32>,
+        end: Vec<u32>,
+        kid_start: Vec<u32>,
+        kid_list: Vec<i32>,
+        label: Vec<u16>,
+        token_labels: Vec<(u32, u32, u16)>,
+    }
+
+    impl Nodes {
+        // data is the tree of tokens whose nodes these are, rooted at root.
+        fn data(self, tokens: Tokens<'_>, root: u32) -> Data<'_> {
+            Data {
+                tokens,
+                rule: self.rule,
+                alt: self.alt,
+                start: self.start,
+                end: self.end,
+                kid_start: self.kid_start,
+                kid_list: self.kid_list,
+                label: self.label,
+                token_labels: self.token_labels,
+                root,
+                parents: OnceLock::new(),
+            }
+        }
+    }
+
+    // Parser is the state of one parse: the predictor, with the position
+    // and the follow states of the rule calls being parsed, and the tree
+    // being built. kids holds the children of the rules being parsed,
+    // innermost last; labs the labeled tokens of those rules.
+    struct Parser<'a, 'src> {
+        pr: Predictor<'a, 'src>,
+        kids: Vec<i32>,
+        labs: Vec<(u16, u32)>,
+        nodes: Nodes,
+    }
+
+    impl<'a, 'src> Parser<'a, 'src> {
+        fn new(cache: &'a mut Cache, tokens: &'a Tokens<'src>, sll: bool) -> Self {
+            let n = tokens.tokens.len();
+            let mut kid_start = Vec::with_capacity(n + 1);
+            kid_start.push(0);
+            Parser {
+                pr: Predictor::new(cache, tokens, sll),
+                kids: Vec::with_capacity(64),
+                labs: Vec::new(),
+                nodes: Nodes {
+                    rule: Vec::with_capacity(n),
+                    alt: Vec::with_capacity(n),
+                    start: Vec::with_capacity(n),
+                    end: Vec::with_capacity(n),
+                    kid_start,
+                    kid_list: Vec::with_capacity(2 * n),
+                    label: Vec::with_capacity(n),
+                    token_labels: Vec::new(),
+                },
+            }
+        }
+
+        // la is the type of the token i ahead (from 1); past the end, EOF's.
+        fn la(&self, i: usize) -> i32 {
+            let toks = &self.pr.ts.tokens;
+            toks.get(self.pr.pos + i - 1)
+                .unwrap_or(&toks[toks.len() - 1])
+                .kind
+        }
+
+        // finish adds the node of a rule that started at token start, whose
+        // children are kids[mark..] and labeled tokens labs[labs..], and
+        // returns its number.
+        fn finish(&mut self, rule: u16, alt: u16, start: usize, mark: usize, labs: usize) -> u32 {
+            let t = &mut self.nodes;
+            let node = t.rule.len() as u32;
+            t.rule.push(rule);
+            t.alt.push(alt);
+            t.start.push(start as u32);
+            t.end.push(self.pr.pos as u32);
+            t.kid_list.extend_from_slice(&self.kids[mark..]);
+            self.kids.truncate(mark);
+            t.kid_start.push(t.kid_list.len() as u32);
+            t.label.push(0);
+            for &(label, tok) in &self.labs[labs..] {
+                t.token_labels.push((node, tok, label));
+            }
+            self.labs.truncate(labs);
+            node
+        }
+
+        // consume adds the current token to the rule being parsed and moves
+        // past it, but for EOF, and returns its index.
+        fn consume(&mut self) -> u32 {
+            let i = self.pr.pos;
+            self.kids.push(-1 - i as i32);
+            if self.pr.ts.tokens[i].kind != token::EOF {
+                self.pr.pos = i + 1;
+            }
+            i as u32
+        }
+
+        fn match_token(&mut self, t: i32) -> R {
+            if self.pr.ts.tokens[self.pr.pos].kind != t {
+                return Err(Stop);
+            }
+            Ok(self.consume())
+        }
+@MATCHSET@
+        // adaptive predicts decision d at runtime; a prediction that finds no
+        // alternative stops the parse.
+        fn adaptive(&mut self, d: usize, prec: i32) -> Result<i32, Stop> {
+            self.pr.adaptive(d, prec).map_err(|_| Stop)
+        }
+@AUTOMATON@    }
+
+    // parse parses tokens as rule: in SLL mode first where SLL_FIRST allows
+    // it (see Predictor), then, if that fails, in LL mode. Where LL fails too,
+    // it reports ANTLR's first syntax error (see Replay).
+    pub(super) fn parse(tokens: Tokens<'_>, rule: usize) -> Result<Data<'_>, ParseError> {
+        if tokens.tokens.last().map(|t| t.kind) != Some(token::EOF) {
+            return Err(ParseError {
+                kind: ParseErrorKind::NoEof,
+                line: 1,
+                column: 0,
+                message: "the tokens do not end with EOF".to_string(),
+                token_index: None,
+                start_index: None,
+            });
+        }
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let cache = cache.get_or_insert_with(Cache::new);
+            if SLL_FIRST[rule] {
+                let mut p = Parser::new(cache, &tokens, true);
+                if let Ok(root) = run(&mut p, rule) {
+                    let nodes = p.nodes;
+                    return Ok(nodes.data(tokens, root));
+                }
+            }
+            let mut p = Parser::new(cache, &tokens, false);
+            match run(&mut p, rule) {
+                Ok(root) => {
+                    let nodes = p.nodes;
+                    Ok(nodes.data(tokens, root))
+                }
+                Err(Stop) => Err(syntax_error(cache, &tokens, rule)),
+            }
+        })
+    }
+`
+
+// matchSetMethod matches a token of a set, for a parser whose rules do.
+val matchSetMethod = `
+        fn match_set(&mut self, s: usize) -> R {
+            if !has(s, self.pr.ts.tokens[self.pr.pos].kind) {
+                return Err(Stop);
+            }
+            Ok(self.consume())
+        }
+`
+
+// automatonMethod runs a lookahead automaton, for a parser that has one.
+val automatonMethod = `
+        // automaton runs the lookahead automaton of decision d: state s's
+        // edges are tok[start[s]..start[s + 1]] (ascending) -> next[...], the
+        // next state, or -alt where the decision is made. A token no edge
+        // takes goes to runtime prediction, as in a settled decision.
+        fn automaton(
+            &mut self,
+            d: usize,
+            tok: &[i32],
+            next: &[i32],
+            start: &[u32],
+            prec: i32,
+        ) -> Result<i32, Stop> {
+            let mut s = 0;
+            let mut i = 1;
+            loop {
+                let t = self.la(i);
+                let edges = start[s] as usize..start[s + 1] as usize;
+                match tok[edges.clone()].binary_search(&t) {
+                    Ok(k) => match next[edges.start + k] {
+                        n if n < 0 => return Ok(-n),
+                        n => s = n as usize,
+                    },
+                    Err(_) => return self.adaptive(d, prec),
+                }
+                i += 1;
+            }
+        }
+`

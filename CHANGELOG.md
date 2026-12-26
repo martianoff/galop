@@ -25,6 +25,24 @@ lists every merged pull request.
   the order of a Go map, which changes on every run, so the Go target is
   unchanged (see the design's "Semantic predicates"). Grammars without
   predicates generate the same parsers as before.
+- **Added:** the Rust target's parser: a combined grammar, or a parser
+  grammar with the `tokenVocab` option, also gets `<grammar>_parser.rs`,
+  which needs only Rust's standard library and has no `unsafe` code. Its
+  `parse_<rule>(src)` and `parse_<rule>_tokens(tokens)` return the tree
+  ANTLR 4.13's parser builds, a flat tree of `Copy` handles with a node
+  type per rule and labeled alternative that has the getters ANTLR's
+  context has (`stat_all()`, `stat(i)`, `ID()`, labels) and an enum of a
+  labeled rule's alternatives, or the first syntax error ANTLR's Go
+  runtime reports, with its message and position (`ParseError`, whose
+  `kind` is `#[non_exhaustive]`). With `-listener` and `-visitor` it has a
+  listener trait with `walk`, and a visitor trait with `default_result`
+  and `aggregate_result`. Any number of threads may parse at once, each
+  with its own prediction caches. It is checked against ANTLR's Go
+  parsers on the grammars the Java parsers are checked on and on the GALA
+  corpus, and the Rust performance gate times it against ANTLR's Go parser
+  (SLL first). Code in parser rules is error 505 until a later stage; the
+  parser's `@members` and `@header` are left out, as by the Java and Go
+  native parsers (see [design](docs/DESIGN.md#the-rust-parser)).
 - **Added:** a Rust target, first stage: `-Dlanguage=Rust` writes
   `<grammar>_lexer.rs`, a native lexer module that needs only Rust's
   standard library, whose `lex(src)` gives the tokens and token recognition
@@ -33,10 +51,9 @@ lists every merged pull request.
   unchanged by `rustfmt`, and has no `unsafe` code; any number of threads may
   lex at once. It is checked against ANTLR's Go runtime on the corpus and
   test grammars and the GALA corpus, and has a performance gate
-  (`//differential/rust:perfgate`). The parser, error recovery and code in
-  grammars follow; until then a combined grammar gets its lexer with warning
-  509, and a grammar without lexer rules, or with code in its lexer, is
-  error 505 (see [design](docs/DESIGN.md#the-rust-target)). `-package` does
+  (`//differential/rust:perfgate`). Error recovery and code in grammars
+  follow; code in the lexer is error 505, naming each rule and named
+  action (see [design](docs/DESIGN.md#the-rust-target)). `-package` does
   not apply to Rust, and the usage text says so.
 - **Added:** the Java target's native parser runs code in parser rules:
   embedded actions, semantic predicates, rule arguments, return values,

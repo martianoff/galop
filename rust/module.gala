@@ -1,0 +1,93 @@
+package rust
+
+import (
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/go_interop"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// nativeParser renders the parser module: the tree (treeTemplate), the
+// typed API, the tables and the imp module.
+func nativeParser(e penv) string {
+    val (api, helpers) = typedAPI(e)
+    val vocab = e.vocab
+    val tokens = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
+        val lit = vocab.LiteralName(t).Filter(printable).Map((l) => " // " + l).GetOrElse("")
+        s"    pub const ${lexgen.RustName(vocab.Names.Get(t))}: i32 = $t;$lit\n"
+    }).MkString("")
+    val rules = e.rules.Map((r) => s"    pub const ${lexgen.RustName(r.Name)}: usize = ${r.Index};\n").MkString("")
+    fill(
+        treeTemplate,
+        "@GRAMMAR@", e.grammar,
+        "@GRAMMARFILE@", e.grammar + ".g4",
+        "@LEXER@", e.lexerModule,
+        "@TOKENS@", tokens,
+        "@RULES@", rules,
+        "@RULENAMES@", lexgen.RustArray(s"pub static RULE_NAMES: [&str; ${e.rules.Size()}]", e.rules.Map((r) => lexgen.RustQuote(r.Name))),
+        "@HELPERS@", helpers,
+    ) + api + "\n" + parserCode(e)
+}
+
+// printable reports whether s is printable ASCII, which a comment can hold
+// as it is.
+func printable(s string) bool = ArrayFromSlice(ToRunes(s)).ForAll((r) => r >= 0x20 && r < 0x7f)
+
+// moduleTypes are the types, traits and modules the parser module declares
+// or imports itself, which no rule's or label's type may be named.
+val moduleTypes = ArrayOf(
+    "Node", "Terminal", "Child", "Children", "Tree", "Root", "ParseError", "ParseErrorKind", "Typed",
+    "Token", "Tokens", "HiddenToken", "PhantomData", "OnceLock",
+)
+
+// listenerBase and visitorBase are the listener's and the visitor's methods
+// that are not a rule's or a labeled alternative's.
+val listenerBase = ArrayOf("enter_every_rule", "exit_every_rule", "visit_terminal")
+
+val visitorBase = ArrayOf("default_result", "aggregate_result", "should_visit_next_child", "visit", "visit_children", "visit_terminal")
+
+// apiClashes are the names the parser module would declare twice (see
+// codegen.DeclClashes): types (node types, the enums of labeled rules, the
+// listener and visitor traits, and the module's own), rule constants,
+// entries, the getters of one node type, the variants of one enum, and the
+// listener's and visitor's methods.
+func apiClashes(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
+    val target = "Rust target"
+    val rules = c.Rules
+    val handles = rules.Map((r) => codegen.Handles(c.Vocab, r))
+    val own = moduleTypes.Map((n) => Tuple(n, s"the module's own $n"))
+    val nodeTypes = handles.FlatMap((hs) => hs.Map((h) => Tuple(NodeType(h.Name),
+        if (h.Alt > 0) s"labeled alternative ${h.Name} of rule ${rules.Get(h.Rule).Name}" else s"rule ${rules.Get(h.Rule).Name}")))
+    val enums = handles.Collect({ case hs if hs.Size() > 1 => Tuple(TypeName(hs.Head().Name), s"the enum of rule ${hs.Head().Name}") })
+    val traits = ArrayOf(
+        When(opts.Listener, Tuple(ListenerName(g.Name), "the listener")),
+        When(opts.Visitor, Tuple(VisitorName(g.Name), "the visitor")),
+    ).Collect((o) => o)
+    val types = codegen.DeclClashes(target, own.AppendAll(nodeTypes).AppendAll(enums).AppendAll(traits))
+    val consts = codegen.DeclClashes(target, rules.Map((r) => Tuple("rule::" + lexgen.RustName(r.Name), s"rule ${r.Name}")))
+    val entries = codegen.DeclClashes(target, rules.FlatMap((r) => ArrayOf(
+        Tuple(EntryName(r.Name), s"the entry of rule ${r.Name}"),
+        Tuple(EntryName(r.Name) + "_tokens", s"the tokens entry of rule ${r.Name}"),
+    )))
+    val getters = handles.FlatMap((hs) => hs.FlatMap((h) => {
+        val of = s" in ${NodeType(h.Name)}"
+        codegen.DeclClashes(target, h.Getters.FlatMap((gt) => {
+            val elem = if (gt.Elem.IsRule) rules.Get(gt.Elem.Id).Name else c.Vocab.Name(gt.Elem.Id)
+            val (name, all, what) = if (gt.Elem.IsRule) Tuple(GetterName(elem), GetterName(Snake(elem) + "_all"), "rule " + elem)
+                else Tuple(TokenGetter(elem), elem + "_all", "token " + elem)
+            if (gt.Many) ArrayOf(Tuple(all, what + of), Tuple(name, what + of)) else ArrayOf(Tuple(name, what + of))
+        }).AppendAll(h.Labels.Map((l) => Tuple(GetterName(l.Use.Name), s"label ${l.Use.Name}$of"))))
+    }))
+    val variants = handles.Collect({ case hs if hs.Size() > 1 => codegen.DeclClashes(target,
+        hs.Drop(1).Map((h) => Tuple(s"${TypeName(hs.Head().Name)}::${TypeName(h.Name)}", s"labeled alternative ${h.Name} of rule ${hs.Head().Name}"))) }).FlatMap((x) => x)
+    val withMethods = handles.FlatMap((hs) => hs).Collect({ case h if h.Methods =>
+        Tuple(Snake(h.Name), if (h.Alt > 0) s"labeled alternative ${h.Name} of rule ${rules.Get(h.Rule).Name}" else s"rule ${h.Name}") })
+    val listens = if (opts.Listener) codegen.DeclClashes(target, listenerBase.Map((m) => Tuple(m, s"the listener's $m"))
+        .AppendAll(withMethods.FlatMap((m) => ArrayOf(Tuple("enter_" + m.V1, m.V2), Tuple("exit_" + m.V1, m.V2))))) else EmptyArray[string]()
+    val visits = if (opts.Visitor) codegen.DeclClashes(target, visitorBase.Map((m) => Tuple(m, s"the visitor's $m"))
+        .AppendAll(withMethods.Map((m) => Tuple("visit_" + m.V1, m.V2)))) else EmptyArray[string]()
+    types.AppendAll(consts).AppendAll(entries).AppendAll(getters).AppendAll(variants).AppendAll(listens).AppendAll(visits)
+}

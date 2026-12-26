@@ -1,5 +1,8 @@
 // bench times one of galop's Rust lexers, built in as the crate lexer, for
-// the Rust performance gate (perfgate/main.go), which runs it.
+// the Rust performance gate (perfgate/main.go), which runs it; built with
+// the feature "parse", it times a parser instead, built in as the crate
+// grammar (see rust_parsers in defs.bzl): its parse_start, which lexes and
+// parses.
 //
 // Usage: bench <inputs> serves the gate: it reads the inputs (each its length
 // in bytes, a newline, the input and a newline), then answers commands on
@@ -100,8 +103,19 @@ fn serve(texts: &[String]) {
 
 // pass lexes every input and gives the number of tokens, to keep the work
 // live.
+#[cfg(not(feature = "parse"))]
 fn pass(texts: &[String]) -> usize {
     texts.iter().map(|t| lexer::lex(t).tokens.len()).sum()
+}
+
+// pass parses every input and gives the number of nodes, to keep the work
+// live.
+#[cfg(feature = "parse")]
+fn pass(texts: &[String]) -> usize {
+    texts
+        .iter()
+        .map(|t| grammar::parse_start(t).map_or(0, |tree| tree.node_count()))
+        .sum()
 }
 
 fn ms(d: Duration) -> f64 {

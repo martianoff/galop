@@ -3923,15 +3923,19 @@ writes the native flavor only: ANTLR has no maintained Rust runtime to build
 an `antlr` flavor on. It comes in stages, each checked against ANTLR's Go
 runtime (the reference the other native targets share) before the next: the
 lexer (done), the native parser with its tree, typed API, listener and
-visitor, error recovery, code in grammars, the prediction speedups of the Go
-target, each with a performance gate from the start.
+visitor (done; see [The Rust parser](#the-rust-parser)), error recovery,
+code in grammars, the prediction speedups of the Go target, each with a
+performance gate from the start.
 
 ```mermaid
 flowchart LR
     G[grammar .g4] --> L[lexgen: DFA and lexer ATN]
     L --> LX["&lt;grammar&gt;_lexer.rs: lex(src) → Tokens"]
+    G --> A[analysis: lookahead plans, ATN tables]
+    A --> PX["&lt;grammar&gt;_parser.rs: parse_&lt;rule&gt;(src) → Tree"]
+    PX -- "use super::&lt;grammar&gt;_lexer" --> LX
     LX --> C["the user's crate: mod, include! or a Bazel rust_library"]
-    LX -. later stages .-> PX["&lt;grammar&gt;_parser.rs"]
+    PX --> C
 ```
 
 **The module.** A lexer or combined grammar gets one file,
@@ -4068,12 +4072,17 @@ any number of threads may lex at once; a thread's DFA grows with the input
 it has met. The generated code has no `unsafe` block (a unit test checks
 it).
 
-**What the target rejects.** A grammar without lexer rules (a parser
-grammar) is error 505, and a combined grammar gets its lexer with warning
-509, "no parser for G: the Rust target writes only lexers so far", from
-`-check` too, until the parser stage. Code in the lexer (embedded actions
-and semantic predicates, the lexer's named actions, a lexer grammar's
-`superClass`) is error 505, naming each, until the stage that runs it.
+**What the target rejects.** Code is error 505, "galop does not support
+code in the Rust target (...) yet", naming each rule and named action, from
+`-check` too, until the stage that runs it: in the lexer, embedded actions
+and semantic predicates, the lexer's named actions and a lexer grammar's
+`superClass`; in parser rules, embedded actions and semantic predicates,
+arguments, return values, locals, `@init` and `@after`. The parser's named
+actions (`@members`, `@header`) are left out, as by the native Java and Go
+parsers: they hold code for ANTLR's parser class, which the native parser
+does not have. A parser grammar needs the `tokenVocab` option, naming the
+lexer grammar whose module its parser reads (error 505 otherwise), and
+names the parser module would declare twice are error 505 (below).
 
 **Differences** from ANTLR's Go lexer, each covered by a test:
 
@@ -4100,8 +4109,152 @@ index, the vocabulary and `token_name`, and against the same run, lexing
 that stops at the first error and lexing from line 3, column 4.
 `api_test.rs` checks what ANTLR's lexer has no counterpart for.
 `//differential/rust:perfgate` is the Rust performance gate, against ANTLR's
-Go lexers (see [FUZZ_AND_PERF](FUZZ_AND_PERF.md#the-rust-gate)). Checking
-against antlr4rust, where it runs, comes with the parser.
+Go lexers and parsers (see [FUZZ_AND_PERF](FUZZ_AND_PERF.md#the-rust-gate)).
+
+#### The Rust parser
+
+A combined grammar, or a parser grammar with the `tokenVocab` option, also
+gets `<grammar>_parser.rs`, named as the lexer module is (`calc_parser.rs`
+for `grammar Calc;` and for `parser grammar CalcParser;`). It reads its
+lexer as `use super::calc_lexer::...`, so a crate declares the two modules
+side by side, by any of the three ways above. Like the lexer it needs only
+`std`, has no `unsafe` code and no inner attributes, and is laid out as
+rustfmt lays it out and passes Clippy with no warning.
+
+**Prediction** is the native Java parser's: decisions galop settled when it
+generated the code read the lookahead it computed (one token, a few, or an
+automaton over several), and the others run ANTLR's adaptive prediction
+over the parser ATN's tables. As the Java parser does, an entry whose rule
+the analysis marks for it parses first with SLL prediction alone, and only
+where that fails again from the first token with full-context prediction. Its caches (prediction contexts, a DFA per decision,
+the full-context automata) are per thread, a `thread_local!` with a
+`RefCell` that a parse borrows for its whole run, as the lexer's DFA is: no
+lock, any number of threads may parse at once, and a thread's DFAs grow
+with the input it meets.
+
+**The tree** is flat: a `Tree<'src, R>` owns the tokens and, per node,
+its rule, labeled alternative, start and end tokens, and its children as
+indexes into one array, nodes and tokens apart by sign. A node is a
+`Node<'t>`, a `Copy` handle of a reference to the tree and an index; a
+token is a `Terminal<'t>`, the same for a token; a child is a `Child<'t>`,
+either. The handles borrow the tree, so the borrow checker keeps them from
+outliving it, and there is no `Rc`, `RefCell` or parent pointer to keep
+alive: `parent()` reads a table built the first time it is asked for. A
+parse makes a few vectors, not an allocation per node.
+
+- `Node` has ANTLR's context's tree methods under Rust names: `rule`,
+  `rule_name`, `alt` (the labeled alternative, from 1), `start` and `stop`
+  (ANTLR's start and stop tokens: `stop` is `None` before the first token,
+  and a rule that matched EOF stops before it), `parent`, `child_count`,
+  `child(i)`, `children()` (a double-ended, exact-size iterator), `text`
+  (ANTLR's `getText`), `to_string_tree` and `Display` (ANTLR's
+  `toStringTree`), and `tokens`. `Terminal` has the token, `kind`, `text`
+  (`<EOF>` for EOF, as ANTLR gives it), `line`, `column` and
+  `hidden_before` (the comments in front of it). Handles compare and hash
+  by identity, so a program can key a map by node.
+- Each rule and labeled alternative has a node type, `ExprNode<'t>` for
+  rule `expr` and `MulNode<'t>` for a labeled alternative `Mul`: a `Copy`
+  newtype of `Node` that derefs to it, with `cast(node)` and the getters
+  ANTLR's context has. A rule child is `expr()`, or `expr_all()` (an
+  iterator) and `expr(i)` where the rule may occur more than once, in snake
+  case, with a trailing `_` for a Rust keyword or a node method
+  (`start_()`). A label is a getter of its own: the last match for `x=`,
+  as ANTLR's field holds it, and every match, in order, for `xs+=`. A
+  labeled rule's node type has `typed()`, an enum of its alternatives'
+  node types, `#[non_exhaustive]`.
+- Token getters keep ANTLR's names, `ID()` and `ID_all()`, with
+  `#[allow(non_snake_case)]` on the impl. Snake case would make them meet
+  the rule getters: six corpus grammars have a rule and a token whose
+  names differ only in case (FilterQuery's `key` and `KEY`), and `key()`
+  for both cannot be. ANTLR's names keep code ported from ANTLR's targets,
+  antlr4rust's included, reading the same.
+- Each rule has two entries: `parse_expr(src: &str)`, which lexes with the
+  lexer module and parses, and `parse_expr_tokens(tokens: Tokens<'_>)`,
+  for tokens lexed already (with `lex_with`, say). Both parse from the
+  first token, as ANTLR's rule method does, and return `Result<Tree<'_,
+  ExprNode<'static>>, ParseError>`: `tree.root()` is an `ExprNode`. The
+  tree keeps the tokens, the lexer's errors with them.
+- With `-listener` (ANTLR's default) the module has `CalcListener<'t>`, a
+  trait with an empty default `enter_`/`exit_` method per node type and
+  `enter_every_rule`, `exit_every_rule` and `visit_terminal`, and
+  `walk(listener, node)`, ANTLR's `ParseTreeWalker` on a stack of its own,
+  so a deep tree cannot overflow the thread's. With `-visitor`,
+  `CalcVisitor<'t>` has an `Output` type, a required `default_result`,
+  `aggregate_result` and `should_visit_next_child` as ANTLR's
+  `AbstractParseTreeVisitor` has them, `visit` (dispatch by node type),
+  `visit_children`, `visit_terminal`, and a `visit_` method per node type
+  that visits its children by default.
+
+Names the module would declare twice are error 505, as in the other native
+targets: two node types (a labeled alternative named like a rule), an enum
+and one of the module's own types (`Tree`, `Node`, ...), two rules whose
+snake case names meet (`exprList` and `expr_list`; runs of underscores
+become one, and trailing ones go, as Rust's lint wants), two getters of a
+node type, two listener or visitor methods.
+
+**The first syntax error.** `ParseError` has a `kind`, the `line` and
+`column` of the offending token, ANTLR's `message`, the token's index in
+`Tokens::tokens` and, for "no viable alternative", the index of the token
+where the prediction started; `Display` writes `line L:C message`. It is
+the first error ANTLR 4.13.1's Go runtime reports for the same tokens in a
+fresh process, because that runtime is what the target is checked against:
+when a parse fails, the parser replays ANTLR's generated parser from the
+first token over its tables, as the Go native parser does (see [Reporting
+syntax errors as ANTLR does](#reporting-syntax-errors-as-antlr-does)). So
+it follows the Go runtime where ANTLR's runtimes differ: a failed set match
+or a failed sync at an optional block holds the error, which the next
+error check reports, a later failure replaces and a successful prediction
+clears; and when full-context prediction fails, the error names only the
+decision's first token and is reported there, where ANTLR's Java runtime
+reports it at the token where prediction failed. Tokens that do not end
+with EOF are `NoEof`; `Internal` is a failed parse where the replay found
+no error, a bug in galop.
+
+**What is frozen** for 1.0, by the reasoning of the lexer's API:
+
+- The handles' layout is private, so the tree can change how it stores
+  nodes (wider indexes for huge inputs, a different children table)
+  without a breaking change; a program sees only methods, and a later
+  release only adds them. `Tree`, `Node`, `Terminal` and `Child` stay
+  `Copy` where they are (all but `Tree`) and borrow the tree: no handle
+  will need an `Rc` or a lock later.
+- The node types are newtypes of `Node`; a grammar change that adds a
+  getter adds a method, and one that adds a labeled alternative adds a
+  variant to a `#[non_exhaustive]` enum.
+- `ParseError` and `ParseErrorKind` are `#[non_exhaustive]`: recovery and
+  code in grammars will add fields and kinds.
+- The listener's and visitor's methods have default bodies, so a rule
+  added to the grammar adds a method no implementation must write. Error
+  nodes, which recovery will bring, will get methods with defaults too.
+- Recovery (`parse_<rule>_with_recovery`) is a later stage and adds
+  entries; the entries here do not change.
+
+As for the lexer, `#[non_exhaustive]` binds other crates only.
+
+**Differences** from ANTLR's Go parser, each covered by a test:
+
+- Code in parser rules is rejected (above) until the stage that runs it.
+- An entry parses from the first token, and a tree's root is always the
+  entry rule's node: there is no parse from the middle of a token stream.
+- ANTLR 4.13.1's Go runtime computes the complement of a `~` set wrongly in
+  one case (see [Reporting syntax errors as ANTLR
+  does](#reporting-syntax-errors-as-antlr-does)); galop keeps the correct
+  set, so Neg.g4, a test grammar with such a set, is left out of the
+  comparison. Where ANTLR's Go parser panics (`MatchWildcard` at EOF), it
+  reports no error to compare with; the comparison checks only that galop
+  rejects the input.
+
+It is checked against ANTLR 4.13.1's Go parsers by `//differential/rust`
+(`rustparse.Check`): the corpus and test grammars the Java parsers are
+checked on, over galop-sample's sentences, mutants of them, the sentences
+in pairs, and `gala.g4` over the GALA corpus. Rust has no reflection, so
+`rustapi` writes a dump program for each parser, which calls every getter
+of every node type. Where ANTLR reports no error, the trees must be the
+same, and so must every node's type, start and stop, parent, child count
+and text, every getter of ANTLR's context, a walk's events and a visitor's
+calls; where it reports one (in a fresh process), the parse must fail with
+its kind, position, message and token. Each parser is also linted with
+Clippy, checked with rustfmt, and built with Rust 1.70.
 
 ## Code generation (`codegen`, `golang`)
 

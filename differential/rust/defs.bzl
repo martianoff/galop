@@ -178,3 +178,223 @@ def rust_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
             "//differential/rust/rustlex",
         ],
     )
+
+def rust_parser_module(grammar_name, parser_grammar):
+    """The module (and file, without .rs) galop's Rust parser of a grammar is.
+
+    Args:
+      grammar_name: the name the grammar declares.
+      parser_grammar: whether it is a parser grammar (`parser grammar P;`).
+    """
+    if parser_grammar and grammar_name != "Parser" and grammar_name.endswith("Parser"):
+        grammar_name = grammar_name[:-len("Parser")]
+    return grammar_name.lower() + "_parser"
+
+def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = None, parser_grammar = False, imports = []):
+    """Generates ANTLR's Go lexer and parser of a grammar and galop's Rust ones.
+
+    <name>_antlr: ANTLR 4.13.1's Go lexer and parser in Go package
+    <name>/antlr, with NewLexer and NewParser making them;
+    <name>_crate: a crate of galop's Rust lexer and parser modules, as a
+    crate that includes them declares them (its root, lib.rs, also has
+    parse_start, the start rule's entry, for the bench program);
+    <name>_clippy: Clippy's lints on it, every warning an error;
+    <name>_dump: the parse dump program rustapi writes for the parser.
+
+    Args:
+      name: the prefix of the targets and of the output directory.
+      grammar: the label of a combined or parser grammar.
+      grammar_name: the name the grammar declares.
+      start: the rule the bench program and the dump program parse.
+      lexer: the label of the lexer grammar the grammar's tokenVocab option
+        names, for a grammar without lexer rules.
+      lexer_name: the name lexer declares.
+      parser_grammar: whether grammar is a parser grammar.
+      imports: the grammars the grammar imports, next to it.
+    """
+    lexer_module = rust_lexer_module(lexer_name, True) if lexer else rust_lexer_module(grammar_name, False)
+    parser_module = rust_parser_module(grammar_name, parser_grammar)
+    grammars = [grammar] + ([lexer] if lexer else [])
+    antlr_dir = name + "/antlr"
+    native.genrule(
+        name = name + "_antlr_go",
+        srcs = grammars + imports,
+        outs = [antlr_dir + "/lexer.go", antlr_dir + "/parser.go", antlr_dir + "/new.go"],
+        cmd = """
+            set -e
+            out=$(RULEDIR)/{name}_antlr_out
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Go -package reference -no-listener -no-visitor \
+                -Xexact-output-dir -o "$$out" {grammars}
+            cp "$$out"/*_lexer.go $(RULEDIR)/{dir}/lexer.go
+            cp "$$out"/*_parser.go $(RULEDIR)/{dir}/parser.go
+            rm -rf "$$out"
+            newlexer=$$(sed -n 's/^func \\(New[A-Za-z0-9_]*\\)(input antlr.CharStream).*/\\1/p' $(RULEDIR)/{dir}/lexer.go)
+            newparser=$$(sed -n 's/^func \\(New[A-Za-z0-9_]*\\)(input antlr.TokenStream).*/\\1/p' $(RULEDIR)/{dir}/parser.go)
+            printf '%s\\n' \
+                'package reference' \
+                '' \
+                'import "github.com/antlr4-go/antlr/v4"' \
+                '' \
+                '// NewLexer makes ANTLR'"'"'s lexer over input.' \
+                "func NewLexer(input antlr.CharStream) antlr.Lexer {{ return $$newlexer(input) }}" \
+                '' \
+                '// NewParser makes ANTLR'"'"'s parser over input; fresh gives it empty DFAs,' \
+                '// as in a fresh process.' \
+                'func NewParser(input antlr.TokenStream, fresh bool) antlr.Parser {{' \
+                "	p := $$newparser(input)" \
+                '	if fresh {{' \
+                '		atn := p.GetATN()' \
+                '		dfas := make([]*antlr.DFA, len(atn.DecisionToState))' \
+                '		for i, ds := range atn.DecisionToState {{' \
+                '			dfas[i] = antlr.NewDFA(ds, i)' \
+                '		}}' \
+                '		p.Interpreter = antlr.NewParserATNSimulator(p, atn, dfas, antlr.NewPredictionContextCache())' \
+                '	}}' \
+                '	return p' \
+                '}}' \
+                > $(RULEDIR)/{dir}/new.go
+        """.format(
+            name = name,
+            dir = antlr_dir,
+            grammars = " ".join(["$(location " + g + ")" for g in grammars]),
+        ),
+        toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+        tools = ["@antlr4_tool//jar"],
+    )
+    go_library(
+        name = name + "_antlr",
+        srcs = [":" + name + "_antlr_go"],
+        importpath = _PREFIX + antlr_dir,
+        deps = ["@com_github_antlr4_go_antlr_v4//:antlr"],
+    )
+    native.genrule(
+        name = name + "_rs",
+        srcs = ["//cmd/galop"] + grammars + imports,
+        outs = [name + "/" + lexer_module + ".rs", name + "/" + parser_module + ".rs", name + "/lib.rs"],
+        cmd = """
+            set -e
+            for g in {grammars}; do
+                $(location //cmd/galop) -Dlanguage=Rust -listener -visitor -Xexact-output-dir -o $(RULEDIR)/{name} $$g
+            done
+            entry=$$(sed -n 's|^/// \\(parse_[a-z0-9_]*\\) lexes src and parses it as rule {start} (.*|\\1|p' $(RULEDIR)/{name}/{parser}.rs)
+            printf '%s\\n' \
+                '// The crate of the {name} test: galop'"'"'s Rust lexer and parser, as a' \
+                '// crate that includes them declares them.' \
+                '' \
+                'pub mod {lexer};' \
+                'pub mod {parser};' \
+                '' \
+                '// parse_start parses as rule {start}, for the bench program.' \
+                "pub use {parser}::$$entry as parse_start;" \
+                > $(RULEDIR)/{name}/lib.rs
+        """.format(
+            name = name,
+            grammars = " ".join(["$(location " + g + ")" for g in grammars]),
+            start = start,
+            lexer = lexer_module,
+            parser = parser_module,
+        ),
+    )
+    rust_library(
+        name = name + "_crate",
+        srcs = [":" + name + "_rs"],
+        crate_name = name,
+        crate_root = name + "/lib.rs",
+        edition = EDITION,
+    )
+    rust_clippy(
+        name = name + "_clippy",
+        deps = [":" + name + "_crate"],
+    )
+    native.genrule(
+        name = name + "_dump_rs",
+        srcs = [name + "/" + parser_module + ".rs"],
+        outs = [name + "_dump.rs"],
+        cmd = "$(location //differential/rust/rustapi) -start {start} -o $@ $(location {parser})".format(
+            start = start,
+            parser = name + "/" + parser_module + ".rs",
+        ),
+        tools = ["//differential/rust/rustapi"],
+    )
+    rust_binary(
+        name = name + "_dump",
+        srcs = [":" + name + "_dump_rs"],
+        aliases = {":" + name + "_crate": "grammar"},
+        edition = EDITION,
+        deps = [":" + name + "_crate"],
+    )
+    return parser_module
+
+def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_name = None, parser_grammar = False, samples = None, sample_flags = None, corpus = None, imports = []):
+    """Checks galop's Rust parser of a grammar against ANTLR's Go parser.
+
+    It generates the parsers (rust_parsers), sentences from galop-sample (or
+    samples), and runs rustparse.Check over them as `<name>_test`: the
+    sentences, mutants of them, the sentences in pairs, and with corpus,
+    every file the corpus manifest lists.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: see rust_parsers.
+      grammar_name: see rust_parsers.
+      start: the rule the inputs are parsed as, and sampled from.
+      lexer: see rust_parsers.
+      lexer_name: see rust_parsers.
+      parser_grammar: see rust_parsers.
+      samples: a file of sentences in galop-sample's format, used instead of
+        sampling.
+      sample_flags: galop-sample's flags (count, seed, nesting, length).
+      corpus: a corpus_manifest target whose files are parsed too.
+      imports: see rust_parsers.
+    """
+    parser_module = rust_parsers(name, grammar, grammar_name, start, lexer, lexer_name, parser_grammar, imports)
+    if not samples:
+        native.genrule(
+            name = name + "_samples",
+            srcs = ["//cmd/galop-sample", grammar] + imports,
+            outs = [name + "_samples.txt"],
+            cmd = "$(location //cmd/galop-sample) {flags} -start {start} -o $@ $(location {grammar})".format(
+                flags = sample_flags,
+                start = start,
+                grammar = grammar,
+            ),
+        )
+        samples = ":" + name + "_samples"
+    source = name + "/" + parser_module + ".rs"
+    data = [":" + name + "_dump", source, samples, _RUSTFMT] + ([corpus] if corpus else [])
+    args = [
+        "-dump=$(rlocationpath :" + name + "_dump)",
+        "-source=$(rlocationpath " + source + ")",
+        "-rustfmt=$(rlocationpath " + _RUSTFMT + ")",
+        "-samples=$(rlocationpath " + samples + ")",
+        "-start=" + start,
+    ] + (["-manifest=$(rlocationpath " + corpus + ")"] if corpus else [])
+    native.genrule(
+        name = name + "_test_go",
+        outs = [name + "_test.go"],
+        cmd = """printf '%s\\n' \
+            'package {pkg}_test' \
+            '' \
+            'import (' \
+            '	"testing"' \
+            '' \
+            '	reference "{prefix}{name}/antlr"' \
+            '	"github.com/martianoff/galop/differential/rust/rustparse"' \
+            ')' \
+            '' \
+            'func TestParse(t *testing.T) {{' \
+            '	rustparse.Check(t, rustparse.Reference{{NewLexer: reference.NewLexer, NewParser: reference.NewParser}})' \
+            '}}' \
+            > $@""".format(pkg = name, prefix = _PREFIX, name = name),
+    )
+    go_test(
+        name = name + "_test",
+        size = "large" if corpus else "medium",
+        srcs = [":" + name + "_test_go"],
+        args = args,
+        data = data,
+        deps = [
+            ":" + name + "_antlr",
+            "//differential/rust/rustparse",
+        ],
+    )

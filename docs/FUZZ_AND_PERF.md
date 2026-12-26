@@ -862,22 +862,28 @@ says.
 
 ## The Rust gate
 
-`bazel run //differential/rust:perfgate` measures galop's Rust lexers against
-ANTLR's Go lexers (ANTLR 4.13.1's generated code on its Go runtime: ANTLR has
-no maintained Rust runtime) at their fastest: ANTLR's `NextToken` loop with no
-error listener, its DFA cache shared by every lexer of the process as ANTLR
-shares it. The Rust lexers are compiled as a Cargo release build compiles
-them (`-Copt-level=3`, no debug assertions or overflow checks), whatever
-Bazel's compilation mode. The parser stages of the Rust target add their
-workloads as they land. The inputs are the Java gate's:
+`bazel run //differential/rust:perfgate` measures galop's Rust lexers and
+parsers against ANTLR's Go lexers and parsers (ANTLR 4.13.1's generated code
+on its Go runtime: ANTLR has no maintained Rust runtime) at their fastest:
+ANTLR's `NextToken` loop with no error listener, its DFA cache shared by
+every lexer of the process as ANTLR shares it; and ANTLR's parser SLL first
+(SLL prediction, then LL over the same tokens where SLL reports a syntax
+error), its DFAs shared as ANTLR shares them, against galop's
+`parse_<rule>`. The Rust code is compiled as a Cargo release build compiles
+it (`-Copt-level=3`, no debug assertions or overflow checks), whatever
+Bazel's compilation mode. The inputs are the Java gate's:
 
 - **signoz:** SigNoz's filter expressions, with SigNoz's `FilterQuery.g4`;
 - **signoz-1k:** the same expressions joined with `OR` into 100 queries of
   about 1 KB;
-- **gala:** every third file of the GALA corpus.
+- **gala:** every third file of the GALA corpus;
+- **parse-signoz**, **parse-signoz-1k** and **parse-gala**: the same inputs
+  lexed and parsed (from `query` and `sourceFile`), keeping those ANTLR's
+  parser parses without an error.
 
-The gate (`perfgate/main.go`) times ANTLR's lexer in its own process and the
-Rust lexer in a `bench` program it starts and drives (`bench.rs`), one sample
+The gate (`perfgate/main.go`) times ANTLR's lexer or parser in its own
+process and galop's in a `bench` program it starts and drives (`bench.rs`,
+built with the feature `parse` for a parser), one sample
 of each in turn per round. It writes a report in the Go gate's format, and
 `//differential/cmd/perfjudge` judges it against
 [`differential/perf/rust_baseline.json`](../differential/perf/rust_baseline.json)
@@ -888,10 +894,10 @@ with the [rules](#the-baselines-rules) the other gates use.
   over seven rounds of each round's ratio, each sample at least 50 ms). An
   input with a ratio worse than its baseline is timed again, and judged on the
   better of the two. `<input>/w1/cold/native-vs-antlr` is one pass in a fresh
-  process, ANTLR's ATN deserialization and the Rust lexer's first use
+  process, ANTLR's ATN deserialization and the Rust code's first use
   included, galop's median over ANTLR's, of seven processes each.
 - **Counters, exact:** `native/<input>/bytes-per-pass`, the bytes galop's
-  lexer allocates in one warm pass, counted by the `bench` program's
+  lexer (and parser) allocates in one warm pass, counted by the `bench` program's
   allocator. Rust frees memory when it is dropped, so the count is the same on
   every machine and run.
 

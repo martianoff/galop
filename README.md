@@ -22,7 +22,7 @@ ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
 > **Status: early development.** galop generates Go, Python and TypeScript
-> lexers and parsers, Java lexers and parsers, and Rust lexers, that produce exactly ANTLR's tokens and
+> lexers and parsers, Java and Rust lexers and parsers, that produce exactly ANTLR's tokens and
 > trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
 > the whole GALA source
 > corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
@@ -474,17 +474,23 @@ galop options:
   [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs); for a
   grammar with code in its parser rules, the parser class is ANTLR's
   parser, unchanged, which runs the code itself, at ANTLR's speed.
-- **Rust.** `-Dlanguage=Rust` writes the native flavor's lexer so far:
-  `<grammar>_lexer.rs` (`calc_lexer.rs`), a module that needs only `std`,
-  whose `lex(src)` gives the tokens ANTLR's lexer gives, with byte spans
-  into the `&str`, its token recognition errors included. Any number of
-  threads may lex at once, with no `unsafe` code and no lock. It builds with
-  Rust 1.70 and later, passes `cargo clippy` with no warning, and `rustfmt`
-  leaves it unchanged. A crate declares it as a module (`pub mod
-  calc_lexer;`) or includes it from `build.rs`'s output; `-package` does not
-  apply. The parser comes next; until then a combined grammar gets its lexer
-  with a warning, and a grammar without lexer rules or with code in its
-  lexer is an error (see [design](docs/DESIGN.md#the-rust-target)).
+- **Rust.** `-Dlanguage=Rust` writes the native flavor: `<grammar>_lexer.rs`
+  (`calc_lexer.rs`), whose `lex(src)` gives the tokens ANTLR's lexer gives,
+  with byte spans into the `&str`, its token recognition errors included;
+  and, for a combined grammar or a parser grammar with `tokenVocab`,
+  `<grammar>_parser.rs`, whose `parse_<rule>(src)` gives the tree ANTLR's
+  parser builds or the first syntax error ANTLR's Go runtime reports. The
+  tree is flat, with `Copy` node handles and a node type per rule and
+  labeled alternative carrying ANTLR's getters (`stat_all()`, `stat(i)`,
+  `ID()`, labels); `-listener` and `-visitor` add a listener with `walk`
+  and a visitor. Both modules need only `std`; any number of threads may
+  lex and parse at once, with no `unsafe` code and no lock. They build with
+  Rust 1.70 and later, pass `cargo clippy` with no warning, and `rustfmt`
+  leaves them unchanged. A crate declares them side by side (`pub mod
+  calc_lexer; pub mod calc_parser;`) or includes them from `build.rs`'s
+  output; `-package` does not apply. Error recovery and code in grammars
+  come next; until then code in the grammar is an error (see
+  [design](docs/DESIGN.md#the-rust-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
@@ -1090,7 +1096,7 @@ bazel run //differential/python:perfgate         # the same gate on the Python p
 bazel run -c opt //differential/typescript:bench  # the TypeScript timing table
 bazel run //differential/typescript:perfgate     # the same gate on the TypeScript parsers
 bazel run //differential/java:perfgate           # the same gate on the Java lexers
-bazel run //differential/rust:perfgate           # the same gate on the Rust lexers
+bazel run //differential/rust:perfgate           # the same gate on the Rust lexers and parsers
 ```
 
 ## License

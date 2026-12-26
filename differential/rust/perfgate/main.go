@@ -1,12 +1,14 @@
 // Command perfgate is the Rust performance gate: it times galop's Rust lexers
-// against ANTLR 4.13.1's Go lexers for the same grammars, and has perfjudge
-// judge the numbers against differential/perf/rust_baseline.json, with the
-// rules of the other gates (see docs/FUZZ_AND_PERF.md).
+// and parsers against ANTLR 4.13.1's Go lexers and parsers for the same
+// grammars, and has perfjudge judge the numbers against
+// differential/perf/rust_baseline.json, with the rules of the other gates
+// (see docs/FUZZ_AND_PERF.md).
 //
 // Usage: perfgate -judge=<perfjudge> -baseline=<file> [-json=<file>]
 // [-update=<path>] [-enforce] [-rounds=N] -workload=<w>..., each workload
-// four comma-separated fields: its name, the ANTLR lexer (a key of lexers),
-// the Rust lexer's bench program (bench.rs, by runfiles location) and the
+// four comma-separated fields: its name, the ANTLR lexer (a key of lexers)
+// or, for a parsing workload, "parse:" and the ANTLR parser (a key of
+// parsers), galop's bench program (bench.rs, by runfiles location) and the
 // inputs:
 // "json:<rloc>" (a JSON array of strings), "join:<bytes>:<n>:<rloc>" (n
 // inputs of about that many bytes joined from them with OR) or
@@ -14,7 +16,11 @@
 //
 // ANTLR's lexer runs at its fastest: its NextToken loop with no error
 // listener, its DFA cache shared by every lexer of the process as ANTLR
-// shares it. galop's runs lex.
+// shares it. galop's runs lex. A parsing workload lexes and parses: ANTLR's
+// parser at its fastest, in two stages (SLL prediction, then LL over the
+// same tokens where SLL reports a syntax error), with its DFAs shared as
+// ANTLR shares them, against galop's parse_<rule>. It keeps the inputs
+// ANTLR's parser parses without an error.
 //
 //   - Ratio "<name>/w1/warm/native-vs-antlr": galop's warm time over ANTLR's
 //     in the same round, the median over rounds, after a second of passes
@@ -23,8 +29,9 @@
 //   - Ratio "<name>/w1/cold/native-vs-antlr": one pass in a fresh process
 //     (ANTLR's ATN deserialization and the Rust lexer's first use included),
 //     galop over ANTLR, the medians of seven processes each.
-//   - Counter "native/<name>/bytes-per-pass": the bytes galop's lexer
-//     allocates in one warm pass, counted by the bench program's allocator.
+//   - Counter "native/<name>/bytes-per-pass": the bytes galop's lexer (or
+//     lexer and parser) allocates in one warm pass, counted by the bench
+//     program's allocator.
 //     It does not depend on the machine's speed or load.
 package main
 
@@ -48,13 +55,36 @@ import (
 	"github.com/martianoff/galop/differential/corpus"
 	"github.com/martianoff/galop/differential/perf"
 	filterquery "github.com/martianoff/galop/differential/rust/filterquery/antlr"
+	filterqueryparser "github.com/martianoff/galop/differential/rust/filterquery_parser/antlr"
 	gala "github.com/martianoff/galop/differential/rust/gala/antlr"
+	galaparser "github.com/martianoff/galop/differential/rust/gala_parser/antlr"
 )
 
 // lexers are ANTLR's lexers the workloads name.
 var lexers = map[string]func(antlr.CharStream) antlr.Lexer{
 	"filterquery": filterquery.NewLexer,
 	"gala":        gala.NewLexer,
+}
+
+// parser is ANTLR's lexer and parser of a grammar, and its start rule.
+type parser struct {
+	newLexer  func(antlr.CharStream) antlr.Lexer
+	newParser func(antlr.TokenStream, bool) antlr.Parser
+	start     func(antlr.Parser) antlr.ParserRuleContext
+}
+
+// parsers are ANTLR's parsers the parsing workloads name.
+var parsers = map[string]parser{
+	"filterquery": {filterqueryparser.NewLexer, filterqueryparser.NewParser, func(p antlr.Parser) antlr.ParserRuleContext {
+		return p.(interface {
+			Query() filterqueryparser.IQueryContext
+		}).Query()
+	}},
+	"gala": {galaparser.NewLexer, galaparser.NewParser, func(p antlr.Parser) antlr.ParserRuleContext {
+		return p.(interface {
+			SourceFile() galaparser.ISourceFileContext
+		}).SourceFile()
+	}},
 }
 
 var (
@@ -64,7 +94,7 @@ var (
 	update   = flag.String("update", "", "write the report as the baseline to this path (relative to the workspace)")
 	enforce  = flag.Bool("enforce", false, "exit 1 when a number regresses or is missing (default: report only)")
 	rounds   = flag.Int("rounds", 7, "warm samples per engine")
-	cold     = flag.String("cold", "", "internal: time one pass of this ANTLR lexer over -cold_inputs in this fresh process")
+	cold     = flag.String("cold", "", "internal: time one pass of this ANTLR lexer (or parse:<parser>) over -cold_inputs in this fresh process")
 	coldIn   = flag.String("cold_inputs", "", "internal: the inputs of -cold")
 )
 
@@ -98,8 +128,9 @@ func main() {
 		for i, f := range texts {
 			srcs[i] = f.Src
 		}
+		do := engine(*cold)
 		t0 := time.Now()
-		pass(lexers[*cold], srcs)
+		do(srcs)
 		fmt.Println(ms(time.Since(t0)))
 		return
 	}
@@ -118,12 +149,12 @@ func run() int {
 	defer os.RemoveAll(dir)
 	for _, wl := range workloads {
 		name, key, bench, spec := wl[0], wl[1], corpus.Locate(wl[2]), wl[3]
-		newLexer, ok := lexers[key]
-		if !ok {
-			check(fmt.Errorf("no ANTLR lexer %q", key))
-		}
+		do := engine(key)
 		texts, err := inputs(spec)
 		check(err)
+		if p, ok := strings.CutPrefix(key, "parse:"); ok {
+			texts = valid(parsers[p], texts)
+		}
 		file := filepath.Join(dir, name+".txt")
 		check(corpus.WriteSamples(file, texts))
 		fmt.Fprintf(os.Stderr, "%s: %d inputs, %d bytes\n", name, len(texts), bytes(texts))
@@ -131,9 +162,9 @@ func run() int {
 
 		w := startBench(bench, file)
 		warmName := name + "/w1/warm/native-vs-antlr"
-		ratio, antlrMs, nativeMs := warm(newLexer, w, texts)
+		ratio, antlrMs, nativeMs := warm(do, w, texts)
 		if want, ok := b.Ratios[warmName]; ok && ratio > want {
-			again, a2, n2 := warm(newLexer, w, texts)
+			again, a2, n2 := warm(do, w, texts)
 			if again < ratio {
 				ratio, antlrMs, nativeMs = again, a2, n2
 			}
@@ -167,7 +198,7 @@ func run() int {
 	}
 	cmd := exec.Command(corpus.Locate(*judge),
 		"-report="+report, "-baseline="+corpus.Locate(*baseline), "-title=galop Rust performance gate",
-		"-note=galop's native Rust lexers against ANTLR 4.13.1's Go lexers",
+		"-note=galop's native Rust lexers and parsers against ANTLR 4.13.1's Go lexers and parsers",
 		"-update="+*update, "-enforce="+strconv.FormatBool(*enforce))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -179,23 +210,23 @@ func run() int {
 	return 0
 }
 
-// warm times both lexers warm, a sample of each per round, and gives the
+// warm times both engines warm, a sample of each per round, and gives the
 // median ratio, galop's time over ANTLR's, and each one's median
 // milliseconds per pass.
-func warm(newLexer func(antlr.CharStream) antlr.Lexer, w *benchProcess, texts []string) (ratio, antlrMs, nativeMs float64) {
+func warm(do func([]string), w *benchProcess, texts []string) (ratio, antlrMs, nativeMs float64) {
 	until := time.Now().Add(time.Second)
 	for passes := 0; time.Now().Before(until) || passes < 3; passes++ {
-		pass(newLexer, texts)
+		do(texts)
 	}
 	t0 := time.Now()
-	pass(newLexer, texts)
+	do(texts)
 	reps := max(1, int(math.Ceil(float64(sample)/float64(max(time.Since(t0), time.Nanosecond)))))
 	w.command("warm")
 	var ratios, as, ns []float64
 	for k := 0; k < *rounds; k++ {
 		t0 := time.Now()
 		for j := 0; j < reps; j++ {
-			pass(newLexer, texts)
+			do(texts)
 		}
 		a := ms(time.Since(t0)) / float64(reps)
 		n := w.number("sample")
@@ -206,6 +237,23 @@ func warm(newLexer func(antlr.CharStream) antlr.Lexer, w *benchProcess, texts []
 
 var sink int
 
+// engine is the pass of ANTLR's engine key names: a lexer, or "parse:" and
+// a parser.
+func engine(key string) func([]string) {
+	if p, ok := strings.CutPrefix(key, "parse:"); ok {
+		pr, ok := parsers[p]
+		if !ok {
+			check(fmt.Errorf("no ANTLR parser %q", p))
+		}
+		return func(texts []string) { parsePass(pr, texts) }
+	}
+	newLexer, ok := lexers[key]
+	if !ok {
+		check(fmt.Errorf("no ANTLR lexer %q", key))
+	}
+	return func(texts []string) { pass(newLexer, texts) }
+}
+
 // pass lexes every input with ANTLR's lexer.
 func pass(newLexer func(antlr.CharStream) antlr.Lexer, texts []string) {
 	for _, t := range texts {
@@ -215,6 +263,75 @@ func pass(newLexer func(antlr.CharStream) antlr.Lexer, texts []string) {
 			sink++
 		}
 	}
+}
+
+// parsePass lexes and parses every input with ANTLR's parser at its
+// fastest, as differential/milvus drives it: SLL prediction first, and LL
+// prediction again over the same tokens only where SLL reports a syntax
+// error. (BailErrorStrategy is no use here: in ANTLR's Go runtime it only
+// marks the parser as failed, and the generated rules clear the mark.)
+func parsePass(pr parser, texts []string) {
+	for _, t := range texts {
+		tokens := tokenStream(pr, t)
+		p := pr.newParser(tokens, false)
+		p.RemoveErrorListeners()
+		errs := &errorCount{}
+		p.AddErrorListener(errs)
+		p.GetInterpreter().SetPredictionMode(antlr.PredictionModeSLL)
+		tree := pr.start(p)
+		if errs.n > 0 {
+			tokens.Seek(0)
+			p.SetInputStream(tokens)
+			p.GetInterpreter().SetPredictionMode(antlr.PredictionModeLL)
+			tree = pr.start(p)
+		}
+		sink += tree.GetChildCount()
+	}
+}
+
+func tokenStream(pr parser, t string) *antlr.CommonTokenStream {
+	lexer := pr.newLexer(antlr.NewInputStream(t))
+	lexer.RemoveErrorListeners()
+	return antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel)
+}
+
+// errorCount counts a parser's syntax errors.
+type errorCount struct {
+	antlr.DefaultErrorListener
+	n int
+}
+
+func (e *errorCount) SyntaxError(antlr.Recognizer, any, int, int, string, antlr.RecognitionException) {
+	e.n++
+}
+
+// valid are the texts ANTLR's parser parses without a syntax error. An input
+// on which ANTLR's parser panics (its Go runtime does in MatchWildcard at
+// EOF) is not valid.
+func valid(pr parser, texts []string) []string {
+	var out []string
+	for _, t := range texts {
+		if parses(pr, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// parses is whether ANTLR's parser parses t without a syntax error or a
+// panic.
+func parses(pr parser, t string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	p := pr.newParser(tokenStream(pr, t), false)
+	p.RemoveErrorListeners()
+	errs := &errorCount{}
+	p.AddErrorListener(errs)
+	pr.start(p)
+	return errs.n == 0
 }
 
 // benchProcess is a bench program serving the gate.

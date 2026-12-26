@@ -11,13 +11,14 @@ import (
     "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/grammartest"
     "github.com/martianoff/galop/lexgen"
+    "github.com/martianoff/galop/repair"
 )
 
 // generate runs the Rust target on grammar src with opts: the names it
 // lists and the files it writes.
 func generateWith(src string, opts codegen.Options) Tuple[Array[string], Either[Array[string], Array[codegen.OutputFile]]] {
     val (g, c) = grammartest.Compile(src)
-    (Target().FileNames(g, c, opts), Target().Generate(codegen.Input(g, c, None[analysis.Analysis]()), opts))
+    (Target().FileNames(g, c, opts), Target().Generate(codegen.Input(g, c, c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), false))), opts))
 }
 
 func generate(src string) Tuple[Array[string], Either[Array[string], Array[codegen.OutputFile]]] = generateWith(src, codegen.Options())
@@ -26,14 +27,17 @@ func generate(src string) Tuple[Array[string], Either[Array[string], Array[codeg
 // writes none.
 func codeOf(src string) string = generate(src).V2.Fold((_) => "", (files) => files.Head().Content)
 
-// TestFileNames checks the module each kind of grammar gets: named as ANTLR's
-// Go target names its lexer file, for a grammar with lexer rules only.
+// TestFileNames checks the modules each kind of grammar gets: named as ANTLR's
+// Go target names its lexer file, the lexer's for a grammar with lexer rules
+// and the parser's for one with parser rules and a lexer to read.
 func TestFileNames(t T) T = RunCases(t, (sub, src, want) => Eq(sub, generate(src).V1, want),
-    Case[string, Array[string]](Name = "combined", Input = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = ArrayOf("expr_lexer.rs")),
+    Case[string, Array[string]](Name = "combined", Input = "grammar Expr;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = ArrayOf("expr_lexer.rs", "expr_parser.rs")),
     Case[string, Array[string]](Name = "lexer named Lexer", Input = "lexer grammar CalcLexer;\nINT : [0-9]+ ;\n", Expected = ArrayOf("calc_lexer.rs")),
     Case[string, Array[string]](Name = "lexer", Input = "lexer grammar Modes;\nINT : [0-9]+ ;\n", Expected = ArrayOf("modes_lexer.rs")),
     Case[string, Array[string]](Name = "lexer named only Lexer", Input = "lexer grammar Lexer;\nINT : [0-9]+ ;\n", Expected = ArrayOf("lexer_lexer.rs")),
-    Case[string, Array[string]](Name = "parser", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = EmptyArray[string]()),
+    Case[string, Array[string]](Name = "parser", Input = "parser grammar ExprParser;\noptions { tokenVocab = ExprLexer; }\ns : A EOF ;\n", Expected = ArrayOf("expr_parser.rs")),
+    Case[string, Array[string]](Name = "parser named only Parser", Input = "parser grammar Parser;\noptions { tokenVocab = Lexer; }\ns : A EOF ;\n", Expected = ArrayOf("parser_parser.rs")),
+    Case[string, Array[string]](Name = "parser without tokenVocab", Input = "parser grammar P;\ns : A EOF ;\n", Expected = EmptyArray[string]()),
 )
 
 // TestFlavors checks the target's one flavor.
@@ -148,31 +152,159 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
         Eq(t1, generate(src).V2.Fold((errs) => errs, (_) => EmptyArray[string]()), want)
     },
     Case[string, Array[string]](Name = "lexer", Input = "lexer grammar L;\nA : 'a' ;\n", Expected = EmptyArray[string]()),
-    Case[string, Array[string]](Name = "parser", Input = "parser grammar P;\ns : A EOF ;\n", Expected = ArrayOf(noLexer)),
+    Case[string, Array[string]](Name = "parser", Input = "parser grammar P;\ns : A EOF ;\n", Expected = ArrayOf(noVocab)),
+    Case[string, Array[string]](Name = "parser with tokenVocab", Input = "parser grammar P;\noptions { tokenVocab = L; }\ns : A EOF ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](
-        Name = "action",
+        Name = "lexer action",
         Input = "lexer grammar L;\nA : 'a' {x} ;\n",
-        Expected = ArrayOf("galop does not support code in lexers in the Rust target (rule A) yet"),
+        Expected = ArrayOf("galop does not support code in the Rust target (rule A) yet"),
     ),
     Case[string, Array[string]](
         Name = "lexer members of a combined grammar",
         Input = "grammar G;\n@lexer::members { int x; }\n@members { int y; }\ns : ID EOF ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support code in lexers in the Rust target (@members) yet"),
+        Expected = ArrayOf("galop does not support code in the Rust target (@members) yet"),
     ),
-    Case[string, Array[string]](Name = "parser members", Input = "grammar G;\n@members { int y; }\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
+    Case[string, Array[string]](
+        Name = "parser action and predicate",
+        Input = "grammar G;\ns : ID {x} EOF | {p}? INT EOF ;\nt : ID {q}? ;\nID : [a-z]+ ;\nINT : [0-9]+ ;\n",
+        Expected = ArrayOf("galop does not support code in the Rust target (rule s, rule t) yet"),
+    ),
+    Case[string, Array[string]](
+        Name = "arguments, return values, locals, @init and @after",
+        Input = "grammar G;\ns : a[1] b c d EOF ;\na[int x] : ID ;\nb returns [int v] : ID ;\nc locals [int n] : ID ;\nd @init {x} @after {y} : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("galop does not support code in the Rust target (rule s, rule a, rule b, rule c, rule d) yet"),
+    ),
+    Case[string, Array[string]](
+        Name = "parser and lexer code",
+        Input = "grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ {y} ;\n",
+        Expected = ArrayOf("galop does not support code in the Rust target (rule s, rule ID) yet"),
+    ),
+    // The parser's named actions are left out, as by the native Java and Go
+    // parsers (see the Rust target in docs/DESIGN.md).
+    Case[string, Array[string]](Name = "parser members", Input = "grammar G;\n@members { int y; }\n@header { z }\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
 )
 
-// TestShortfalls checks the warning for a combined grammar, whose parser
-// the target does not write yet.
+// TestShortfalls checks that the target warns of nothing it leaves out.
 func TestShortfalls(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
         val (g, c) = grammartest.Compile(src)
         Eq(sub, Target().Shortfalls(g, c, codegen.Options()), want)
     },
     Case[string, Array[string]](Name = "lexer", Input = "lexer grammar L;\nA : 'a' ;\n", Expected = EmptyArray[string]()),
+    Case[string, Array[string]](Name = "combined", Input = "grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
+)
+
+// parserOf is the parser module the target writes for src.
+func parserOf(src string, opts codegen.Options) string =
+    generateWith(src, opts).V2.Fold((errs) => errs.MkString("\n"), (files) => files.Last().Content)
+
+// TestParserModule checks the parser module's parts: the import of its
+// lexer, the rule constants, a node type per rule and labeled alternative
+// with ANTLR's getters, a labeled rule's enum, the entries, and the listener
+// and visitor the options ask for.
+func TestParserModule(t T) T {
+    val src = "grammar Expr;\nprog : stat+ EOF ;\nstat : e=expr ';' # exprStat | ID '=' expr ';' # assign ;\nexpr : ID ;\nID : [a-z]+ ;\n"
+    val code = parserOf(src, codegen.Options(Listener = true, Visitor = true))
+    val t1 = IsTrue(t, strings.HasPrefix(code, "// Generated by galop from Expr.g4. DO NOT EDIT.\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "use super::expr_lexer::{lex, HiddenToken, Token, Tokens};\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "    pub const prog: usize = 0;\n"))
+    val t4 = IsTrue(t3, strings.Contains(code, "pub struct ProgNode<'t>(Node<'t>);\n"))
+    val t5 = IsTrue(t4, strings.Contains(code, "    pub fn stat_all(self) -> impl DoubleEndedIterator<Item = StatNode<'t>> + 't {\n"))
+    val t6 = IsTrue(t5, strings.Contains(code, "    pub fn stat(self, i: usize) -> Option<StatNode<'t>> {\n"))
+    val t7 = IsTrue(t6, strings.Contains(code, "    pub fn ID(self) -> Option<Terminal<'t>> {\n"))
+    val t8 = IsTrue(t7, strings.Contains(code, "    pub fn e(self) -> Option<ExprNode<'t>> {\n"))
+    val t9 = IsTrue(t8, strings.Contains(code, "#[non_exhaustive]\npub enum Stat<'t> {\n"))
+    val t10 = IsTrue(t9, strings.Contains(code, "pub fn parse_prog(src: &str) -> Result<Tree<'_, ProgNode<'static>>, ParseError> {\n"))
+    val t11 = IsTrue(t10, strings.Contains(code, "pub fn parse_prog_tokens(tokens: Tokens<'_>) -> Result<Tree<'_, ProgNode<'static>>, ParseError> {\n"))
+    val t12 = IsTrue(t11, strings.Contains(code, "pub trait ExprListener<'t> {\n"))
+    val t13 = IsTrue(t12, strings.Contains(code, "    fn enter_expr_stat(&mut self, _node: ExprStatNode<'t>) {}\n"))
+    val t14 = IsTrue(t13, strings.Contains(code, "pub trait ExprVisitor<'t> {\n"))
+    val t15 = IsTrue(t14, strings.Contains(code, "#[non_exhaustive]\npub enum ParseErrorKind {\n"))
+    // No listener or visitor unless asked for.
+    val plain = parserOf(src, codegen.Options(Listener = false))
+    val t16 = IsFalse(t15, strings.Contains(plain, "ExprListener"))
+    IsFalse(t16, strings.Contains(plain, "ExprVisitor"))
+}
+
+// TestParserOfParserGrammar checks that a parser grammar's module imports the
+// lexer module of the grammar its tokenVocab option names.
+func TestParserOfParserGrammar(t T) T {
+    val code = parserOf("parser grammar CalcParser;\noptions { tokenVocab = CalcLexer; }\ns : A EOF ;\n", codegen.Options())
+    IsTrue(t, strings.Contains(code, "use super::calc_lexer::{lex, HiddenToken, Token, Tokens};\n"))
+}
+
+// TestSnake checks rule and label names in snake case.
+func TestSnake(t T) T = RunCases(t, (sub, name, want) => Eq(sub, Snake(name), want),
+    Case[string, string](Name = "lower", Input = "expr", Expected = "expr"),
+    Case[string, string](Name = "camel", Input = "exprList", Expected = "expr_list"),
+    Case[string, string](Name = "upper camel", Input = "ExprList", Expected = "expr_list"),
+    Case[string, string](Name = "acronym", Input = "HTTPServer", Expected = "http_server"),
+    Case[string, string](Name = "digits", Input = "expr2List", Expected = "expr2_list"),
+    Case[string, string](Name = "snake", Input = "expr_list", Expected = "expr_list"),
+    Case[string, string](Name = "upper snake", Input = "KEY_NAME", Expected = "key_name"),
+    Case[string, string](Name = "trailing underscore", Input = "func_", Expected = "func"),
+    Case[string, string](Name = "double underscore", Input = "a__b", Expected = "a_b"),
+    Case[string, string](Name = "leading underscore", Input = "_a", Expected = "_a"),
+)
+
+// TestTypeName checks node types and enums in upper camel case.
+func TestTypeName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, TypeName(name), want),
+    Case[string, string](Name = "camel", Input = "exprList", Expected = "ExprList"),
+    Case[string, string](Name = "snake", Input = "expr_list", Expected = "ExprList"),
+    Case[string, string](Name = "leading underscore", Input = "_expr", Expected = "Expr"),
+)
+
+// TestGetterName checks that getters named like a Rust keyword or a node's
+// method get a trailing underscore.
+func TestGetterName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, GetterName(name), want),
+    Case[string, string](Name = "plain", Input = "exprList", Expected = "expr_list"),
+    Case[string, string](Name = "keyword", Input = "type", Expected = "type_"),
+    Case[string, string](Name = "keyword escaped in the grammar", Input = "type_", Expected = "type_"),
+    Case[string, string](Name = "node method", Input = "start", Expected = "start_"),
+    Case[string, string](Name = "trait method", Input = "clone", Expected = "clone_"),
+)
+
+// TestAPIClashes checks the names the parser module would declare twice.
+func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
+    (sub, src, want) => {
+        val (g, c) = grammartest.Compile(src)
+        Eq(sub, Target().Check(g, c, codegen.Options(Listener = true, Visitor = true)), want)
+    },
+    Case[string, Array[string]](Name = "none", Input = "grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](
-        Name = "combined",
-        Input = "grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("Rust target: no parser for G: the Rust target writes only lexers so far"),
+        Name = "a labeled rule's enum named like a module type",
+        Input = "grammar G;\ns : tree EOF ;\ntree : ID # one | ID ID # two ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Rust target: the module's own Tree and the enum of rule tree both get the name Tree; rename one of them"),
+    ),
+    Case[string, Array[string]](
+        Name = "a labeled alternative named like a rule",
+        Input = "grammar G;\ns : mul EOF # Mul ;\nmul : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf(
+            "Rust target: labeled alternative Mul of rule s and rule mul both get the name MulNode; rename one of them",
+            "Rust target: labeled alternative Mul of rule s and rule mul both get the name enter_mul; rename one of them",
+            "Rust target: labeled alternative Mul of rule s and rule mul both get the name exit_mul; rename one of them",
+            "Rust target: labeled alternative Mul of rule s and rule mul both get the name visit_mul; rename one of them",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "rules whose snake case names meet",
+        Input = "grammar G;\ns : exprList expr_list EOF ;\nexprList : ID ;\nexpr_list : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf(
+            "Rust target: rule exprList and rule expr_list both get the name ExprListNode; rename one of them",
+            "Rust target: the entry of rule exprList and the entry of rule expr_list both get the name parse_expr_list; rename one of them",
+            "Rust target: the tokens entry of rule exprList and the tokens entry of rule expr_list both get the name parse_expr_list_tokens; rename one of them",
+            "Rust target: rule exprList in SNode and rule expr_list in SNode both get the name expr_list; rename one of them",
+            "Rust target: rule exprList and rule expr_list both get the name enter_expr_list; rename one of them",
+            "Rust target: rule exprList and rule expr_list both get the name exit_expr_list; rename one of them",
+            "Rust target: rule exprList and rule expr_list both get the name visit_expr_list; rename one of them",
+        ),
+    ),
+    // Token getters keep ANTLR's names, so a rule and a token whose names
+    // differ only in case do not clash (see the Rust target in DESIGN.md).
+    Case[string, Array[string]](Name = "a rule and a token", Input = "grammar G;\ns : key KEY EOF ;\nkey : ID ;\nKEY : 'k' ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
+    Case[string, Array[string]](
+        Name = "a label named like a getter",
+        Input = "grammar G;\ns : expr_all=ID expr expr EOF ;\nexpr : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Rust target: rule expr in SNode and label expr_all in SNode both get the name expr_all; rename one of them"),
     ),
 )

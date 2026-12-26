@@ -1,0 +1,448 @@
+package rust
+
+import (
+    "strconv"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/analysis"
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// The native Rust parser: `<grammar>_parser.rs`, a module that parses the
+// native lexer's tokens into galop's own tree with only Rust's standard
+// library. It is the Java target's native parser in Rust: decisions the
+// analysis settles ahead of time read the lookahead it computed; the others
+// are predicted at runtime as ANTLR predicts them in its default LL mode
+// (predictTemplate). On a syntax error it returns the first error ANTLR's Go
+// runtime reports (errorsTemplate).
+
+// penv is what emitting one grammar's parser needs: the module of the lexer
+// whose tokens it reads, and whether to add the typed API's listener and
+// visitor (see typedAPI).
+struct penv(
+    grammar string,
+    lexerModule string,
+    vocab atn.Vocabulary,
+    parser atn.ATN,
+    rules Array[atn.RuleIR],
+    plans Array[analysis.DecisionPlan],
+    analysis analysis.Analysis,
+    listener bool = false,
+    visitor bool = false,
+)
+
+// recursive says whether rule index is a rewritten left-recursive rule, whose
+// function takes the precedence it is called with.
+func (e penv) recursive(index int) bool = e.rules.Get(index).Rewrite.IsDefined()
+
+// precedenceDecision says whether decision d's function takes the precedence
+// its rule was called with: a decision of a left-recursive rule, or one that
+// picks by precedence.
+func (e penv) precedenceDecision(d int) bool = e.recursive(e.parser.Decisions.Get(d).Rule) || e.plans.GetOption(d).Exists((p) => p.Lookahead match {
+    case analysis.ByPrecedence(_, _) => true
+    case _ => false
+})
+
+// decideCall is the call of decision d's function.
+func (e penv) decideCall(d int) string = if (e.precedenceDecision(d)) s"self.d$d(p)?" else s"self.d$d()?"
+
+// tokenRef is token type t in the parser's code: its number, which keeps
+// the lines short enough that rustfmt leaves them as they are.
+func (e penv) tokenRef(t int) string = s"$t"
+
+// tokenComment names token type t in a comment after its use.
+func (e penv) tokenComment(t int) string = " // " + e.vocab.Name(t)
+
+// setKey identifies a token set among the parser's sets.
+func setKey(s atn.IntervalSet) string = s.String()
+
+// parserSets are every token set the parser's code and tables test, each
+// once: those its rules match and its decisions test, those of the ATN's set
+// transitions, and those its error strategy reads.
+func parserSets(e penv, errors analysis.ErrorModel) Array[atn.IntervalSet] =
+    e.plans.FlatMap((p) => lookaheadSets(p.Lookahead))
+        .AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
+        .AppendAll(e.parser.States.FlatMap((st) => st.Out.Collect({ case atn.SetMatch(_, set) => set })))
+        .AppendAll(errors.Sets)
+        .FoldLeft(Tuple(EmptyArray[atn.IntervalSet](), EmptyHashSet[string]()), (acc, s) =>
+            if (acc.V2.Contains(setKey(s))) acc else Tuple(acc.V1.Append(s), acc.V2.Add(setKey(s)))).V1
+
+// stepSets are the token sets steps match with MatchSet.
+func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) => s match {
+    case atn.MatchSet(set, _, _) => ArrayOf(set)
+    case atn.Choose(_, alts, _) => alts.FlatMap(stepSets)
+    case atn.Loop(_, _, _, body) => stepSets(body)
+    case _ => EmptyArray[atn.IntervalSet]()
+})
+
+// lookaheadSets are the token sets of a lookahead tree's cases with more than
+// one token (one token is compared directly).
+func lookaheadSets(l analysis.Lookahead) Array[atn.IntervalSet] = l match {
+    case analysis.Switch(_, cases) => cases.FlatMap((c) => (if (c.Tokens.Size() > 1) ArrayOf(c.Tokens) else EmptyArray[atn.IntervalSet]()).AppendAll(lookaheadSets(c.Then)))
+    case analysis.ByPrecedence(_, cases) => cases.FlatMap(lookaheadSets)
+    case _ => EmptyArray[atn.IntervalSet]()
+}
+
+// parserTables renders the tables the parser reads, at the module's top
+// level: its constants, token sets, ATN, error model and automata.
+func parserTables(e penv, setOf func(atn.IntervalSet) int, sets Array[atn.IntervalSet], errors analysis.ErrorModel) string = ArrayOf(
+    constants(e),
+    setTable(e, sets),
+    atnTables(e, setOf),
+    errorTables(e, errors, setOf),
+    automatonTables(e.plans),
+).Filter(_ != "").MkString("\n")
+
+// parserCode renders the parser: its tables, then the imp module with the
+// runtime and the rules' and decisions' functions.
+func parserCode(e penv) string {
+    val errors = analysis.ErrorTables(e.parser, e.analysis, e.rules)
+    val sets = parserSets(e, errors)
+    val index = sets.ZipWithIndex().FoldLeft(EmptyHashMap[string, int](), (m, si) => m.Put(setKey(si.V1), si.V2))
+    val setOf = (s atn.IntervalSet) => index.Get(setKey(s)).GetOrElse(-1)
+    val rulesCode = e.rules.Map((r) => emitRule(e, r, setOf)).MkString("\n")
+    val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setOf)).MkString("\n")
+    val automata = e.plans.Exists((p) => isAutomaton(p.Lookahead))
+    val matchesSets = e.rules.Exists((r) => r.Alts.Exists((a) => !stepSets(a.Steps).IsEmpty()))
+    val runRule = "\n    // run parses rule with p, from the rule's start, and returns its node.\n" +
+        "    fn run(p: &mut Parser<'_, '_>, rule: usize) -> R {\n        match rule {\n" +
+        e.rules.Map((r) => s"            ${r.Index} => p.r${r.Index}(${if (e.recursive(r.Index)) "0" else ""}),").MkString("\n") +
+        "\n            _ => Err(Stop),\n        }\n    }\n"
+    parserTables(e, setOf, sets, errors) +
+        fill(impTemplate, "@MATCHSET@", if (matchesSets) matchSetMethod else "", "@AUTOMATON@", if (automata) automatonMethod else "") +
+        predictTemplate + errorsTemplate +
+        "\n    impl Parser<'_, '_> {\n" + rulesCode + "\n" + decisionsCode + "    }\n" + runRule + "}\n"
+}
+
+// constants are the sizes the runtime reads, and which rules may start with
+// an SLL pass (see Parser).
+func constants(e penv) string =
+    "// NUM_EDGES is the number of a DFA state's edges: one per token type, EOF\n// first.\n" +
+        s"const NUM_EDGES: usize = ${e.vocab.MaxType() + 2};\n" +
+        "// SET_WORDS is the number of words of a set in SETS.\n" +
+        s"const SET_WORDS: usize = ${setWords(e)};\n" +
+        bools("SLL_FIRST", e.rules.Map((r) => e.analysis.Repair.SLLFirst(r.Index)),
+            "says whether a parse of each rule may run an SLL pass first (see\n// imp::parse).")
+
+// setWords is the number of 64-bit words of a token set: a bit per type and
+// one for EOF.
+func setWords(e penv) int = (e.vocab.MaxType() + 2 + 63) / 64
+
+// setTable renders the token sets as bits, by token type + 1.
+func setTable(e penv, sets Array[atn.IntervalSet]) string {
+    val words = setWords(e)
+    val bits = sets.FlatMap((s) => ArrayTabulate(words, (w) => {
+        val word = s.Values().Filter((t) => (t + 1) / 64 == w).FoldLeft(uint64(0), (acc, t) => acc | (uint64(1) << uint64((t + 1) % 64)))
+        if (word == uint64(0)) "0" else "0x" + strconv.FormatUint(word, 16)
+    }))
+    "// SETS are the token sets the parser tests, SET_WORDS words each: bit t + 1\n// is set for token type t.\n" +
+        lexgen.RustArray(s"static SETS: [u64; ${bits.Size()}]", bits)
+}
+
+// emitRule emits the function that parses one rule and returns its node.
+func emitRule(e penv, r atn.RuleIR, setOf func(atn.IntervalSet) int) string {
+    val altLabels = codegen.AltLabels(r)
+    val labels = codegen.RuleLabels(r)
+    val params = if (r.Rewrite.IsDefined()) ", p: i32" else ""
+    val sc = scope(r.Index, labels, altLabels, setOf)
+    val ind = "            "
+    val body = r.Decision match {
+        case Some(d) => choice(e.decideCall(d), r.Alts.ZipWithIndex().Map((ai) => Tuple(ai.V2 + 1, altSteps(e, ai.V1, sc, ind + "        "))), ind)
+        case None() => r.Alts.FlatMap((a) => altSteps(e, a, sc, ind))
+    }
+    val labeled = altLabels.NonEmpty()
+    val head = ArrayOf(
+        if (labeled) "        #[allow(unused_assignments)]\n" else "",
+        s"        fn r${r.Index}(&mut self$params) -> R {\n",
+        s"            // ${r.Name}\n",
+        "            let mark = self.kids.len();\n",
+        "            let start = self.pr.pos;\n",
+        "            let labs = self.labs.len();\n",
+        if (labeled) "            let mut alt = 0;\n" else "",
+    ).MkString("")
+    val altArg = if (labeled) "alt" else "0"
+    head + body.Map(_ + "\n").MkString("") +
+        s"            Ok(self.finish(${r.Index}, $altArg, start, mark, labs))\n        }\n"
+}
+
+// scope is what emitting a rule's steps needs: the rule, its label names
+// (a label's number is its position plus one), its alternative labels and
+// the numbers of the token sets.
+struct scope(Rule int, Labels Array[string], AltLabels Array[string], SetOf func(atn.IntervalSet) int)
+
+// altSteps are an alternative's statements: the label's number in `alt` for
+// a labeled alternative, then its steps.
+func altSteps(e penv, a atn.AltIR, sc scope, ind string) Array[string] =
+    a.Label.Map((l) => ArrayOf(s"${ind}alt = ${sc.AltLabels.IndexOf(l) + 1};")).GetOrElse(EmptyArray[string]())
+        .AppendAll(steps(e, a.Steps, sc, ind))
+
+// choice runs the branch whose number subject gives, at indentation ind:
+// branches with no statements are left out; one left is an if, more a match.
+// The branches' statements are indented for a match's arm, eight more than
+// ind.
+func choice(subject string, branches Array[Tuple[int, Array[string]]], ind string) Array[string] {
+    val full = branches.Filter(_.V2.NonEmpty())
+    full.Size() match {
+        case 0 => ArrayOf(s"$ind$subject;")
+        case 1 => ArrayOf(s"${ind}if $subject == ${full.Head().V1} {").AppendAll(full.Head().V2.Map((l) => strings.TrimPrefix(l, "    "))).Append(ind + "}")
+        case _ => {
+            val all = full.Size() == branches.Size()
+            val arms = full.ZipWithIndex().FlatMap((bi) => {
+                val pat = if (all && bi.V2 == full.Size() - 1) "_" else s"${bi.V1.V1}"
+                matchArm(s"$ind    $pat =>", bi.V1.V2, ind + "        ")
+            })
+            ArrayOf(s"${ind}match $subject {").AppendAll(arms).AppendAll(if (all) EmptyArray[string]() else ArrayOf(s"$ind    _ => {}")).Append(ind + "}")
+        }
+    }
+}
+
+// matchArm renders an arm whose body is lines, indented by bodyInd: in a
+// block, or, where the body is one `loop` or `match` expression, as rustfmt
+// writes it, that expression after the arrow and a comma after it.
+func matchArm(head string, lines Array[string], bodyInd string) Array[string] {
+    val first = lines.Head()
+    val expr = (strings.HasPrefix(first, bodyInd + "loop {") || strings.HasPrefix(first, bodyInd + "match ")) &&
+        lines.Last() == bodyInd + "}" &&
+        lines.Drop(1).Count((l) => strings.HasPrefix(l, bodyInd) && !strings.HasPrefix(l, bodyInd + " ")) == 1
+    if (expr) ArrayOf(head + " " + strings.TrimPrefix(first, bodyInd))
+        .AppendAll(lines.Drop(1).Take(lines.Size() - 2).Map((l) => strings.TrimPrefix(l, "    ")))
+        .Append(strings.TrimPrefix(bodyInd, "    ") + "},")
+    else ArrayOf(head + " {").AppendAll(lines).Append(strings.TrimPrefix(bodyInd, "    ") + "}")
+}
+
+// steps emits steps in order.
+func steps(e penv, ss Array[atn.Step], sc scope, ind string) Array[string] = ss.FlatMap((s) => step(e, s, sc, ind))
+
+// step emits one step, its lines indented by ind and, inside a branch of
+// choice, by four more.
+func step(e penv, s atn.Step, sc scope, ind string) Array[string] = s match {
+    case atn.MatchToken(t, label) => tokenStep(s"self.match_token(${e.tokenRef(t)})?", e.tokenComment(t), label, sc.Labels, ind)
+    case atn.MatchSet(set, label, _) => tokenStep(s"self.match_set(${sc.SetOf(set)})?", "", label, sc.Labels, ind)
+    case atn.CallRule(rule, follow, label, precedence, _) => {
+        val call = if (e.recursive(rule)) s"self.r$rule($precedence)?" else s"self.r$rule()?"
+        // Full-context prediction reads the call stack.
+        val store = label match {
+            case Some(l) => ArrayOf(s"${ind}self.nodes.label[child as usize] = ${sc.Labels.IndexOf(l.Name) + 1};")
+            case None() => EmptyArray[string]()
+        }
+        ArrayOf(s"${ind}self.pr.stack.push($follow);", s"${ind}let child = $call;", s"${ind}self.pr.stack.pop();", s"${ind}self.kids.push(child as i32);")
+            .AppendAll(store)
+    }
+    case atn.Choose(d, alts, exitAlt) => {
+        // The exit of an optional block is a branch with no steps.
+        val exit = exitAlt match {
+            case Some(n) => ArrayOf(Tuple(n, EmptyArray[string]()))
+            case None() => EmptyArray[Tuple[int, Array[string]]]()
+        }
+        val branches = alts.ZipWithIndex().Map((ai) => Tuple(atn.AltNumber(exitAlt, ai.V2), steps(e, ai.V1, sc, ind + "        "))).AppendAll(exit)
+        choice(e.decideCall(d), branches, ind)
+    }
+    case atn.Loop(plus, d, cont, body) if plus => ArrayOf(s"${ind}loop {")
+        .AppendAll(steps(e, body, sc, ind + "    "))
+        .AppendAll(ArrayOf(s"$ind    if ${e.decideCall(d)} != $cont {", s"$ind        break;", s"$ind    }", s"$ind}"))
+    case atn.Loop(_, d, cont, body) => ArrayOf(s"${ind}while ${e.decideCall(d)} == $cont {")
+        .AppendAll(steps(e, body, sc, ind + "    "))
+        .Append(s"$ind}")
+    // A rewritten left-recursive rule's steps, as the Java target has them:
+    // precpred(p, level) at the start of a loop alternative; a new node whose
+    // first child is the rule's node so far (ANTLR's
+    // pushNewRecursionContext); a labeled primary alternative's number.
+    case atn.CheckPrecedence(level) => ArrayOf(s"${ind}if $level < p {", s"$ind    return Err(Stop);", s"$ind}")
+    case atn.RecursionStart(label, left) => {
+        val altArg = if (sc.AltLabels.NonEmpty()) "alt" else "0"
+        val store = left.Map((l) => ArrayOf(s"${ind}self.nodes.label[prev as usize] = ${sc.Labels.IndexOf(l.Name) + 1};")).GetOrElse(EmptyArray[string]())
+        val setAlt = if (sc.AltLabels.NonEmpty()) ArrayOf(s"${ind}alt = ${label.Map((l) => sc.AltLabels.IndexOf(l) + 1).GetOrElse(0)};") else EmptyArray[string]()
+        ArrayOf(s"${ind}let prev = self.finish(${sc.Rule}, $altArg, start, mark, labs);")
+            .AppendAll(store).Append(s"${ind}self.kids.push(prev as i32);").AppendAll(setAlt)
+    }
+    case atn.ReplaceContext(label) => ArrayOf(s"${ind}alt = ${sc.AltLabels.IndexOf(label) + 1};")
+    // Check keeps actions and predicates out.
+    case _ => ArrayOf(s"${ind}return Err(Stop);")
+}
+
+// tokenStep matches a token and records its label, if any.
+func tokenStep(call string, comment string, label Option[atn.LabelRef], labels Array[string], ind string) Array[string] = label match {
+    case Some(l) => ArrayOf(s"${ind}let tok = $call;$comment", s"${ind}self.labs.push((${labels.IndexOf(l.Name) + 1}, tok));")
+    case None() => ArrayOf(ind + call + ";" + comment)
+}
+
+// emitDecision emits the function that picks an alternative of one decision.
+func emitDecision(e penv, plan analysis.DecisionPlan, setOf func(atn.IntervalSet) int) string {
+    val d = plan.Decision.Id
+    val text = strings.ReplaceAll(strings.ReplaceAll(plan.Decision.Text, "\n", " "), "\r", " ")
+    val ind = "            "
+    val body = plan.Lookahead match {
+        // One lookahead per range of the precedence the rule was called with.
+        case analysis.ByPrecedence(bounds, cases) => cases.ZipWithIndex().FlatMap((ci) => bounds.GetOption(ci.V2) match {
+            case Some(b) => ArrayOf(s"${ind}if p <= $b {").AppendAll(lookahead(e, d, ci.V1, setOf, ind + "    ", true)).Append(ind + "}")
+            case None() => lookahead(e, d, ci.V1, setOf, ind, false)
+        }).AppendAll(if (bounds.Size() >= cases.Size()) ArrayOf(ind + e.runtimeCall(d)) else EmptyArray[string]())
+        case l => lookahead(e, d, l, setOf, ind, false)
+    }
+    val code = body.MkString("\n")
+    val param = if (!e.precedenceDecision(d)) "" else if (strings.Contains(code, ", p)") || strings.Contains(code, "if p <= ")) ", p: i32" else ", _p: i32"
+    s"        fn d$d(&mut self$param) -> Result<i32, Stop> {\n" +
+        s"            // ${e.rules.Get(plan.Decision.Rule).Name}: $text\n" + code + "\n        }\n"
+}
+
+// runtimeCall is runtime prediction of decision d.
+func (e penv) runtimeCall(d int) string = if (e.precedenceDecision(d)) s"self.adaptive($d, p)" else s"self.adaptive($d, 0)"
+
+// lookahead emits the code of a lookahead tree, which returns its answer:
+// with ret, every path returns; without, the last line is the answer.
+// Cases are made disjoint: a token goes to the first case that has it, as in
+// the Go target.
+func lookahead(e penv, d int, la analysis.Lookahead, setOf func(atn.IntervalSet) int, ind string, ret bool) Array[string] {
+    val answer = (expr string) => if (ret) s"${ind}return $expr;" else ind + expr
+    la match {
+        case analysis.Predict(alt) => ArrayOf(answer(s"Ok($alt)"))
+        case analysis.Automaton(_) => ArrayOf(answer(s"self.automaton($d, &A${d}_TOK, &A${d}_NEXT, &A${d}_TOK_START, ${if (e.precedenceDecision(d)) "p" else "0"})"))
+        case analysis.Adaptive(_) => ArrayOf(answer(e.runtimeCall(d)))
+        case analysis.Otherwise() => ArrayOf(answer(e.runtimeCall(d)))
+        case analysis.Switch(depth, cases) => {
+            val disjoint = cases.FoldLeft(Tuple(EmptyArray[analysis.LookaheadCase](), atn.EmptySet()), (acc, c) => {
+                val own = c.Tokens.Subtract(acc.V2)
+                Tuple(if (own.IsEmpty()) acc.V1 else acc.V1.Append(analysis.LookaheadCase(own, c.Then)), acc.V2.Union(own))
+            }).V1
+            // A token no case takes, an Otherwise case's among them, goes to
+            // runtime prediction.
+            val v = s"t$depth"
+            val read = if (disjoint.IsEmpty()) EmptyArray[string]() else ArrayOf(s"${ind}let $v = self.la($depth);")
+            read
+                .AppendAll(disjoint.FlatMap((c) => {
+                    val test = if (c.Tokens.Size() == 1) s"$v == ${e.tokenRef(c.Tokens.Min().Get())}" else s"has(${setOf(c.Tokens)}, $v)"
+                    ArrayOf(s"${ind}if $test {").AppendAll(lookahead(e, d, c.Then, setOf, ind + "    ", true)).Append(s"$ind}")
+                }))
+                .Append(answer(e.runtimeCall(d)))
+        }
+        // emitDecision handles a precedence decision; the analysis never nests one.
+        case analysis.ByPrecedence(_, _) => ArrayOf(answer("Err(Stop)"))
+    }
+}
+
+func isAutomaton(l analysis.Lookahead) bool = l match {
+    case analysis.Automaton(_) => true
+    case _ => false
+}
+
+// ints renders a documented private static array of numbers of Rust type
+// rustType.
+func ints(name string, rustType string, values Array[int], doc string) string =
+    "// " + strings.ReplaceAll(s"$name $doc", "\n", "\n// ") + "\n" +
+        lexgen.RustArray(s"static $name: [$rustType; ${values.Size()}]", values.Map(strconv.Itoa))
+
+// bools renders a documented private static array of booleans.
+func bools(name string, values Array[bool], doc string) string =
+    "// " + strings.ReplaceAll(s"$name $doc", "\n", "\n// ") + "\n" +
+        lexgen.RustArray(s"static $name: [bool; ${values.Size()}]", values.Map((b) => if (b) "true" else "false"))
+
+// offsets renders lists as a flat table of their elements, name, and a table
+// of where each starts, name_START (one more entry, the total), counted in
+// entries of unit elements.
+func offsets(name string, rustType string, lists Array[Array[int]], doc string, unit int = 1) string =
+    ints(name, rustType, lists.FlatMap((l) => l), doc) +
+        ints(name + "_START", "u32", codegen.Offsets(lists.Map(_.Size() / unit)), s"is where each list of $name starts, and the total.")
+
+// atnTables renders the parser ATN for runtime prediction, as the Java
+// target's atnTables does.
+func atnTables(e penv, setOf func(atn.IntervalSet) int) string {
+    val a = e.parser
+    val states = a.States
+    val callers = ArrayTabulate(a.RuleNames.Size(), (r) => a.Callers(r))
+    val trans = states.Map((st) => st.Out.Map((t) => t match {
+        case atn.Epsilon(target) => ArrayOf(0, target, 0)
+        case atn.RuleCall(target, _, follow) => ArrayOf(1, target, follow)
+        case atn.Atom(target, label) => ArrayOf(2, target, label)
+        case atn.SetMatch(target, set) => ArrayOf(3, target, setOf(set))
+        case atn.PrecedencePredicate(target, _, level) => ArrayOf(4, target, level)
+        case atn.LexerActions(target, _) => ArrayOf(0, target, 0)
+        case atn.Predicate(target, _, _) => ArrayOf(0, target, 0)
+        case atn.Action(target, _, _) => ArrayOf(0, target, 0)
+    }))
+    // A rule's end is epsilon-only when it has follow links, as ANTLR's rule
+    // stop state has its follow transitions.
+    val epsOnly = states.Map((st) => if (st.IsRuleStop()) callers.Get(st.Rule).NonEmpty() else st.EpsilonOnly())
+    val follows = callers.ZipWithIndex().Map((ci) => ci.V1.FlatMap((c) =>
+        ArrayOf(c.Follow, if (e.recursive(ci.V2) && a.CallPrecedence.Get(c.From) == 0) 1 else 0)))
+    val loops = a.Decisions.Collect({ case d if d.Precedence => d.State })
+    val loopSet = HashSetFromSlice(loops.ToGoSlice())
+    val closures = states.Map((st) => codegen.StaticClosure(a, loopSet, st.Id).FlatMap((c) => ArrayOf(c.Kind, c.State, c.Arg)))
+    ArrayOf(
+        "// The parser ATN, for runtime prediction (see atnTables in galop's\n// rust/parser_emit.gala).\n",
+        ints("S_RULE", "u16", states.Map(_.Rule), "is each state's rule."),
+        bools("S_STOP", states.Map((st) => st.IsRuleStop()), "says which states end a rule."),
+        bools("S_EPS", epsOnly, "says which states have only epsilon transitions."),
+        offsets("TRANS", "i32", trans.Map((t) => t.FlatMap((x) => x)), "are the states' transitions: kind (0 epsilon, 1 rule call, 2 token,\n// 3 set, 4 precedence predicate), target and argument.", unit = 3),
+        offsets("CLOS", "i32", closures, "are the states' static closures (see codegen.StaticClosure): kind,\n// state and argument.", unit = 3),
+        offsets("FOLLOW", "i32", follows, "are, by rule, the states after its calls, and whether the call\n// suppresses the precedence filter.", unit = 2),
+        ints("DEC_STATE", "u32", a.Decisions.Map(_.State), "is each decision's state."),
+        bools("DEC_LOOP_ENTRY", a.Decisions.Map(_.Precedence), "says which decisions are a left-recursive rule's loop entry."),
+        bools("S_PREC_LOOP", states.Map((st) => loops.Contains(st.Id)), "says which states are a left-recursive rule's loop entry."),
+        ints("LOOP_RETURN", "i32", states.Map((st) => loopReturn(a, loops, st.Id, states.Size())), "is the loop entry each state leads straight back to, or -1."),
+    ).MkString("")
+}
+
+// loopReturn is the loop entry of a left-recursive rule that state s leads
+// straight back to over single epsilon transitions, or -1 (the Go target's
+// PFXStateLoopReturn, for can_drop).
+func loopReturn(a atn.ATN, loops Array[int], s int, limit int) int = a.State(s).Out match {
+    case Array(t) if limit > 0 => t match {
+        case atn.RuleCall(_, _, _) => -1
+        case _ if t.IsEpsilon() =>
+            if (loops.Contains(t.Target())) t.Target() else loopReturn(a, loops, t.Target(), limit - 1)
+        case _ => -1
+    }
+    case _ => -1
+}
+
+// automatonTables renders the lookahead automata: per state, the token types
+// of its edges, ascending (A<d>_TOK), and where each goes (A<d>_NEXT): the
+// next state, or -alt where the edge ends in a final state.
+func automatonTables(plans Array[analysis.DecisionPlan]) string = plans.Collect({
+    case p if isAutomaton(p.Lookahead) => p.Lookahead match {
+        case analysis.Automaton(states) => {
+            val edges = states.Map((st) => st.Edges.FlatMap((edge) => {
+                val target = states.Get(edge.Target).Final.Map((alt) => -alt).GetOrElse(edge.Target)
+                edge.Tokens.Values().Map((t) => Tuple(t, target))
+            }).SortWith((x, y) => x.V1 < y.V1))
+            val d = p.Decision.Id
+            offsets(s"A${d}_TOK", "i32", edges.Map((es) => es.Map(_.V1)), s"are the token types of decision $d's automaton's edges, by state.") +
+                ints(s"A${d}_NEXT", "i32", edges.FlatMap((es) => es.Map(_.V2)), "is where each edge goes: a state, or -alt.")
+        }
+        case _ => ""
+    }
+}).MkString("")
+
+// errorTables renders what reporting ANTLR's syntax errors needs beyond the
+// prediction tables, as the Java target's errorTables does. A token type's
+// name in ANTLR's messages is its literal name as ANTLR's Go code holds it,
+// else its symbolic name.
+func errorTables(e penv, m analysis.ErrorModel, setOf func(atn.IntervalSet) int) string {
+    val a = e.parser
+    val set = (i int) => setOf(m.Sets.Get(i))
+    val display = ArrayTabulate(e.vocab.MaxType() + 1, (t) => if (t == 0) "<INVALID>" else e.vocab.Display(t))
+    ArrayOf(
+        "// How ANTLR's generated parser decides and syncs, and the token sets its\n// error strategy reads (see errorTables in galop's rust/parser_emit.gala).\n",
+        ints("S_DEC", "i32", a.States.Map(_.Decision.GetOrElse(-1)), "is the decision at each state, or -1."),
+        ints("S_SYNC", "u8", m.StateSync, "is where ANTLR's code syncs: 1 a block start, 2 a loop back."),
+        ints("S_NEXT", "u32", m.StateNext.Map(set), "is the set of the tokens that can follow each state in its rule."),
+        bools("S_END", m.StateReachesEnd, "says which states can reach their rule's end without a token."),
+        ints("S_CALL_PREC", "i32", a.CallPrecedence, "is the precedence each state's rule call passes."),
+        ints("RULE_START", "u32", a.RuleStart, "is each rule's start state."),
+        ints("DEC_KIND", "u8", a.Decisions.Map((d) => analysis.DecisionKindCode(d.Kind)), "is each decision's kind: 0 a block, 1 optional, 2 a star loop's\n// entry, 3 a plus loop's back."),
+        ints("DEC_SET_AFTER", "i32", m.DecisionSetAfter, "is, for a set decision, the state after it, else -1."),
+        bools("DEC_LL1", m.DecisionLL1, "says which decisions ANTLR's code makes an LL(1) switch."),
+        ints("DEC_LOOP_ALT", "i32", m.DecisionLoopAlt, "is, for a loop, the alternative that runs its body again."),
+        offsets("ALT_LOOK", "u32", m.AltLook.Map((l) => l.Map(set)), "are the sets of each decision's alternatives' lookahead."),
+        "// DISPLAY is each token type's name in ANTLR's error messages.\n" +
+            lexgen.RustArray(s"static DISPLAY: [&str; ${display.Size()}]", display.Map(lexgen.RustQuote)),
+    ).MkString("")
+}
+
+// fill replaces each placeholder in template with its value; pairs alternate
+// placeholder and value.
+func fill(template string, pairs ...string) string = strings.NewReplacer(pairs...).Replace(template)
