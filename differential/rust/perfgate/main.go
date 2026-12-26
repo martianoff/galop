@@ -267,7 +267,8 @@ func pass(newLexer func(antlr.CharStream) antlr.Lexer, texts []string) {
 
 // parsePass lexes and parses every input with ANTLR's parser at its
 // fastest, as differential/milvus drives it: SLL prediction first, and LL
-// prediction again over the same tokens only where SLL reports a syntax
+// prediction again over the same tokens (with a parser of its own, as
+// antlr.Parser cannot be given them again) only where SLL reports a syntax
 // error. (BailErrorStrategy is no use here: in ANTLR's Go runtime it only
 // marks the parser as failed, and the generated rules clear the mark.)
 func parsePass(pr parser, texts []string) {
@@ -281,7 +282,8 @@ func parsePass(pr parser, texts []string) {
 		tree := pr.start(p)
 		if errs.n > 0 {
 			tokens.Seek(0)
-			p.SetInputStream(tokens)
+			p = pr.newParser(tokens, false)
+			p.RemoveErrorListeners()
 			p.GetInterpreter().SetPredictionMode(antlr.PredictionModeLL)
 			tree = pr.start(p)
 		}
