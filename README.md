@@ -490,7 +490,9 @@ galop options:
   with byte spans into the `&str`, its token recognition errors included;
   and, for a combined grammar or a parser grammar with `tokenVocab`,
   `<grammar>_parser.rs`, whose `parse_<rule>(src)` gives the tree ANTLR's
-  parser builds or the first syntax error ANTLR's Go runtime reports. The
+  parser builds or the first syntax error ANTLR's Go runtime reports, and
+  `parse_<rule>_with_recovery(src)` the tree ANTLR's error recovery builds,
+  with its error nodes, and every syntax error it reports. The
   tree is flat, with `Copy` node handles and a node type per rule and
   labeled alternative carrying ANTLR's getters (`stat_all()`, `stat(i)`,
   `ID()`, labels); `-listener` and `-visitor` add a listener with `walk`
@@ -499,8 +501,8 @@ galop options:
   Rust 1.70 and later, pass `cargo clippy` with no warning, and `rustfmt`
   leaves them unchanged. A crate declares them side by side (`pub mod
   calc_lexer; pub mod calc_parser;`) or includes them from `build.rs`'s
-  output; `-package` does not apply. Error recovery and code in grammars
-  come next; until then code in the grammar is an error (see
+  output; `-package` does not apply. Code in grammars comes next; until
+  then code in the grammar is an error (see
   [design](docs/DESIGN.md#the-rust-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`

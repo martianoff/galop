@@ -22,6 +22,10 @@ mod imp {
     // (ANTLR's stop is the token before it); label is the number of the label
     // a node is stored under in its parent's rule, 0 for none; token_labels
     // lists the labeled tokens, by node: node, token index, label number.
+    // A recovering parse adds the syntax errors it reported, the indexes of
+    // the tokens its recovery skipped (ascending), and the tokens it made up,
+    // which take the indexes past the tokens': each token, its text and the
+    // index of the token it was made up at.
     #[derive(Clone, Debug)]
     pub(super) struct Data<'src> {
         pub(super) tokens: Tokens<'src>,
@@ -36,7 +40,22 @@ mod imp {
         #[allow(dead_code)]
         pub(super) token_labels: Vec<(u32, u32, u16)>,
         pub(super) root: u32,
+        pub(super) errors: Vec<ParseError>,
+        error_tokens: Vec<u32>,
+        extra: Vec<Extra>,
         parents: OnceLock<Vec<u32>>,
+    }
+
+    // Extra is a terminal error recovery adds past the tokens: a token it
+    // made up, or EOF as an error token. ANTLR never consumes EOF, so EOF can
+    // be in the tree both as an error token and as a token.
+    #[derive(Clone, Debug)]
+    struct Extra {
+        token: Token,
+        text: String,
+        // at is the index of the token it was made up at, or EOF's.
+        at: u32,
+        made_up: bool,
     }
 
     impl Data<'_> {
@@ -63,6 +82,49 @@ mod imp {
         pub(super) fn kids(&self, i: usize) -> &[i32] {
             &self.kid_list[self.kid_start[i] as usize..self.kid_start[i + 1] as usize]
         }
+
+        // is_error says whether token i is an error token: one recovery
+        // skipped or made up.
+        pub(super) fn is_error(&self, i: usize) -> bool {
+            i >= self.tokens.tokens.len() || self.error_tokens.binary_search(&(i as u32)).is_ok()
+        }
+
+        // token is token i: one of the tokens, or past them one error
+        // recovery made up.
+        pub(super) fn token(&self, i: usize) -> Token {
+            match self.extra(i) {
+                None => self.tokens.tokens[i],
+                Some(x) => x.token,
+            }
+        }
+
+        // text is token i's text.
+        pub(super) fn text(&self, i: usize) -> &str {
+            match self.extra(i) {
+                None => self.tokens.text(i),
+                Some(x) => &x.text,
+            }
+        }
+
+        // token_index is the index among the tokens of token i, or of the
+        // token a made-up token i was made up at.
+        pub(super) fn token_index(&self, i: usize) -> usize {
+            match self.extra(i) {
+                None => i,
+                Some(x) => x.at as usize,
+            }
+        }
+
+        // is_missing says whether token i is one error recovery made up.
+        pub(super) fn is_missing(&self, i: usize) -> bool {
+            self.extra(i).is_some_and(|x| x.made_up)
+        }
+
+        // extra is token i past the tokens, or None for one of them.
+        fn extra(&self, i: usize) -> Option<&Extra> {
+            i.checked_sub(self.tokens.tokens.len())
+                .map(|x| &self.extra[x])
+        }
     }
 
     // Stop says the parse stopped at a syntax error; parse then reports
@@ -79,6 +141,7 @@ mod imp {
     }
 
     // Nodes are the nodes of a tree being built, as Data has them.
+    #[derive(Default)]
     struct Nodes {
         rule: Vec<u16>,
         alt: Vec<u16>,
@@ -88,9 +151,41 @@ mod imp {
         kid_list: Vec<i32>,
         label: Vec<u16>,
         token_labels: Vec<(u32, u32, u16)>,
+        error_tokens: Vec<u32>,
+        extra: Vec<Extra>,
     }
 
     impl Nodes {
+        // new is an empty tree's nodes, with room for a parse of n tokens.
+        fn new(n: usize) -> Self {
+            let mut kid_start = Vec::with_capacity(n + 1);
+            kid_start.push(0);
+            Nodes {
+                rule: Vec::with_capacity(n),
+                alt: Vec::with_capacity(n),
+                start: Vec::with_capacity(n),
+                end: Vec::with_capacity(n),
+                kid_start,
+                kid_list: Vec::with_capacity(2 * n),
+                label: Vec::with_capacity(n),
+                ..Nodes::default()
+            }
+        }
+
+        // push adds a node of rule and alt, from token start to token end,
+        // with kids, unlabeled, and returns its number.
+        fn push(&mut self, rule: u16, alt: u16, start: usize, end: usize, kids: &[i32]) -> u32 {
+            let node = self.rule.len() as u32;
+            self.rule.push(rule);
+            self.alt.push(alt);
+            self.start.push(start as u32);
+            self.end.push(end as u32);
+            self.kid_list.extend_from_slice(kids);
+            self.kid_start.push(self.kid_list.len() as u32);
+            self.label.push(0);
+            node
+        }
+
         // data is the tree of tokens whose nodes these are, rooted at root.
         fn data(self, tokens: Tokens<'_>, root: u32) -> Data<'_> {
             Data {
@@ -104,6 +199,9 @@ mod imp {
                 label: self.label,
                 token_labels: self.token_labels,
                 root,
+                errors: Vec::new(),
+                error_tokens: self.error_tokens,
+                extra: self.extra,
                 parents: OnceLock::new(),
             }
         }
@@ -122,23 +220,11 @@ mod imp {
 
     impl<'a, 'src> Parser<'a, 'src> {
         fn new(cache: &'a mut Cache, tokens: &'a Tokens<'src>, sll: bool) -> Self {
-            let n = tokens.tokens.len();
-            let mut kid_start = Vec::with_capacity(n + 1);
-            kid_start.push(0);
             Parser {
                 pr: Predictor::new(cache, tokens, sll),
                 kids: Vec::with_capacity(64),
                 labs: Vec::new(),
-                nodes: Nodes {
-                    rule: Vec::with_capacity(n),
-                    alt: Vec::with_capacity(n),
-                    start: Vec::with_capacity(n),
-                    end: Vec::with_capacity(n),
-                    kid_start,
-                    kid_list: Vec::with_capacity(2 * n),
-                    label: Vec::with_capacity(n),
-                    token_labels: Vec::new(),
-                },
+                nodes: Nodes::new(tokens.tokens.len()),
             }
         }
 
@@ -154,18 +240,12 @@ mod imp {
         // children are kids[mark..] and labeled tokens labs[labs..], and
         // returns its number.
         fn finish(&mut self, rule: u16, alt: u16, start: usize, mark: usize, labs: usize) -> u32 {
-            let t = &mut self.nodes;
-            let node = t.rule.len() as u32;
-            t.rule.push(rule);
-            t.alt.push(alt);
-            t.start.push(start as u32);
-            t.end.push(self.pr.pos as u32);
-            t.kid_list.extend_from_slice(&self.kids[mark..]);
+            let node = self
+                .nodes
+                .push(rule, alt, start, self.pr.pos, &self.kids[mark..]);
             self.kids.truncate(mark);
-            t.kid_start.push(t.kid_list.len() as u32);
-            t.label.push(0);
             for &(label, tok) in &self.labs[labs..] {
-                t.token_labels.push((node, tok, label));
+                self.nodes.token_labels.push((node, tok, label));
             }
             self.labs.truncate(labs);
             node
@@ -201,34 +281,42 @@ mod imp {
     // it reports ANTLR's first syntax error (see Replay).
     pub(super) fn parse(tokens: Tokens<'_>, rule: usize) -> Result<Data<'_>, ParseError> {
         if tokens.tokens.last().map(|t| t.kind) != Some(token::EOF) {
-            return Err(ParseError {
-                kind: ParseErrorKind::NoEof,
-                line: 1,
-                column: 0,
-                message: "the tokens do not end with EOF".to_string(),
-                token_index: None,
-                start_index: None,
-            });
+            return Err(no_eof());
         }
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let cache = cache.get_or_insert_with(Cache::new);
-            if SLL_FIRST[rule] {
-                let mut p = Parser::new(cache, &tokens, true);
-                if let Ok(root) = run(&mut p, rule) {
-                    let nodes = p.nodes;
-                    return Ok(nodes.data(tokens, root));
-                }
-            }
-            let mut p = Parser::new(cache, &tokens, false);
-            match run(&mut p, rule) {
-                Ok(root) => {
-                    let nodes = p.nodes;
-                    Ok(nodes.data(tokens, root))
-                }
-                Err(Stop) => Err(syntax_error(cache, &tokens, rule)),
+            match fast(cache, &tokens, rule) {
+                Some((nodes, root)) => Ok(nodes.data(tokens, root)),
+                None => Err(syntax_error(cache, &tokens, rule)),
             }
         })
+    }
+
+    // fast parses tokens, which end with EOF, as rule: in SLL mode first
+    // where that pays, then in LL mode. It gives the tree's nodes and root,
+    // or None for tokens with a syntax error.
+    fn fast(cache: &mut Cache, tokens: &Tokens<'_>, rule: usize) -> Option<(Nodes, u32)> {
+        if SLL_FIRST[rule] {
+            let mut p = Parser::new(cache, tokens, true);
+            if let Ok(root) = run(&mut p, rule) {
+                return Some((p.nodes, root));
+            }
+        }
+        let mut p = Parser::new(cache, tokens, false);
+        run(&mut p, rule).ok().map(|root| (p.nodes, root))
+    }
+
+    // no_eof is the error of tokens that do not end with EOF.
+    fn no_eof() -> ParseError {
+        ParseError {
+            kind: ParseErrorKind::NoEof,
+            line: 1,
+            column: 0,
+            message: "the tokens do not end with EOF".to_string(),
+            token_index: None,
+            start_index: None,
+        }
     }
 `
 

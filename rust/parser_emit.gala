@@ -94,6 +94,7 @@ func parserTables(e penv, setOf func(atn.IntervalSet) int, sets Array[atn.Interv
     setTable(e, sets),
     atnTables(e, setOf),
     errorTables(e, errors, setOf),
+    recoveryTables(e),
     automatonTables(e.plans),
 ).Filter(_ != "").MkString("\n")
 
@@ -114,7 +115,7 @@ func parserCode(e penv) string {
         "\n            _ => Err(Stop),\n        }\n    }\n"
     parserTables(e, setOf, sets, errors) +
         fill(impTemplate, "@MATCHSET@", if (matchesSets) matchSetMethod else "", "@AUTOMATON@", if (automata) automatonMethod else "") +
-        predictTemplate + errorsTemplate +
+        predictTemplate + errorsTemplate + recoveryTemplate +
         "\n    impl Parser<'_, '_> {\n" + rulesCode + "\n" + decisionsCode + "    }\n" + runRule + "}\n"
 }
 
@@ -441,6 +442,71 @@ func errorTables(e penv, m analysis.ErrorModel, setOf func(atn.IntervalSet) int)
         "// DISPLAY is each token type's name in ANTLR's error messages.\n" +
             lexgen.RustArray(s"static DISPLAY: [&str; ${display.Size()}]", display.Map(lexgen.RustQuote)),
     ).MkString("")
+}
+
+// recoveryTables renders what a recovering parse reads beyond the error
+// tables (see recoveryTemplate), as the Go target's recoveryTables does:
+// each labeled match's label, the wildcard matches, the labeled alternative
+// each alternative of a labeled rule is, what the alternatives of a
+// left-recursive rule do to its node, and ANTLR's literal names, which name
+// the tokens its recovery makes up.
+func recoveryTables(e penv) string {
+    val a = e.parser
+    val byRule = e.rules.Map(codegen.RuleLabels)
+    val altLabels = e.rules.Map(codegen.AltLabels)
+    val labels = a.States.Map((st) => a.Labels.Get(st.Id).Map((l) => (st.Id, labelCode(l, byRule.Get(st.Rule)))))
+        .Collect({ case Some(l) => l })
+    val wildcards = a.Wildcards.ZipWithIndex().Collect({ case (true, s) => s })
+    // The alternatives of each labeled rule's top-level decision, as node alts.
+    val byDecision = analysis.DecisionRules(e.rules)
+    val outer = a.Decisions.Map((d) => byDecision.Get(d.Id).Filter((r) => altLabels.Get(r.Index).NonEmpty()).Map((r) =>
+        r.Alts.Map((alt) => altLabels.Get(r.Index).IndexOf(alt.Label.GetOrElse("")) + 1)))
+    val outerStarts = codegen.Offsets(outer.Map((o) => o.Map(_.Size()).GetOrElse(0)))
+    // A labeled rule with one alternative enters it at once; a rewritten
+    // left-recursive rule's alternatives change its node themselves.
+    val ruleAlt = e.rules.Map((r) => if (r.Decision.IsEmpty() && r.Rewrite.IsEmpty() && altLabels.Get(r.Index).NonEmpty()) 1 else 0)
+    val contexts = a.ContextSteps.ZipWithIndex().Collect({
+        case (Some(step), s) => (s, contextCode(step, altLabels.Get(a.State(s).Rule), byRule.Get(a.State(s).Rule)))
+    })
+    val literals = e.vocab.Literals.Map((l) => l.Map(atn.LiteralName).GetOrElse(""))
+    val lastLiteral = literals.ZipWithIndex().Collect({ case (l, i) if l != "" => i }).LastOption().GetOrElse(0)
+    ArrayOf(
+        "// What a recovering parse reads beyond the error tables (see recoveryTables\n// in galop's rust/parser_emit.gala).\n",
+        ints("LABEL_STATES", "u32", labels.Map(_.V1), "are the states of the labeled matches and rule calls, in order."),
+        ints("LABELS", "u16", labels.Map(_.V2), "are their labels: the label's number in its rule, with LABEL_LIST for\n// a list label."),
+        ints("WILDCARDS", "u32", wildcards, "are the states that match a wildcard, in order."),
+        ints("OUTER_ALT_START", "i32", outer.Zip(outerStarts).Map((os) => os match {
+            case (Some(_), start) => start
+            case _ => -1
+        }), "is where in OUTER_ALT each labeled rule's top-level decision's\n// alternatives start, by decision, or -1."),
+        ints("OUTER_ALT", "u8", outer.FlatMap((o) => o.GetOrElse(EmptyArray[int]())), "are the labeled alternatives the alternatives of those decisions are."),
+        ints("RULE_ALT", "u8", ruleAlt, "is the labeled alternative a rule with one enters at once, or 0."),
+        ints("CONTEXT_STATES", "u32", contexts.Map(_.V1), "are the entry states of the alternatives of left-recursive rules, in\n// order."),
+        ints("CONTEXTS", "u32", contexts.Map(_.V2), "are what each does to the rule's node: CONTEXT_PUSH (an op\n// alternative's new recursion context) or not (a labeled primary one's new\n" +
+            "// context), the alternative's label number in the low byte, and the label\n// of its left operand above it (LABELS' encoding)."),
+        "// LITERALS are ANTLR's literal names, by token type, to the last literal.\n" +
+            lexgen.RustArray(s"static LITERALS: [&str; ${lastLiteral + 1}]", literals.Take(lastLiteral + 1).Map(lexgen.RustQuote)),
+    ).MkString("")
+}
+
+// contextCode is CONTEXTS' encoding of step, the context step of an
+// alternative of a rule whose labeled alternatives are altLabels and whose
+// labels are labels.
+func contextCode(step atn.Step, altLabels Array[string], labels Array[string]) int = step match {
+    case atn.RecursionStart(label, left) => {
+        val alt = label.Map((l) => altLabels.IndexOf(l) + 1).GetOrElse(0)
+        val leftCode = left.Map((l) => labelCode(l, labels)).GetOrElse(0)
+        1 << 31 | leftCode << 8 | alt
+    }
+    case atn.ReplaceContext(label) => altLabels.IndexOf(label) + 1
+    case _ => 0
+}
+
+// labelCode is LABELS' encoding of label l in a rule whose labels are labels:
+// its number there, from 1, with 0x8000 (LABEL_LIST) for a list label.
+func labelCode(l atn.LabelRef, labels Array[string]) int {
+    val number = labels.IndexOf(l.Name) + 1
+    if (l.Append) number | 0x8000 else number
 }
 
 // fill replaces each placeholder in template with its value; pairs alternate

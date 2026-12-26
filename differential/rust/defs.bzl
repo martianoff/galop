@@ -197,7 +197,8 @@ def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = 
     <name>/antlr, with NewLexer and NewParser making them;
     <name>_crate: a crate of galop's Rust lexer and parser modules, as a
     crate that includes them declares them (its root, lib.rs, also has
-    parse_start, the start rule's entry, for the bench program);
+    parse_start and parse_start_with_recovery, the start rule's entries, for
+    the bench program);
     <name>_clippy: Clippy's lints on it, every warning an error;
     <name>_dump: the parse dump program rustapi writes for the parser.
 
@@ -284,8 +285,10 @@ def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = 
                 'pub mod {lexer};' \
                 'pub mod {parser};' \
                 '' \
-                '// parse_start parses as rule {start}, for the bench program.' \
+                '// parse_start and parse_start_with_recovery parse as rule {start}, for the' \
+                '// bench program.' \
                 "pub use {parser}::$$entry as parse_start;" \
+                "pub use {parser}::$${{entry}}_with_recovery as parse_start_with_recovery;" \
                 > $(RULEDIR)/{name}/lib.rs
         """.format(
             name = name,

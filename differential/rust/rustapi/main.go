@@ -28,10 +28,16 @@
 //     (every <node>, enter <node> <type>, term t<token>, exit <node> <type>,
 //     exitevery <node>);
 //   - "V <event>" for each call of a visitor that records them (visit <node>
-//     <type>, term t<token>), and "R <count>", its result: the tokens it
-//     visited, summed by aggregate_result.
+//     <type>, term t<token>, err <token>), and "R <count>", its result: the
+//     tokens it visited, summed by aggregate_result.
 //
-// Tokens are numbered by their index in Tokens::tokens.
+// Then, for the parse with error recovery, "J <n>", the n syntax errors it
+// reports, each as "X <kind> <line> <column> <token index> <bytes>" and its
+// message, and its tree as above, where the walk's events include "err
+// <token>" for an error token (visit_error_node).
+//
+// Tokens are numbered by their index in Tokens::tokens: t<index>, or
+// m<type> for a token error recovery made up.
 package main
 
 import (
@@ -76,7 +82,7 @@ var (
 	reTrait   = regexp.MustCompile(`^pub trait (\w+)(Listener|Visitor)<'t> \{$`)
 	reEnum    = regexp.MustCompile(`^pub enum (\w+)<'t> \{$`)
 	reVariant = regexp.MustCompile(`^    (\w+)\((\w+Node)<'t>\),$`)
-	reTyped   = regexp.MustCompile(`^(\d+|_) => (\w+)::(\w+)\((\w+Node)\(self\.0\)\),?$`)
+	reTyped   = regexp.MustCompile(`^(\d+|_) => (\w+)::(\w+)\((?:\w+Node\(self\.0\)|self)\),?$`)
 	docs      = []struct {
 		re          *regexp.Regexp
 		kind, shape string
@@ -288,6 +294,14 @@ fn main() {
             }
             Ok(tree) => dump(&mut out, tree.root().into(), &tree.to_string_tree()),
         }
+        let tree = %s_with_recovery(src);
+        writeln!(out, "J {}", tree.syntax_errors().len()).unwrap();
+        for e in tree.syntax_errors() {
+            let index = e.token_index.map_or(-1, |i| i as i64);
+            writeln!(out, "X {:?} {} {} {} {}", e.kind, e.line, e.column, index, e.message.len()).unwrap();
+            writeln!(out, "{}", e.message).unwrap();
+        }
+        dump(&mut out, tree.root().into(), &tree.to_string_tree());
     }
     std::io::stdout().write_all(out.as_bytes()).unwrap();
 }
@@ -329,7 +343,7 @@ impl<'t> Rec<'_, 't> {
     }
 }
 
-`, module, module, a.entry)
+`, module, module, a.entry, a.entry)
 	w("// kind is the name of n's labeled alternative, or of its rule.\nfn kind(n: Node<'_>) -> &'static str {\n")
 	var labeled []string
 	for t := range a.enums {
@@ -345,7 +359,7 @@ impl<'t> Rec<'_, 't> {
 	}
 	w("    n.rule_name()\n}\n\n")
 	w("trait Show<'t> {\n    fn show(self, ids: &Ids<'t>) -> String;\n}\n\n")
-	w("impl<'t> Show<'t> for Terminal<'t> {\n    fn show(self, _ids: &Ids<'t>) -> String {\n        format!(\"t{}\", self.index())\n    }\n}\n")
+	w("impl<'t> Show<'t> for Terminal<'t> {\n    fn show(self, _ids: &Ids<'t>) -> String {\n        if self.is_missing() {\n            format!(\"m{}\", self.kind())\n        } else {\n            format!(\"t{}\", self.index())\n        }\n    }\n}\n")
 	for _, t := range a.types {
 		w("\nimpl<'t> Show<'t> for %s<'t> {\n    fn show(self, ids: &Ids<'t>) -> String {\n        ids.node(self.node())\n    }\n}\n", t)
 	}
@@ -376,7 +390,8 @@ impl<'t> Rec<'_, 't> {
 	w("impl<'t> %s<'t> for Rec<'_, 't> {\n", a.listener)
 	w("    fn enter_every_rule(&mut self, n: Node<'t>) {\n        self.log(\"W every\", n, \"\");\n    }\n\n")
 	w("    fn exit_every_rule(&mut self, n: Node<'t>) {\n        self.log(\"W exitevery\", n, \"\");\n    }\n\n")
-	w("    fn visit_terminal(&mut self, t: Terminal<'t>) {\n        writeln!(self.out, \"W term t{}\", t.index()).unwrap();\n    }\n")
+	w("    fn visit_terminal(&mut self, t: Terminal<'t>) {\n        writeln!(self.out, \"W term t{}\", t.index()).unwrap();\n    }\n\n")
+	w("    fn visit_error_node(&mut self, t: Terminal<'t>) {\n        let s = t.show(self.ids);\n        writeln!(self.out, \"W err {s}\").unwrap();\n    }\n")
 	for _, f := range a.listenFns {
 		name := strings.TrimPrefix(strings.TrimPrefix(f[1], "enter_"), "exit_")
 		w("\n    fn %s(&mut self, n: %s<'t>) {\n        self.log(\"W %s\", n.node(), %q);\n    }\n", f[1], f[2], f[0], name)
@@ -385,7 +400,8 @@ impl<'t> Rec<'_, 't> {
 	w("impl<'t> %s<'t> for Rec<'_, 't> {\n    type Output = usize;\n\n", a.visitor)
 	w("    fn default_result(&mut self) -> usize {\n        0\n    }\n\n")
 	w("    fn aggregate_result(&mut self, aggregate: usize, next: usize) -> usize {\n        aggregate + next\n    }\n\n")
-	w("    fn visit_terminal(&mut self, t: Terminal<'t>) -> usize {\n        writeln!(self.out, \"V term t{}\", t.index()).unwrap();\n        1\n    }\n")
+	w("    fn visit_terminal(&mut self, t: Terminal<'t>) -> usize {\n        writeln!(self.out, \"V term t{}\", t.index()).unwrap();\n        1\n    }\n\n")
+	w("    fn visit_error_node(&mut self, t: Terminal<'t>) -> usize {\n        let s = t.show(self.ids);\n        writeln!(self.out, \"V err {s}\").unwrap();\n        1\n    }\n")
 	for _, f := range a.visitFns {
 		w("\n    fn %s(&mut self, n: %s<'t>) -> usize {\n        self.log(\"V visit\", n.node(), %q);\n        self.visit_children(n.node())\n    }\n", f[0], f[1], strings.TrimPrefix(f[0], "visit_"))
 	}

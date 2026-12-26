@@ -8,11 +8,14 @@
 // [-update=<path>] [-enforce] [-rounds=N] -workload=<w>..., each workload
 // four comma-separated fields: its name, the ANTLR lexer (a key of lexers)
 // or, for a parsing workload, "parse:" and the ANTLR parser (a key of
-// parsers), galop's bench program (bench.rs, by runfiles location) and the
-// inputs:
+// parsers), or "recover:" and the parser for one that parses inputs with
+// syntax errors, galop's bench program (bench.rs, by runfiles location) and
+// the inputs:
 // "json:<rloc>" (a JSON array of strings), "join:<bytes>:<n>:<rloc>" (n
-// inputs of about that many bytes joined from them with OR) or
-// "nth:<n>:<rloc>" (every nth file of a corpus manifest).
+// inputs of about that many bytes joined from them with OR),
+// "nth:<n>:<rloc>" (every nth file of a corpus manifest) or
+// "mutants:<n>:<inputs>" (n inputs with syntax errors made from those
+// inputs; see mutants).
 //
 // ANTLR's lexer runs at its fastest: its NextToken loop with no error
 // listener, its DFA cache shared by every lexer of the process as ANTLR
@@ -20,7 +23,12 @@
 // parser at its fastest, in two stages (SLL prediction, then LL over the
 // same tokens where SLL reports a syntax error), with its DFAs shared as
 // ANTLR shares them, against galop's parse_<rule>. It keeps the inputs
-// ANTLR's parser parses without an error.
+// ANTLR's parser parses without an error. A recovering workload parses
+// inputs with syntax errors: ANTLR's parser at its fastest there, SLL
+// prediction with its default error strategy, which recovers and reports
+// every error, against galop's parse_<rule>_with_recovery (bench --recover).
+// It keeps the inputs ANTLR's parser finds a syntax error in, as galop's
+// does (the differential tests check that they report the same errors).
 //
 //   - Ratio "<name>/w1/warm/native-vs-antlr": galop's warm time over ANTLR's
 //     in the same round, the median over rounds, after a second of passes
@@ -94,7 +102,7 @@ var (
 	update   = flag.String("update", "", "write the report as the baseline to this path (relative to the workspace)")
 	enforce  = flag.Bool("enforce", false, "exit 1 when a number regresses or is missing (default: report only)")
 	rounds   = flag.Int("rounds", 7, "warm samples per engine")
-	cold     = flag.String("cold", "", "internal: time one pass of this ANTLR lexer (or parse:<parser>) over -cold_inputs in this fresh process")
+	cold     = flag.String("cold", "", "internal: time one pass of this ANTLR lexer (or parse:<parser>, recover:<parser>) over -cold_inputs in this fresh process")
 	coldIn   = flag.String("cold_inputs", "", "internal: the inputs of -cold")
 )
 
@@ -152,15 +160,19 @@ func run() int {
 		do := engine(key)
 		texts, err := inputs(spec)
 		check(err)
+		var args []string
 		if p, ok := strings.CutPrefix(key, "parse:"); ok {
 			texts = valid(parsers[p], texts)
+		} else if p, ok := strings.CutPrefix(key, "recover:"); ok {
+			texts = invalid(parsers[p], texts)
+			args = []string{"--recover"}
 		}
 		file := filepath.Join(dir, name+".txt")
 		check(corpus.WriteSamples(file, texts))
 		fmt.Fprintf(os.Stderr, "%s: %d inputs, %d bytes\n", name, len(texts), bytes(texts))
 		r.Counters["native/"+name+"/files"] = int64(len(texts))
 
-		w := startBench(bench, file)
+		w := startBench(bench, append(args, file)...)
 		warmName := name + "/w1/warm/native-vs-antlr"
 		ratio, antlrMs, nativeMs := warm(do, w, texts)
 		if want, ok := b.Ratios[warmName]; ok && ratio > want {
@@ -182,7 +194,7 @@ func run() int {
 		var antlrCold, nativeCold []float64
 		for k := 0; k < coldRuns; k++ {
 			antlrCold = append(antlrCold, runCold(os.Args[0], "-cold="+key, "-cold_inputs="+file))
-			nativeCold = append(nativeCold, runCold(bench, "--cold", file))
+			nativeCold = append(nativeCold, runCold(bench, append([]string{"--cold"}, append(args, file)...)...))
 		}
 		r.Ratios[name+"/w1/cold/native-vs-antlr"] = median(nativeCold) / median(antlrCold)
 		r.Info[name+"/w1/cold/antlr-ms"] = median(antlrCold)
@@ -237,8 +249,8 @@ func warm(do func([]string), w *benchProcess, texts []string) (ratio, antlrMs, n
 
 var sink int
 
-// engine is the pass of ANTLR's engine key names: a lexer, or "parse:" and
-// a parser.
+// engine is the pass of ANTLR's engine key names: a lexer, or "parse:" or
+// "recover:" and a parser.
 func engine(key string) func([]string) {
 	if p, ok := strings.CutPrefix(key, "parse:"); ok {
 		pr, ok := parsers[p]
@@ -246,6 +258,17 @@ func engine(key string) func([]string) {
 			check(fmt.Errorf("no ANTLR parser %q", p))
 		}
 		return func(texts []string) { parsePass(pr, texts) }
+	}
+	if p, ok := strings.CutPrefix(key, "recover:"); ok {
+		pr, ok := parsers[p]
+		if !ok {
+			check(fmt.Errorf("no ANTLR parser %q", p))
+		}
+		return func(texts []string) {
+			for _, t := range texts {
+				sink += recoverParse(pr, t).GetChildCount()
+			}
+		}
 	}
 	newLexer, ok := lexers[key]
 	if !ok {
@@ -336,6 +359,45 @@ func parses(pr parser, t string) (ok bool) {
 	return errs.n == 0
 }
 
+// recoverParse lexes and parses t with ANTLR's parser at its fastest on
+// input with syntax errors: SLL prediction with its default error strategy,
+// which recovers and reports every error (to no listener).
+func recoverParse(pr parser, t string) antlr.ParserRuleContext {
+	p := pr.newParser(tokenStream(pr, t), false)
+	p.RemoveErrorListeners()
+	p.GetInterpreter().SetPredictionMode(antlr.PredictionModeSLL)
+	return pr.start(p)
+}
+
+// invalid are the texts ANTLR's parser finds a syntax error in, and parses
+// with error recovery, in SLL and LL mode, without a panic.
+func invalid(pr parser, texts []string) []string {
+	var out []string
+	for _, t := range texts {
+		if rejects(pr, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// rejects is whether ANTLR's parser finds a syntax error in t, and parses it
+// without a panic in either prediction mode.
+func rejects(pr parser, t string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	recoverParse(pr, t)
+	p := pr.newParser(tokenStream(pr, t), false)
+	p.RemoveErrorListeners()
+	errs := &errorCount{}
+	p.AddErrorListener(errs)
+	pr.start(p)
+	return errs.n > 0
+}
+
 // benchProcess is a bench program serving the gate.
 type benchProcess struct {
 	cmd *exec.Cmd
@@ -343,8 +405,8 @@ type benchProcess struct {
 	out *bufio.Reader
 }
 
-func startBench(bench, file string) *benchProcess {
-	cmd := exec.Command(bench, file)
+func startBench(bench string, args ...string) *benchProcess {
+	cmd := exec.Command(bench, args...)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	check(err)
@@ -419,8 +481,57 @@ func inputs(spec string) ([]string, error) {
 			out = append(out, files[i].Src)
 		}
 		return out, nil
+	case "mutants":
+		count, from, _ := strings.Cut(rest, ":")
+		n, err := strconv.Atoi(count)
+		if err != nil {
+			return nil, fmt.Errorf("malformed inputs %q", spec)
+		}
+		texts, err := inputs(from)
+		if err != nil || len(texts) == 0 {
+			return nil, fmt.Errorf("malformed inputs %q", spec)
+		}
+		return mutants(texts, n), nil
 	}
 	return nil, fmt.Errorf("unknown inputs %q", spec)
+}
+
+// mutants is count inputs made from texts, in turn, each with one to three
+// edits at places a fixed seed picks: a punctuation character or a space
+// inserted, a character removed, or two swapped. Most have a syntax error.
+// They are the TypeScript and Java gates' mutants
+// (differential/typescript/engines.mjs, differential/java/PerfGate.java).
+func mutants(texts []string, count int) []string {
+	seed := uint32(1)
+	next := func(n int) int {
+		// xorshift32
+		seed ^= seed << 13
+		seed ^= seed >> 17
+		seed ^= seed << 5
+		return int(seed % uint32(n))
+	}
+	alphabet := []rune("(){}[];,.=+:\" \n")
+	out := make([]string, 0, count)
+	for k := 0; k < count; k++ {
+		s := []rune(texts[k%len(texts)])
+		for n := 1 + next(3); n > 0; n-- {
+			i := next(len(s) + 1)
+			switch next(3) {
+			case 0:
+				s = slices.Insert(s, i, alphabet[next(len(alphabet))])
+			case 1:
+				if i < len(s) {
+					s = slices.Delete(s, i, i+1)
+				}
+			default:
+				if i+1 < len(s) {
+					s[i], s[i+1] = s[i+1], s[i]
+				}
+			}
+		}
+		out = append(out, string(s))
+	}
+	return out
 }
 
 func jsonStrings(rloc string) ([]string, error) {

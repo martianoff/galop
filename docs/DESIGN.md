@@ -3923,8 +3923,8 @@ writes the native flavor only: ANTLR has no maintained Rust runtime to build
 an `antlr` flavor on. It comes in stages, each checked against ANTLR's Go
 runtime (the reference the other native targets share) before the next: the
 lexer (done), the native parser with its tree, typed API, listener and
-visitor (done; see [The Rust parser](#the-rust-parser)), error recovery,
-code in grammars, the prediction speedups of the Go target, each with a
+visitor (done; see [The Rust parser](#the-rust-parser)), error recovery
+(done, in the same section), code in grammars, the prediction speedups of the Go target, each with a
 performance gate from the start.
 
 ```mermaid
@@ -4221,15 +4221,73 @@ no error, a bug in galop.
 - The node types are newtypes of `Node`; a grammar change that adds a
   getter adds a method, and one that adds a labeled alternative adds a
   variant to a `#[non_exhaustive]` enum.
-- `ParseError` and `ParseErrorKind` are `#[non_exhaustive]`: recovery and
-  code in grammars will add fields and kinds.
+- `ParseError` and `ParseErrorKind` are `#[non_exhaustive]`: code in
+  grammars will add fields and kinds.
 - The listener's and visitor's methods have default bodies, so a rule
-  added to the grammar adds a method no implementation must write. Error
-  nodes, which recovery will bring, will get methods with defaults too.
-- Recovery (`parse_<rule>_with_recovery`) is a later stage and adds
-  entries; the entries here do not change.
+  added to the grammar adds a method no implementation must write; the
+  error-node methods recovery brought (below) have defaults too.
+- Recovery added entries, methods and an enum variant, and changed none of
+  the entries, types or methods before it.
 
 As for the lexer, `#[non_exhaustive]` binds other crates only.
+
+**Recovering from syntax errors.** Each rule also has
+`parse_expr_with_recovery(src)` and `parse_expr_with_recovery_tokens(tokens)`,
+which return a `Tree` whatever the input, not a `Result`: the tree ANTLR's
+parser builds with its default error strategy, and `tree.syntax_errors()`,
+every syntax error it reports, in order, each a `ParseError` as above.
+Input without an error takes `parse_expr`'s path and gives its tree with no
+errors; lexer errors stay with the tokens (`tree.tokens().errors`). A
+`Tree` with an empty error list is not the same as a `Result`, so the two
+pairs of entries stay apart: `parse_expr` keeps its `Result` for a program
+that wants the input or nothing, and the recovering pair does not make
+every caller unwrap a tree it may not want.
+
+A parse that fails runs again, from the first token, as ANTLR's generated
+parser and `DefaultErrorStrategy` run in a fresh process on Go's runtime:
+the replay that finds the first error goes on past it, as the Go native
+parser's recovering walk does (see [Recovering from syntax errors as ANTLR
+does](#recovering-from-syntax-errors-as-antlr-does)). A token match that
+fails deletes the token when the one after it matches (single-token
+deletion), makes up the missing token when the current one can follow it
+(single-token insertion), or leaves the error pending; a sync at a block
+start deletes one token or leaves a mismatch pending, and at a loop back
+reports the token and skips to what can follow the loop or a rule being
+parsed; a pending error at an error check is reported, the input is
+skipped to a token that can follow a rule on the stack (after one token
+where the last error was at the same token and state), and the rule
+returns. Errors are reported only outside error recovery mode, which a
+report starts and a matched token ends, so each error ANTLR reports is
+reported once, with its kind, message and position.
+
+The tree is the one ANTLR builds. A token recovery skips is an error node,
+and so is one single-token insertion makes up: a `Terminal` whose
+`is_error()` is true, and for a made-up token `is_missing()` too. A
+made-up token has the type ANTLR's `GetMissingSymbol` gives it (the first
+type it expects), ANTLR's text (`<missing ';'>`, `<missing EOF>`), the
+line and column of the token it was made up at (of the one before it at
+EOF), an empty span, and no hidden tokens; its `index()` is the index of
+the token it was made up at, as it has none of its own. Getters, labels
+included, return error nodes where ANTLR's do, and a label holds what
+ANTLR's field holds: the last assignment for `x=` (none where recovery
+stored nil), every one for `xs+=`. The listener's `visit_error_node` and
+the visitor's `visit_error_node` (by default `default_result()`) get the
+error nodes, as ANTLR's do; `visit_terminal` gets the rest. Whether a
+token is an error token is a property of the token, so a `Terminal` got
+from `start()`, `stop()` or a label says so too. EOF is the exception:
+ANTLR never consumes it, so recovery can add it as an error node and the
+start rule then match it, and the tree holds two terminals of the one
+token; the error one has an index of its own past the tokens, as a
+made-up token does, and `start()` and `stop()` give the other. A node of a
+labeled rule whose decision failed has no labeled alternative: ANTLR keeps
+the rule's own context there, with no `enter`/`exit` method of an
+alternative, and `typed()` gives it as the rule's own variant of the enum
+(`Stat::Stat(StatNode)`), which every labeled rule's enum has. The enum is
+`#[non_exhaustive]`, so that variant broke no match, and no labeled
+alternative can take its name: one named like its rule is a clash (error
+505, above). Tokens that do not end with EOF give the entry rule's node
+alone, with a `NoEof` error (without tokens, the node starts at a made-up
+EOF, so that `start()` has a token to give).
 
 **Differences** from ANTLR's Go parser, each covered by a test:
 
@@ -4242,7 +4300,12 @@ As for the lexer, `#[non_exhaustive]` binds other crates only.
   set, so Neg.g4, a test grammar with such a set, is left out of the
   comparison. Where ANTLR's Go parser panics (`MatchWildcard` at EOF), it
   reports no error to compare with; the comparison checks only that galop
-  rejects the input.
+  rejects the input, and leaves out the parse with recovery. The Rust
+  parser does not panic there: it recovers as at any failed match, and
+  where it can neither delete nor make up a token, it leaves the error
+  pending, as after a failed set match, as the Go native parser does; the dump
+  program parses those inputs with recovery too, so a panic would fail the
+  test.
 
 It is checked against ANTLR 4.13.1's Go parsers by `//differential/rust`
 (`rustparse.Check`): the corpus and test grammars the Java parsers are
@@ -4253,8 +4316,14 @@ of every node type. Where ANTLR reports no error, the trees must be the
 same, and so must every node's type, start and stop, parent, child count
 and text, every getter of ANTLR's context, a walk's events and a visitor's
 calls; where it reports one (in a fresh process), the parse must fail with
-its kind, position, message and token. Each parser is also linted with
-Clippy, checked with rustfmt, and built with Rust 1.70.
+its kind, position, message and token. Every input is parsed with recovery
+too, against ANTLR's parser with its default error strategy in a fresh
+process: the same errors, every one in order, and the same tree, compared
+as above, with error nodes in the walk and the visit and made-up tokens by
+their type; `parser_api_test.rs` covers what that comparison cannot reach
+(tokens without EOF, the API of a made-up or skipped token, EOF in the
+tree twice). Each parser is
+also linted with Clippy, checked with rustfmt, and built with Rust 1.70.
 
 ## Code generation (`codegen`, `golang`)
 

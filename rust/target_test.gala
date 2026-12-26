@@ -200,8 +200,9 @@ func parserOf(src string, opts codegen.Options) string =
 
 // TestParserModule checks the parser module's parts: the import of its
 // lexer, the rule constants, a node type per rule and labeled alternative
-// with ANTLR's getters, a labeled rule's enum, the entries, and the listener
-// and visitor the options ask for.
+// with ANTLR's getters, a labeled rule's enum, the entries (the recovering
+// ones too), the tables error recovery reads, and the listener and visitor
+// the options ask for, with their error-node methods.
 func TestParserModule(t T) T {
     val src = "grammar Expr;\nprog : stat+ EOF ;\nstat : e=expr ';' # exprStat | ID '=' expr ';' # assign ;\nexpr : ID ;\nID : [a-z]+ ;\n"
     val code = parserOf(src, codegen.Options(Listener = true, Visitor = true))
@@ -213,17 +214,28 @@ func TestParserModule(t T) T {
     val t6 = IsTrue(t5, strings.Contains(code, "    pub fn stat(self, i: usize) -> Option<StatNode<'t>> {\n"))
     val t7 = IsTrue(t6, strings.Contains(code, "    pub fn ID(self) -> Option<Terminal<'t>> {\n"))
     val t8 = IsTrue(t7, strings.Contains(code, "    pub fn e(self) -> Option<ExprNode<'t>> {\n"))
-    val t9 = IsTrue(t8, strings.Contains(code, "#[non_exhaustive]\npub enum Stat<'t> {\n"))
+    val t9 = IsTrue(t8, strings.Contains(code, "#[non_exhaustive]\npub enum Stat<'t> {\n") && strings.Contains(code, "    Stat(StatNode<'t>),\n}\n") &&
+        strings.Contains(code, "            2 => Stat::Assign(AssignNode(self.0)),\n            _ => Stat::Stat(self),\n"))
     val t10 = IsTrue(t9, strings.Contains(code, "pub fn parse_prog(src: &str) -> Result<Tree<'_, ProgNode<'static>>, ParseError> {\n"))
     val t11 = IsTrue(t10, strings.Contains(code, "pub fn parse_prog_tokens(tokens: Tokens<'_>) -> Result<Tree<'_, ProgNode<'static>>, ParseError> {\n"))
     val t12 = IsTrue(t11, strings.Contains(code, "pub trait ExprListener<'t> {\n"))
     val t13 = IsTrue(t12, strings.Contains(code, "    fn enter_expr_stat(&mut self, _node: ExprStatNode<'t>) {}\n"))
     val t14 = IsTrue(t13, strings.Contains(code, "pub trait ExprVisitor<'t> {\n"))
     val t15 = IsTrue(t14, strings.Contains(code, "#[non_exhaustive]\npub enum ParseErrorKind {\n"))
+    val t16 = IsTrue(t15, strings.Contains(code, "pub fn parse_prog_with_recovery(src: &str) -> Tree<'_, ProgNode<'static>> {\n"))
+    val t17 = IsTrue(t16, strings.Contains(code, "pub fn parse_prog_with_recovery_tokens(tokens: Tokens<'_>) -> Tree<'_, ProgNode<'static>> {\n"))
+    val t18 = IsTrue(t17, strings.Contains(code, "    pub fn syntax_errors(&self) -> &[ParseError] {\n"))
+    val t19 = IsTrue(t18, strings.Contains(code, "    fn visit_error_node(&mut self, _node: Terminal<'t>) {}\n"))
+    val t20 = IsTrue(t19, strings.Contains(code, "    fn visit_error_node(&mut self, _node: Terminal<'t>) -> Self::Output {\n"))
+    // The label e of stat, its first label, and the labeled alternatives of
+    // stat's decision; ANTLR's literal names up to the last literal.
+    val t21 = IsTrue(t20, strings.Contains(code, "static LABELS: [u16; 1] = [1];\n"))
+    val t22 = IsTrue(t21, strings.Contains(code, "static OUTER_ALT: [u8; 2] = [1, 2];\n"))
+    val t23 = IsTrue(t22, strings.Contains(code, "static LITERALS: [&str; 3] = [\"\", \"';'\", \"'='\"];\n"))
     // No listener or visitor unless asked for.
     val plain = parserOf(src, codegen.Options(Listener = false))
-    val t16 = IsFalse(t15, strings.Contains(plain, "ExprListener"))
-    IsFalse(t16, strings.Contains(plain, "ExprVisitor"))
+    val t24 = IsFalse(t23, strings.Contains(plain, "ExprListener"))
+    IsFalse(t24, strings.Contains(plain, "ExprVisitor"))
 }
 
 // TestParserOfParserGrammar checks that a parser grammar's module imports the
@@ -293,10 +305,20 @@ func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
             "Rust target: rule exprList and rule expr_list both get the name ExprListNode; rename one of them",
             "Rust target: the entry of rule exprList and the entry of rule expr_list both get the name parse_expr_list; rename one of them",
             "Rust target: the tokens entry of rule exprList and the tokens entry of rule expr_list both get the name parse_expr_list_tokens; rename one of them",
+            "Rust target: the recovering entry of rule exprList and the recovering entry of rule expr_list both get the name parse_expr_list_with_recovery; rename one of them",
+            "Rust target: the recovering tokens entry of rule exprList and the recovering tokens entry of rule expr_list both get the name parse_expr_list_with_recovery_tokens; rename one of them",
             "Rust target: rule exprList in SNode and rule expr_list in SNode both get the name expr_list; rename one of them",
             "Rust target: rule exprList and rule expr_list both get the name enter_expr_list; rename one of them",
             "Rust target: rule exprList and rule expr_list both get the name exit_expr_list; rename one of them",
             "Rust target: rule exprList and rule expr_list both get the name visit_expr_list; rename one of them",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "a rule named like a recovering entry",
+        Input = "grammar G;\ns : e e_with_recovery EOF ;\ne : ID ;\ne_with_recovery : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf(
+            "Rust target: the recovering entry of rule e and the entry of rule e_with_recovery both get the name parse_e_with_recovery; rename one of them",
+            "Rust target: the recovering tokens entry of rule e and the tokens entry of rule e_with_recovery both get the name parse_e_with_recovery_tokens; rename one of them",
         ),
     ),
     // Token getters keep ANTLR's names, so a rule and a token whose names
