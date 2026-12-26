@@ -11,9 +11,15 @@
 // getters, labels), the events of a walk with a listener, and the calls of
 // a visitor. Where ANTLR reports a syntax error, parsing again with empty
 // DFAs as in a fresh process, the Rust parse must fail with ANTLR's first
-// error: its kind, line, column, message and offending token. Lexical errors
-// are the lexer's (see rustlex) and play no part: both parsers read the
-// tokens the lexer gives.
+// error: its kind, line, column, message and offending token.
+//
+// Every input is parsed with error recovery too: the Rust parser's
+// parse_<rule>_with_recovery against ANTLR's parser with its default error
+// strategy, with empty DFAs. Both must report the same syntax errors, all of
+// them in order, and give the same tree, compared as above, with the tokens
+// error recovery skipped or made up as error nodes (a made-up token is
+// compared by its type). Lexical errors are the lexer's (see rustlex) and
+// play no part: both parsers read the tokens the lexer gives.
 //
 // The inputs are galop-sample's sentences, mutants of them (a token's text
 // removed, duplicated or swapped with the next one's), the sentences joined
@@ -89,6 +95,11 @@ type Parsed struct {
 	// Panicked says ANTLR's parser panicked before it reported an error
 	// (see run).
 	Panicked bool
+	// Errors are every syntax error a parse with error recovery reports.
+	Errors []Error
+	// Recovered is the parse with error recovery, in the Rust parser's
+	// dump.
+	Recovered *Parsed
 }
 
 // Check runs the test: the inputs the flags name, through both parsers.
@@ -105,11 +116,11 @@ func Check(t *testing.T, ref Reference) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad, valid, nodes, panicked := 0, 0, 0, 0
+	bad, valid, nodes, panicked, recovered, errors := 0, 0, 0, 0, 0, 0
 	for i, text := range texts {
-		want := ANTLR(ref, text, false)
+		want, rec := ANTLR(ref, text, false)
 		if want.Err != nil || want.Panicked {
-			want = ANTLR(ref, text, true)
+			want, rec = ANTLR(ref, text, true)
 		} else {
 			valid++
 			nodes += len(want.Nodes)
@@ -124,6 +135,14 @@ func Check(t *testing.T, ref Reference) {
 		} else {
 			msg = compare(want, got[i])
 		}
+		// The parse with error recovery; ANTLR's panics are left out.
+		if msg == "" && !rec.Panicked {
+			recovered++
+			errors += len(rec.Errors)
+			if m := compareRecovered(rec, *got[i].Recovered); m != "" {
+				msg = "with error recovery: " + m
+			}
+		}
 		if msg != "" {
 			bad++
 			if bad <= 5 {
@@ -131,7 +150,7 @@ func Check(t *testing.T, ref Reference) {
 			}
 		}
 	}
-	t.Logf("%d inputs, %d valid, the API compared on %d nodes; ANTLR's parser panicked on %d", len(texts), valid, nodes, panicked)
+	t.Logf("%d inputs, %d valid, the API compared on %d nodes; ANTLR's parser panicked on %d; %d parsed with error recovery, with %d errors", len(texts), valid, nodes, panicked, recovered, errors)
 	if bad > 0 {
 		t.Errorf("%d of %d inputs differ", bad, len(texts))
 	}
@@ -177,6 +196,23 @@ func compare(want, got Parsed) string {
 		return fmt.Sprintf("the visitor's result is %d, want %d", got.Count, want.Count)
 	}
 	return ""
+}
+
+// compareRecovered is how got, a parse with error recovery, differs from
+// want, or "".
+func compareRecovered(want, got Parsed) string {
+	for i := 0; i < len(want.Errors) || i < len(got.Errors); i++ {
+		switch {
+		case i >= len(got.Errors):
+			return fmt.Sprintf("ANTLR reports error %d, %v; galop does not", i, want.Errors[i])
+		case i >= len(want.Errors):
+			return fmt.Sprintf("galop reports error %d, %v; ANTLR does not", i, got.Errors[i])
+		case want.Errors[i] != got.Errors[i]:
+			return fmt.Sprintf("different error %d:\n  ANTLR %v\n  galop %v", i, want.Errors[i], got.Errors[i])
+		}
+	}
+	want.Errors, got.Errors = nil, nil
+	return compare(want, got)
 }
 
 func sameGetters(want, got map[string]string) string {
@@ -257,17 +293,14 @@ func ordinals(stream *antlr.CommonTokenStream) map[int]int {
 	return m
 }
 
-// firstError keeps a parser's first syntax error.
-type firstError struct {
+// errorLog keeps the syntax errors a parser reports.
+type errorLog struct {
 	antlr.DefaultErrorListener
-	err *Error
+	all []Error
 	ord map[int]int
 }
 
-func (f *firstError) SyntaxError(_ antlr.Recognizer, offending any, line, column int, msg string, e antlr.RecognitionException) {
-	if f.err != nil {
-		return
-	}
+func (f *errorLog) SyntaxError(_ antlr.Recognizer, offending any, line, column int, msg string, e antlr.RecognitionException) {
 	kind := ""
 	switch e.(type) {
 	case *antlr.NoViableAltException:
@@ -292,24 +325,41 @@ func (f *firstError) SyntaxError(_ antlr.Recognizer, offending any, line, column
 			index = i
 		}
 	}
-	f.err = &Error{Kind: kind, Line: line, Column: column, Msg: msg, Token: index}
+	f.all = append(f.all, Error{Kind: kind, Line: line, Column: column, Msg: msg, Token: index})
 }
 
-// ANTLR is what ANTLR's parser gives for text, parsed as the start rule.
-func ANTLR(ref Reference, text string, fresh bool) Parsed {
+// ANTLR is what ANTLR's parser, with its default error strategy, gives for
+// text parsed as the start rule (with empty DFAs where fresh says so), seen
+// two ways: as a parse that stops at the first syntax error, and as the
+// parse with error recovery, with every error and the recovered tree. A
+// panic is Panicked in both, but the first view keeps an error reported
+// before it.
+func ANTLR(ref Reference, text string, fresh bool) (first, recovered Parsed) {
 	stream := tokens(ref, text)
 	ord := ordinals(stream)
 	p := ref.NewParser(stream, fresh)
 	p.RemoveErrorListeners()
-	errs := &firstError{ord: ord}
+	errs := &errorLog{ord: ord}
 	p.AddErrorListener(errs)
 	tree, ok := run(p)
-	if !ok && errs.err == nil {
-		return Parsed{Panicked: true}
+	if !ok {
+		recovered = Parsed{Panicked: true}
+		if len(errs.all) == 0 {
+			return recovered, recovered
+		}
+		return Parsed{Err: &errs.all[0]}, recovered
 	}
-	if !ok || errs.err != nil {
-		return Parsed{Err: errs.err}
+	recovered = describe(p, tree, ord)
+	recovered.Errors = errs.all
+	if len(errs.all) > 0 {
+		return Parsed{Err: &errs.all[0]}, recovered
 	}
+	return recovered, recovered
+}
+
+// describe is ANTLR's tree, parsed by p, as Parsed records it; ord maps the
+// tokens' indexes to galop's.
+func describe(p antlr.Parser, tree antlr.ParserRuleContext, ord map[int]int) Parsed {
 	out := Parsed{Tree: tree.ToStringTree(nil, p)}
 	ids := map[antlr.Tree]int{}
 	var order []antlr.ParserRuleContext
@@ -325,8 +375,12 @@ func ANTLR(ref Reference, text string, fresh bool) Parsed {
 	}
 	number(tree)
 	tok := func(t antlr.Token) string {
-		if t == nil {
+		switch {
+		case t == nil:
 			return "-"
+		case t.GetTokenIndex() < 0:
+			// A token error recovery made up.
+			return "m" + strconv.Itoa(t.GetTokenType())
 		}
 		return "t" + strconv.Itoa(ord[t.GetTokenIndex()])
 	}
@@ -345,19 +399,30 @@ func ANTLR(ref Reference, text string, fresh bool) Parsed {
 	var walk func(c antlr.ParserRuleContext)
 	walk = func(c antlr.ParserRuleContext) {
 		id, typ := ids[c], contextType(c)
-		out.Walk = append(out.Walk, fmt.Sprintf("every #%d", id), fmt.Sprintf("enter #%d %s", id, typ))
-		out.Visit = append(out.Visit, fmt.Sprintf("visit #%d %s", id, typ))
+		own := !labeledRuleContext(c)
+		out.Walk = append(out.Walk, fmt.Sprintf("every #%d", id))
+		if own {
+			out.Walk = append(out.Walk, fmt.Sprintf("enter #%d %s", id, typ))
+			out.Visit = append(out.Visit, fmt.Sprintf("visit #%d %s", id, typ))
+		}
 		for _, k := range c.GetChildren() {
 			switch k := k.(type) {
 			case antlr.ParserRuleContext:
 				walk(k)
+			case antlr.ErrorNode:
+				out.Walk = append(out.Walk, "err "+tok(k.GetSymbol()))
+				out.Visit = append(out.Visit, "err "+tok(k.GetSymbol()))
+				out.Count++
 			case antlr.TerminalNode:
 				out.Walk = append(out.Walk, "term "+tok(k.GetSymbol()))
 				out.Visit = append(out.Visit, "term "+tok(k.GetSymbol()))
 				out.Count++
 			}
 		}
-		out.Walk = append(out.Walk, fmt.Sprintf("exit #%d %s", id, typ), fmt.Sprintf("exitevery #%d", id))
+		if own {
+			out.Walk = append(out.Walk, fmt.Sprintf("exit #%d %s", id, typ))
+		}
+		out.Walk = append(out.Walk, fmt.Sprintf("exitevery #%d", id))
 	}
 	walk(tree)
 	return out
@@ -389,6 +454,24 @@ func entry(p antlr.Parser) reflect.Value {
 		return m
 	}
 	return v.MethodByName(string(name) + "_")
+}
+
+// labeledRuleContext reports whether c is a labeled rule's own context,
+// which error recovery leaves where it chose no alternative: it has
+// CopyAll and embeds BaseParserRuleContext itself (an alternative's context
+// embeds it). It has no listener or visitor method of its own, so a walk
+// enters every rule only, and a visit visits its children.
+func labeledRuleContext(c antlr.ParserRuleContext) bool {
+	if !reflect.ValueOf(c).MethodByName("CopyAll").IsValid() {
+		return false
+	}
+	t := reflect.TypeOf(c).Elem()
+	for i := 0; i < t.NumField(); i++ {
+		if f := t.Field(i); f.Anonymous && f.Name == "BaseParserRuleContext" {
+			return true
+		}
+	}
+	return false
 }
 
 // contextType is the normalized name of c's type: its rule's, or its labeled
@@ -608,7 +691,11 @@ func parseDump(out []byte, n int) ([]Parsed, error) {
 		if len(ps) == 0 || len(f) == 0 {
 			return nil, fmt.Errorf("unexpected dump line %q", line)
 		}
+		// The records after J are the parse with error recovery's.
 		p := &ps[len(ps)-1]
+		if p.Recovered != nil {
+			p = p.Recovered
+		}
 		atoi := func(s string) int {
 			v, _ := strconv.Atoi(s)
 			return v
@@ -620,6 +707,15 @@ func parseDump(out []byte, n int) ([]Parsed, error) {
 			}
 			p.Err = &Error{Kind: f[1], Line: atoi(f[2]), Column: atoi(f[3]), Token: atoi(f[4])}
 			p.Err.Msg = text(atoi(f[5]))
+		case "J":
+			p.Recovered = &Parsed{}
+		case "X":
+			if len(f) != 6 {
+				return nil, fmt.Errorf("unexpected dump line %q", line)
+			}
+			e := Error{Kind: f[1], Line: atoi(f[2]), Column: atoi(f[3]), Token: atoi(f[4])}
+			e.Msg = text(atoi(f[5]))
+			p.Errors = append(p.Errors, e)
 		case "P":
 			p.Tree = text(atoi(f[1]))
 		case "N":
@@ -656,6 +752,11 @@ func parseDump(out []byte, n int) ([]Parsed, error) {
 	}
 	if len(ps) != n {
 		return nil, fmt.Errorf("the dump has %d inputs, want %d", len(ps), n)
+	}
+	for i := range ps {
+		if ps[i].Recovered == nil {
+			return nil, fmt.Errorf("the dump has no parse with error recovery for input %d", i)
+		}
 	}
 	return ps, nil
 }

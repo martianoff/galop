@@ -113,6 +113,14 @@ impl<'src, R> Tree<'src, R> {
         self.data.tokens
     }
 
+    /// syntax_errors are the syntax errors ANTLR's parser reports for the
+    /// tree's tokens, in order, with its messages and positions: none for a
+    /// tree parse_<rule> gave, every one for a tree
+    /// parse_<rule>_with_recovery gave. The lexer's errors are the tokens'.
+    pub fn syntax_errors(&self) -> &[ParseError] {
+        &self.data.errors
+    }
+
     /// node_count is the number of the tree's nodes.
     pub fn node_count(&self) -> usize {
         self.data.rule.len()
@@ -220,7 +228,8 @@ impl<'t> Node<'t> {
 
     /// alt is the number of the node's labeled alternative, from 1, in the
     /// order the rule's alternative labels first appear; 0 in a rule without
-    /// alternative labels.
+    /// alternative labels, and in a node of a labeled rule that error recovery
+    /// left before it chose an alternative.
     pub fn alt(self) -> usize {
         usize::from(self.data.alt[self.index()])
     }
@@ -382,21 +391,44 @@ fn child<'t>(data: &'t imp::Data<'t>, k: i32) -> Child<'t> {
 
 /// Terminal is a token of a parse tree, a leaf: its index in the tokens. Like
 /// Node, it is a handle that borrows the tree, and Copy.
+///
+/// In a tree parse_<rule>_with_recovery gave, a terminal can be an error
+/// token, ANTLR's ErrorNode (is_error): a token error recovery skipped, or one
+/// it made up (is_missing), which is not among the tokens.
 #[derive(Clone, Copy)]
 pub struct Terminal<'t> {
     data: &'t imp::Data<'t>,
+    // index is the token's index, or, past the tokens, the number of the
+    // tokens plus that of an extra terminal error recovery added (see
+    // imp::Extra).
     index: u32,
 }
 
 impl<'t> Terminal<'t> {
-    /// index is the token's index in Tokens::tokens.
+    /// index is the token's index in Tokens::tokens; for a token error
+    /// recovery made up, the index of the token it was made up at.
     pub fn index(self) -> usize {
-        self.index as usize
+        self.data.token_index(self.index as usize)
     }
 
-    /// token is the token.
+    /// token is the token. A token error recovery made up has the type it
+    /// expected, an empty span before the token it was made up at, and the
+    /// line and column ANTLR gives it: the token it was made up at, or the one
+    /// before an EOF.
     pub fn token(self) -> Token {
-        self.data.tokens.tokens[self.index()]
+        self.data.token(self.index as usize)
+    }
+
+    /// is_error says whether the token is an error token, ANTLR's ErrorNode:
+    /// one error recovery skipped or made up.
+    pub fn is_error(self) -> bool {
+        self.data.is_error(self.index as usize)
+    }
+
+    /// is_missing says whether error recovery made the token up, as ANTLR's
+    /// single-token insertion does: its text is "<missing ...>".
+    pub fn is_missing(self) -> bool {
+        self.data.is_missing(self.index as usize)
     }
 
     /// kind is the token's type: one of the token constants.
@@ -404,9 +436,10 @@ impl<'t> Terminal<'t> {
         self.token().kind
     }
 
-    /// text is the token's text; <EOF> for EOF, as ANTLR gives it.
+    /// text is the token's text; <EOF> for EOF, and "<missing X>" for a token
+    /// error recovery made up, as ANTLR gives them.
     pub fn text(self) -> &'t str {
-        self.data.tokens.text(self.index())
+        self.data.text(self.index as usize)
     }
 
     /// line is the token's line, from 1.
@@ -420,9 +453,14 @@ impl<'t> Terminal<'t> {
     }
 
     /// hidden_before is the off-channel tokens between the token and the one
-    /// before it: the comments in front of it.
+    /// before it: the comments in front of it. A token error recovery made up
+    /// has none.
     pub fn hidden_before(self) -> &'t [HiddenToken] {
-        self.data.tokens.hidden_before(self.index())
+        if self.is_missing() {
+            &[]
+        } else {
+            self.data.tokens.hidden_before(self.index())
+        }
     }
 
     /// to_string_tree is the token as ANTLR's toStringTree writes it: its text
@@ -450,9 +488,10 @@ impl std::hash::Hash for Terminal<'_> {
 impl fmt::Debug for Terminal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Terminal")
-            .field("index", &self.index)
+            .field("index", &self.index())
             .field("kind", &self.kind())
             .field("text", &self.text())
+            .field("error", &self.is_error())
             .finish()
     }
 }
@@ -570,12 +609,12 @@ val ruleKidsHelper = `
 `
 
 val tokenKidsHelper = `
-    // token_kids are the node's tokens of type t.
+    // token_kids are the node's tokens of type t, error tokens included.
     fn token_kids(self, t: i32) -> impl DoubleEndedIterator<Item = Terminal<'t>> + 't {
         let data = self.data;
         data.kids(self.index())
             .iter()
-            .filter(move |&&k| k < 0 && data.tokens.tokens[(-1 - k) as usize].kind == t)
+            .filter(move |&&k| k < 0 && data.token((-1 - k) as usize).kind == t)
             .map(move |&k| Terminal {
                 data,
                 index: (-1 - k) as u32,

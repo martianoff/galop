@@ -1,0 +1,712 @@
+package rust
+
+// recoveryTemplate is the parser's error recovery: parse_with_recovery
+// parses the way ANTLR 4.13.1's Go runtime parses with its default error
+// strategy, in LL mode in a fresh process, and gives the tree ANTLR's
+// recovery builds and every error ANTLR reports. It is the Go target's
+// recovering walk (see recoveryWalkSource in galop's golang/recover_go.gala)
+// in Rust: the replay of errorsTemplate carried past the first error, which
+// decides, syncs and predicts as the replay does, and where the replay stops
+// at an error does what ANTLR does next:
+//
+//   - a token match deletes one token or makes up the missing one
+//     (RecoverInline), or leaves its mismatch pending;
+//   - Sync deletes one token, leaves a mismatch pending, or, at a loop back,
+//     skips to what can follow the loop or the rules being parsed;
+//   - a pending error at an error check (the generated code's errorExit) is
+//     reported, the input is skipped to what can follow a rule on the stack
+//     (Recover), and the rule returns;
+//   - errors are reported only outside error recovery mode, which a report
+//     starts and a matched token ends.
+//
+// The tree is built as ANTLR's parser builds its contexts: a rule's node
+// starts at the token current when it started, tokens consumed in error
+// recovery mode are error tokens, a token Match makes up is an error token
+// of the rule whose match made it up, choosing a labeled alternative drops
+// the children the rule had (Go's CopyFrom keeps none), and labels hold
+// what ANTLR's label fields hold, the tokens recovery made up included.
+val recoveryTemplate = `
+    // Frame is a rule being parsed, ANTLR's context for it: its rule, the
+    // state that called it (-1 for the entry rule), its first token, where
+    // its children, error tokens and label assignments start in Recovery's
+    // kids and labs, the index after the tree's last real token
+    // when it started, and its labeled alternative.
+    #[derive(Clone, Copy)]
+    struct Frame {
+        rule: usize,
+        invoking: i32,
+        start: usize,
+        kids: usize,
+        labs: usize,
+        after: usize,
+        alt: u16,
+    }
+
+    // Assignment is one assignment to a label field of a rule being parsed:
+    // the label (LABELS' encoding) gets a node, or a token, or nil.
+    struct Assignment {
+        label: u16,
+        node: Option<u32>,
+        token: Option<u32>,
+    }
+
+    // Inline is what ANTLR's RecoverInline did: deleted the current token
+    // and matched the next one, found the missing token (which the caller
+    // makes up), or left a mismatch pending.
+    enum Inline {
+        Deleted(u32),
+        Inserted,
+        Mismatch,
+    }
+
+    // LABEL_LIST marks a list label (+=) in LABELS and CONTEXTS.
+    const LABEL_LIST: u16 = 0x8000;
+    // CONTEXT_PUSH marks an op alternative's new recursion context in
+    // CONTEXTS.
+    const CONTEXT_PUSH: u32 = 1 << 31;
+
+    // label_at is the label of the match or rule call at state s, or 0.
+    fn label_at(s: usize) -> u16 {
+        LABEL_STATES
+            .binary_search(&(s as u32))
+            .map_or(0, |i| LABELS[i])
+    }
+
+    // Recovery is a recovering parse: the replay's state (the predictor, the
+    // precedences, the pending error), the rules being parsed, the tree
+    // being built and the default error strategy's state.
+    struct Recovery<'a, 'src> {
+        e: Replay<'a, 'src>,
+        frames: Vec<Frame>,
+        // kids are the children of the rules being parsed, as in Parser;
+        // labs the label assignments of the rules being parsed.
+        kids: Vec<i32>,
+        labs: Vec<Assignment>,
+        nodes: Nodes,
+        root: u32,
+        // after is the index after the last real token added to the tree: a
+        // made-up token sits at the start of the token there.
+        after: usize,
+        // state is ANTLR's GetState(): the ATN state of the generated code's
+        // last SetState.
+        state: usize,
+        // The default error strategy's errorRecoveryMode, lastErrorIndex and
+        // lastErrorStates.
+        recovering: bool,
+        last_index: Option<usize>,
+        last_states: Vec<usize>,
+        errors: Vec<Report>,
+    }
+
+    impl<'a, 'src> Recovery<'a, 'src> {
+        fn new(pr: Predictor<'a, 'src>) -> Self {
+            let nodes = Nodes::new(pr.ts.tokens.len());
+            Recovery {
+                e: Replay {
+                    pr,
+                    precs: Vec::new(),
+                    pending: None,
+                },
+                frames: Vec::new(),
+                kids: Vec::new(),
+                labs: Vec::new(),
+                nodes,
+                root: 0,
+                after: 0,
+                state: 0,
+                recovering: false,
+                last_index: None,
+                last_states: Vec::new(),
+                errors: Vec::new(),
+            }
+        }
+
+        // parse walks the ATN from the start of rule, as Replay::run does,
+        // recovering from errors as ANTLR does, and returns the root node.
+        fn parse(&mut self, rule: usize) -> u32 {
+            self.enter(rule, -1);
+            let mut s = RULE_START[rule] as usize;
+            // back says the walk just left a loop back, which synced already:
+            // a loop's next iteration does not sync at its start.
+            let mut back = false;
+            loop {
+                let from_back = back;
+                back = false;
+                s = match self.step(s, from_back, &mut back) {
+                    Some(next) => next,
+                    // The rule ends, as the end of its generated function or
+                    // its error exit ends it.
+                    None => match self.leave() {
+                        Some(follow) => follow,
+                        None => return self.root,
+                    },
+                };
+            }
+        }
+
+        // step takes the walk on from state s: it gives the next state, or
+        // None where the rule ends (its end, or an error check that finds an
+        // error).
+        fn step(&mut self, s: usize, from_back: bool, back: &mut bool) -> Option<usize> {
+            if S_STOP[s] {
+                return None;
+            }
+            if S_DEC[s] >= 0 {
+                let d = S_DEC[s] as usize;
+                // ANTLR matches the alternatives of a set decision as one set.
+                if DEC_SET_AFTER[d] >= 0 {
+                    let after = DEC_SET_AFTER[d] as usize;
+                    self.state = s;
+                    if self.e.ll1_alt(d) > 0 {
+                        self.report_match();
+                        self.take(false);
+                    } else {
+                        self.recover_inline(s, after);
+                    }
+                    return Some(after);
+                }
+                let alt = self.decide(d, s, from_back)?;
+                if OUTER_ALT_START[d] >= 0 {
+                    self.enter_outer_alt(OUTER_ALT[OUTER_ALT_START[d] as usize + alt as usize - 1]);
+                }
+                *back = DEC_KIND[d] == 3 && alt == DEC_LOOP_ALT[d];
+                return Some(TRANS[3 * (TRANS_START[s] as usize + alt as usize - 1) + 1] as usize);
+            }
+            // The generated code checks for an error after these Syncs.
+            let checked = match S_SYNC[s] {
+                2 => {
+                    self.state = s;
+                    self.sync(s, false);
+                    *back = true;
+                    true
+                }
+                1 if !from_back => {
+                    self.state = s;
+                    self.sync(s, true);
+                    true
+                }
+                _ => false,
+            };
+            if checked && self.e.pending.is_some() {
+                return None;
+            }
+            // An alternative of a left-recursive rule starts by changing the
+            // rule's node.
+            if let Ok(k) = CONTEXT_STATES.binary_search(&(s as u32)) {
+                self.context_step(CONTEXTS[k]);
+            }
+            let i = TRANS_START[s] as usize;
+            let (kind, target, arg) = (TRANS[3 * i], TRANS[3 * i + 1] as usize, TRANS[3 * i + 2]);
+            match kind {
+                1 => {
+                    self.state = s;
+                    self.e.pr.stack.push(arg);
+                    self.e.precs.push(S_CALL_PREC[s]);
+                    self.enter(usize::from(S_RULE[target]), s as i32);
+                }
+                // The generated code checks precpred and goes to its error
+                // exit.
+                4 if arg < self.e.prec() => {
+                    self.state = s;
+                    let err = self.e.failed_predicate(s, arg);
+                    self.e.pending = Some(err);
+                    return None;
+                }
+                2 => {
+                    self.state = s;
+                    let ok = self.e.la(1) == arg;
+                    self.match_token(s, target, ok, true);
+                    // The generated code checks for an error after a token
+                    // match.
+                    if self.e.pending.is_some() {
+                        return None;
+                    }
+                }
+                3 => {
+                    self.state = s;
+                    if WILDCARDS.binary_search(&(s as u32)).is_ok() {
+                        let ok = self.e.la(1) != token::EOF;
+                        self.match_token(s, target, ok, false);
+                    } else {
+                        self.match_set(s, arg as usize, target);
+                    }
+                }
+                _ => {}
+            }
+            Some(target)
+        }
+
+        // decide makes decision d at state s as ANTLR's generated code does
+        // (see Replay::decide), and gives None where that code goes to its
+        // error exit.
+        fn decide(&mut self, d: usize, s: usize, from_back: bool) -> Option<i32> {
+            let pos = self.e.pr.pos;
+            let kind = DEC_KIND[d];
+            // A star loop's next iteration decides at its loop back's state,
+            // which synced already.
+            let synced = kind == 2 && from_back;
+            if !synced {
+                self.state = s;
+            }
+            let ll1 = DEC_LL1[d];
+            // A token an alternative takes passes Sync too.
+            if ll1 && self.e.pending.is_none() {
+                let alt = self.e.ll1_alt(d);
+                if alt > 0 {
+                    return Some(alt);
+                }
+            }
+            if !synced {
+                self.sync(s, kind != 3);
+                // Adaptive prediction follows Sync with no error check.
+                if self.e.pending.is_some() && (ll1 || kind == 0 || kind == 2) {
+                    return None;
+                }
+            }
+            if !ll1 {
+                return match self.e.predict(d) {
+                    Ok(alt) => Some(alt),
+                    Err(err) => {
+                        self.e.pending = Some(err);
+                        None
+                    }
+                };
+            }
+            let alt = self.e.ll1_alt(d);
+            if alt > 0 {
+                return Some(alt);
+            }
+            // An LL(1) choice fails; an optional block or a loop exits.
+            if kind == 0 {
+                self.e.pending = Some(self.e.no_viable(pos, pos));
+                return None;
+            }
+            Some((ALT_LOOK_START[d + 1] - ALT_LOOK_START[d]) as i32)
+        }
+
+        // report_match is ANTLR's ReportMatch: a token matched, so error
+        // recovery ends.
+        fn report_match(&mut self) {
+            self.recovering = false;
+            self.last_index = None;
+            self.last_states.clear();
+        }
+
+        // recover_inline is ANTLR's RecoverInline at match state s, whose
+        // transition leads to next (see Replay::inline_fix): it deletes the
+        // current token and matches the next, finds the missing token, or
+        // leaves a mismatch pending.
+        fn recover_inline(&mut self, s: usize, next: usize) -> Inline {
+            match self.e.inline_fix(s, next) {
+                (Fix::Delete, err) => {
+                    self.delete_one(err);
+                    Inline::Deleted(self.take(false))
+                }
+                (Fix::Insert, err) => {
+                    self.report(err);
+                    Inline::Inserted
+                }
+                (_, err) => {
+                    self.e.pending = Some(err);
+                    Inline::Mismatch
+                }
+            }
+        }
+
+        // delete_one is ANTLR's single-token deletion: the current token is
+        // reported with err and skipped as an error token.
+        fn delete_one(&mut self, err: Report) {
+            self.report(err);
+            self.take(true);
+            self.report_match();
+        }
+
+        // match_token is ANTLR's Match (match set) or MatchWildcard at state
+        // s, whose transition leads to next, where ok says the current token
+        // matches. Match returns nil, making up no token, while an error is
+        // pending, as after a failed set match; MatchWildcard does not check.
+        // The match's label gets what it returns, nil included, but ANTLR's
+        // generated code checks for an error after Match and before a list
+        // label appends: a list label appends nothing while an error is
+        // pending.
+        fn match_token(&mut self, s: usize, next: usize, ok: bool, is_match: bool) {
+            let token = if ok {
+                self.report_match();
+                Some(self.take(false))
+            } else if is_match && self.e.pending.is_some() {
+                self.recover_inline(s, next);
+                None
+            } else {
+                self.inline_token(s, next, true)
+            };
+            if is_match && self.e.pending.is_some() && label_at(s) & LABEL_LIST != 0 {
+                return;
+            }
+            self.label(s, token);
+        }
+
+        // match_set is the generated code's match of set at state s, whose
+        // transition leads to next. Its label gets the current token, or what
+        // RecoverInline returns (a list label appends it once); a made-up
+        // token is not added to the tree.
+        fn match_set(&mut self, s: usize, set: usize, next: usize) {
+            let token = if has(set, self.e.la(1)) {
+                self.report_match();
+                Some(self.take(false))
+            } else {
+                self.inline_token(s, next, false)
+            };
+            self.label(s, token);
+        }
+
+        // inline_token is the token RecoverInline at match state s returns:
+        // the next token, matched after it deleted one, or the token it
+        // makes up (added to the tree when add says so), or nil.
+        fn inline_token(&mut self, s: usize, next: usize, add: bool) -> Option<u32> {
+            match self.recover_inline(s, next) {
+                Inline::Deleted(t) => Some(t),
+                Inline::Inserted => Some(self.make_up(s, add)),
+                Inline::Mismatch => None,
+            }
+        }
+
+        // sync is ANTLR's Sync at state s, a block start or a loop back. It
+        // does nothing in error recovery mode or where the current token can
+        // follow s. At a block start it deletes one token when the token
+        // after it can follow, and otherwise leaves a mismatch pending; at a
+        // loop back it reports the token and skips to what can follow s or a
+        // rule being parsed.
+        fn sync(&mut self, s: usize, block_start: bool) {
+            if self.recovering {
+                return;
+            }
+            match self.e.sync_fix(s, block_start) {
+                None => {}
+                Some((Fix::Skip, err)) => {
+                    self.report(err);
+                    let mut set = self.e.expected(s);
+                    self.recovery_set(&mut set);
+                    self.consume_until(&set);
+                }
+                Some((Fix::Delete, err)) => self.delete_one(err),
+                Some((_, err)) => self.e.pending = Some(err),
+            }
+        }
+
+        // leave ends the rule being parsed as the end of its generated
+        // function does: a pending error is reported and recovered from
+        // (error_exit), and the rule returns (see exit).
+        fn leave(&mut self) -> Option<usize> {
+            if self.e.pending.is_some() {
+                self.error_exit();
+            }
+            self.exit()
+        }
+
+        // error_exit reports the pending error and recovers as ANTLR's
+        // Recover does: a second error at the same token and state first
+        // skips that token, then the input is skipped to a token that can
+        // follow a rule being parsed.
+        fn error_exit(&mut self) {
+            if let Some(err) = self.e.pending.take() {
+                self.report(err);
+            }
+            if self.last_index == Some(self.e.pr.pos) && self.last_states.contains(&self.state) {
+                self.take(self.recovering);
+            }
+            self.last_index = Some(self.e.pr.pos);
+            self.last_states.push(self.state);
+            let mut set = Expected(vec![false; NUM_EDGES]);
+            self.recovery_set(&mut set);
+            self.consume_until(&set);
+        }
+
+        // recovery_set adds ANTLR's error recovery set to set: what can follow
+        // each rule being parsed but the entry rule.
+        fn recovery_set(&self, set: &mut Expected) {
+            for &f in &self.e.pr.stack {
+                set.add(S_NEXT[f as usize] as usize);
+            }
+        }
+
+        // consume_until skips tokens until one in set, or EOF.
+        fn consume_until(&mut self, set: &Expected) {
+            loop {
+                let t = self.e.la(1);
+                if t == token::EOF || set.has(t) {
+                    return;
+                }
+                self.take(self.recovering);
+            }
+        }
+
+        // enter starts rule, called from state invoking: ANTLR's EnterRule,
+        // which starts the rule's context at the current token. A rule with
+        // one labeled alternative enters it at once.
+        fn enter(&mut self, rule: usize, invoking: i32) {
+            self.frames.push(Frame {
+                rule,
+                invoking,
+                start: self.e.pr.pos,
+                kids: self.kids.len(),
+                labs: self.labs.len(),
+                after: self.after,
+                alt: u16::from(RULE_ALT[rule]),
+            });
+        }
+
+        // enter_outer_alt makes the rule being parsed the labeled alternative
+        // alt: ANTLR replaces the rule's context with the alternative's,
+        // which keeps none of its children.
+        fn enter_outer_alt(&mut self, alt: u8) {
+            let Some(f) = self.frames.last_mut() else {
+                return;
+            };
+            f.alt = u16::from(alt);
+            self.kids.truncate(f.kids);
+            self.after = f.after;
+        }
+
+        // exit ends the rule being parsed: ANTLR's ExitRule. It adds the
+        // rule's node and gives the state its caller goes on at, or None when
+        // the rule is the entry rule, whose node is then the root.
+        fn exit(&mut self) -> Option<usize> {
+            let f = self.frames.pop()?;
+            let id = self.finish(f);
+            if self.frames.is_empty() {
+                self.root = id;
+                return None;
+            }
+            self.kids.push(id as i32);
+            let label = label_at(f.invoking as usize);
+            if label != 0 {
+                self.labs.push(Assignment {
+                    label,
+                    node: Some(id),
+                    token: None,
+                });
+            }
+            self.state = f.invoking as usize;
+            self.e.precs.pop();
+            self.e.pr.stack.pop().map(|follow| follow as usize)
+        }
+
+        // finish adds the node of frame f, which ends at the token before the
+        // current one, with its children and labels, and returns its number.
+        fn finish(&mut self, f: Frame) -> u32 {
+            let id = self.nodes.push(
+                f.rule as u16,
+                f.alt,
+                f.start,
+                self.e.pr.pos,
+                &self.kids[f.kids..],
+            );
+            self.kids.truncate(f.kids);
+            self.label_node(f.labs, id);
+            self.labs.truncate(f.labs);
+            id
+        }
+
+        // label_node records the labels of node id, whose assignments start at
+        // labs[from], as ANTLR's label fields hold them: a list label every
+        // node or token appended to it, another label its last assignment
+        // (nil leaves it empty).
+        fn label_node(&mut self, from: usize, id: u32) {
+            let first = self.nodes.token_labels.len();
+            let mut seen: Vec<u16> = Vec::new();
+            for a in self.labs[from..].iter().rev() {
+                let number = a.label & !LABEL_LIST;
+                if a.label & LABEL_LIST == 0 {
+                    if seen.contains(&number) {
+                        continue;
+                    }
+                    seen.push(number);
+                }
+                if let Some(n) = a.node {
+                    self.nodes.label[n as usize] = number;
+                } else if let Some(t) = a.token {
+                    self.nodes.token_labels.push((id, t, number));
+                }
+            }
+            // The assignments were read last first.
+            self.nodes.token_labels[first..].reverse();
+        }
+
+        // recursion_start starts an iteration of a left-recursive rule's loop
+        // with op alternative alt, as ANTLR's PushNewRecursionContext does:
+        // the rule's node so far is finished and becomes the first child of a
+        // new one, which starts where it did, and stores it in label left (if
+        // not 0).
+        fn recursion_start(&mut self, alt: u16, left: u16) {
+            let Some(&f) = self.frames.last() else {
+                return;
+            };
+            let id = self.finish(f);
+            self.kids.push(id as i32);
+            if left != 0 {
+                self.labs.push(Assignment {
+                    label: left,
+                    node: Some(id),
+                    token: None,
+                });
+            }
+            let after = self.after;
+            if let Some(f) = self.frames.last_mut() {
+                f.alt = alt;
+                f.after = after;
+            }
+        }
+
+        // context_step is what an alternative of a left-recursive rule does to
+        // the rule's node at its start (CONTEXTS' encoding): an op
+        // alternative's new recursion context, or a labeled primary one's new
+        // context, which keeps none of the children the rule had.
+        fn context_step(&mut self, c: u32) {
+            let alt = (c & 0xff) as u8;
+            if c & CONTEXT_PUSH == 0 {
+                self.enter_outer_alt(alt);
+            } else {
+                self.recursion_start(u16::from(alt), ((c >> 8) & 0xffff) as u16);
+            }
+        }
+
+        // label records that the match at state s stored token in its label,
+        // if any.
+        fn label(&mut self, s: usize, token: Option<u32>) {
+            let label = label_at(s);
+            if label != 0 {
+                self.labs.push(Assignment {
+                    label,
+                    node: None,
+                    token,
+                });
+            }
+        }
+
+        // take adds the current token to the rule being parsed, as an error
+        // token when is_err (EOF as an Extra), and moves past it (not past
+        // EOF); it returns the terminal's index.
+        fn take(&mut self, is_err: bool) -> u32 {
+            let i = self.e.pr.pos;
+            self.after = i + 1;
+            let ts = self.e.pr.ts;
+            let id = match ts.tokens[i].kind {
+                token::EOF if is_err => {
+                    self.nodes.extra.push(Extra {
+                        token: ts.tokens[i],
+                        text: ts.text(i).to_string(),
+                        at: i as u32,
+                        made_up: false,
+                    });
+                    ts.tokens.len() + self.nodes.extra.len() - 1
+                }
+                token::EOF => i,
+                _ => {
+                    if is_err {
+                        self.nodes.error_tokens.push(i as u32);
+                    }
+                    self.e.pr.pos += 1;
+                    i
+                }
+            };
+            self.kids.push(-1 - id as i32);
+            id as u32
+        }
+
+        // report reports err, unless the parser is in error recovery mode,
+        // and enters that mode, as ANTLR's ReportError, ReportUnwantedToken
+        // and ReportMissingToken do.
+        fn report(&mut self, err: Report) {
+            if self.recovering {
+                return;
+            }
+            self.recovering = true;
+            self.errors.push(err);
+        }
+
+        // make_up is the token ANTLR's GetMissingSymbol makes up at match
+        // state s: the first type it expects, named from ANTLR's literal
+        // names, at the current token (the one before it at EOF). It is
+        // added to the rule being parsed as an error token when add is set,
+        // as Match adds it.
+        fn make_up(&mut self, s: usize, add: bool) -> u32 {
+            let kind = self.e.expected(s).first();
+            let text = match LITERALS.get(kind as usize) {
+                _ if kind == token::EOF => "<missing EOF>".to_string(),
+                Some(name) if kind > 0 => format!("<missing {name}>"),
+                _ => "<missing undefined>".to_string(),
+            };
+            let toks = &self.e.pr.ts.tokens;
+            let pos = self.e.pr.pos;
+            let at = if toks[pos].kind == token::EOF && pos > 0 {
+                toks[pos - 1]
+            } else {
+                toks[pos]
+            };
+            let start = toks[self.after.min(toks.len() - 1)].start;
+            let token = Token {
+                kind,
+                start,
+                end: start,
+                line: at.line,
+                column: at.column,
+            };
+            let i = (toks.len() + self.nodes.extra.len()) as u32;
+            self.nodes.extra.push(Extra {
+                token,
+                text,
+                at: pos as u32,
+                made_up: true,
+            });
+            if add {
+                self.kids.push(-1 - i as i32);
+            }
+            i
+        }
+    }
+
+    // parse_with_recovery parses tokens as rule, recovering from syntax
+    // errors as ANTLR's parser does (see Recovery). Input without errors
+    // takes parse's path.
+    pub(super) fn parse_with_recovery(tokens: Tokens<'_>, rule: usize) -> Data<'_> {
+        if tokens.tokens.last().map(|t| t.kind) != Some(token::EOF) {
+            let mut nodes = Nodes::new(0);
+            nodes.push(rule as u16, u16::from(RULE_ALT[rule]), 0, 0, &[]);
+            // Without tokens, the node starts at a made-up EOF.
+            if tokens.tokens.is_empty() {
+                let eof = Token {
+                    kind: token::EOF,
+                    start: 0,
+                    end: 0,
+                    line: 1,
+                    column: 0,
+                };
+                nodes.extra.push(Extra {
+                    token: eof,
+                    text: "<missing EOF>".to_string(),
+                    at: 0,
+                    made_up: true,
+                });
+            }
+            let mut data = nodes.data(tokens, 0);
+            data.errors.push(no_eof());
+            return data;
+        }
+        let (nodes, root, errors) = CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let cache = cache.get_or_insert_with(Cache::new);
+            if let Some((nodes, root)) = fast(cache, &tokens, rule) {
+                return (nodes, root, Vec::new());
+            }
+            let mut pr = Predictor::new(cache, &tokens, false);
+            pr.fresh = Some(HashMap::new());
+            let mut r = Recovery::new(pr);
+            let root = r.parse(rule);
+            let errors = r.errors.into_iter().map(|e| to_error(&tokens, e)).collect();
+            (r.nodes, root, errors)
+        });
+        let mut data = nodes.data(tokens, root);
+        data.errors = errors;
+        data
+    }
+`

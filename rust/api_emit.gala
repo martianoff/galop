@@ -150,8 +150,9 @@ func emitNodeType(e penv, h codegen.Handle, hs Array[codegen.Handle]) string {
     val typed = if (h.Alt == 0 && hs.Size() > 1) {
         val en = TypeName(rule)
         val alts = hs.Drop(1)
-        val arms = alts.ZipWithIndex().Map((ai) => arm("            ", if (ai.V2 == alts.Size() - 1) "_" else s"${ai.V1.Alt}", s"$en::${TypeName(ai.V1.Name)}(${NodeType(ai.V1.Name)}(self.0))")).MkString("")
-        s"\n    /// typed is the node as its labeled alternative's node.\n" +
+        val arms = alts.Map((h) => arm("            ", s"${h.Alt}", s"$en::${TypeName(h.Name)}(${NodeType(h.Name)}(self.0))")).MkString("") +
+            arm("            ", "_", s"$en::$en(self)")
+        s"\n    /// typed is the node as its labeled alternative's node, or as itself where\n    /// error recovery left it before it chose one (see $en).\n" +
             fnDecl("    ", "pub fn typed", ArrayOf("self"), s"$en<'t>", ArrayOf("        match self.0.alt() {", strings.TrimSuffix(arms, "\n"), "        }"))
     } else ""
     val getters = h.Getters.Map((g) => if (g.Elem.IsRule) ruleGetter(e, g.Elem.Id, g.Many) else tokenGetter(e, g.Elem.Id, g.Many))
@@ -216,7 +217,9 @@ func labelGetter(e penv, l codegen.LabelGroup) string {
 func emitEnum(e penv, hs Array[codegen.Handle]) string {
     val rule = hs.Head().Name
     val en = TypeName(rule)
-    val variants = hs.Drop(1).Map((h) => s"    /// A node of labeled alternative ${h.Name}.\n    ${TypeName(h.Name)}(${NodeType(h.Name)}<'t>),\n").MkString("")
+    val variants = hs.Drop(1).Map((h) => s"    /// A node of labeled alternative ${h.Name}.\n    ${TypeName(h.Name)}(${NodeType(h.Name)}<'t>),\n").MkString("") +
+        s"    /// A node of rule $rule with no labeled alternative, ANTLR's context of\n    /// the rule: one error recovery left before it chose one, in a tree\n" +
+        s"    /// parse_<rule>_with_recovery gave.\n    $en(${NodeType(rule)}<'t>),\n"
     s"/// $en is a node of rule $rule as its labeled alternative's node (see\n/// ${NodeType(rule)}::typed).\n" +
         s"#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n#[non_exhaustive]\npub enum $en<'t> {\n" + variants + "}\n"
 }
@@ -231,7 +234,14 @@ func emitEntries(r atn.RuleIR) string {
         s"\n/// ${entry}_tokens parses tokens as rule ${r.Name}, from the first token, and\n/// returns the tree, whose root is a $t. The tree keeps the tokens, and\n/// the lexer's errors with them.\n///\n" +
         "/// # Errors\n///\n/// The first syntax error ANTLR's parser reports for tokens; NoEof if they do\n/// not end with EOF.\n" +
         fnDecl("", s"pub fn ${entry}_tokens", ArrayOf("tokens: Tokens<'_>"), ret, ArrayOf(
-            s"    imp::parse(tokens, ${r.Index}).map(|data| Tree {", "        data,", "        root: PhantomData,", "    })"))
+            s"    imp::parse(tokens, ${r.Index}).map(|data| Tree {", "        data,", "        root: PhantomData,", "    })")) +
+        s"\n/// ${entry}_with_recovery lexes src and parses it as rule ${r.Name},\n/// recovering from syntax errors (see ${entry}_with_recovery_tokens).\n" +
+        fnDecl("", s"pub fn ${entry}_with_recovery", ArrayOf("src: &str"), s"Tree<'_, $t<'static>>", ArrayOf(s"    ${entry}_with_recovery_tokens(lex(src))")) +
+        s"\n/// ${entry}_with_recovery_tokens parses tokens as rule ${r.Name}, from the\n/// first token, as ${entry}_tokens does, but recovers from syntax errors as\n" +
+        "/// ANTLR's parser does with its default error strategy: the tree is the one\n/// ANTLR's recovery builds, with error tokens (see Terminal::is_error), and\n" +
+        "/// Tree::syntax_errors lists every error ANTLR reports. Where the tokens\n/// do not end with EOF, the tree is the rule's node alone, with a NoEof\n/// error; without tokens, the node starts at a made-up EOF.\n" +
+        fnDecl("", s"pub fn ${entry}_with_recovery_tokens", ArrayOf("tokens: Tokens<'_>"), s"Tree<'_, $t<'static>>", ArrayOf(
+            "    Tree {", s"        data: imp::parse_with_recovery(tokens, ${r.Index}),", "        root: PhantomData,", "    }"))
 }
 
 // method is the listener's or visitor's method of handle h, after prefix:
@@ -296,8 +306,9 @@ func emitVisitor(e penv, handles Array[Array[codegen.Handle]]) string {
 // listenerTemplate is the listener trait up to the rules' methods.
 val listenerTemplate = `/// @L@ hears a walk of a tree (see walk) as the listener ANTLR generates
 /// does: enter_x and exit_x for each rule and labeled alternative x, inside
-/// enter_every_rule and exit_every_rule, and visit_terminal for the tokens.
-/// Its methods do nothing; an implementation overrides those it needs.
+/// enter_every_rule and exit_every_rule, visit_terminal for the tokens and
+/// visit_error_node for the error tokens of a tree error recovery built. Its
+/// methods do nothing; an implementation overrides those it needs.
 pub trait @L@<'t> {
     /// enter_every_rule is called as a walk enters any node, before its
     /// enter_ method.
@@ -307,8 +318,12 @@ pub trait @L@<'t> {
     /// method.
     fn exit_every_rule(&mut self, _node: Node<'t>) {}
 
-    /// visit_terminal is called for each token.
+    /// visit_terminal is called for each token but the error tokens.
     fn visit_terminal(&mut self, _terminal: Terminal<'t>) {}
+
+    /// visit_error_node is called for each error token: one error recovery
+    /// skipped or made up (see Terminal::is_error).
+    fn visit_error_node(&mut self, _node: Terminal<'t>) {}
 `
 
 // walkSignature is walk's signature for listener trait l, laid out as
@@ -336,6 +351,7 @@ val walkTemplate = `
                 enter(listener, n);
                 stack.push((n, n.children()));
             }
+            Some(Child::Terminal(t)) if t.is_error() => listener.visit_error_node(t),
             Some(Child::Terminal(t)) => listener.visit_terminal(t),
             None => {
                 let node = *node;
@@ -385,6 +401,7 @@ pub trait @V@<'t> {
             }
             let next = match child {
                 Child::Node(n) => self.visit(n),
+                Child::Terminal(t) if t.is_error() => self.visit_error_node(t),
                 Child::Terminal(t) => self.visit_terminal(t),
             };
             result = self.aggregate_result(result, next);
@@ -392,8 +409,15 @@ pub trait @V@<'t> {
         result
     }
 
-    /// visit_terminal visits a token; by default, it gives default_result.
+    /// visit_terminal visits a token but an error token; by default, it gives
+    /// default_result.
     fn visit_terminal(&mut self, _terminal: Terminal<'t>) -> Self::Output {
+        self.default_result()
+    }
+
+    /// visit_error_node visits an error token (see Terminal::is_error); by
+    /// default, it gives default_result.
+    fn visit_error_node(&mut self, _node: Terminal<'t>) -> Self::Output {
         self.default_result()
     }
 `

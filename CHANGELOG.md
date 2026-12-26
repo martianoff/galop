@@ -5,6 +5,24 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Rust parser recovers from syntax errors as ANTLR's default
+  error strategy does. Each rule's `parse_<rule>_with_recovery(src)` and
+  `parse_<rule>_with_recovery_tokens(tokens)` return the tree ANTLR 4.13's
+  parser builds while it recovers (single-token deletion and insertion,
+  sync at blocks and loops, skipping to the recovery set), with the
+  tokens recovery skipped or made up as error nodes (`Terminal::is_error`,
+  `is_missing`), and `Tree::syntax_errors()` lists every error ANTLR's Go
+  runtime reports, with its messages and positions. The listener and the
+  visitor get `visit_error_node`, with a default, and a labeled rule's enum
+  gets a variant for a node recovery left before it chose an alternative.
+  It is checked against ANTLR's Go parsers on every differential grammar
+  and the GALA corpus, and the Rust performance gate times it on mutants of
+  SigNoz's expressions (`parse-signoz-errors`) (see
+  [design](docs/DESIGN.md#the-rust-parser)).
+- **Changed:** a failed parse in Rust finds its first error about twice as
+  fast: the alternative ANTLR's prediction falls back on in a fresh
+  process, which the error replay built again at each fallback, is cached
+  by the path that reached it.
 - **Fixed:** the native TypeScript and Python parsers of a grammar with
   predicates no longer grow without bound in full-context prediction: the
   set of call stacks whose prediction collects a predicate holds at most

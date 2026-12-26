@@ -879,11 +879,18 @@ Bazel's compilation mode. The inputs are the Java gate's:
 - **gala:** every third file of the GALA corpus;
 - **parse-signoz**, **parse-signoz-1k** and **parse-gala**: the same inputs
   lexed and parsed (from `query` and `sourceFile`), keeping those ANTLR's
-  parser parses without an error.
+  parser parses without an error;
+- **parse-signoz-errors:** 300 mutants of SigNoz's expressions (one to three
+  edits each, the Java and TypeScript gates' mutants), keeping those
+  ANTLR's parser finds a syntax error in, parsed with error recovery:
+  ANTLR's parser at its fastest there (SLL prediction with its default
+  error strategy, which recovers and reports every error) against galop's
+  `parse_query_with_recovery` (`bench --recover`).
 
 The gate (`perfgate/main.go`) times ANTLR's lexer or parser in its own
 process and galop's in a `bench` program it starts and drives (`bench.rs`,
-built with the feature `parse` for a parser), one sample
+built with the feature `parse` for a parser, given `--recover` for
+parse-signoz-errors), one sample
 of each in turn per round. It writes a report in the Go gate's format, and
 `//differential/cmd/perfjudge` judges it against
 [`differential/perf/rust_baseline.json`](../differential/perf/rust_baseline.json)
