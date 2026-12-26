@@ -1,0 +1,1394 @@
+package lexgen
+
+import (
+    gostrings "strings"
+
+    . "martianoff/gala/collection_immutable"
+)
+
+// The Rust lexer of a grammar with code: embedded actions and predicates in
+// lexer rules, the lexer's named actions, or a lexer grammar's superClass.
+// It has what the lexer of a grammar without code has, but for the token
+// list and loop, and a Lexer type the code runs in, with the members of
+// ANTLR's lexer that make sense without ANTLR's runtime, named as Rust names
+// them. Its scan evaluates predicates on the Lexer and hands accepted tokens
+// with embedded actions to it, as the Go native lexer's does (see
+// goNativeCodeTemplate). The grammar's code is pasted as it is written: the
+// @lexer::header after the module's imports, the @lexer::structmembers as
+// fields of the Lexer, the @lexer::members after everything else, and each
+// action and predicate as an arm of the Lexer's action and sempred methods.
+
+// rustCodeLexer is the part of the Rust lexer of a grammar with code after
+// the module's head (see EmitNativeRust): the token list, the Lexer and its
+// token loop, the scan, the tables, the code and the grammar's members, and,
+// when a token needs it, the ATN simulator.
+func rustCodeLexer(
+    d DFA,
+    grammar string,
+    named HashMap[string, string],
+    superClass Option[string],
+) string {
+    val sim = d.NeedsATN()
+    val edge = rustCodeEdgeType(d)
+    val lexer = fill(
+        rustCodeTail,
+        "@GRAMMAR@", grammar,
+        "@E@", edge,
+        "@DYNSTART@", if (sim) rustCodeDynStart else "",
+        "@DYNSCAN@", if (sim) rustCodeDynScan else "",
+        "@DYNEOF@", if (sim) rustCodeDynEOF else "",
+        "@POSITIONS@", if (sim) rustCodePositions else "",
+        "@SUPER@", superClass.Map((base) => s"    /// The grammar's superclass (its superClass option), which the lexer\n    /// derefs to.\n    pub base: $base,\n").GetOrElse(""),
+        "@STRUCTMEMBERS@", namedAction(named, "structmembers", "    "),
+    )
+    val deref = superClass.Map((base) => fill(rustDerefTemplate, "@BASE@", base)).GetOrElse("")
+    val members = namedAction(named, "members", "")
+    lexer + deref + rustCodeTables(d, edge) + "\n" + rustCodeDispatch(d.Model) +
+        (if (sim) rustSimTables(d.Model, true) + rustCodeSimTemplate else "") +
+        (if (members == "") "" else "\n" + members)
+}
+
+// rustCodeHeader is the @lexer::header of a lexer with code, after the
+// module's imports.
+func rustCodeHeader(named HashMap[string, string]) string = namedAction(named, "header", "") match {
+    case "" => ""
+    case header => "\n" + header
+}
+
+// rustCodeEdgeType is the Rust type of the DFA's edges in a lexer with code:
+// the smallest signed type that holds every state, the predicate decisions
+// (NodeEdge - k) and DynamicEdge, so that the decisions' outcomes, the edges
+// and the mode starts are one type.
+func rustCodeEdgeType(d DFA) string = rustSigned(d.Edges.FlatMap((row) => row).AppendAll(d.Starts)
+    .AppendAll(d.Nodes.Map(_.IfTrue)).AppendAll(d.Nodes.Map(_.IfFalse))
+    .AppendAll(ArrayOf(NodeEdge - d.Nodes.Size(), DynamicEdge)))
+
+// rustCodeTables renders the DFA's tables for a lexer with code, whose edges
+// are of type edge: those of a lexer without code (see rustTables), with the
+// predicate decisions, each accepting state's code and each predicate's rule
+// and index.
+func rustCodeTables(d DFA, edge string) string {
+    val m = d.Model
+    val accepts = codeAccepts(d)
+    val (opLists, accModes) = codeModeOps(d)
+    val (lists, codes) = codeLists(d)
+    val sim = d.NeedsATN()
+    rustInputTables(d).AppendAll(ArrayOf(
+        rustInts("EDGES", edge, d.Edges.FlatMap((row) => row),
+            s"is the DFA, ${d.States.Size()} states by ${m.Classes.Size()} classes: EDGES[s * NUM_CLASSES + c]\nis the next state, -1 to stop, NODE_EDGE - k for predicate decision k" +
+                (if (sim) ", or DYNAMIC." else ".")),
+        rustInts("ACC_TYPE", "i32", accepts.Map(_.V1), "is the token type each DFA state accepts (0: none); SKIP and MORE\nare ANTLR's skip and more commands."),
+        rustInts("ACC_CHANNEL", "i32", accepts.Map(_.V2), "is the channel each accepting state sets, or -1."),
+        rustInts("MODE_START", edge, d.Starts, "is each lexer mode's start state, as an edge."),
+        rustInts("ACC_MODES", rustUnsigned(accModes), accModes, "indexes each accepting state's mode operations in MODE_OPS."),
+        rustOffsets("MODE_OPS", "i32", opLists, "are the mode operations a token's commands run, in order, as\nkind, mode pairs: 1 mode(m), 2 pushMode(m), 3 popMode."),
+        s"// NODE_EDGE is the edge to predicate decision 0; NODE_EDGE - k leads to\n// decision k.\nconst NODE_EDGE: $edge = $NodeEdge;\n",
+        rustInts("NODE_PRED", "u32", d.Nodes.Map(_.Pred), "is the predicate each decision evaluates."),
+        rustInts("NODE_TRUE", edge, d.Nodes.Map(_.IfTrue), "is where each decision leads when its predicate holds, as an edge."),
+        rustInts("NODE_FALSE", edge, d.Nodes.Map(_.IfFalse), "is where each decision leads when its predicate fails, as an edge."),
+        rustInts("ACC_CODE", "i32", codes, "is each state's action list in CODE_LISTS, plus one, when its token\nruns embedded actions; negative when they need where they were met (0:\nnone)."),
+        rustOffsets("CODE_LISTS", "i32", lists, "are the actions of tokens that run embedded actions, in order, as\nid, offset pairs; offset -1 is the token's end."),
+        rustInts("PRED_RULE", "u32", m.Preds.Map(_.Rule), "is each predicate's rule."),
+        rustInts("PRED_INDEX", "u32", m.Preds.Map(_.Index), "is each predicate's index, as sempred takes it."),
+    )).AppendAll(if (sim) ArrayOf(
+        s"// DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n// keeps; the token is then matched on the ATN.\nconst DYNAMIC: $edge = $DynamicEdge;\n",
+    ) else EmptyArray[string]()).MkString("\n")
+}
+
+// rustCodeDispatch is the Lexer's methods that run m's code: galop_act, which runs
+// an action by id, as ANTLR's runtime runs lexer actions, and action and
+// sempred, which run the grammar's embedded actions and predicates by rule
+// and index, as ANTLR's generated lexer's action and sempred do.
+func rustCodeDispatch(m Model) string {
+    val act = if (m.Actions.IsEmpty()) "    // galop_act is never called: the grammar's rules run no actions.\n    fn galop_act(&mut self, _id: i32) {}\n"
+        else "    // galop_act runs action id, as ANTLR's runtime runs its lexer actions.\n    fn galop_act(&mut self, id: i32) {\n        match id {\n" +
+            m.Actions.ZipWithIndex().Map((ai) => s"            ${ai.V2} => " + rustActionCall(ai.V1) + "\n").MkString("") +
+            "            _ => {}\n        }\n    }\n"
+    val actions = ruleCode(m, false).FlatMap((ra) => ra.V2.Map((ib) => rustActionArm(ra.V1, ib.V1, ib.V2)))
+    val action = if (actions.IsEmpty()) "" else
+        "\n    // action runs embedded action action_index of rule rule_index, as\n    // ANTLR's generated lexer's action does.\n" +
+            "    fn action(&mut self, rule_index: usize, action_index: usize) {\n        match (rule_index, action_index) {\n" +
+            actions.MkString("") +
+            "            _ => unreachable!(\"no action {action_index} in rule {rule_index}\"),\n        }\n    }\n"
+    val preds = ruleCode(m, true).FlatMap((rp) => rp.V2.Map((ib) =>
+        s"            (${rp.V1}, ${ib.V1}) => " + indented(gostrings.TrimSpace(ib.V2), "            ") + ",\n"))
+    val sempred = if (preds.IsEmpty()) "\n    // sempred is never called: the grammar has no predicates.\n    fn sempred(&mut self, _rule_index: usize, _pred_index: usize) -> bool {\n        true\n    }\n"
+        else "\n    // sempred evaluates predicate pred_index of rule rule_index, as ANTLR's\n    // generated lexer's sempred does.\n" +
+            "    fn sempred(&mut self, rule_index: usize, pred_index: usize) -> bool {\n        match (rule_index, pred_index) {\n" +
+            preds.MkString("") +
+            "            _ => unreachable!(\"no predicate {pred_index} in rule {rule_index}\"),\n        }\n    }\n"
+    "impl Lexer<'_> {\n" + act + action + sempred + "}\n"
+}
+
+// rustActionArm is the arm of action that runs embedded action index of
+// rule rule, whose code is body.
+func rustActionArm(rule int, index int, body string) string = gostrings.TrimSpace(body) match {
+    case "" => s"            ($rule, $index) => {}\n"
+    case code => s"            ($rule, $index) => {\n                " + indented(code, "                ") + "\n            }\n"
+}
+
+// rustActionCall is the arm of galop_act that runs a, as ANTLR's runtime runs its
+// lexer actions.
+func rustActionCall(a Action) string = a match {
+    case SkipAction() => "self.skip(),"
+    case MoreAction() => "self.more(),"
+    case TypeAction(t) => s"self.set_type($t),"
+    case ChannelAction(c) => s"self.set_channel($c),"
+    case ModeAction(mode) => s"self.set_mode($mode),"
+    case PushModeAction(mode) => s"self.push_mode($mode),"
+    case PopModeAction() => "{\n                self.pop_mode();\n            }"
+    case CustomAction(rule, index, _) => s"self.action($rule, $index),"
+}
+
+// rustCodeDynStart is the scan's dynamic mode start: the token is matched on
+// the ATN.
+val rustCodeDynStart = `            if start == DYNAMIC {
+                return match_atn(self, from, mode);
+            }
+`
+
+// rustCodeDynScan is the scan's dynamic edge: the match goes on on the ATN,
+// from the start when the token so far needs where its embedded actions were
+// met.
+val rustCodeDynScan = `                if next == DYNAMIC {
+                    if accepted && ACC_CODE[best] < 0 {
+                        return match_atn(self, from, mode);
+                    }
+                    let so_far = found(accepted, best, end, at);
+                    return resume(self, from, at, mode, s, so_far);
+                }
+`
+
+// rustCodeDynEOF is the end-of-input step's dynamic edge: the token is
+// matched on the ATN from its start.
+val rustCodeDynEOF = `                    if next == DYNAMIC {
+                        return match_atn(self, from, mode);
+                    }
+`
+
+// rustCodePositions matches a token whose embedded actions run before its
+// end again on the ATN.
+val rustCodePositions = `        // A token whose embedded actions run before its end is matched again
+        // on the ATN, which notes where they were met.
+        if accepted && ACC_CODE[best] < 0 {
+            return match_atn(self, from, mode);
+        }
+`
+
+// rustDerefTemplate makes the lexer deref to its superclass, @BASE@.
+val rustDerefTemplate = `
+impl std::ops::Deref for Lexer<'_> {
+    type Target = @BASE@;
+
+    fn deref(&self) -> &@BASE@ {
+        &self.base
+    }
+}
+
+impl std::ops::DerefMut for Lexer<'_> {
+    fn deref_mut(&mut self) -> &mut @BASE@ {
+        &mut self.base
+    }
+}
+`
+
+// rustCodeTail is the Rust lexer module of a grammar with code after its
+// head: the token list, the Lexer with its members and token loop, and the
+// scan, which evaluates predicates on the Lexer. @E@ is the type of the
+// DFA's edges.
+val rustCodeTail = `/// Tokens is a lexed input: the default-channel tokens a parser reads, ending
+/// with EOF; the other channels' tokens, in input order; the texts the
+/// grammar's actions set; and the errors.
+///
+/// A program may change token types before parsing, as long as it keeps the
+/// tokens' order and the EOF token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Tokens<'src> {
+    /// The source the tokens were lexed from.
+    pub src: &'src str,
+    /// The default-channel tokens, ending with EOF.
+    pub tokens: Vec<Token>,
+    /// The tokens on other channels, in input order.
+    pub hidden: Vec<HiddenToken>,
+    /// The texts the grammar's actions set (see Lexer::set_text), each with
+    /// the index in tokens of its token, in index order.
+    pub texts: Vec<(usize, String)>,
+    /// The texts the grammar's actions set for tokens on other channels, each
+    /// with the index in hidden of its token, in index order.
+    pub hidden_texts: Vec<(usize, String)>,
+    /// The errors, in input order. Lexing went on past each token
+    /// recognition error unless stopped is set.
+    pub errors: Vec<LexError>,
+    /// Whether lexing ended early, at the last of errors: at the first token
+    /// recognition error with LexOptions::stop_at_error, at a popMode with no
+    /// saved mode, or for input too large. The tokens then end with an EOF
+    /// where that error is.
+    pub stopped: bool,
+}
+
+impl Tokens<'_> {
+    /// text is the text of token i: the text the grammar's actions set, or
+    /// its slice of src, or <EOF> for an empty EOF token.
+    pub fn text(&self, i: usize) -> &str {
+        match self.texts.binary_search_by_key(&i, |t| t.0) {
+            Ok(k) => &self.texts[k].1,
+            Err(_) => self.tokens[i].text(self.src),
+        }
+    }
+
+    /// hidden_text is the text of off-channel token i: the text the
+    /// grammar's actions set, or its slice of src.
+    pub fn hidden_text(&self, i: usize) -> &str {
+        match self.hidden_texts.binary_search_by_key(&i, |t| t.0) {
+            Ok(k) => &self.hidden_texts[k].1,
+            Err(_) => &self.src[self.hidden[i].token.span()],
+        }
+    }
+
+    /// hidden_before is the off-channel tokens between token i-1 and token i
+    /// (all those before token 0 for i == 0): the comments in front of token
+    /// i.
+    pub fn hidden_before(&self, i: usize) -> &[HiddenToken] {
+        let lo = self.hidden.partition_point(|h| h.next < i);
+        let end = lo + self.hidden[lo..].partition_point(|h| h.next == i);
+        &self.hidden[lo..end]
+    }
+
+    // error records an error of kind kind at start, with message.
+    fn error(&mut self, kind: LexErrorKind, start: Pos, message: String) {
+        self.errors.push(LexError {
+            kind,
+            line: start.line as u32,
+            column: start.column as u32,
+            message,
+            token_index: self.tokens.len(),
+        });
+    }
+
+    // pop_error ends lexing at a popMode with no saved mode, run by the
+    // token from start to end.
+    fn pop_error(&mut self, start: Pos, end: Pos) {
+        let message = format!(
+            "popMode with no saved mode at: '{}'",
+            &self.src[start.off..end.off]
+        );
+        self.error(LexErrorKind::PopModeWithNoSavedMode, start, message);
+        self.stop(start);
+    }
+
+    // stop ends lexing at the error just recorded, which is at start: EOF
+    // goes there.
+    fn stop(&mut self, start: Pos) {
+        self.tokens.push(make_token(token::EOF, start, start));
+        self.stopped = true;
+    }
+}
+
+// SKIP and MORE are the token types of ANTLR's skip and more commands.
+const SKIP: i32 = -3;
+const MORE: i32 = -2;
+
+/// lex lexes src with a new Lexer, from line 1, column 0, in the default
+/// mode, going on past token recognition errors. See Lexer::lex_with.
+pub fn lex(src: &str) -> Tokens<'_> {
+    Lexer::new().lex_with(src, LexOptions::default())
+}
+
+/// lex_with lexes src with a new Lexer, as opts says. See Lexer::lex_with.
+///
+/// # Panics
+///
+/// If opts.mode is not one of the mode constants.
+pub fn lex_with(src: &str, opts: LexOptions) -> Tokens<'_> {
+    Lexer::new().lex_with(src, opts)
+}
+
+/// Lexer is the @GRAMMAR@ grammar's lexer, as the grammar's embedded actions
+/// and predicates see it: they run in its methods, as self, with the members
+/// of ANTLR's lexer that make sense without ANTLR's runtime. While a
+/// predicate runs, the input position, line and column are where the
+/// predicate is met; while an action runs, the line and column are at the
+/// token's end and the input position where the action was met. text is the
+/// text of the current match up to the input position (after a more
+/// command, from where that command left off), or what set_text set.
+///
+/// The grammar's @lexer::structmembers are its fields, which new makes with
+/// Default, as it makes the superclass. lex and lex_with make a new Lexer
+/// for each input; a program that wants what the fields keep makes one and
+/// lexes with its own lex or lex_with, one input at a time.
+#[derive(Default)]
+pub struct Lexer<'src> {
+@SUPER@    // galop is the state of the token loop.
+    galop: LexState<'src>,
+@STRUCTMEMBERS@}
+
+// LexState is a lexer's state as the token loop keeps it: the input, where
+// the current match started and the input position, the line and column
+// the code sees, where the token started, its type and channel and the text
+// set, the mode and the modes push_mode saved, and whether a pop_mode found
+// none.
+#[derive(Default)]
+struct LexState<'src> {
+    src: &'src str,
+    from: Pos,
+    pos: Pos,
+    line: usize,
+    column: usize,
+    start: Pos,
+    kind: i32,
+    channel: i32,
+    text: Option<String>,
+    mode: usize,
+    modes: Vec<usize>,
+    pop_failed: bool,
+}
+
+/// CharStream is the input as the grammar's code reads it, as ANTLR's
+/// CharStream: code points, by index, read from the input position.
+#[derive(Clone, Copy, Debug)]
+pub struct CharStream<'src> {
+    src: &'src str,
+    pos: Pos,
+}
+
+impl<'src> CharStream<'src> {
+    /// index is the input position, a code-point index.
+    pub fn index(&self) -> usize {
+        self.pos.index
+    }
+
+    /// size is the number of code points in the input.
+    pub fn size(&self) -> usize {
+        self.src.chars().count()
+    }
+
+    /// la is the code point i places from the input position: la(1) is the
+    /// one at it, la(-1) the one before; EOF (-1) past either end, and 0 for
+    /// la(0), as ANTLR's LA.
+    pub fn la(&self, i: isize) -> i32 {
+        let c = match i {
+            0 => return 0,
+            _ if i > 0 => self.src[self.pos.off..].chars().nth(i as usize - 1),
+            _ => self.src[..self.pos.off]
+                .chars()
+                .nth_back(i.unsigned_abs() - 1),
+        };
+        c.map_or(token::EOF, |c| c as i32)
+    }
+
+    /// text is the text of code points start through stop: empty when stop
+    /// is before start or start is past the end, as in ANTLR's input
+    /// streams.
+    pub fn text(&self, start: usize, stop: usize) -> &'src str {
+        if stop < start {
+            return "";
+        }
+        let off = |i: usize| {
+            self.src
+                .char_indices()
+                .nth(i)
+                .map_or(self.src.len(), |(o, _)| o)
+        };
+        &self.src[off(start)..off(stop.saturating_add(1))]
+    }
+}
+
+impl<'src> Lexer<'src> {
+    /// new is a lexer for the @GRAMMAR@ grammar, with its fields as Default
+    /// makes them.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// text is the text of the current match up to the input position, or
+    /// what set_text set.
+    pub fn text(&self) -> &str {
+        let g = &self.galop;
+        match &g.text {
+            Some(text) => text,
+            None if g.pos.off < g.from.off => "",
+            None => &g.src[g.from.off..g.pos.off],
+        }
+    }
+
+    /// set_text sets the text of the token being lexed.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.galop.text = Some(text.into());
+    }
+
+    /// token_type is the type the token's actions set so far (0 for none).
+    pub fn token_type(&self) -> i32 {
+        self.galop.kind
+    }
+
+    /// set_type sets the token's type: one of the token constants.
+    pub fn set_type(&mut self, kind: i32) {
+        self.galop.kind = kind;
+    }
+
+    /// channel is the token's channel.
+    pub fn channel(&self) -> i32 {
+        self.galop.channel
+    }
+
+    /// set_channel sets the token's channel: one of the channel constants.
+    pub fn set_channel(&mut self, channel: i32) {
+        self.galop.channel = channel;
+    }
+
+    /// skip drops the token, as the skip command does.
+    pub fn skip(&mut self) {
+        self.galop.kind = SKIP;
+    }
+
+    /// more keeps the token's text for the next match, as the more command
+    /// does.
+    pub fn more(&mut self) {
+        self.galop.kind = MORE;
+    }
+
+    /// mode is the lexer mode: one of the mode constants.
+    pub fn mode(&self) -> usize {
+        self.galop.mode
+    }
+
+    /// set_mode switches to lexer mode mode, as ANTLR's mode(m) does.
+    pub fn set_mode(&mut self, mode: usize) {
+        self.galop.mode = mode;
+    }
+
+    /// push_mode saves the mode and switches to lexer mode mode.
+    pub fn push_mode(&mut self, mode: usize) {
+        self.galop.modes.push(self.galop.mode);
+        self.galop.mode = mode;
+    }
+
+    /// pop_mode returns to the last mode saved, and returns it. With none
+    /// saved, where ANTLR's lexer fails, lexing ends with a located error
+    /// after the token's actions (see Tokens::stopped).
+    pub fn pop_mode(&mut self) -> usize {
+        match self.galop.modes.pop() {
+            Some(mode) => self.galop.mode = mode,
+            None => self.galop.pop_failed = true,
+        }
+        self.galop.mode
+    }
+
+    /// mode_stack is the modes push_mode saved, the last one last.
+    pub fn mode_stack(&self) -> &[usize] {
+        &self.galop.modes
+    }
+
+    /// line is the current line, from 1.
+    pub fn line(&self) -> u32 {
+        self.galop.line as u32
+    }
+
+    /// column is the current column, in code points, from 0.
+    pub fn column(&self) -> u32 {
+        self.galop.column as u32
+    }
+
+    /// char_index is the input position, a code-point index.
+    pub fn char_index(&self) -> usize {
+        self.galop.pos.index
+    }
+
+    /// token_start_char_index is where the token being lexed starts, a
+    /// code-point index.
+    pub fn token_start_char_index(&self) -> usize {
+        self.galop.start.index
+    }
+
+    /// token_start_line is the line where the token being lexed starts.
+    pub fn token_start_line(&self) -> u32 {
+        self.galop.start.line as u32
+    }
+
+    /// token_start_column is the column where the token being lexed starts.
+    pub fn token_start_column(&self) -> u32 {
+        self.galop.start.column as u32
+    }
+
+    /// input is the input, read from the input position.
+    pub fn input(&self) -> CharStream<'src> {
+        CharStream {
+            src: self.galop.src,
+            pos: self.galop.pos,
+        }
+    }
+
+    /// lex lexes src with this lexer from line 1, column 0, in the default
+    /// mode, going on past token recognition errors. See lex_with.
+    pub fn lex(&mut self, src: &'src str) -> Tokens<'src> {
+        self.lex_with(src, LexOptions::default())
+    }
+
+    /// lex_with lexes src with this lexer, as opts says. It gives the tokens
+    /// ANTLR 4.13's lexer gives, running the grammar's embedded actions and
+    /// predicates as ANTLR's lexer runs them, with their types, channels,
+    /// text, lines and columns: skipped tokens are dropped and off-channel
+    /// ones go to Tokens::hidden. Where no token matches it records ANTLR's
+    /// token recognition error and skips what ANTLR's lexer skips, so it
+    /// always reaches the end of the input, unless opts asks it to stop at
+    /// the first error. It starts in opts.mode with no modes saved; the
+    /// fields keep what the code left in them.
+    ///
+    /// A token whose popMode finds no saved mode, where ANTLR's lexer fails
+    /// with "Empty Stack", ends lexing instead, with a located error after
+    /// the ones met before it (see Tokens::stopped). So does input too long
+    /// for the tokens' u32 positions, at the start.
+    ///
+    /// # Panics
+    ///
+    /// If opts.mode is not one of the mode constants.
+    pub fn lex_with(&mut self, src: &'src str, opts: LexOptions) -> Tokens<'src> {
+        assert!(
+            opts.mode < MODE_START.len(),
+            "lexer mode {} is not one of the @GRAMMAR@ lexer's {} modes",
+            opts.mode,
+            MODE_START.len()
+        );
+        let mut ts = Tokens {
+            src,
+            tokens: Vec::new(),
+            hidden: Vec::new(),
+            texts: Vec::new(),
+            hidden_texts: Vec::new(),
+            errors: Vec::new(),
+            stopped: false,
+        };
+        let mut at = Pos {
+            index: 0,
+            off: 0,
+            line: opts.line as usize,
+            column: opts.column as usize,
+        };
+        // Every offset, line and column the input reaches is at most its
+        // length past where it starts.
+        let first = u64::from(opts.line.max(opts.column));
+        if src.len() as u64 + first > u64::from(u32::MAX) {
+            let message = format!(
+                "input too large: {} bytes from line {}, column {} pass the tokens' 32-bit positions",
+                src.len(),
+                opts.line,
+                opts.column
+            );
+            ts.error(LexErrorKind::InputTooLarge, at, message);
+            ts.stop(at);
+            return ts;
+        }
+        self.galop.src = src;
+        self.galop.mode = opts.mode;
+        self.galop.modes.clear();
+        self.galop.pop_failed = false;
+        let b = src.as_bytes();
+        while at.off < b.len() {
+            let start = at;
+            self.galop.start = start;
+            self.galop.channel = channel::DEFAULT_CHANNEL;
+            self.galop.text = None;
+            let mut kind = MORE;
+            while kind == MORE {
+                let from = at;
+                // A predicate sees no type yet, as in ANTLR's nextToken.
+                self.galop.kind = 0;
+                let m = self.galop_scan(b, at, self.galop.mode);
+                if m.accepted && !m.acts.is_empty() {
+                    at = m.end;
+                    kind = self.galop_run(&m.acts, from, at, m.kind);
+                    if self.galop.pop_failed {
+                        ts.pop_error(start, at);
+                        return ts;
+                    }
+                } else if m.accepted {
+                    at = m.end;
+                    kind = m.kind;
+                    if m.channel >= 0 {
+                        self.galop.channel = m.channel;
+                    }
+                    // The token's mode commands, in order. popMode with no
+                    // saved mode ends lexing, where ANTLR's lexer fails,
+                    // with a located error.
+                    for op in m.ops.chunks(2) {
+                        match op[0] {
+                            1 => self.galop.mode = op[1] as usize,
+                            2 => self.push_mode(op[1] as usize),
+                            _ if self.galop.modes.is_empty() => {
+                                ts.pop_error(start, at);
+                                return ts;
+                            }
+                            _ => {
+                                self.pop_mode();
+                            }
+                        }
+                    }
+                } else if m.stop.off >= b.len() && m.stop.off == at.off {
+                    // A "more" token ran into the end of the input: ANTLR
+                    // emits EOF from where that token started.
+                    ts.tokens.push(make_token(token::EOF, start, at));
+                    return ts;
+                } else {
+                    // ANTLR reports the text from the token's start through
+                    // the code point the scan stopped at, then skips that
+                    // one.
+                    at = m.stop;
+                    if at.off < b.len() {
+                        let (c, size) = decode_at(b, at.off);
+                        at = at.advance(c, size);
+                    }
+                    let message =
+                        format!("token recognition error at: '{}'", &src[start.off..at.off]);
+                    ts.error(LexErrorKind::TokenRecognition, start, message);
+                    if opts.stop_at_error {
+                        ts.stop(start);
+                        return ts;
+                    }
+                    kind = SKIP;
+                }
+            }
+            if kind == SKIP {
+                continue;
+            }
+            let tok = make_token(kind, start, at);
+            let text = self.galop.text.take();
+            if self.galop.channel == channel::DEFAULT_CHANNEL {
+                if let Some(text) = text {
+                    ts.texts.push((ts.tokens.len(), text));
+                }
+                ts.tokens.push(tok);
+            } else {
+                if let Some(text) = text {
+                    ts.hidden_texts.push((ts.hidden.len(), text));
+                }
+                ts.hidden.push(HiddenToken {
+                    token: tok,
+                    channel: self.galop.channel,
+                    next: ts.tokens.len(),
+                });
+            }
+        }
+        ts.tokens.push(make_token(token::EOF, at, at));
+        ts
+    }
+
+    // galop_run runs the actions of the token matched from from to end, acts as
+    // id, offset pairs, as ANTLR's LexerActionExecutor runs them: in order,
+    // with the line and column at the token's end, and the input there or,
+    // for an embedded action met before the end, offset code points past
+    // from. It returns the token's type: what the actions set, or kind.
+    fn galop_run(&mut self, acts: &[i32], from: Pos, end: Pos, kind: i32) -> i32 {
+        self.galop.from = from;
+        self.galop.line = end.line;
+        self.galop.column = end.column;
+        self.galop.kind = 0;
+        for a in acts.chunks(2) {
+            self.galop.pos = self.galop_place(from, end, a[1]);
+            self.galop_act(a[0]);
+        }
+        if self.galop.kind != 0 {
+            self.galop.kind
+        } else {
+            kind
+        }
+    }
+
+    // galop_place is where an action of the token matched from from to end was
+    // met: offset code points past from, or end for -1.
+    fn galop_place(&self, from: Pos, end: Pos, offset: i32) -> Pos {
+        if offset < 0 {
+            return end;
+        }
+        let b = self.galop.src.as_bytes();
+        let mut at = from;
+        for _ in 0..offset {
+            if at.off >= b.len() {
+                break;
+            }
+            let (c, size) = decode_at(b, at.off);
+            at = at.advance(c, size);
+        }
+        at
+    }
+
+    // galop_pred evaluates predicate id for the match that started at from, with
+    // the input, line and column at at, as ANTLR's simulator evaluates it.
+    fn galop_pred(&mut self, id: usize, from: Pos, at: Pos) -> bool {
+        self.galop.from = from;
+        self.galop.pos = at;
+        self.galop.line = at.line;
+        self.galop.column = at.column;
+        self.sempred(PRED_RULE[id] as usize, PRED_INDEX[id] as usize)
+    }
+
+    // galop_resolve follows e, a DFA edge or a mode's start, through its predicate
+    // decisions, evaluating each predicate with the input at at for the
+    // match that started at from: it gives a state, or a negative edge.
+    fn galop_resolve(&mut self, e: @E@, from: Pos, at: Pos) -> @E@ {
+        let mut e = e;
+        while e <= NODE_EDGE {
+            let k = (NODE_EDGE - e) as usize;
+            e = if self.galop_pred(NODE_PRED[k] as usize, from, at) {
+                NODE_TRUE[k]
+            } else {
+                NODE_FALSE[k]
+            };
+        }
+        e
+    }
+
+    // galop_scan runs the DFA from from in lexer mode mode, evaluating predicates
+    // on the lexer: ANTLR's LexerATNSimulator.execATN, one longest match.
+    fn galop_scan(&mut self, b: &[u8], from: Pos, mode: usize) -> Match {
+        let start = self.galop_resolve(MODE_START[mode], from, from);
+        if start < 0 {
+@DYNSTART@            return Match::none(from);
+        }
+        let mut s = start as usize;
+        let mut best = s;
+        let mut accepted = ACC_TYPE[s] != 0;
+        let mut end = from;
+        let mut at = from;
+        while at.off < b.len() {
+            let lead = b[at.off];
+            let (c, size, class) = if lead < 0x80 {
+                (u32::from(lead), 1, CLASS_ASCII[usize::from(lead)] as usize)
+            } else {
+                let (c, size) = decode_at(b, at.off);
+                (c, size, class_of(c))
+            };
+            let after = at.advance(c, size);
+            let next = EDGES[s * NUM_CLASSES + class];
+            let next = if next <= NODE_EDGE {
+                self.galop_resolve(next, from, after)
+            } else {
+                next
+            };
+            if next < 0 {
+@DYNSCAN@                break;
+            }
+            at = after;
+            s = next as usize;
+            if ACC_TYPE[s] != 0 {
+                accepted = true;
+                best = s;
+                end = at;
+            }
+        }
+        if HAS_EOF && at.off >= b.len() {
+            // Once the input runs out, ANTLR's lexer tries EOF, which
+            // consumes nothing, until a state accepts or none follows. A
+            // cycle of states that do not accept would make ANTLR's lexer
+            // loop forever; this stops it.
+            for _ in 0..ACC_TYPE.len() {
+                let next = EDGES[s * NUM_CLASSES + EOF_CLASS];
+                let next = if next <= NODE_EDGE {
+                    self.galop_resolve(next, from, at)
+                } else {
+                    next
+                };
+                if next < 0 {
+@DYNEOF@                    break;
+                }
+                s = next as usize;
+                if ACC_TYPE[s] != 0 {
+                    accepted = true;
+                    best = s;
+                    end = at;
+                    break;
+                }
+            }
+        }
+@POSITIONS@        found(accepted, best, end, at)
+    }
+}
+
+// make_token is a token of type kind from start to end. lex_with checked
+// that every position fits in a u32.
+fn make_token(kind: i32, start: Pos, end: Pos) -> Token {
+    Token {
+        kind,
+        start: start.off as u32,
+        end: end.off as u32,
+        line: start.line as u32,
+        column: start.column as u32,
+    }
+}
+
+// Pos is a position in the input: a code-point index, its byte offset, and
+// the line and column (in code points) there, as ANTLR counts them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pos {
+    index: usize,
+    off: usize,
+    line: usize,
+    column: usize,
+}
+
+impl Pos {
+    // advance is the position after code point c, size bytes long. A line
+    // ends after each newline, as in ANTLR's lexer.
+    fn advance(self, c: u32, size: usize) -> Pos {
+        if c == 0x0a {
+            Pos {
+                index: self.index + 1,
+                off: self.off + size,
+                line: self.line + 1,
+                column: 0,
+            }
+        } else {
+            Pos {
+                index: self.index + 1,
+                off: self.off + size,
+                line: self.line,
+                column: self.column + 1,
+            }
+        }
+    }
+}
+
+// decode_at is the code point at byte offset off of b, which is valid UTF-8,
+// and its length in bytes.
+fn decode_at(b: &[u8], off: usize) -> (u32, usize) {
+    let lead = u32::from(b[off]);
+    if lead < 0x80 {
+        return (lead, 1);
+    }
+    let (mut c, size) = if lead < 0xe0 {
+        (lead & 0x1f, 2)
+    } else if lead < 0xf0 {
+        (lead & 0x0f, 3)
+    } else {
+        (lead & 0x07, 4)
+    };
+    for &next in &b[off + 1..off + size] {
+        c = (c << 6) | (u32::from(next) & 0x3f);
+    }
+    (c, size)
+}
+
+// class_of is the input class of code point c.
+fn class_of(c: u32) -> usize {
+    if c < 128 {
+        CLASS_ASCII[c as usize] as usize
+    } else {
+        RANGE_CLASS[RANGE_LO.partition_point(|&lo| lo <= c) - 1] as usize
+    }
+}
+
+// Match is the outcome of one match: whether a token was accepted, its type,
+// channel and mode operations (as MODE_OPS lists them) or, when its actions
+// include embedded ones, all its actions as id, offset pairs (as CODE_LISTS
+// lists them), run one by one; where it ends, and where the scan stopped.
+struct Match {
+    accepted: bool,
+    kind: i32,
+    channel: i32,
+    ops: Cow<'static, [i32]>,
+    acts: Cow<'static, [i32]>,
+    end: Pos,
+    stop: Pos,
+}
+
+impl Match {
+    // none is no match, from from.
+    fn none(from: Pos) -> Match {
+        Match {
+            accepted: false,
+            kind: 0,
+            channel: -1,
+            ops: Cow::Borrowed(&[]),
+            acts: Cow::Borrowed(&[]),
+            end: from,
+            stop: from,
+        }
+    }
+}
+
+// found is the match of DFA state best (accepted if accepted), which ends at
+// end, of a scan that stopped at stop.
+fn found(accepted: bool, best: usize, end: Pos, stop: Pos) -> Match {
+    let k = ACC_MODES[best] as usize;
+    let code = ACC_CODE[best];
+    let acts: &'static [i32] = if accepted && code > 0 {
+        part(&CODE_LISTS, &CODE_LISTS_START, code as usize - 1)
+    } else {
+        &[]
+    };
+    Match {
+        accepted,
+        kind: ACC_TYPE[best],
+        channel: ACC_CHANNEL[best],
+        ops: Cow::Borrowed(part(&MODE_OPS, &MODE_OPS_START, k)),
+        acts: Cow::Borrowed(acts),
+        end,
+        stop,
+    }
+}
+
+// part is entry k of a flat table of lists: the list from start[k] to
+// start[k + 1].
+fn part<T>(flat: &'static [T], start: &[u32], k: usize) -> &'static [T] {
+    &flat[start[k] as usize..start[k + 1] as usize]
+}
+`
+
+// rustCodeSimTemplate is rustSimTemplate for a lexer with code: its closure
+// evaluates predicates (kind 4) on the Lexer and notes where embedded
+// actions were met, and no DFA edge leads to a state whose closure did
+// either: ANTLR keeps none after a predicate, and galop none after an
+// embedded action either (see DESIGN).
+val rustCodeSimTemplate = `
+// Config is a lexer ATN configuration, as in ANTLR's LexerATNConfig: an ATN
+// state, the token rule's alternative, whether it passed a non-greedy
+// decision, its rule-call stack (return states, innermost last) and the
+// actions met, in order, each with the offset from the match's start where
+// it was met (-1 for a command, which runs where the token ends).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Config {
+    state: u32,
+    alt: u32,
+    non_greedy: bool,
+    stack: Vec<u32>,
+    acts: Vec<(u32, i32)>,
+}
+
+impl Config {
+    // moved is the configuration moved to state target, with stack and acts.
+    fn moved(&self, target: u32, stack: Vec<u32>, acts: Vec<(u32, i32)>) -> Config {
+        Config {
+            state: target,
+            alt: self.alt,
+            non_greedy: self.non_greedy || STATE_FLAGS[target as usize] & 2 != 0,
+            stack,
+            acts,
+        }
+    }
+}
+
+// ConfigSet is an ordered configuration set without duplicates, made by
+// closures that evaluate predicates on lx for the match that started at
+// from, with the input at pos. eof is set on the end-of-input step, whose
+// closure takes EOF transitions too (ANTLR's treatEofAsEpsilon). uncached is
+// set when a closure evaluated a predicate or noted an embedded action's
+// offset: the set then depends on more than the configurations it came
+// from, and no DFA edge may lead to it.
+struct ConfigSet<'a, 'src> {
+    configs: Vec<Config>,
+    seen: std::collections::HashSet<Config>,
+    eof: bool,
+    lx: &'a mut Lexer<'src>,
+    from: Pos,
+    pos: Pos,
+    uncached: bool,
+}
+
+impl<'a, 'src> ConfigSet<'a, 'src> {
+    fn new(lx: &'a mut Lexer<'src>, eof: bool, from: Pos, pos: Pos) -> Self {
+        ConfigSet {
+            configs: Vec::new(),
+            seen: std::collections::HashSet::new(),
+            eof,
+            lx,
+            from,
+            pos,
+            uncached: false,
+        }
+    }
+
+    fn add(&mut self, c: Config) {
+        if self.seen.insert(c.clone()) {
+            self.configs.push(c);
+        }
+    }
+
+    // closure is ANTLR's LexerATNSimulator.closure; it reports whether the
+    // configuration's alternative has reached its rule's stop state.
+    fn closure(&mut self, c: Config, reached: bool) -> bool {
+        let flags = STATE_FLAGS[c.state as usize];
+        if flags & 1 != 0 {
+            if let Some((&ret, rest)) = c.stack.split_last() {
+                let back = c.moved(ret, rest.to_vec(), c.acts.clone());
+                return self.closure(back, reached);
+            }
+            self.add(c);
+            return true;
+        }
+        if flags & 4 == 0 && (!reached || !c.non_greedy) {
+            self.add(c.clone());
+        }
+        let mut reached = reached;
+        let state = c.state as usize;
+        for i in TRANS_START[state] as usize..TRANS_START[state + 1] as usize {
+            let (kind, target, arg) = (TRANS[3 * i], TRANS[3 * i + 1], TRANS[3 * i + 2]);
+            match kind {
+                0 => {
+                    let moved = c.moved(target, c.stack.clone(), c.acts.clone());
+                    reached = self.closure(moved, reached);
+                }
+                1 => {
+                    let mut stack = c.stack.clone();
+                    stack.push(arg);
+                    reached = self.closure(c.moved(target, stack, c.acts.clone()), reached);
+                }
+                2 if self.eof && set_has(arg as usize, EOF_CLASS) => {
+                    let moved = c.moved(target, c.stack.clone(), c.acts.clone());
+                    reached = self.closure(moved, reached);
+                }
+                3 => {
+                    let mut acts = c.acts.clone();
+                    if c.stack.is_empty() {
+                        let at = (self.pos.index - self.from.index) as i32;
+                        for &id in part(&ACT_LISTS, &ACT_LISTS_START, arg as usize) {
+                            if ACT_CUSTOM[id as usize] {
+                                self.uncached |= at > 0;
+                                acts.push((id, at));
+                            } else {
+                                acts.push((id, -1));
+                            }
+                        }
+                    }
+                    reached = self.closure(c.moved(target, c.stack.clone(), acts), reached);
+                }
+                4 => {
+                    self.uncached = true;
+                    if self.lx.galop_pred(arg as usize, self.from, self.pos) {
+                        let moved = c.moved(target, c.stack.clone(), c.acts.clone());
+                        reached = self.closure(moved, reached);
+                    }
+                }
+                _ => {}
+            }
+        }
+        reached
+    }
+}
+
+// set_has reports whether set k of SET_CLASSES holds class class.
+fn set_has(k: usize, class: usize) -> bool {
+    SET_CLASSES[k * NUM_CLASSES + class] != 0
+}
+
+// reach is ANTLR's getReachableConfigSet: the configurations after a code
+// point of class class, which leaves the input at pos, in the match lx runs
+// from from.
+fn reach<'a, 'src>(
+    configs: &[Config],
+    class: usize,
+    lx: &'a mut Lexer<'src>,
+    from: Pos,
+    pos: Pos,
+) -> ConfigSet<'a, 'src> {
+    let mut set = ConfigSet::new(lx, HAS_EOF && class == EOF_CLASS, from, pos);
+    let mut skip_alt = 0;
+    for c in configs {
+        let reached = c.alt == skip_alt;
+        if reached && c.non_greedy {
+            continue;
+        }
+        let state = c.state as usize;
+        for i in TRANS_START[state] as usize..TRANS_START[state + 1] as usize {
+            if TRANS[3 * i] == 2 && set_has(TRANS[3 * i + 2] as usize, class) {
+                let moved = c.moved(TRANS[3 * i + 1], c.stack.clone(), c.acts.clone());
+                if set.closure(moved, reached) {
+                    skip_alt = c.alt;
+                }
+            }
+        }
+    }
+    set
+}
+
+// Accept is what a state of the simulator's DFA accepts: the token type,
+// channel and mode operations of its first configuration at a rule stop
+// state, after its actions, or, when they include embedded ones, the rule's
+// type and the actions as id, offset pairs.
+struct Accept {
+    kind: i32,
+    channel: i32,
+    ops: Vec<i32>,
+    acts: Vec<i32>,
+}
+
+// accept is what configs accept, if anything.
+fn accept(configs: &[Config]) -> Option<Accept> {
+    let at_stop = |c: &&Config| STATE_FLAGS[c.state as usize] & 1 != 0;
+    let c = configs.iter().find(at_stop)?;
+    let mut a = Accept {
+        kind: STATE_TYPE[c.state as usize],
+        channel: -1,
+        ops: Vec::new(),
+        acts: Vec::new(),
+    };
+    if c.acts.iter().any(|&(id, _)| ACT_CUSTOM[id as usize]) {
+        for &(id, at) in &c.acts {
+            a.acts.push(id as i32);
+            a.acts.push(at);
+        }
+        return Some(a);
+    }
+    for &(id, _) in &c.acts {
+        let id = id as usize;
+        if ACT_TYPE[id] != 0 {
+            a.kind = ACT_TYPE[id];
+        }
+        if ACT_CHANNEL[id] >= 0 {
+            a.channel = ACT_CHANNEL[id];
+        }
+        if ACT_MODE_KIND[id] != 0 {
+            a.ops.push(ACT_MODE_KIND[id]);
+            a.ops.push(ACT_MODE_ARG[id]);
+        }
+    }
+    Some(a)
+}
+
+impl Match {
+    // of is the match of a, which ends at end.
+    fn of(a: &Accept, end: Pos) -> Match {
+        Match {
+            accepted: true,
+            kind: a.kind,
+            channel: a.channel,
+            ops: Cow::Owned(a.ops.clone()),
+            acts: Cow::Owned(a.acts.clone()),
+            end,
+            stop: end,
+        }
+    }
+}
+
+// DState is a state of the DFA the simulator fills in as the input meets it,
+// as ANTLR's LexerATNSimulator caches its DFA: a configuration list, what it
+// accepts, whether a configuration's actions include an embedded one, and
+// its edges by input class, each computed the first time a match takes it
+// (UNKNOWN until then). A predicate's outcome or an embedded action's offset
+// depends on the input, so an edge whose closure met one is not kept (ANTLR
+// keeps the second kind, see DESIGN); the state it leads to is.
+struct DState {
+    configs: Vec<Config>,
+    accept: Option<Accept>,
+    custom: bool,
+    next: Vec<usize>,
+}
+
+// UNKNOWN marks a state or edge of the simulator's DFA not computed yet.
+const UNKNOWN: usize = usize::MAX;
+
+// STOP is the state no configuration reaches: the match stops there.
+const STOP: usize = 0;
+
+// Sim is the simulator's DFA: its states (STOP first), their ids by their
+// configurations, each lexer mode's start state, and, by static DFA state,
+// the state of its configurations, once a match has needed it (see resume).
+struct Sim {
+    states: Vec<DState>,
+    ids: std::collections::HashMap<Vec<Config>, usize>,
+    starts: Vec<usize>,
+    from_static: Vec<usize>,
+}
+
+thread_local! {
+    // SIM is this thread's simulator DFA: each thread fills in its own, so
+    // lexing takes no lock.
+    static SIM: std::cell::Cell<Option<Sim>> = const { std::cell::Cell::new(None) };
+}
+
+// with_sim runs f on this thread's simulator DFA. The DFA is taken out while
+// f runs, so that code a predicate or an action runs that lexes on the same
+// thread fills in a DFA of its own.
+fn with_sim<T>(f: impl FnOnce(&mut Sim) -> T) -> T {
+    let mut sim = SIM.with(std::cell::Cell::take).unwrap_or_else(Sim::new);
+    let out = f(&mut sim);
+    SIM.with(|s| s.set(Some(sim)));
+    out
+}
+
+// resume is Sim::resume on this thread's DFA.
+fn resume(lx: &mut Lexer<'_>, from: Pos, at: Pos, mode: usize, s: usize, so_far: Match) -> Match {
+    with_sim(|sim| sim.resume(lx, from, at, mode, s, so_far))
+}
+
+// match_atn is Sim::match_atn on this thread's DFA.
+fn match_atn(lx: &mut Lexer<'_>, from: Pos, mode: usize) -> Match {
+    with_sim(|sim| sim.match_atn(lx, from, mode))
+}
+
+impl Sim {
+    fn new() -> Sim {
+        Sim {
+            states: vec![DState {
+                configs: Vec::new(),
+                accept: None,
+                custom: false,
+                next: vec![STOP; NUM_CLASSES],
+            }],
+            ids: std::collections::HashMap::new(),
+            starts: vec![UNKNOWN; MODE_START.len()],
+            from_static: vec![UNKNOWN; ACC_TYPE.len()],
+        }
+    }
+
+    // intern is the state of configs, made the first time.
+    fn intern(&mut self, configs: Vec<Config>) -> usize {
+        if configs.is_empty() {
+            return STOP;
+        }
+        if let Some(&id) = self.ids.get(&configs) {
+            return id;
+        }
+        let id = self.states.len();
+        let custom = configs
+            .iter()
+            .any(|c| c.acts.iter().any(|&(a, _)| ACT_CUSTOM[a as usize]));
+        self.ids.insert(configs.clone(), id);
+        self.states.push(DState {
+            accept: accept(&configs),
+            configs,
+            custom,
+            next: vec![UNKNOWN; NUM_CLASSES],
+        });
+        id
+    }
+
+    // start is the start state of lexer mode mode, for the match lx runs
+    // from from: the closure of the mode's token rules.
+    fn start(&mut self, lx: &mut Lexer<'_>, mode: usize, from: Pos) -> usize {
+        if self.starts[mode] != UNKNOWN {
+            return self.starts[mode];
+        }
+        let mut set = ConfigSet::new(lx, false, from, from);
+        let targets = part(&MODE_TARGETS, &MODE_TARGETS_START, mode);
+        for (i, &target) in targets.iter().enumerate() {
+            let c = Config {
+                state: target,
+                alt: i as u32 + 1,
+                non_greedy: false,
+                stack: Vec::new(),
+                acts: Vec::new(),
+            };
+            set.closure(c, false);
+        }
+        let uncached = set.uncached;
+        let d = self.intern(set.configs);
+        if !uncached {
+            self.starts[mode] = d;
+        }
+        d
+    }
+
+    // step is the state after a code point of class class from state d,
+    // which leaves the input at pos in the match lx runs from from.
+    fn step(&mut self, lx: &mut Lexer<'_>, d: usize, class: usize, from: Pos, pos: Pos) -> usize {
+        let t = self.states[d].next[class];
+        if t != UNKNOWN {
+            return t;
+        }
+        let set = reach(&self.states[d].configs, class, lx, from, pos);
+        let uncached = set.uncached;
+        let t = self.intern(set.configs);
+        if !uncached {
+            self.states[d].next[class] = t;
+        }
+        t
+    }
+
+    // resume goes on with a match lx runs from from in lexer mode mode that
+    // the static DFA took to at, where it is in state s, at a dynamic edge;
+    // so_far is the static match so far. It goes on in the state of the
+    // simulator's DFA with s's configurations (a static state is the
+    // configuration list it was built from, as a state of the simulator's
+    // DFA is), rather than matching again from from: the first match to
+    // leave s finds that state by matching from to at, and keeps it in
+    // from_static, unless its configurations hold an embedded action, whose
+    // offset from the match's start is not s's.
+    fn resume(
+        &mut self,
+        lx: &mut Lexer<'_>,
+        from: Pos,
+        at: Pos,
+        mode: usize,
+        s: usize,
+        so_far: Match,
+    ) -> Match {
+        let src = lx.galop.src;
+        let b = src.as_bytes();
+        let mut d = self.from_static[s];
+        if d == UNKNOWN {
+            d = self.start(lx, mode, from);
+            let mut p = from;
+            while p.off < at.off {
+                let (c, size) = decode_at(b, p.off);
+                let next = p.advance(c, size);
+                d = self.step(lx, d, class_of(c), from, next);
+                p = next;
+            }
+            if !self.states[d].custom {
+                self.from_static[s] = d;
+            }
+        }
+        let mut m = so_far;
+        let mut at = at;
+        while at.off < b.len() {
+            let (c, size) = decode_at(b, at.off);
+            let next = at.advance(c, size);
+            d = self.step(lx, d, class_of(c), from, next);
+            if d == STOP {
+                break;
+            }
+            at = next;
+            if let Some(a) = &self.states[d].accept {
+                m = Match::of(a, at);
+            }
+        }
+        if HAS_EOF && at.off >= b.len() {
+            // The end-of-input steps, from the token's start.
+            return self.match_atn(lx, from, mode);
+        }
+        m.stop = at;
+        m
+    }
+
+    // match_atn matches one token lx runs from from in lexer mode mode on
+    // the ATN, with no limit on rule-call depth: ANTLR's execATN, on the DFA
+    // it fills in.
+    fn match_atn(&mut self, lx: &mut Lexer<'_>, from: Pos, mode: usize) -> Match {
+        let src = lx.galop.src;
+        let b = src.as_bytes();
+        let mut d = self.start(lx, mode, from);
+        let mut m = match &self.states[d].accept {
+            Some(a) => Match::of(a, from),
+            None => Match::none(from),
+        };
+        let mut at = from;
+        while at.off < b.len() {
+            let (c, size) = decode_at(b, at.off);
+            let next = at.advance(c, size);
+            d = self.step(lx, d, class_of(c), from, next);
+            if d == STOP {
+                break;
+            }
+            at = next;
+            if let Some(a) = &self.states[d].accept {
+                m = Match::of(a, at);
+            }
+        }
+        if HAS_EOF && at.off >= b.len() {
+            // The end-of-input step, as in scan.
+            for _ in 0..=STATE_FLAGS.len() {
+                d = self.step(lx, d, EOF_CLASS, from, at);
+                if d == STOP {
+                    break;
+                }
+                if let Some(a) = &self.states[d].accept {
+                    m = Match::of(a, at);
+                    break;
+                }
+            }
+        }
+        m.stop = at;
+        m
+    }
+}
+`

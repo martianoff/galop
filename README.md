@@ -512,8 +512,12 @@ galop options:
   Rust 1.70 and later, pass `cargo clippy` with no warning, and `rustfmt`
   leaves them unchanged. A crate declares them side by side (`pub mod
   calc_lexer; pub mod calc_parser;`) or includes them from `build.rs`'s
-  output; `-package` does not apply. Code in grammars comes next; until
-  then code in the grammar is an error (see
+  output; `-package` does not apply. The lexer runs the grammar's lexer
+  actions and predicates in a `Lexer` type, with its
+  `@lexer::structmembers` as fields, and extends its `superClass` by
+  holding it as a field it derefs to (see
+  [design](docs/DESIGN.md#lexer-code-in-the-rust-target)). Code in parser
+  rules comes next; until then it is an error (see
   [design](docs/DESIGN.md#the-rust-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`

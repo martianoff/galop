@@ -23,7 +23,7 @@ def rust_lexer_module(grammar_name, lexer_grammar):
         grammar_name = grammar_name[:-len("Lexer")]
     return grammar_name.lower() + "_lexer"
 
-def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = [], imports = []):
+def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = [], imports = [], reference = None, log = False):
     """Generates ANTLR's Go lexer of a grammar and galop's Rust lexer.
 
     <name>_antlr: ANTLR 4.13.1's Go lexer in Go package <name>/antlr, with
@@ -39,12 +39,18 @@ def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = []
       lexer_grammar: whether grammar is a lexer grammar.
       defines: -D options for galop (`lexerDepth=2`).
       imports: the grammars the grammar imports, next to it.
+      reference: the grammar ANTLR's lexer is generated from, when it is not
+        grammar: a grammar with code has a twin with the same rules and Go
+        code (differential/actions/Actions.g4 for RsActions.g4).
+      log: whether the grammar's actions log what they see in a field log of
+        the Lexer, which dump.rs then prints (its feature "log").
     """
     module = rust_lexer_module(grammar_name, lexer_grammar)
     antlr_dir = name + "/antlr"
+    antlr_grammar = reference if reference else grammar
     native.genrule(
         name = name + "_antlr_go",
-        srcs = [grammar] + imports,
+        srcs = [antlr_grammar] + imports,
         outs = [antlr_dir + "/lexer.go", antlr_dir + "/new.go"],
         cmd = """
             set -e
@@ -62,7 +68,7 @@ def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = []
                 '// NewLexer makes ANTLR'"'"'s lexer over input.' \
                 "func NewLexer(input antlr.CharStream) antlr.Lexer {{ return $$new(input) }}" \
                 > $(RULEDIR)/{dir}/new.go
-        """.format(name = name, dir = antlr_dir, grammar = grammar),
+        """.format(name = name, dir = antlr_dir, grammar = antlr_grammar),
         toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
         tools = ["@antlr4_tool//jar"],
     )
@@ -96,17 +102,20 @@ def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = []
         name = name + "_dump",
         srcs = ["//differential/rust:dump.rs"],
         aliases = {":" + name + "_lexer": "lexer"},
+        crate_features = ["log"] if log else [],
         edition = EDITION,
         deps = [":" + name + "_lexer"],
     )
 
-def rust_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs = None, samples = None, sample_flags = None, start = None, corpus = None, defines = [], imports = []):
+def rust_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs = None, samples = None, sample_flags = None, start = None, corpus = None, defines = [], imports = [], reference = None):
     """Checks galop's Rust lexer of a grammar against ANTLR's Go lexer.
 
     It generates the lexers (rust_lexers) and runs rustlex.Check over the
     inputs as `<name>_test`: a lexer grammar's inputs file, or sentences
     galop-sample writes for a combined grammar, mutants of them, and with
-    corpus, every file the corpus manifest lists.
+    corpus, every file the corpus manifest lists. With reference, the
+    grammar has code, and its twin with Go code is ANTLR's: the test
+    compares what the actions log too (rustlex's -code).
 
     Args:
       name: the test's name, also the prefix of the generated targets.
@@ -121,14 +130,15 @@ def rust_lexer_test(name, grammar, grammar_name, lexer_grammar = False, inputs =
       corpus: a corpus_manifest target whose files are lexed too.
       defines: see rust_lexers.
       imports: see rust_lexers.
+      reference: see rust_lexers.
     """
-    rust_lexers(name, grammar, grammar_name, lexer_grammar, defines, imports)
+    rust_lexers(name, grammar, grammar_name, lexer_grammar, defines, imports, reference, log = reference != None)
     data = [":" + name + "_dump", ":" + name + "_rs", _RUSTFMT]
     args = [
         "-dump=$(rlocationpath :" + name + "_dump)",
         "-source=$(rlocationpath :" + name + "_rs)",
         "-rustfmt=$(rlocationpath " + _RUSTFMT + ")",
-    ]
+    ] + (["-code"] if reference else [])
     if inputs:
         data.append(inputs)
         args.append("-inputs=$(rlocationpath " + inputs + ")")

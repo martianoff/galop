@@ -12,6 +12,11 @@
 // <column> <start> <end> <bytes>" and its text on the next line; errors
 // follow as "E <kind> <line> <column> <token index> <bytes>" and the
 // message; "stopped <bool>" ends each.
+//
+// With the feature "log", for a lexer whose grammar's actions log what they
+// see in a field log of its Lexer (differential/rust/RsActions.g4), the
+// first lexing is a new Lexer's, and its log follows it, each line as
+// "L <bytes>" and the line.
 
 use std::env;
 use std::fmt::Write as _;
@@ -41,7 +46,18 @@ fn main() {
         let src = std::str::from_utf8(&data[nl + 1..nl + 1 + n]).expect("UTF-8 input");
         at = nl + 1 + n + 1;
         out.push_str("I\n");
+        #[cfg(not(feature = "log"))]
         dump(&mut out, &lexer::lex(src));
+        #[cfg(feature = "log")]
+        {
+            let mut lx = lexer::Lexer::new();
+            let ts = lx.lex(src);
+            dump(&mut out, &ts);
+            for line in &lx.log {
+                writeln!(out, "L {}", line.len()).unwrap();
+                writeln!(out, "{line}").unwrap();
+            }
+        }
         out.push_str("S\n");
         let opts = lexer::LexOptions::default().stop_at_error(true);
         dump(&mut out, &lexer::lex_with(src, opts));

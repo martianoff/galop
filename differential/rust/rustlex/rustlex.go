@@ -10,6 +10,14 @@
 // the vocabulary. It also checks what ANTLR has no counterpart for: lexing
 // that stops at the first error, lexing from another line and column, and
 // that rustfmt leaves the generated file unchanged.
+//
+// For a grammar with code (-code), ANTLR's lexer is that of the grammar's
+// twin with Go code (differential/actions/Actions.g4 for
+// differential/rust/RsActions.g4), and Check compares what the actions
+// logged too: the Log field of ANTLR's lexer and the log the dump program
+// prints. The code sets texts, so a token's text need not be its span's;
+// and it may read the line and column, so lexing from another line and
+// column is not checked.
 package rustlex
 
 import (
@@ -21,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,6 +49,7 @@ var (
 	dump     = flag.String("dump", "", "the Rust lexer's dump program (runfiles location)")
 	rustfmt  = flag.String("rustfmt", "", "rustfmt (runfiles location)")
 	source   = flag.String("source", "", "the generated Rust lexer (runfiles location)")
+	code     = flag.Bool("code", false, "the grammar has code: compare the actions' logs, and let texts differ from spans")
 )
 
 // NewLexer makes ANTLR's lexer over input.
@@ -72,6 +82,8 @@ type Lexed struct {
 	Stopped bool
 	// PopFailed says a popMode found no saved mode (ANTLR's lexer panics).
 	PopFailed bool
+	// Log is what the grammar's actions logged (see -code).
+	Log []string
 }
 
 // Check runs the test: the inputs the flags name, through both lexers.
@@ -101,13 +113,15 @@ func Check(t *testing.T, newLexer NewLexer) {
 			}
 			continue
 		}
+		// The other lexings print no log.
+		full.Log = nil
 		if msg := checkStopped(full, lexed[i][1]); msg != "" {
 			bad++
 			if bad <= 5 {
 				t.Errorf("input %d %q: stopping at the first error: %s", i, clip(text), msg)
 			}
 		}
-		if msg := checkMoved(full, lexed[i][2]); msg != "" {
+		if msg := checkMoved(full, lexed[i][2]); !*code && msg != "" {
 			bad++
 			if bad <= 5 {
 				t.Errorf("input %d %q: lexing from line 3, column 4: %s", i, clip(text), msg)
@@ -141,6 +155,7 @@ func ANTLR(newLexer NewLexer, text string) (l Lexed) {
 			}
 			l.PopFailed = true
 		}
+		l.Log = logOf(lexer)
 	}()
 	for {
 		tok := lexer.NextToken()
@@ -155,6 +170,21 @@ func ANTLR(newLexer NewLexer, text string) (l Lexed) {
 			return l
 		}
 	}
+}
+
+// logOf is the Log field of ANTLR's lexer of a grammar whose actions log
+// what they see (see -code), or nil.
+func logOf(lexer antlr.Lexer) []string {
+	v := reflect.Indirect(reflect.ValueOf(lexer))
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	if f := v.FieldByName("Log"); f.IsValid() {
+		if log, ok := f.Interface().([]string); ok {
+			return log
+		}
+	}
+	return nil
 }
 
 type errorListener struct {
@@ -179,7 +209,7 @@ func compare(text string, want, got Lexed) string {
 		g := &got.Tokens[i]
 		span := text[g.Start:g.End]
 		emptyEOF := g.Type == antlr.TokenEOF && span == "" && g.Text == "<EOF>"
-		if g.Text != span && !emptyEOF {
+		if g.Text != span && !emptyEOF && !*code {
 			fmt.Fprintf(&b, "token %d: text %q is not its span's, %q\n", i, g.Text, span)
 		}
 		g.Start = utf8.RuneCountInString(text[:g.Start])
@@ -216,6 +246,9 @@ func compare(text string, want, got Lexed) string {
 	}
 	if fmt.Sprint(want.Errors) != fmt.Sprint(got.Errors) {
 		fmt.Fprintf(&b, "errors: ANTLR %+v, galop %+v\n", want.Errors, got.Errors)
+	}
+	if fmt.Sprintf("%q", want.Log) != fmt.Sprintf("%q", got.Log) {
+		fmt.Fprintf(&b, "log: ANTLR %q, galop %q\n", want.Log, got.Log)
 	}
 	return b.String()
 }
@@ -401,6 +434,11 @@ func parseDump(out []byte, n int) (map[int][4]string, [][3]Lexed, error) {
 			out = out[v[3]+1:]
 			l := &lexed[len(lexed)-1][which]
 			l.Errors = append(l.Errors, Error{Kind: fields[1], Line: v[0], Column: v[1], Index: v[2], Msg: msg})
+		case len(fields) == 2 && fields[0] == "L":
+			n, _ := strconv.Atoi(fields[1])
+			l := &lexed[len(lexed)-1][which]
+			l.Log = append(l.Log, string(out[:n]))
+			out = out[n+1:]
 		case len(fields) == 2 && fields[0] == "stopped":
 			l := &lexed[len(lexed)-1][which]
 			l.Stopped = fields[1] == "true"

@@ -19,7 +19,8 @@ import (
 // NativeRustLexerFile generates the Rust lexer of in's grammar as file
 // name.
 func NativeRustLexerFile(in codegen.Input, opts codegen.Options, name string) Either[Array[string], codegen.OutputFile] =
-    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeRust(d, in.Grammar.Name, in.Grammar.Channels)))
+    buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativeRust(d, in.Grammar.Name, in.Grammar.Channels,
+        LexerNamedActions(in.Grammar), LexerSuperClass(in.Grammar, opts))))
 
 // RustKeywords are Rust's strict and reserved keywords, in every edition
 // galop's code compiles in: a constant named like one gets a trailing
@@ -46,8 +47,17 @@ func RustName(name string) string =
 // EmitNativeRust renders d as the Rust lexer module of the grammar named
 // grammar, with its `channels {}` names. Like the other native lexers, it
 // knows every token type of the grammar, the parser's `tokens {}` included,
-// and its name lists are indexed by type.
-func EmitNativeRust(d DFA, grammar string, channels Array[string]) string {
+// and its name lists are indexed by type. A grammar with code, named
+// actions for the lexer or a superclass gets the Lexer type its code runs
+// in (see rustCodeLexer); one without is generated as it was before the
+// Rust lexer ran code.
+func EmitNativeRust(
+    d DFA,
+    grammar string,
+    channels Array[string],
+    named HashMap[string, string] = EmptyHashMap[string, string](),
+    superClass Option[string] = None(),
+) string {
     val vocab = d.Model.ATN.Vocab
     val types = ArrayTabulate(vocab.MaxType(), (k) => k + 1).Map((t) => {
         val lit = vocab.LiteralName(t).Filter(printableASCII).Map((l) => " // " + l).GetOrElse("")
@@ -55,28 +65,32 @@ func EmitNativeRust(d DFA, grammar string, channels Array[string]) string {
     })
     val chans = channels.ZipWithIndex().Map((ci) => s"    pub const ${RustName(ci.V1)}: i32 = ${ci.V2 + 2};")
     val modes = modeNames(d.Model).ZipWithIndex().Map((mi) => s"    pub const ${RustName(mi.V1)}: usize = ${mi.V2};")
-    val sim = d.HasDynamicEdges()
+    val code = d.Model.HasCode() || named.NonEmpty() || superClass.IsDefined()
+    val sim = if (code) d.NeedsATN() else d.HasDynamicEdges()
     val names = ArrayOf(
         "/// LITERAL_NAMES are the token types' literal names, by type, as ANTLR lists them.\n" +
             RustArray(s"pub static LITERAL_NAMES: [&str; ${vocab.Names.Size()}]", literalNames(vocab).Map(RustQuote)),
         "/// SYMBOLIC_NAMES are the token types' symbolic names, by type, as ANTLR lists them.\n" +
             RustArray(s"pub static SYMBOLIC_NAMES: [&str; ${vocab.Names.Size()}]", symbolicNames(vocab).Map(RustQuote)),
     ).MkString("\n")
-    fill(
+    val head = fill(
         rustLexerTemplate,
         "@GRAMMAR@", grammar,
         "@GRAMMARFILE@", grammar + ".g4",
         "@STATS@", dfaStats(d),
-        "@SIMUSE@", if (sim) "use std::cell::RefCell;\nuse std::collections::{HashMap, HashSet};\n" else "",
+        "@SIMUSE@", if (sim && !code) "use std::cell::RefCell;\nuse std::collections::{HashMap, HashSet};\n" else "",
         "@TYPES@", types.Map(_ + "\n").MkString(""),
         "@CHANNELS@", chans.Map(_ + "\n").MkString(""),
         "@MODES@", modes.MkString("\n"),
         "@NAMES@", names,
-    ) + rustTables(d) + fill(
-        rustMatchTemplate,
-        "@DYNSCAN@", if (sim) rustDynScan else "",
-        "@DYNEOF@", if (sim) rustDynEOF else "",
-    ) + (if (sim) rustSimTables(d.Model) + rustSimTemplate else "")
+        "@HEADER@", if (code) rustCodeHeader(named) else "",
+    )
+    head + (if (code) rustCodeLexer(d, grammar, named, superClass) else
+        fill(rustLexerTail, "@GRAMMAR@", grammar) + rustTables(d) + fill(
+            rustMatchTemplate,
+            "@DYNSCAN@", if (sim) rustDynScan else "",
+            "@DYNEOF@", if (sim) rustDynEOF else "",
+        ) + (if (sim) rustSimTables(d.Model, false) + rustSimTemplate else ""))
 }
 
 // printableASCII reports whether s is printable ASCII, which a comment can
@@ -149,27 +163,35 @@ func rustOffsets(name string, rustType string, lists Array[Array[int]], doc stri
     rustInts(name, rustType, lists.FlatMap((l) => l), doc) + "\n" +
         rustInts(name + "_START", "u32", codegen.Offsets(lists.Map(_.Size())), s"is where each list of $name starts, and the total.")
 
+// rustInputTables renders the tables of the input's classes: how many there
+// are, the end of the input's, and each code point's.
+func rustInputTables(d DFA) Array[string] {
+    val m = d.Model
+    val ranges = m.ClassRanges()
+    // The runs cover every code point in order, so those below 128 spell out the ASCII table.
+    val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
+    val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
+    val eof = m.EOFClass()
+    ArrayOf(
+        "",
+        s"// NUM_CLASSES is the number of input classes: code points every\n// transition treats alike.\nconst NUM_CLASSES: usize = ${m.Classes.Size()};\n",
+        "// HAS_EOF says whether a rule matches EOF, and EOF_CLASS is then the\n// input class of the end of the input.\n" +
+            s"const HAS_EOF: bool = ${eof >= 0};\nconst EOF_CLASS: usize = ${if (eof >= 0) eof else 0};\n",
+        rustInts("CLASS_ASCII", rustUnsigned(ascii), ascii, "is the class of each ASCII code point."),
+        rustInts("RANGE_LO", "u32", high.Map(_.Lo), "holds the first code point of each run of one class above ASCII."),
+        rustInts("RANGE_CLASS", rustUnsigned(high.Map(_.Class)), high.Map(_.Class), "is the class of each run in RANGE_LO."),
+    )
+}
+
 // rustTables renders the DFA's tables.
 func rustTables(d DFA) string {
     val m = d.Model
     val numClasses = m.Classes.Size()
     val accepts = codeAccepts(d)
     val (opLists, accModes) = modeOpLists(d)
-    val ranges = m.ClassRanges()
-    // The runs cover every code point in order, so those below 128 spell out the ASCII table.
-    val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
-    val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
     val edges = d.Edges.FlatMap((row) => row)
-    val eof = m.EOFClass()
     val sim = d.HasDynamicEdges()
-    ArrayOf(
-        "",
-        s"// NUM_CLASSES is the number of input classes: code points every\n// transition treats alike.\nconst NUM_CLASSES: usize = $numClasses;\n",
-        "// HAS_EOF says whether a rule matches EOF, and EOF_CLASS is then the\n// input class of the end of the input.\n" +
-            s"const HAS_EOF: bool = ${eof >= 0};\nconst EOF_CLASS: usize = ${if (eof >= 0) eof else 0};\n",
-        rustInts("CLASS_ASCII", rustUnsigned(ascii), ascii, "is the class of each ASCII code point."),
-        rustInts("RANGE_LO", "u32", high.Map(_.Lo), "holds the first code point of each run of one class above ASCII."),
-        rustInts("RANGE_CLASS", rustUnsigned(high.Map(_.Class)), high.Map(_.Class), "is the class of each run in RANGE_LO."),
+    rustInputTables(d).AppendAll(ArrayOf(
         rustInts("EDGES", rustSigned(edges), edges,
             s"is the DFA, ${d.States.Size()} states by $numClasses classes: EDGES[s * NUM_CLASSES + c]\nis the next state, -1 to stop" +
                 (if (sim) ", or DYNAMIC." else ".")),
@@ -178,13 +200,15 @@ func rustTables(d DFA) string {
         rustInts("MODE_START", "u32", d.Starts, "is each lexer mode's start state."),
         rustInts("ACC_MODES", rustUnsigned(accModes), accModes, "indexes each accepting state's mode operations in MODE_OPS."),
         rustOffsets("MODE_OPS", "i32", opLists, "are the mode operations a token's commands run, in order, as\nkind, mode pairs: 1 mode(m), 2 pushMode(m), 3 popMode."),
-    ).AppendAll(if (sim) ArrayOf(
+    )).AppendAll(if (sim) ArrayOf(
         s"// DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n// keeps; the token is then matched on the ATN.\nconst DYNAMIC: ${rustSigned(edges)} = $DynamicEdge;\n",
     ) else EmptyArray[string]()).MkString("\n")
 }
 
-// rustSimTables renders the lexer ATN for the runtime simulator.
-func rustSimTables(m Model) string {
+// rustSimTables renders the lexer ATN for the runtime simulator; with code,
+// for a lexer that runs code, with its predicates and which actions are
+// embedded ones.
+func rustSimTables(m Model, code bool) string {
     val sets = m.Out.FlatMap((out) => out.Collect({ case Consume(_, _, in) => bitString(in) })).Distinct()
     val actLists = m.Out.FlatMap((out) => out.Collect({ case Act(_, acts) => acts })).Distinct()
     val trans = m.Out.Map((out) => out.FlatMap((e) => e match {
@@ -215,7 +239,8 @@ func rustSimTables(m Model) string {
         rustInts("STATE_FLAGS", "u8", flags, "holds each ATN state's flags: 1 rule stop, 2 non-greedy decision, 4\nepsilon only."),
         rustInts("STATE_TYPE", "i32", stateType, "is the token type of each rule stop state's rule (0 for fragments)."),
         rustInts("TRANS_START", "u32", codegen.Offsets(trans.Map(_.Size() / 3)), "indexes each ATN state's first transition in TRANS, in threes."),
-        rustInts("TRANS", "u32", trans.FlatMap((out) => out), "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n1 rule call, 2 consume, 3 actions), target state, and the follow state,\nset or action list."),
+        rustInts("TRANS", "u32", trans.FlatMap((out) => out), if (code) "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n1 rule call, 2 consume, 3 actions, 4 predicate), target state, and the\nfollow state, set, action list or predicate."
+            else "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n1 rule call, 2 consume, 3 actions), target state, and the follow state,\nset or action list."),
         rustInts("SET_CLASSES", "u8", setBits, "says which classes each consuming transition's set matches:\nSET_CLASSES[set * NUM_CLASSES + class] is 1."),
         rustOffsets("ACT_LISTS", "u32", actLists, "are the action ids each actions transition appends."),
         rustInts("ACT_TYPE", "i32", actType, "is the type each action sets (0: none)."),
@@ -223,11 +248,14 @@ func rustSimTables(m Model) string {
         rustInts("ACT_MODE_KIND", "i32", actMode.Map(_.HeadOption().GetOrElse(0)), "is the mode operation each action runs (0: none), as in MODE_OPS."),
         rustInts("ACT_MODE_ARG", "i32", actMode.Map(_.LastOption().GetOrElse(0)), "is the mode each action's mode operation names."),
         rustOffsets("MODE_TARGETS", "u32", m.ModeTargets, "are each mode's token rules' start states, in priority order."),
-    ).MkString("\n")
+    ).AppendAll(if (code) ArrayOf(
+        "// ACT_CUSTOM marks the embedded actions among the action ids.\n" +
+            RustArray(s"static ACT_CUSTOM: [bool; ${m.Actions.Size()}]", m.Actions.Map((a) => if (a.IsCustom()) "true" else "false")),
+    ) else EmptyArray[string]()).MkString("\n")
 }
 
-// rustLexerTemplate is the lexer module before its tables: its API and the
-// token loop.
+// rustLexerTemplate is the head of the lexer module: the token types,
+// channels, modes, names, tokens and errors, and the lexing options.
 val rustLexerTemplate = `// Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
 //
 // The lexer of the @GRAMMAR@ grammar, generated by galop. lex(src) gives the
@@ -244,7 +272,7 @@ val rustLexerTemplate = `// Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
 use std::borrow::Cow;
 @SIMUSE@use std::fmt;
 use std::ops::Range;
-
+@HEADER@
 /// The token types of the @GRAMMAR@ grammar, numbered as ANTLR numbers them.
 #[allow(non_upper_case_globals)]
 pub mod token {
@@ -446,7 +474,11 @@ impl LexOptions {
     }
 }
 
-/// Tokens is a lexed input: the default-channel tokens a parser reads, ending
+`
+
+// rustLexerTail is the lexer module's token list and token loop, for a
+// grammar without code (see rustCodeTail for one with code).
+val rustLexerTail = `/// Tokens is a lexed input: the default-channel tokens a parser reads, ending
 /// with EOF; the other channels' tokens, in input order; and the errors.
 ///
 /// A program may change token types before parsing, as long as it keeps the

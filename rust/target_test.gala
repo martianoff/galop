@@ -154,15 +154,11 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](Name = "lexer", Input = "lexer grammar L;\nA : 'a' ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](Name = "parser", Input = "parser grammar P;\ns : A EOF ;\n", Expected = ArrayOf(noVocab)),
     Case[string, Array[string]](Name = "parser with tokenVocab", Input = "parser grammar P;\noptions { tokenVocab = L; }\ns : A EOF ;\n", Expected = EmptyArray[string]()),
-    Case[string, Array[string]](
-        Name = "lexer action",
-        Input = "lexer grammar L;\nA : 'a' {x} ;\n",
-        Expected = ArrayOf("galop does not support code in the Rust target (rule A) yet"),
-    ),
+    Case[string, Array[string]](Name = "lexer action", Input = "lexer grammar L;\nA : 'a' {x} ;\n", Expected = EmptyArray[string]()),
     Case[string, Array[string]](
         Name = "lexer members of a combined grammar",
         Input = "grammar G;\n@lexer::members { int x; }\n@members { int y; }\ns : ID EOF ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support code in the Rust target (@members) yet"),
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "parser action and predicate",
@@ -177,12 +173,77 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "parser and lexer code",
         Input = "grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ {y} ;\n",
-        Expected = ArrayOf("galop does not support code in the Rust target (rule s, rule ID) yet"),
+        Expected = ArrayOf("galop does not support code in the Rust target (rule s) yet"),
     ),
-    // The parser's named actions are left out, as by the native Java and Go
-    // parsers (see the Rust target in docs/DESIGN.md).
+    // The parser module leaves the parser's named actions out, as the native
+    // Java and Go parsers do (see the Rust target in docs/DESIGN.md); a
+    // combined grammar's unscoped ones reach its lexer (TestLexerCode).
     Case[string, Array[string]](Name = "parser members", Input = "grammar G;\n@members { int y; }\n@header { z }\ns : ID EOF ;\nID : [a-z]+ ;\n", Expected = EmptyArray[string]()),
 )
+
+// TestLexerCode checks the lexer of a grammar with code or a superclass:
+// Check accepts it, and the module has the Lexer the code runs in, with the
+// header after the imports, the struct members as its fields, the
+// superclass it derefs to, the actions and predicates as arms of its action
+// and sempred methods, the commands of a token with code as calls in
+// galop_act, and the members at the end. A combined grammar's superClass is its
+// parser's: its lexer has none, and a combined grammar's unscoped named
+// actions reach its lexer, as in ANTLR.
+func TestLexerCode(t T) T = RunCases[string, Array[string]](t,
+    (sub, src, want) => {
+        val (g, c) = grammartest.Compile(src)
+        val opts = codegen.Options(Defines = g.Options)
+        val code = generateWith(src, opts).V2.Fold((errs) => errs.MkString("\n"), (files) => files.Head().Content)
+        want.FoldLeft(Eq(sub, Target().Check(g, c, opts), EmptyArray[string]()), (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+    },
+    Case[string, Array[string]](
+        Name = "actions, predicates and members",
+        Input = "lexer grammar L;\n@header {use std::fmt::Write;}\n@structmembers {\nn: i32,\n}\n@members {fn twice(n: i32) -> i32 { 2 * n }}\n" +
+            "A : 'a' {self.n += 1;} -> type(B) ;\nB : {self.n > 0}? 'b' ;\nC : 'c' {} ;\n",
+        Expected = ArrayOf(
+            "use std::ops::Range;\n\nuse std::fmt::Write;\n",
+            "#[derive(Default)]\npub struct Lexer<'src> {\n    // galop is the state of the token loop.\n    galop: LexState<'src>,\n    n: i32,\n}\n",
+            "    fn galop_act(&mut self, id: i32) {\n        match id {\n            0 => self.set_type(1),\n            1 => self.action(0, 0),\n            2 => self.action(2, 1),\n",
+            "            (0, 0) => {\n                self.n += 1;\n            }\n",
+            "            (2, 1) => {}\n",
+            "            (1, 0) => self.n > 0,\n",
+            "\nfn twice(n: i32) -> i32 { 2 * n }\n",
+            "pub fn lex(src: &str) -> Tokens<'_> {\n    Lexer::new().lex_with(src, LexOptions::default())\n}\n",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "superclass",
+        Input = "lexer grammar L;\noptions { superClass = Base; }\nA : 'a' ;\n",
+        Expected = ArrayOf(
+            "    /// The grammar's superclass (its superClass option), which the lexer\n    /// derefs to.\n    pub base: Base,\n",
+            "impl std::ops::Deref for Lexer<'_> {\n    type Target = Base;\n",
+            "    // sempred is never called: the grammar has no predicates.\n",
+            "    // galop_act is never called: the grammar's rules run no actions.\n",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "simulator names its imports in full, so the header may import them",
+        Input = "lexer grammar L;\n@header {use std::collections::HashMap;}\nA : 'a' {} 'b' ;\n",
+        Expected = ArrayOf(
+            "use std::fmt;\nuse std::ops::Range;\n\nuse std::collections::HashMap;\n",
+            "    seen: std::collections::HashSet<Config>,\n",
+            "    ids: std::collections::HashMap<Vec<Config>, usize>,\n",
+        ),
+    ),
+    Case[string, Array[string]](
+        Name = "combined grammar",
+        Input = "grammar G;\noptions { superClass = P; }\n@members {const N: i32 = 1;}\ns : ID EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("pub struct Lexer<'src> {\n    // galop", "\nconst N: i32 = 1;\n"),
+    ),
+)
+
+// TestLexerWithoutCode checks that a lexer without code is generated as
+// before the Rust lexer ran code: no Lexer type, and lex runs the scan.
+func TestLexerWithoutCode(t T) T {
+    val code = codeOf("lexer grammar L;\nA : 'a' -> skip ;\nB : 'b' -> pushMode(M) ;\nmode M;\nC : 'c' -> popMode ;\n")
+    val t1 = IsFalse(t, strings.Contains(code, "pub struct Lexer"))
+    IsTrue(t1, strings.Contains(code, "            let m = scan(b, at, mode);\n"))
+}
 
 // TestShortfalls checks that the target warns of nothing it leaves out.
 func TestShortfalls(t T) T = RunCases[string, Array[string]](t,

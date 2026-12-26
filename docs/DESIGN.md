@@ -2499,9 +2499,11 @@ grammar's named actions: `@lexer::header` and `@lexer::members`, and in a
 lexer grammar, or for a combined grammar's lexer, the unscoped `@header` and
 `@members` too (ANTLR's `Grammar.defineAction` gives a combined grammar's
 lexer every named action of the grammar). Go also takes
-`@lexer::structmembers`, which ANTLR's Go target puts in the lexer's struct.
+`@lexer::structmembers`, which ANTLR's Go target puts in the lexer's struct,
+and so does Rust (see [lexer code in the Rust target](#lexer-code-in-the-rust-target)).
 galop generates them the way ANTLR 4.13.1's Go, Python3, TypeScript and Java
-targets do, in every flavor of every target: the code is pasted verbatim
+targets do, in every flavor of every target (Rust, which ANTLR has no
+target for, as its Go target does): the code is pasted verbatim
 into methods of the lexer, `action` and `sempred` dispatch on the rule as
 ANTLR's do, and a method per rule (`ID_action`, `ID_sempred`; in Go
 `Id_Action`, `Id_Sempred`) switches on the action's or predicate's index,
@@ -2565,40 +2567,44 @@ lexer of a grammar with code. The native
 flavors have no runtime; their lexer is a type with the members of ANTLR's
 lexer that make sense without one, named as ANTLR names its lexer class
 (`<Grammar>` for a lexer grammar, `<Grammar>Lexer` for a combined one; in Go
-`<Prefix>Lexer`), and the module's lex function lexes with a new one each
-time; a program that wants what the members keep makes one and calls its
-`Lex`/`lex` method (Java: `tokenize`, as `lex` is the class's static
-function). While a predicate runs, the input position, line and
+`<Prefix>Lexer`; in Rust `Lexer`, in the grammar's module), and the module's
+lex function lexes with a new one each time; a program that wants what the
+members keep makes one and calls its `Lex`/`lex` method (Java: `tokenize`,
+as `lex` is the class's static function). While a predicate runs, the input position, line and
 column are where it is met; while an action runs, as above. The members:
 
-| | Go `native` | Python `native` | TypeScript `native` | Java `native` |
-|---|---|---|---|---|
-| Text so far, or set | `GetText()`, `SetText(s)` | `text` (get/set) | `text` (get/set) | `getText()`, `setText(s)`, `_text` |
-| Type | `GetType()`, `SetType(t)` | `type`, `_type` | `type`, `_type` | `getType()`, `setType(t)`, `_type` |
-| Channel | `SetChannel(c)` | `_channel` | `_channel` | `getChannel()`, `setChannel(c)`, `_channel` |
-| Skip, more | `Skip()`, `More()` | `skip()`, `more()` | `skip()`, `more()` | `skip()`, `more()` |
-| Modes | `SetMode`, `PushMode`, `PopMode` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `setMode`, `getMode`, `getModeStack`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` |
-| Position | `GetLine()`, `GetCharPositionInLine()`, `GetCharIndex()` | `line`, `column`, `getCharIndex()` | `line`, `column`, `getCharIndex()` | `getLine()`, `getCharPositionInLine()` and their setters, `getCharIndex()` |
-| Token start | `TokenStartCharIndex`, `TokenStartLine`, `TokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartCharPositionInLine` |
-| Input | `GetInputStream()`: `LA`, `Index`, `Size`, `GetText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`, `getInputStream()`: `LA`, `index()`, `size()`, `getText(Interval)` |
-| Constants | the token types (`<Prefix><Token>`) | the class's: token types, modes, channels, `SKIP`, `MORE`, `HIDDEN`, ... | the class's statics: token types, modes, `EOF`, `SKIP`, `MORE`, `HIDDEN`, ... | the class's: token types, modes, channels, `EOF`, `SKIP`, `MORE`, `HIDDEN`, `DEFAULT_MODE`, ... |
+| | Go `native` | Python `native` | TypeScript `native` | Java `native` | Rust |
+|---|---|---|---|---|---|
+| Text so far, or set | `GetText()`, `SetText(s)` | `text` (get/set) | `text` (get/set) | `getText()`, `setText(s)`, `_text` | `text()`, `set_text(s)` |
+| Type | `GetType()`, `SetType(t)` | `type`, `_type` | `type`, `_type` | `getType()`, `setType(t)`, `_type` | `token_type()`, `set_type(t)` |
+| Channel | `SetChannel(c)` | `_channel` | `_channel` | `getChannel()`, `setChannel(c)`, `_channel` | `channel()`, `set_channel(c)` |
+| Skip, more | `Skip()`, `More()` | `skip()`, `more()` | `skip()`, `more()` | `skip()`, `more()` | `skip()`, `more()` |
+| Modes | `SetMode`, `PushMode`, `PopMode` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `setMode`, `getMode`, `getModeStack`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `mode`, `pushMode`, `popMode`, `_mode`, `_modeStack` | `mode()`, `set_mode(m)`, `push_mode(m)`, `pop_mode()`, `mode_stack()` |
+| Position | `GetLine()`, `GetCharPositionInLine()`, `GetCharIndex()` | `line`, `column`, `getCharIndex()` | `line`, `column`, `getCharIndex()` | `getLine()`, `getCharPositionInLine()` and their setters, `getCharIndex()` | `line()`, `column()`, `char_index()` |
+| Token start | `TokenStartCharIndex`, `TokenStartLine`, `TokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartColumn` | `_tokenStartCharIndex`, `_tokenStartLine`, `_tokenStartCharPositionInLine` | `token_start_char_index()`, `token_start_line()`, `token_start_column()` |
+| Input | `GetInputStream()`: `LA`, `Index`, `Size`, `GetText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`: `LA`, `index`, `size`, `getText` | `_input`, `getInputStream()`: `LA`, `index()`, `size()`, `getText(Interval)` | `input()`: `la(i)`, `index()`, `size()`, `text(start, stop)` |
+| Constants | the token types (`<Prefix><Token>`) | the class's: token types, modes, channels, `SKIP`, `MORE`, `HIDDEN`, ... | the class's statics: token types, modes, `EOF`, `SKIP`, `MORE`, `HIDDEN`, ... | the class's: token types, modes, channels, `EOF`, `SKIP`, `MORE`, `HIDDEN`, `DEFAULT_MODE`, ... | the module's: `token::X` (with `token::EOF`), `mode::X`, `channel::X` (with `channel::HIDDEN_CHANNEL`) |
 
 Positions count code points, as ANTLR's do. A text an action sets is the
 token's text in the native token arrays too (Go `Texts`/`HiddenTexts`,
-Python `texts`/`hidden_texts`, TypeScript and Java `texts`/`hiddenTexts`), and
+Python `texts`/`hidden_texts`, TypeScript and Java `texts`/`hiddenTexts`,
+Rust `texts`/`hidden_texts`), and
 `popMode` with no mode saved, from code or a command, ends lexing with the
 native lexers' located mode error, as a command's does.
 
 The differential tests generate a grammar with the same rules and its code
 in each language (`differential/actions`, `differential/python/PyActions.g4`,
-`differential/typescript/TsActions.g4`, `differential/java/JavaActions.g4`):
+`differential/typescript/TsActions.g4`, `differential/java/JavaActions.g4`,
+`differential/rust/RsActions.g4`):
 predicates on the column, on the
 text so far, on lookahead and on a flag the actions set; actions that change
 the type, text and channel, skip, and push and pop modes; actions met before
 the end, in a loop; predicates and actions in fragments; and a recursive
 fragment with a predicate matched on the ATN. Every flavor's tokens, errors
 and the log the actions write must be ANTLR's, on the inputs and mutants of
-them (Java: `javaactions_test` and `javaactions_native_test`).
+them (Java: `javaactions_test` and `javaactions_native_test`; Rust, which
+ANTLR has no target for: `rsactions_test`, whose reference is ANTLR's Go
+lexer of `differential/actions/Actions.g4`).
 
 What differs from ANTLR, each covered by a test:
 
@@ -2662,6 +2668,7 @@ target:
 | TypeScript `native` | the class extends `Base`, imported with `import Base from "./Base.js"` (ANTLR's has `'./Base'`; galop's modules import each other with the extension, so that Node.js runs them) | the default export of the module `Base`, constructed with no arguments |
 | Java `antlr` | `public class LGalopLexer extends Base`, with no import, as ANTLR's: `Base` is in the lexer's package, or qualified (`-DsuperClass=pkg.Base`), or imported in `@lexer::header` | a subclass of the runtime's `Lexer` with a constructor that takes a `CharStream` |
 | Java `native` | `public class LLexer extends Base`, named as above | a class with a constructor that takes no arguments |
+| Rust | the `Lexer` struct has a field `pub base: Base` and derefs to it (`Deref`, `DerefMut`) | a type that implements `Default`, named as the lexer's module names it (`Base`, `crate::base::Base`) |
 
 A superclass often overrides `NextToken`/`nextToken` (to insert tokens, or to
 track the last token) and calls the runtime's. So in the `antlr` flavors the
@@ -2699,12 +2706,18 @@ this)._input.LA(1)`, compiled with it: the members are the subclass's, and
 the input's type is a class nested in it. `differential/java`'s
 `PlSqlLexerMembers` is such a superclass, for grammars-v4's
 `PlSqlLexer.g4`, whose tokens `plsql_native_test` checks against ANTLR's.
+In Rust a struct has no superclass: the lexer holds its superclass as a
+field and derefs to it, so the code reaches the superclass's fields and
+methods as the lexer's (`self.count`), and a method that needs the lexer's
+members is written on the `Lexer` itself, in `@lexer::members`
+(`impl<'a> Lexer<'a> { ... }`).
 
 The differential tests (`differential/superclass`, `superclass_test` in
 `differential/python`, `superclass_test` and `superclass_antlr_test` in
-`differential/typescript`, and `javaactions_superclass_test`,
+`differential/typescript`, `javaactions_superclass_test`,
 `javaseek_superclass_test` and `javaactions_native_superclass_test` in
-`differential/java`) generate the actions
+`differential/java`, and `rsactions_superclass_test` in
+`differential/rust`) generate the actions
 grammars of the previous section with a `superClass` option. In the `antlr`
 flavors the superclass overrides `NextToken`/`nextToken` to insert a token
 before each newline and to record the lexer's text, line, column and token
@@ -4067,17 +4080,18 @@ direction control reaches the source.
 there is nothing to decode when the program starts. A lexer with rules past
 the DFA's rule-call depth matches them on the lexer ATN at run time (as the
 other targets do), filling a DFA as the input meets it: that DFA is
-per thread (`thread_local!` with a `RefCell`), so lexing takes no lock and
-any number of threads may lex at once; a thread's DFA grows with the input
-it has met. The generated code has no `unsafe` block (a unit test checks
-it).
+per thread (`thread_local!` with a `RefCell`; in a lexer with code, a
+`Cell` the match takes the DFA out of while it runs, so that code that
+lexes on the same thread gets a DFA of its own rather than a panic), so
+lexing takes no lock and any number of threads may lex at once; a thread's
+DFA grows with the input it has met. The generated code has no `unsafe`
+block (a unit test checks it).
 
-**What the target rejects.** Code is error 505, "galop does not support
-code in the Rust target (...) yet", naming each rule and named action, from
-`-check` too, until the stage that runs it: in the lexer, embedded actions
-and semantic predicates, the lexer's named actions and a lexer grammar's
-`superClass`; in parser rules, embedded actions and semantic predicates,
-arguments, return values, locals, `@init` and `@after`. The parser's named
+**What the target rejects.** Code in parser rules is error 505, "galop
+does not support code in the Rust target (...) yet", naming each rule, from
+`-check` too, until the stage that runs it: embedded actions and semantic
+predicates, arguments, return values, locals, `@init` and `@after`. The
+lexer runs its code (below). The parser's named
 actions (`@members`, `@header`) are left out, as by the native Java and Go
 parsers: they hold code for ANTLR's parser class, which the native parser
 does not have. A parser grammar needs the `tokenVocab` option, naming the
@@ -4110,6 +4124,112 @@ that stops at the first error and lexing from line 3, column 4.
 `api_test.rs` checks what ANTLR's lexer has no counterpart for.
 `//differential/rust:perfgate` is the Rust performance gate, against ANTLR's
 Go lexers and parsers (see [FUZZ_AND_PERF](FUZZ_AND_PERF.md#the-rust-gate)).
+
+#### Lexer code in the Rust target
+
+The Rust lexer of a grammar with lexer code (embedded actions and
+predicates in lexer rules, the lexer's named actions, or a lexer grammar's
+`superClass`) runs it, as the other native lexers do (see [actions and
+predicates in lexer rules](#actions-and-predicates-in-lexer-rules) and [a
+lexer's superclass](#a-lexers-superclass)); a grammar without any is
+generated byte for byte as before. ANTLR has no Rust target, so the layout
+is galop's, modelled on ANTLR's Go target, whose `@lexer::structmembers`
+it takes too:
+
+- **The `Lexer`.** The module has `pub struct Lexer<'src>`, which derives
+  `Default`: a private field with the token loop's state, then the
+  `@lexer::structmembers`, pasted as its fields (`pub log: Vec<String>,`).
+  `Lexer::new()` makes one with every field's `Default`, so each field's
+  type implements `Default`; a field that needs another first value gets it
+  from its type's `Default`, or from the superclass's. `lex(src)` and
+  `lex_with(src, opts)` lex with a new `Lexer`; a program that wants what
+  the fields keep makes one and calls its `lex`/`lex_with`, which lex one
+  input at a time, each from `opts.mode` with no saved modes, the fields as
+  the code left them. A `Lexer<'src>` keeps a borrow of the input it lexes,
+  as the members read it, so the inputs one `Lexer` lexes live as long as
+  it does; a program whose inputs live shorter makes a `Lexer` per input
+  and carries what it keeps from one to the next itself.
+- **The named actions.** `@lexer::header` follows the module's `use` lines
+  (`Cow`, `fmt` and `Range`, which it does not import again);
+  `@lexer::members` ends the module, at its top level, as Go's are: free
+  functions, types, and `impl<'a> Lexer<'a> { ... }` blocks for methods on
+  the lexer. The module's own private names are generic ones (`Pos`,
+  `Match`, `Config`, `Sim`, `part`, `accept`, `match_atn`, `SKIP`, `MORE`,
+  ...) that the members do not declare again, as in a Rust module, while
+  the `Lexer`'s own private methods start with `galop_`, as the Go
+  lexer's members do. In a lexer grammar the unscoped `@header` and
+  `@members` are the lexer's, and in a combined grammar they reach its
+  lexer too, as in ANTLR and the Go and Java native lexers: a combined
+  grammar whose unscoped named actions hold another language's code is
+  generated with that code in its Rust lexer, which then does not build.
+- **How the code borrows the lexer.** Each embedded action is an arm of
+  `fn action(&mut self, rule_index: usize, action_index: usize)`, each
+  predicate (an expression) an arm of `fn sempred(&mut self, rule_index:
+  usize, pred_index: usize) -> bool`, matched on (rule, index), numbered as
+  ANTLR numbers them; ANTLR's targets have a method per rule, which in Rust
+  would only add names. Both take the lexer as `&mut self`, as ANTLR's
+  predicates may change the lexer too, so the code reads and changes the
+  fields and calls the members through `self` (`self.depth += 1`,
+  `self.set_type(token::BANG)`). `text()` borrows the lexer: an action
+  that changes the lexer with it copies it first
+  (`self.set_text(self.text().to_lowercase())`, which two-phase borrows
+  allow, as they allow `self.log.push(note(self, "tag"))`).
+- **The members** are those of the table in [actions and predicates in
+  lexer rules](#actions-and-predicates-in-lexer-rules), named in Rust's
+  style. Token types and channels are `i32`, modes `usize`, as the module's
+  constants are; lines and columns `u32`, as a `Token`'s are; code-point
+  indexes `usize`. `input()` is a `CharStream` at the input position:
+  `la(i)` (`i: isize`, `token::EOF` past either end), `index()`, `size()`
+  and `text(start, stop)`, the code points `start` through `stop` as a
+  slice of the source. `set_text("")` sets an empty text, as ANTLR's Java
+  lexer does; ANTLR's Go runtime reads an empty text as none set.
+- **Texts.** `Tokens` of a lexer with code has `texts` and `hidden_texts`,
+  the texts the actions set, each with its token's index, in index order,
+  and its `text(i)` and `hidden_text(i)` read them first. So in such a
+  module they return `&str` borrowed from the `Tokens`, where a lexer
+  without code returns `&'src str`; the parser module reads them either
+  way.
+- **The superclass.** `superClass = Base` gives the `Lexer` a field `pub
+  base: Base` and `Deref`/`DerefMut` to it, so the code and the program
+  reach `Base`'s fields and methods as the lexer's (`lexer.count`).
+  `Base` implements `Default` and is named as the lexer's module names it
+  (`Base` from the `@lexer::header`, `crate::base::Base`). A method that
+  needs the lexer's members goes on the `Lexer`, in `@lexer::members`.
+- **Writing the code.** ANTLR's action lexer, and galop's, reads a quote as
+  the start of a character literal, so an action with one lifetime
+  (`impl Lexer<'_>`) ends the grammar with error 50. The code elides
+  lifetimes where Rust lets it (`fn note(lx: &Lexer, what: &str)`), and
+  writes them in pairs where it does not: `impl<'a> Lexer<'a>`, whose two
+  quotes the action lexer reads as one literal. The code is pasted as it is
+  written, with each line after the first indented to its place, so a
+  grammar whose code is laid out as rustfmt lays it out there gets a
+  lexer rustfmt leaves unchanged, as `RsActions.g4`'s.
+
+The scan evaluates predicates on the `Lexer` through the same decision
+trees as the other targets, and hands an accepted token with embedded
+actions to it, which runs them with the input where each was met. The
+lexer ATN simulator, when a token needs it, evaluates predicates and notes
+the places of embedded actions, and keeps no DFA edge whose closure did
+either. ANTLR keeps none whose closure evaluated a predicate, but keeps
+those whose closure met an embedded action, with the place where the
+action was first met; galop gives each token its own place, as its other
+lexers do (see `differential/actions/Actions.g4`). The superclass adds members only: there is no
+`emit` or token loop to override, and the input has no `seek`.
+
+`rsactions_test` checks the lexer of `differential/rust/RsActions.g4`, the
+rules of `differential/actions/Actions.g4` with its Go code written in
+Rust, against ANTLR's Go lexer of `Actions.g4`, on its inputs and mutants
+of them: the tokens (their texts ANTLR's, set or not), the errors, and the
+log the actions write, in the same format (`rustlex`'s `-code`). It
+generates the lexer with `-DlexerDepth=2`, so that the recursive fragment
+is matched on the ATN; `rsactions_superclass_test` generates it with its
+superclass, at the default depth. The code may read the line and column,
+so lexing from line 3, column 4 is not compared with the shifted run there.
+`code_api_test.rs` checks a `Lexer` that lexes two inputs and keeps its
+fields, the texts the actions set, the superclass the `Lexer` derefs to,
+and `popMode` with no saved mode from an action. The differences from
+ANTLR's lexer are those of the other targets (see [actions and predicates
+in lexer rules](#actions-and-predicates-in-lexer-rules)).
 
 #### The Rust parser
 

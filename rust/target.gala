@@ -99,18 +99,17 @@ func parserFile(in codegen.Input, opts codegen.Options) Array[codegen.OutputFile
         case _ => EmptyArray[codegen.OutputFile]()
     }
 
-// Check lists what Generate rejects: code, which the Rust target cannot run
-// yet: in the lexer (embedded actions, semantic predicates, the lexer's
-// named actions and a lexer grammar's superClass) and in parser rules
-// (embedded actions, semantic predicates, arguments, return values, locals,
-// @init and @after); what the lexer uses that galop's lexers do not
-// support (lexgen.Problems); a parser grammar without the tokenVocab
-// option; and names the parser module would declare twice (apiClashes).
+// Check lists what Generate rejects: code in parser rules (embedded
+// actions, semantic predicates, arguments, return values, locals, @init and
+// @after), which the Rust target cannot run yet; what the lexer uses that
+// galop's lexers do not support (lexgen.Problems); a parser grammar without
+// the tokenVocab option; and names the parser module would declare twice
+// (apiClashes). The lexer runs its code: embedded actions, semantic
+// predicates, its named actions and a lexer grammar's superClass.
 func (t rustTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
-    val lexerCode = c.Lexer.Map((l) => lexerCodeOf(g, l, opts)).GetOrElse(EmptyArray[string]())
-    val code = codeRules(g, c).Map((r) => "rule " + r).AppendAll(lexerCode)
+    val code = codeRules(g, c)
     if (code.NonEmpty()) {
-        return ArrayOf(diag.Unsupported.New(s"code in the Rust target (${code.MkString(", ")})").Message)
+        return ArrayOf(diag.Unsupported.New(s"code in the Rust target (${code.Map("rule " + _).MkString(", ")})").Message)
     }
     val clashes = if (c.Parser.IsDefined()) apiClashes(g, c, opts) else EmptyArray[string]()
     c.Lexer match {
@@ -136,25 +135,4 @@ func isCode(s atn.Step) bool = s match {
     case atn.RunAction(_, _) => true
     case atn.CheckPredicate(_, _) => true
     case _ => false
-}
-
-// lexerCodeOf names the code in the lexer that the Rust lexer cannot run
-// yet: the rules with embedded actions or semantic predicates, the named
-// actions ANTLR gives only the lexer (those scoped to it, and a lexer
-// grammar's), and a lexer grammar's superClass option.
-func lexerCodeOf(g g4.Grammar, lexer atn.ATN, opts codegen.Options) Array[string] {
-    val rules = lexer.States.FlatMap((st) => st.Out.Collect({
-        case atn.Predicate(_, rule, _) => "rule " + lexer.RuleNames.Get(rule)
-        case atn.Action(_, rule, _) => "rule " + lexer.RuleNames.Get(rule)
-    })).Distinct()
-    val lexerOnly = g.Kind match {
-        case g4.LexerOnly() => true
-        case _ => false
-    }
-    val named = g.Actions.Filter((a) => lexerOnly || a.Scope.Exists(_ == "lexer")).Map((a) => "@" + a.Name).Distinct()
-    val superClass = lexgen.LexerSuperClass(g, opts) match {
-        case Some(base) => ArrayOf("superClass " + base)
-        case None() => EmptyArray[string]()
-    }
-    rules.AppendAll(named).AppendAll(superClass)
 }
