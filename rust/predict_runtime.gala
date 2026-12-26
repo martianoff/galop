@@ -40,10 +40,11 @@ val predictTemplate = `
         full: HashMap<Vec<i32>, usize>,
         full_seen: HashSet<Vec<i32>>,
         full_states: Vec<FullState>,
+        fresh: HashMap<Vec<i32>, i32>,
     }
 
     // FULL_MAX bounds the full-context automata a thread keeps (see
-    // Predictor::full).
+    // Predictor::full), and the replay's fallbacks (see Predictor::fresh_alt).
     const FULL_MAX: usize = 4096;
 
     impl Cache {
@@ -54,6 +55,7 @@ val predictTemplate = `
                 full: HashMap::new(),
                 full_seen: HashSet::new(),
                 full_states: Vec::new(),
+                fresh: HashMap::new(),
             }
         }
     }
@@ -726,7 +728,7 @@ val predictTemplate = `
     // replay reports what ANTLR reports parsing the tokens afresh: it notes,
     // in fresh, the state and token it first reached each DFA state from, and
     // at a fallback builds the configurations again along those edges, as a
-    // DFA built by this parse alone holds them (see fresh_items).
+    // DFA built by this parse alone holds them (see fresh_alt).
     //
     // With sll set (an SLL pass, see parse), an SLL conflict takes the
     // smallest alternative left instead of predicting with full context, as
@@ -795,8 +797,7 @@ val predictTemplate = `
                 }
                 if next == ERROR {
                     let alt = if self.fresh.is_some() {
-                        let items = self.fresh_items(d, s);
-                        finished_entry_rule(&self.cache.cx, &items)
+                        self.fresh_alt(d, s)
                     } else {
                         finished_entry_rule(
                             &self.cache.cx,
@@ -834,11 +835,15 @@ val predictTemplate = `
             }
         }
 
-        // fresh_items is the configurations of DFA state s of decision d as
-        // a DFA built by this replay alone holds them: a start state's, which
+        // fresh_alt is the alternative prediction falls back on at DFA state
+        // s of decision d in a replay, from the configurations of s as a DFA
+        // built by this replay alone holds them: a start state's, which
         // depend on nothing else, or those of the state the replay first
-        // reached s from, built again, moved over the token it read.
-        fn fresh_items(&mut self, d: usize, s: u32) -> Vec<Config> {
+        // reached s from, built again, moved over the token it read. They
+        // are a function of the start state and the tokens and precedences
+        // along that path, so Cache::fresh keeps the alternative by those
+        // (at most FULL_MAX, emptied when full).
+        fn fresh_alt(&mut self, d: usize, s: u32) -> i32 {
             let mut path = Vec::new();
             let mut at = s;
             if let Some(fresh) = &self.fresh {
@@ -847,14 +852,27 @@ val predictTemplate = `
                     at = from.state;
                 }
             }
+            let mut key = Vec::with_capacity(2 + 2 * path.len());
+            key.extend([d as i32, at as i32]);
+            for from in path.iter().rev() {
+                key.extend([from.token, from.prec]);
+            }
             let cache = &mut *self.cache;
+            if let Some(&alt) = cache.fresh.get(&key) {
+                return alt;
+            }
             let mut items = cache.dfas[d].states[at as usize].items.clone();
             for from in path.iter().rev() {
                 let pr = Pred::new(d, from.prec);
                 items = reach(&mut cache.cx, &pr, &items, from.token, false)
                     .map_or_else(Vec::new, |r| r.items);
             }
-            items
+            let alt = finished_entry_rule(&cache.cx, &items);
+            if cache.fresh.len() >= FULL_MAX {
+                cache.fresh.clear();
+            }
+            cache.fresh.insert(key, alt);
+            alt
         }
 
         // full is ANTLR's execATNWithFullContext, from the parser's call

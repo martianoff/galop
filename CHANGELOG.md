@@ -19,6 +19,10 @@ lists every merged pull request.
   and the GALA corpus, and the Rust performance gate times it on mutants of
   SigNoz's expressions (`parse-signoz-errors`) (see
   [design](docs/DESIGN.md#the-rust-parser)).
+- **Changed:** a failed parse in Rust finds its first error about twice as
+  fast: the alternative ANTLR's prediction falls back on in a fresh
+  process, which the error replay built again at each fallback, is cached
+  by the path that reached it.
 - **Fixed:** the native TypeScript and Python parsers of a grammar with
   predicates no longer grow without bound in full-context prediction: the
   set of call stacks whose prediction collects a predicate holds at most

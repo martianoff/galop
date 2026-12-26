@@ -4206,9 +4206,17 @@ or a failed sync at an optional block holds the error, which the next
 error check reports, a later failure replaces and a successful prediction
 clears; and when full-context prediction fails, the error names only the
 decision's first token and is reported there, where ANTLR's Java runtime
-reports it at the token where prediction failed. Tokens that do not end
-with EOF are `NoEof`; `Internal` is a failed parse where the replay found
-no error, a bug in galop.
+reports it at the token where prediction failed. The replay predicts over
+the DFAs every parse shares; where no alternative is viable, the
+alternative prediction falls back on depends on what built the DFA state,
+so the replay builds that state's configurations again along the path it
+first reached the state by, as a DFA built by this parse alone holds them
+(as the TypeScript parser does, above). That fallback is a function of the
+decision, the start state and the tokens and precedences along the path,
+and the thread's cache keeps it by those, so a later parse that falls back
+along the same path reads it instead of building the configurations again.
+Tokens that do not end with EOF are `NoEof`; `Internal` is a failed parse
+where the replay found no error, a bug in galop.
 
 **What is frozen** for 1.0, by the reasoning of the lexer's API:
 
