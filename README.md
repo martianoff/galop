@@ -273,7 +273,7 @@ reports there:
 
 | Lex + parse, recovering | ANTLR 4.13 (Go), SLL, warm | galop (Rust), warm | ANTLR 4.13 (Go), SLL, fresh process | galop (Rust), fresh process |
 |---|---:|---:|---:|---:|
-| SigNoz filter expressions with errors (131 inputs, 5 KB) | 5.19 ms | 1.28 ms (4.1×) | 11.5 ms | 2.91 ms (3.9×) |
+| SigNoz filter expressions with errors (131 inputs, 5 KB) | 3.52 ms | 0.85 ms (4.2×) | 9.40 ms | 2.13 ms (4.4×) |
 
 **A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
 2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
