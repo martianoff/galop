@@ -3916,6 +3916,193 @@ static fields, with the same values, and its public methods. One of them,
   only the error strategy reads; galop's prediction fills neither them nor
   `CalcParser`'s.
 
+### The Rust target
+
+`-Dlanguage=Rust` (`rust/`, and `lexgen/native_rust.gala` for the lexer)
+writes the native flavor only: ANTLR has no maintained Rust runtime to build
+an `antlr` flavor on. It comes in stages, each checked against ANTLR's Go
+runtime (the reference the other native targets share) before the next: the
+lexer (done), the native parser with its tree, typed API, listener and
+visitor, error recovery, code in grammars, the prediction speedups of the Go
+target, each with a performance gate from the start.
+
+```mermaid
+flowchart LR
+    G[grammar .g4] --> L[lexgen: DFA and lexer ATN]
+    L --> LX["&lt;grammar&gt;_lexer.rs: lex(src) → Tokens"]
+    LX --> C["the user's crate: mod, include! or a Bazel rust_library"]
+    LX -. later stages .-> PX["&lt;grammar&gt;_parser.rs"]
+```
+
+**The module.** A lexer or combined grammar gets one file,
+`<grammar>_lexer.rs`: the grammar's name in lower case and `_lexer`,
+without a lexer grammar's own trailing `Lexer` (`calc_lexer.rs` for
+`grammar Calc;` and for `lexer grammar CalcLexer;`), as ANTLR's Go target
+names its lexer file. It needs only `std`, so there is no runtime crate to
+version alongside it. A Rust module's path is where the crate declares it,
+so `-package` does not apply; the usage text says the Rust target ignores
+it. The file has no inner attributes (`#![...]`) and no `//!` comments, so
+a crate can use it in any of three ways:
+
+- check it in and declare it, `pub mod calc_lexer;`;
+- generate it from a `build.rs` into `OUT_DIR` and include it,
+  `pub mod calc_lexer { include!(concat!(env!("OUT_DIR"), "/calc_lexer.rs")); }`;
+- with Bazel and rules_rust, make it a crate of its own: a `rust_library`
+  whose `crate_root` is the genrule's output (as `//differential/rust`
+  does).
+
+In a library the module is `pub`, and every item it declares is used. A
+binary that uses part of the API declares it `#[allow(dead_code)] mod
+calc_lexer;`, as for any generated module.
+
+**The API.** Names follow ANTLR's where ANTLR has them:
+
+- `pub mod token` holds a `pub const NAME: i32` per token type, numbered as
+  ANTLR numbers them, `EOF` (-1) first, a literal's text in a comment;
+  `pub mod channel` holds `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL` and the
+  `channels {}` names from 2; `pub mod mode` holds `DEFAULT_MODE` and the
+  other modes, as `usize`. Grammar names keep their case
+  (`#[allow(non_upper_case_globals)]`); one that is a Rust keyword, or a
+  channel named `DEFAULT_CHANNEL` or `HIDDEN_CHANNEL`, gets a trailing `_`
+  (`Self_`, `type_`).
+- `LITERAL_NAMES` and `SYMBOLIC_NAMES` are `[&str; N]` indexed by type, as
+  ANTLR's Go lexer lists them, and `token_name(kind) -> &'static str` is how
+  ANTLR names a type in messages: its literal name, else its symbolic name,
+  `<EOF>` for EOF and `<INVALID>` for a type the grammar does not define. As
+  the native Python module does, the module declares every token type of
+  the grammar, the parser's `tokens {}` names included, since the parser
+  will share them: ANTLR's Go lexer has no names past its own types.
+- `lex(src: &str) -> Tokens<'_>` lexes from line 1, column 0, in the default
+  mode, going on past errors; `lex_with(src, opts)` takes `LexOptions`: the
+  line and column the text starts at (text cut from a larger input), the
+  mode to start in (it panics on a mode the lexer does not have), and
+  `stop_at_error`.
+- `Tokens` holds `src`, `tokens` (the default-channel tokens, ending with
+  EOF), `hidden` (the other channels' tokens, each a `HiddenToken` with its
+  `channel` and `next`, the index of the default-channel token after it),
+  `errors` and `stopped`. `text(i)`, `hidden_text(i)` and
+  `hidden_before(i)` (the comments in front of token `i`, by binary search)
+  read them.
+- A `Token` is 20 bytes, `Copy`: `kind`, the byte span `start..end` of its
+  text (`span()`, and `text(src)`, `<EOF>` for an empty EOF), and the
+  `line` (from 1) and `column` (in code points, from 0) ANTLR gives it.
+- A `LexError` has a `kind` (`LexErrorKind`), the `line` and `column`, the
+  `message` and `token_index`, the index in `tokens` of the token a parser
+  reads when ANTLR reports it. `Display` writes ANTLR's console line,
+  `line L:C message`, and it is a `std::error::Error`.
+
+A `more` token that runs into the end of the input becomes ANTLR's EOF token
+with that token's text, as in every target. A token recognition error has
+ANTLR's Go runtime's message (`token recognition error at: '...'`, the text
+not escaped), and lexing goes on past it exactly as ANTLR's lexer does,
+unless `stop_at_error` is set: then the tokens end with an EOF where it
+starts, it is the only error, and `stopped` is set. A token whose `popMode`
+finds no saved mode, where ANTLR's lexer panics with "Empty Stack", ends
+lexing with a located `PopModeWithNoSavedMode` error (`popMode with no
+saved mode at: '<text>'`), an EOF where the token starts and `stopped` set,
+as the Go native lexer does: a panic on input text is no way to report it.
+
+**Positions are `u32`.** A token's offsets, line and column are `u32`s, so
+a `Token` is 20 bytes rather than 32 on a 64-bit machine, which halves the
+memory a large input's tokens take. An input whose positions could pass
+`u32::MAX` must never get wrong positions or a panic: `lex_with` checks,
+before lexing, that the input's length in bytes plus the larger of the
+starting line and column is at most `u32::MAX` (every offset, line and
+column the lexer reaches is at most that), and otherwise lexes nothing:
+`errors` holds one located `InputTooLarge` error (`input too large: N bytes
+from line L, column C pass the tokens' 32-bit positions`) at the start, the
+tokens are an EOF there, and `stopped` is set. Positions inside the lexer
+are `usize`, so the check holds on 32-bit targets too. The API test builds
+the boundary cheaply: two bytes from line `u32::MAX - 2` lex, the last EOF
+on line `u32::MAX`; from line `u32::MAX - 1` they are `InputTooLarge`, and
+the same for the column.
+
+**What is frozen.** The API above is the 1.0 contract, and Rust makes
+adding to a type a breaking change unless the type says otherwise:
+
+- `Token` and `HiddenToken` are plain `Copy` structs with `pub` fields, and
+  frozen: a token is its type, span and position, and a hidden token that
+  and its channel and place. What later stages add (a parser's view of a
+  token, texts that lexer actions set) goes in `Tokens`, not in a token, so
+  a program can build and match tokens freely.
+- `LexErrorKind` is `#[non_exhaustive]`: lexer code adds kinds of error
+  (and the parser's error enums will be too).
+- `LexError`, `Tokens` and `LexOptions` are `#[non_exhaustive]` structs
+  with `pub` fields: a program reads every field, but only the lexer makes
+  one, so a later field (an error's byte offset, the texts lexer actions
+  set, a new option) is not a breaking change. `LexOptions` has `Default`
+  and `#[must_use]` setters (`LexOptions::default().line(3).stop_at_error(true)`),
+  so a program never needs its fields to make one.
+
+`#[non_exhaustive]` binds only other crates, and the generated module is in
+the program's own crate, so there rustc does not stop a struct literal or a
+`match` without a wildcard arm. The promise covers programs that make
+`LexOptions` with `Default` and its setters and match `LexErrorKind` with a
+`_` arm; one that does otherwise may need a change when a later release
+adds a field or a kind. A program that keeps the lexer in a crate of its own
+(the Bazel way above) gets the compiler's check.
+
+**Toolchain.** The code is edition 2021, and its minimum supported Rust
+version is 1.70 (June 2023): it needs nothing newer, and CI builds every
+lexer `//differential/rust` generates, and the API test, with Cargo and
+Rust 1.70 (`.github/scripts/rust-msrv.sh`), each lexer included into a
+module of one crate. Raising it will be a breaking change in the CHANGELOG.
+Bazel builds the lexers with the latest stable Rust (1.101 in
+`MODULE.bazel`), where `cargo clippy` at its default lint level passes with
+no warning (`rust_clippy` targets, which rules_rust builds with
+`-Dwarnings`, so `bazel test //...` fails on a lint) and `rustfmt` leaves
+each file unchanged (each lexer's test runs `rustfmt --check`): the emitter
+writes the code as rustfmt lays it out, arrays included
+(`lexgen.RustArray`: on one line when the elements take at most 60 columns,
+on the next when only that fits, else one element to a line, or packed into
+lines of at most 99 columns when every element takes at most 10). Strings
+escape every code point outside printable ASCII (`\u{202e}`), so no text
+direction control reaches the source.
+
+**No `unsafe`, no lock.** The tables are `static` arrays read in place;
+there is nothing to decode when the program starts. A lexer with rules past
+the DFA's rule-call depth matches them on the lexer ATN at run time (as the
+other targets do), filling a DFA as the input meets it: that DFA is
+per thread (`thread_local!` with a `RefCell`), so lexing takes no lock and
+any number of threads may lex at once; a thread's DFA grows with the input
+it has met. The generated code has no `unsafe` block (a unit test checks
+it).
+
+**What the target rejects.** A grammar without lexer rules (a parser
+grammar) is error 505, and a combined grammar gets its lexer with warning
+509, "no parser for G: the Rust target writes only lexers so far", from
+`-check` too, until the parser stage. Code in the lexer (embedded actions
+and semantic predicates, the lexer's named actions, a lexer grammar's
+`superClass`) is error 505, naming each, until the stage that runs it.
+
+**Differences** from ANTLR's Go lexer, each covered by a test:
+
+- Spans are byte offsets into the `&str`, so `&src[t.span()]` is a token's
+  text, where ANTLR's start and stop are code-point indexes; lines and
+  columns count code points as ANTLR's do. The differential test checks
+  that each span, as code points, is ANTLR's.
+- The input is a `&str`, valid UTF-8 by construction, where ANTLR's Go
+  input stream reads an invalid byte as U+FFFD. The differential test
+  leaves out inputs that are not valid UTF-8.
+- `popMode` with no saved mode and input too large for `u32` positions are
+  located errors that stop lexing (above); ANTLR's lexer panics on the
+  first and has no second.
+- The vocabulary holds the parser's `tokens {}` names past ANTLR's lexer's
+  types (above).
+
+It is checked against ANTLR 4.13.1's Go lexers on ANTLR's Go runtime by
+`//differential/rust` (`rustlex.Check`, over a `dump` program per lexer):
+the lexers of the corpus grammars and the test grammars on galop-sample's
+sentences, the sentences joined, and mutants of them, the lexer grammars on
+their inputs, and `gala.g4` on the GALA corpus: every token (type, channel,
+text, line, column, span), every error with its message, position and token
+index, the vocabulary and `token_name`, and against the same run, lexing
+that stops at the first error and lexing from line 3, column 4.
+`api_test.rs` checks what ANTLR's lexer has no counterpart for.
+`//differential/rust:perfgate` is the Rust performance gate, against ANTLR's
+Go lexers (see [FUZZ_AND_PERF](FUZZ_AND_PERF.md#the-rust-gate)). Checking
+against antlr4rust, where it runs, comes with the parser.
+
 ## Code generation (`codegen`, `golang`)
 
 `codegen.Target` (in `codegen/target.gala`) is the extension point for languages:

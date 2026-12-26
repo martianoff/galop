@@ -22,7 +22,7 @@ ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
 > **Status: early development.** galop generates Go, Python and TypeScript
-> lexers and parsers, and Java lexers and parsers, that produce exactly ANTLR's tokens and
+> lexers and parsers, Java lexers and parsers, and Rust lexers, that produce exactly ANTLR's tokens and
 > trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
 > the whole GALA source
 > corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
@@ -238,6 +238,21 @@ file being typed: cut off, a bracket left open or removed, a line half written) 
 18,000 mutants of six test grammars, it reports every error ANTLR reports, in
 order, and builds the error-recovered tree ANTLR builds, more than 10 times faster.
 
+In Rust, the native lexers (the Rust target writes no parser yet) against
+ANTLR 4.13's Go lexers for the same grammars, which run at their fastest (no
+error listener, the DFA cache shared as ANTLR shares it): warm (the median of
+seven rounds, after a second of passes) and in a fresh process (one pass, the
+median of seven processes). These are the Rust performance gate's CI measures
+(ubuntu-latest, one run, as its baseline holds them), from
+`bazel run //differential/rust:perfgate`; the cell in parentheses is how many
+times faster than ANTLR's lexer galop's is:
+
+| Lex | ANTLR 4.13 (Go), warm | galop (Rust), warm | ANTLR 4.13 (Go), fresh process | galop (Rust), fresh process |
+|---|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 1.73 ms | 0.15 ms (12×) | 5.3 ms | 0.21 ms (25×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 5.03 ms | 0.38 ms (13×) | 8.4 ms | 0.51 ms (16×) |
+| GALA compiler corpus, every third file (241 inputs, 560 KB) | 24.7 ms | 2.72 ms (9.1×) | 27.6 ms | 2.93 ms (9.4×) |
+
 **A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
 2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
 the lexer matches with the ATN, caching what it learns in a runtime DFA as
@@ -354,7 +369,7 @@ usage: galop [options] grammar.g4...
  -no-listener        don't generate parse tree listener
  -visitor            generate parse tree visitor
  -no-visitor         don't generate parse tree visitor (default)
- -package ___        specify a package/namespace for the generated code
+ -package ___        specify a package/namespace for the generated code (the Rust target ignores it: a crate places its modules)
  -depend             generate file dependencies
  -D<option>=value    set/override a grammar-level option
  -Werror             treat warnings as errors
@@ -459,6 +474,17 @@ galop options:
   [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs); for a
   grammar with code in its parser rules, the parser class is ANTLR's
   parser, unchanged, which runs the code itself, at ANTLR's speed.
+- **Rust.** `-Dlanguage=Rust` writes the native flavor's lexer so far:
+  `<grammar>_lexer.rs` (`calc_lexer.rs`), a module that needs only `std`,
+  whose `lex(src)` gives the tokens ANTLR's lexer gives, with byte spans
+  into the `&str`, its token recognition errors included. Any number of
+  threads may lex at once, with no `unsafe` code and no lock. It builds with
+  Rust 1.70 and later, passes `cargo clippy` with no warning, and `rustfmt`
+  leaves it unchanged. A crate declares it as a module (`pub mod
+  calc_lexer;`) or includes it from `build.rs`'s output; `-package` does not
+  apply. The parser comes next; until then a combined grammar gets its lexer
+  with a warning, and a grammar without lexer rules or with code in its
+  lexer is an error (see [design](docs/DESIGN.md#the-rust-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.
@@ -1064,6 +1090,7 @@ bazel run //differential/python:perfgate         # the same gate on the Python p
 bazel run -c opt //differential/typescript:bench  # the TypeScript timing table
 bazel run //differential/typescript:perfgate     # the same gate on the TypeScript parsers
 bazel run //differential/java:perfgate           # the same gate on the Java lexers
+bazel run //differential/rust:perfgate           # the same gate on the Rust lexers
 ```
 
 ## License

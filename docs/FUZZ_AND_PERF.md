@@ -10,8 +10,9 @@ Both run on `gala.g4` in the [differential harness](../differential/README.md),
 and the performance gate also on Milvus's filter expressions (Milvus's `Plan.g4`,
 whose expression rule is left-recursive), on openCypher queries (openCypher's
 `Cypher.g4`) and on the inputs listed below. The [Python gate](#the-python-gate), the
-[TypeScript gate](#the-typescript-gate) and the [Java gate](#the-java-gate) hold
-galop's Python, TypeScript and Java parsers to the same rules. The input generator works for any grammar
+[TypeScript gate](#the-typescript-gate), the [Java gate](#the-java-gate) and the
+[Rust gate](#the-rust-gate) hold
+galop's Python, TypeScript and Java parsers and its Rust lexers to the same rules. The input generator works for any grammar
 galop accepts.
 
 ```mermaid
@@ -854,6 +855,54 @@ numbers are in the `perf` artifact (`perf-java.json`).
 bazel run //differential/java:perfgate                   # report against the baseline
 bazel run //differential/java:perfgate -- --enforce=true # exit 1 on a regression
 bazel run //differential/java:perfgate -- --update=differential/perf/java_baseline.json
+```
+
+Both kinds of number are set from CI runs (ubuntu-latest), as the baseline's note
+says.
+
+## The Rust gate
+
+`bazel run //differential/rust:perfgate` measures galop's Rust lexers against
+ANTLR's Go lexers (ANTLR 4.13.1's generated code on its Go runtime: ANTLR has
+no maintained Rust runtime) at their fastest: ANTLR's `NextToken` loop with no
+error listener, its DFA cache shared by every lexer of the process as ANTLR
+shares it. The Rust lexers are compiled as a Cargo release build compiles
+them (`-Copt-level=3`, no debug assertions or overflow checks), whatever
+Bazel's compilation mode. The parser stages of the Rust target add their
+workloads as they land. The inputs are the Java gate's:
+
+- **signoz:** SigNoz's filter expressions, with SigNoz's `FilterQuery.g4`;
+- **signoz-1k:** the same expressions joined with `OR` into 100 queries of
+  about 1 KB;
+- **gala:** every third file of the GALA corpus.
+
+The gate (`perfgate/main.go`) times ANTLR's lexer in its own process and the
+Rust lexer in a `bench` program it starts and drives (`bench.rs`), one sample
+of each in turn per round. It writes a report in the Go gate's format, and
+`//differential/cmd/perfjudge` judges it against
+[`differential/perf/rust_baseline.json`](../differential/perf/rust_baseline.json)
+with the [rules](#the-baselines-rules) the other gates use.
+
+- **Ratios, within 40%:** `<input>/w1/warm/native-vs-antlr`, galop's warm time
+  over ANTLR's in the same round, after a second of passes of each (the median
+  over seven rounds of each round's ratio, each sample at least 50 ms). An
+  input with a ratio worse than its baseline is timed again, and judged on the
+  better of the two. `<input>/w1/cold/native-vs-antlr` is one pass in a fresh
+  process, ANTLR's ATN deserialization and the Rust lexer's first use
+  included, galop's median over ANTLR's, of seven processes each.
+- **Counters, exact:** `native/<input>/bytes-per-pass`, the bytes galop's
+  lexer allocates in one warm pass, counted by the `bench` program's
+  allocator. Rust frees memory when it is dropped, so the count is the same on
+  every machine and run.
+
+CI runs it in the `performance gate` job after the Java gate, enforcing, under
+its own time budget (10 minutes): a cold cache skips it with a notice. Its
+numbers are in the `perf` artifact (`perf-rust.json`).
+
+```sh
+bazel run //differential/rust:perfgate               # report against the baseline
+bazel run //differential/rust:perfgate -- -enforce   # exit 1 on a regression
+bazel run //differential/rust:perfgate -- -update=differential/perf/rust_baseline.json
 ```
 
 Both kinds of number are set from CI runs (ubuntu-latest), as the baseline's note

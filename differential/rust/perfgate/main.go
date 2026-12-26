@@ -1,0 +1,359 @@
+// Command perfgate is the Rust performance gate: it times galop's Rust lexers
+// against ANTLR 4.13.1's Go lexers for the same grammars, and has perfjudge
+// judge the numbers against differential/perf/rust_baseline.json, with the
+// rules of the other gates (see docs/FUZZ_AND_PERF.md).
+//
+// Usage: perfgate -judge=<perfjudge> -baseline=<file> [-json=<file>]
+// [-update=<path>] [-enforce] [-rounds=N] -workload=<w>..., each workload
+// four comma-separated fields: its name, the ANTLR lexer (a key of lexers),
+// the Rust lexer's bench program (bench.rs, by runfiles location) and the
+// inputs:
+// "json:<rloc>" (a JSON array of strings), "join:<bytes>:<n>:<rloc>" (n
+// inputs of about that many bytes joined from them with OR) or
+// "nth:<n>:<rloc>" (every nth file of a corpus manifest).
+//
+// ANTLR's lexer runs at its fastest: its NextToken loop with no error
+// listener, its DFA cache shared by every lexer of the process as ANTLR
+// shares it. galop's runs lex.
+//
+//   - Ratio "<name>/w1/warm/native-vs-antlr": galop's warm time over ANTLR's
+//     in the same round, the median over rounds, after a second of passes
+//     each; a sample lasts at least 50 ms. A workload whose ratio is worse
+//     than the baseline is timed again, and judged on the better of the two.
+//   - Ratio "<name>/w1/cold/native-vs-antlr": one pass in a fresh process
+//     (ANTLR's ATN deserialization and the Rust lexer's first use included),
+//     galop over ANTLR, the medians of seven processes each.
+//   - Counter "native/<name>/bytes-per-pass": the bytes galop's lexer
+//     allocates in one warm pass, counted by the bench program's allocator.
+//     It does not depend on the machine's speed or load.
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/antlr4-go/antlr/v4"
+
+	"github.com/martianoff/galop/differential/corpus"
+	"github.com/martianoff/galop/differential/perf"
+	filterquery "github.com/martianoff/galop/differential/rust/filterquery/antlr"
+	gala "github.com/martianoff/galop/differential/rust/gala/antlr"
+)
+
+// lexers are ANTLR's lexers the workloads name.
+var lexers = map[string]func(antlr.CharStream) antlr.Lexer{
+	"filterquery": filterquery.NewLexer,
+	"gala":        gala.NewLexer,
+}
+
+var (
+	judge    = flag.String("judge", "", "perfjudge (runfiles location)")
+	baseline = flag.String("baseline", "", "baseline file (runfiles location or path)")
+	jsonOut  = flag.String("json", "", "also write the report here")
+	update   = flag.String("update", "", "write the report as the baseline to this path (relative to the workspace)")
+	enforce  = flag.Bool("enforce", false, "exit 1 when a number regresses or is missing (default: report only)")
+	rounds   = flag.Int("rounds", 7, "warm samples per engine")
+	cold     = flag.String("cold", "", "internal: time one pass of this ANTLR lexer over -cold_inputs in this fresh process")
+	coldIn   = flag.String("cold_inputs", "", "internal: the inputs of -cold")
+)
+
+// workloads are the -workload flags, each name,lexer,bench,inputs. A flag
+// rather than positional arguments, so that flags bazel run appends after
+// the BUILD file's arguments are still parsed.
+var workloads [][]string
+
+func init() {
+	flag.Func("workload", "a workload: name,lexer,bench,inputs (repeatable)", func(v string) error {
+		f := strings.Split(v, ",")
+		if len(f) != 4 {
+			return fmt.Errorf("a workload has four comma-separated fields, got %q", v)
+		}
+		workloads = append(workloads, f)
+		return nil
+	})
+}
+
+const (
+	sample   = 50 * time.Millisecond
+	coldRuns = 7
+)
+
+func main() {
+	flag.Parse()
+	if *cold != "" {
+		texts, err := corpus.FromSamples(*coldIn)
+		check(err)
+		srcs := make([]string, len(texts))
+		for i, f := range texts {
+			srcs[i] = f.Src
+		}
+		t0 := time.Now()
+		pass(lexers[*cold], srcs)
+		fmt.Println(ms(time.Since(t0)))
+		return
+	}
+	os.Exit(run())
+}
+
+func run() int {
+	if flag.NArg() != 0 || len(workloads) == 0 {
+		check(fmt.Errorf("want one or more -workload flags and no arguments, got %d workloads and arguments %q", len(workloads), flag.Args()))
+	}
+	b, err := perf.ReadBaseline(corpus.Locate(*baseline))
+	check(err)
+	r := perf.Report{Counters: map[string]int64{}, Ratios: map[string]float64{}, Info: map[string]float64{}}
+	dir, err := os.MkdirTemp("", "perfgate-rust-")
+	check(err)
+	defer os.RemoveAll(dir)
+	for _, wl := range workloads {
+		name, key, bench, spec := wl[0], wl[1], corpus.Locate(wl[2]), wl[3]
+		newLexer, ok := lexers[key]
+		if !ok {
+			check(fmt.Errorf("no ANTLR lexer %q", key))
+		}
+		texts, err := inputs(spec)
+		check(err)
+		file := filepath.Join(dir, name+".txt")
+		check(corpus.WriteSamples(file, texts))
+		fmt.Fprintf(os.Stderr, "%s: %d inputs, %d bytes\n", name, len(texts), bytes(texts))
+		r.Counters["native/"+name+"/files"] = int64(len(texts))
+
+		w := startBench(bench, file)
+		warmName := name + "/w1/warm/native-vs-antlr"
+		ratio, antlrMs, nativeMs := warm(newLexer, w, texts)
+		if want, ok := b.Ratios[warmName]; ok && ratio > want {
+			again, a2, n2 := warm(newLexer, w, texts)
+			if again < ratio {
+				ratio, antlrMs, nativeMs = again, a2, n2
+			}
+		}
+		r.Ratios[warmName] = ratio
+		r.Info[name+"/w1/warm/antlr-ms"] = antlrMs
+		r.Info[name+"/w1/warm/native-ms"] = nativeMs
+		allocs := make([]float64, 7)
+		for k := range allocs {
+			allocs[k] = w.number("alloc")
+		}
+		r.Counters["native/"+name+"/bytes-per-pass"] = int64(median(allocs))
+		w.close()
+
+		var antlrCold, nativeCold []float64
+		for k := 0; k < coldRuns; k++ {
+			antlrCold = append(antlrCold, runCold(os.Args[0], "-cold="+key, "-cold_inputs="+file))
+			nativeCold = append(nativeCold, runCold(bench, "--cold", file))
+		}
+		r.Ratios[name+"/w1/cold/native-vs-antlr"] = median(nativeCold) / median(antlrCold)
+		r.Info[name+"/w1/cold/antlr-ms"] = median(antlrCold)
+		r.Info[name+"/w1/cold/native-ms"] = median(nativeCold)
+	}
+
+	report := filepath.Join(dir, "report.json")
+	data, err := json.MarshalIndent(r, "", "  ")
+	check(err)
+	check(os.WriteFile(report, data, 0o644))
+	if *jsonOut != "" {
+		check(os.WriteFile(*jsonOut, data, 0o644))
+	}
+	cmd := exec.Command(corpus.Locate(*judge),
+		"-report="+report, "-baseline="+corpus.Locate(*baseline), "-title=galop Rust performance gate",
+		"-note=galop's native Rust lexers against ANTLR 4.13.1's Go lexers",
+		"-update="+*update, "-enforce="+strconv.FormatBool(*enforce))
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			return exit.ExitCode()
+		}
+		check(err)
+	}
+	return 0
+}
+
+// warm times both lexers warm, a sample of each per round, and gives the
+// median ratio, galop's time over ANTLR's, and each one's median
+// milliseconds per pass.
+func warm(newLexer func(antlr.CharStream) antlr.Lexer, w *benchProcess, texts []string) (ratio, antlrMs, nativeMs float64) {
+	until := time.Now().Add(time.Second)
+	for passes := 0; time.Now().Before(until) || passes < 3; passes++ {
+		pass(newLexer, texts)
+	}
+	t0 := time.Now()
+	pass(newLexer, texts)
+	reps := max(1, int(math.Ceil(float64(sample)/float64(max(time.Since(t0), time.Nanosecond)))))
+	w.command("warm")
+	var ratios, as, ns []float64
+	for k := 0; k < *rounds; k++ {
+		t0 := time.Now()
+		for j := 0; j < reps; j++ {
+			pass(newLexer, texts)
+		}
+		a := ms(time.Since(t0)) / float64(reps)
+		n := w.number("sample")
+		ratios, as, ns = append(ratios, n/a), append(as, a), append(ns, n)
+	}
+	return median(ratios), median(as), median(ns)
+}
+
+var sink int
+
+// pass lexes every input with ANTLR's lexer.
+func pass(newLexer func(antlr.CharStream) antlr.Lexer, texts []string) {
+	for _, t := range texts {
+		lexer := newLexer(antlr.NewInputStream(t))
+		lexer.RemoveErrorListeners()
+		for lexer.NextToken().GetTokenType() != antlr.TokenEOF {
+			sink++
+		}
+	}
+}
+
+// benchProcess is a bench program serving the gate.
+type benchProcess struct {
+	cmd *exec.Cmd
+	in  io.WriteCloser
+	out *bufio.Reader
+}
+
+func startBench(bench, file string) *benchProcess {
+	cmd := exec.Command(bench, file)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	check(err)
+	out, err := cmd.StdoutPipe()
+	check(err)
+	check(cmd.Start())
+	return &benchProcess{cmd: cmd, in: in, out: bufio.NewReader(out)}
+}
+
+// command sends a command and gives the line it answers.
+func (b *benchProcess) command(c string) string {
+	_, err := fmt.Fprintln(b.in, c)
+	check(err)
+	line, err := b.out.ReadString('\n')
+	check(err)
+	return strings.TrimSpace(line)
+}
+
+// number sends a command and gives the number it answers.
+func (b *benchProcess) number(c string) float64 {
+	v, err := strconv.ParseFloat(b.command(c), 64)
+	check(err)
+	return v
+}
+
+func (b *benchProcess) close() {
+	b.in.Close()
+	check(b.cmd.Wait())
+}
+
+// runCold runs a fresh process that prints the milliseconds of one pass.
+func runCold(prog string, args ...string) float64 {
+	cmd := exec.Command(prog, args...)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	check(err)
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	check(err)
+	return v
+}
+
+// inputs are the texts spec names (see the package comment).
+func inputs(spec string) ([]string, error) {
+	kind, rest, _ := strings.Cut(spec, ":")
+	switch kind {
+	case "json":
+		return jsonStrings(rest)
+	case "join":
+		parts := strings.SplitN(rest, ":", 3)
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("malformed inputs %q", spec)
+		}
+		size, err1 := strconv.Atoi(parts[0])
+		n, err2 := strconv.Atoi(parts[1])
+		exprs, err := jsonStrings(parts[2])
+		if err1 != nil || err2 != nil || err != nil || len(exprs) == 0 {
+			return nil, fmt.Errorf("malformed inputs %q", spec)
+		}
+		return join(exprs, size, n), nil
+	case "nth":
+		every, manifest, _ := strings.Cut(rest, ":")
+		k, err := strconv.Atoi(every)
+		if err != nil {
+			return nil, err
+		}
+		files, err := corpus.FromManifest(manifest)
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		for i := 0; i < len(files); i += k {
+			out = append(out, files[i].Src)
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("unknown inputs %q", spec)
+}
+
+func jsonStrings(rloc string) ([]string, error) {
+	data, err := os.ReadFile(corpus.Locate(rloc))
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	return out, json.Unmarshal(data, &out)
+}
+
+// join makes n inputs of about size bytes each, the expressions in turn,
+// each parenthesized, joined with OR (as the Java gate's Inputs.join).
+func join(exprs []string, size, n int) []string {
+	var out []string
+	k := 0
+	for len(out) < n {
+		var parts []string
+		for total := 0; total < size; {
+			e := "(" + exprs[k%len(exprs)] + ")"
+			k++
+			parts = append(parts, e)
+			total += len(e) + 4
+		}
+		out = append(out, strings.Join(parts, " OR "))
+	}
+	return out
+}
+
+func bytes(texts []string) int {
+	n := 0
+	for _, t := range texts {
+		n += len(t)
+	}
+	return n
+}
+
+func median(xs []float64) float64 {
+	s := slices.Clone(xs)
+	slices.Sort(s)
+	m := len(s) / 2
+	if len(s)%2 == 1 {
+		return s[m]
+	}
+	return (s[m-1] + s[m]) / 2
+}
+
+func ms(d time.Duration) float64 { return float64(d) / 1e6 }
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "perfgate:", err)
+		os.Exit(2)
+	}
+}
