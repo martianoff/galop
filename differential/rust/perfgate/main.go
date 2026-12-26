@@ -166,7 +166,7 @@ func run() int {
 		check(os.WriteFile(*jsonOut, data, 0o644))
 	}
 	cmd := exec.Command(corpus.Locate(*judge),
-		"-report="+report, "-baseline="+*baseline, "-title=galop Rust performance gate",
+		"-report="+report, "-baseline="+corpus.Locate(*baseline), "-title=galop Rust performance gate",
 		"-note=galop's native Rust lexers against ANTLR 4.13.1's Go lexers",
 		"-update="+*update, "-enforce="+strconv.FormatBool(*enforce))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

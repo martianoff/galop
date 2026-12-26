@@ -238,6 +238,21 @@ file being typed: cut off, a bracket left open or removed, a line half written) 
 18,000 mutants of six test grammars, it reports every error ANTLR reports, in
 order, and builds the error-recovered tree ANTLR builds, more than 10 times faster.
 
+In Rust, the native lexers (the Rust target writes no parser yet) against
+ANTLR 4.13's Go lexers for the same grammars, which run at their fastest (no
+error listener, the DFA cache shared as ANTLR shares it): warm (the median of
+seven rounds, after a second of passes) and in a fresh process (one pass, the
+median of seven processes). These are the Rust performance gate's CI measures
+(ubuntu-latest, one run, as its baseline holds them), from
+`bazel run //differential/rust:perfgate`; the cell in parentheses is how many
+times faster than ANTLR's lexer galop's is:
+
+| Lex | ANTLR 4.13 (Go), warm | galop (Rust), warm | ANTLR 4.13 (Go), fresh process | galop (Rust), fresh process |
+|---|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 1.73 ms | 0.15 ms (12×) | 5.3 ms | 0.21 ms (25×) |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 5.03 ms | 0.38 ms (13×) | 8.4 ms | 0.51 ms (16×) |
+| GALA compiler corpus, every third file (241 inputs, 560 KB) | 24.7 ms | 2.72 ms (9.1×) | 27.6 ms | 2.93 ms (9.4×) |
+
 **A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
 2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
 the lexer matches with the ATN, caching what it learns in a runtime DFA as
