@@ -5,6 +5,26 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Rust lexer runs the code in lexer rules: embedded actions
+  and semantic predicates, the lexer's named actions and a lexer grammar's
+  `superClass`. The module of a grammar with lexer code has a `Lexer` type
+  the code runs in, as `self`, with the members of ANTLR's lexer in Rust's
+  style (`text()`, `set_text(s)`, `set_type(t)`, `set_channel(c)`,
+  `skip()`, `more()`, `push_mode(m)`, `pop_mode()`, `line()`, `column()`,
+  `char_index()`, the token's start, and `input()` with `la(i)`, `index()`,
+  `size()` and `text(start, stop)`). Its `@lexer::structmembers` are the
+  `Lexer`'s fields, made with `Default`; the `@lexer::header` follows the
+  module's imports and the `@lexer::members` end the module; a superclass
+  is a field `base` the `Lexer` derefs to. `lex(src)` lexes with a new
+  `Lexer`; `Lexer::new().lex(src)` keeps what the fields hold. Texts the
+  actions set are the tokens' texts (`Tokens::texts`, `hidden_texts`).
+  A combined grammar's unscoped `@header` and `@members`, which the Rust
+  target used to leave out, now reach its lexer, as in ANTLR and the Go and
+  Java native lexers. Code in parser rules is still error 505. It is checked against ANTLR's
+  Go lexer on the actions grammar the other targets are checked on, with
+  its code written in Rust (`differential/rust/RsActions.g4`), and lexers
+  without code are generated as before (see
+  [design](docs/DESIGN.md#lexer-code-in-the-rust-target)).
 - **Added:** the Rust parser recovers from syntax errors as ANTLR's default
   error strategy does. Each rule's `parse_<rule>_with_recovery(src)` and
   `parse_<rule>_with_recovery_tokens(tokens)` return the tree ANTLR 4.13's

@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_binary")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load(":defs.bzl", "EDITION", "rust_lexer_test", "rust_parser_test")
 
-exports_files(["dump.rs"])
+exports_files([
+    "RsActions.g4",
+    "dump.rs",
+])
 
 # galop's Rust lexers against ANTLR's Go lexers (see rustlex/rustlex.go) for
 # the corpus and test grammars the other targets are checked on: their lexers
@@ -73,6 +76,37 @@ rust_lexer_test(
     ("sqlite", "//testdata/grammars:SQLiteLexer.g4", "SQLiteLexer", "//differential/caseinsensitive:sqlite_inputs.txt", []),
     ("unicodeprops", "//differential/unicodeprops:UnicodeProps.g4", "UnicodeProps", "//differential/unicodeprops:unicodeprops_inputs.txt", []),
 ]]
+
+# Lexer code: RsActions.g4, the rules of differential/actions/Actions.g4 with
+# its Go code written in Rust, against ANTLR's Go lexer of Actions.g4, on its
+# inputs and mutants of them: the tokens, the errors and what the actions
+# logged. With -DlexerDepth=2 its recursive fragment is matched on the ATN;
+# with its superclass (-DsuperClass), at the default depth, on the DFA.
+[rust_lexer_test(
+    name = name,
+    defines = defines,
+    grammar = ":RsActions.g4",
+    grammar_name = "RsActions",
+    inputs = "//differential/actions:actions_inputs.txt",
+    lexer_grammar = True,
+    reference = "//differential/actions:Actions.g4",
+) for name, defines in [
+    ("rsactions", ["lexerDepth=2"]),
+    ("rsactions_superclass", ["superClass=RsActionsBase"]),
+]]
+
+# What ANTLR's lexer has no counterpart for in a lexer with code (see
+# code_api_test.rs), on RsActions.g4's lexer with its superclass: a Lexer
+# that lexes several inputs, the texts its actions set, the superclass it
+# derefs to, and popMode with no saved mode from an action.
+rust_test(
+    name = "code_api_test",
+    size = "small",
+    srcs = ["code_api_test.rs"],
+    aliases = {":rsactions_superclass_lexer": "lexer"},
+    edition = EDITION,
+    deps = [":rsactions_superclass_lexer"],
+)
 
 # The lexer grammars of split grammars, over their parsers' sample inputs
 # (galop-sample's format).
