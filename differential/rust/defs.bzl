@@ -273,9 +273,9 @@ def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = 
         outs = [name + "/" + lexer_module + ".rs", name + "/" + parser_module + ".rs", name + "/lib.rs"],
         cmd = """
             set -e
-            for g in {grammars}; do
-                $(location //cmd/galop) -Dlanguage=Rust -listener -visitor -Xexact-output-dir -o $(RULEDIR)/{name} $$g
-            done
+            # One run, so that a parser grammar finds the tokens of the lexer
+            # grammar its tokenVocab option names.
+            $(location //cmd/galop) -Dlanguage=Rust -listener -visitor -Xexact-output-dir -o $(RULEDIR)/{name} {grammars}
             entry=$$(sed -n 's|^/// \\(parse_[a-z0-9_]*\\) lexes src and parses it as rule {start} (.*|\\1|p' $(RULEDIR)/{name}/{parser}.rs)
             printf '%s\\n' \
                 '// The crate of the {name} test: galop'"'"'s Rust lexer and parser, as a' \
