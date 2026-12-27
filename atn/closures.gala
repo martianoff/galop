@@ -1,0 +1,193 @@
+package atn
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/diag"
+    "github.com/martianoff/galop/g4"
+)
+
+// EpsilonClosure is ANTLR's error 153: a `*` or `+` loop whose body can
+// match the empty string.
+val EpsilonClosure = diag.Kind(153, diag.Error(), "rule <arg> contains a closure with at least one alternative that can match an empty string")
+
+// EpsilonLeftRecursiveFollow is ANTLR's error 148: error 153 in a rule that
+// starts with a call of itself, the loop its rewrite makes included (`e : e
+// ID? | INT`).
+val EpsilonLeftRecursiveFollow = diag.Kind(148, diag.Error(), "left recursive rule <arg> contains a left recursive alternative which can be followed by the empty string")
+
+// EOFClosure is ANTLR's error 186: a `*` or `+` loop whose body can start
+// with EOF (`EOF*`, `(a)+` for a rule `a : ID? EOF`).
+val EOFClosure = diag.Kind(186, diag.Error(), "rule <arg> contains a closure with at least one alternative that can match EOF")
+
+// EpsilonOptional is ANTLR's warning 154: a `?` block of a parser rule with
+// an alternative that can match the empty string (`(ID?)?`, `(a | )?`).
+val EpsilonOptional = diag.Kind(154, diag.Warning(), "rule <arg> contains an optional block with at least one alternative that can match an empty string")
+
+// ClosureProblems are the problems ANTLR 4.13.1 finds building the network
+// of one recognizer's rules (its parser's, parser true, or its lexer's),
+// which it builds only when that recognizer's checks found no error. First,
+// for each rule in order and each of its `*` and `+` loops, inner loops
+// before the loops around them and the loop a left-recursive rule's rewrite
+// makes last: error 153 (148 in a rule that starts with itself) when the
+// loop's body can match the empty string, then error 186 when it can start
+// with EOF (ParserATNFactory.checkEpsilonClosure). Then, in a parser only,
+// warning 154 for each `?` block with an alternative that can match the
+// empty string, in the same order (ParserATNFactory.createATN; the lexer's
+// factory does not look). All are at the rule's name. A call of a rule
+// matches what the rule matches, a left-recursive rule read as its rewrite.
+func ClosureProblems(rules Array[g4.Rule], parser bool) Array[diag.Diagnostic] {
+    val read = rules.Map(asBuilt)
+    val empty = emptyRules(read)
+    val eof = eofRules(read, empty)
+    val at = (k diag.Kind, r g4.Rule) => g4.At(k.New(r.Name), r.Pos)
+    val loops = read.FlatMap((rr readRule) Array[diag.Diagnostic] => {
+        val kind = if (rr.Rewritten) EpsilonLeftRecursiveFollow else EpsilonClosure
+        rr.Loops.FlatMap((body g4.Element) Array[diag.Diagnostic] => {
+            val epsilon = if (canBeEmpty(body, empty)) ArrayOf(at(kind, rr.Rule)) else EmptyArray[diag.Diagnostic]()
+            if (startsWithEOF(body, empty, eof)) epsilon.Append(at(EOFClosure, rr.Rule)) else epsilon
+        })
+    })
+    if (!parser) loops
+    else loops.AppendAll(read.FlatMap((rr) => rr.Optionals.Collect({ case body if canBeEmpty(body, empty) => at(EpsilonOptional, rr.Rule) })))
+}
+
+// readRule is a rule as ANTLR builds its network: Alts are the alternatives
+// it starts with (a rewritten rule's prefix and other ones), Tails the
+// alternatives of the loop a rewritten rule ends with (its binary and suffix
+// ones, the leading call left out), Loops the bodies of its `*` and `+` loops
+// and Optionals those of its `?` blocks, inner ones first, in the order ANTLR
+// builds them.
+struct readRule(
+    Rule g4.Rule,
+    Rewritten bool,
+    Alts Array[Array[g4.Element]],
+    Tails Array[Array[g4.Element]],
+    Loops Array[g4.Element],
+    Optionals Array[g4.Element],
+)
+
+// asBuilt is r as ANTLR builds its network (see readRule).
+func asBuilt(r g4.Rule) readRule {
+    val rewrite = RewriteOf(r).Fold((_) => None[Rewrite](), (rw) => rw)
+    val (alts, tails) = rewrite match {
+        case Some(w) => (w.Primary.Map(_.Elements), w.Ops.Map(_.Elements))
+        case None() => (r.Alts.Map(_.Elements), EmptyArray[Array[g4.Element]]())
+    }
+    val body = alts.AppendAll(tails).FlatMap((a) => a)
+    val opLoop = if (tails.IsEmpty()) EmptyArray[g4.Element]()
+        else ArrayOf[g4.Element](g4.Block(tails.Map((t) => g4.Alt(t, None[string](), EmptyArray[g4.LexerCommand]()))))
+    readRule(r, rewrite.IsDefined(), alts, tails,
+        body.FlatMap((e) => quantified(e, isLoop)).AppendAll(opLoop), body.FlatMap((e) => quantified(e, isOptional)))
+}
+
+// quantified are the bodies of the blocks in e that pick says are
+// quantified, inner ones first.
+func quantified(e g4.Element, pick func(g4.Quantifier) bool) Array[g4.Element] = e match {
+    case g4.Repeat(inner, q) => {
+        val nested = quantified(inner, pick)
+        if (pick(q)) nested.Append(inner) else nested
+    }
+    case g4.Block(alts) => alts.FlatMap((a) => a.Elements.FlatMap((x) => quantified(x, pick)))
+    case g4.Labeled(_, _, inner) => quantified(inner, pick)
+    case g4.Not(inner) => quantified(inner, pick)
+    case _ => EmptyArray[g4.Element]()
+}
+
+func isLoop(q g4.Quantifier) bool = q match {
+    case g4.Optional(_) => false
+    case _ => true
+}
+
+func isOptional(q g4.Quantifier) bool = !isLoop(q)
+
+// emptyRules are the names of the rules that can match the empty string: a
+// rule can when one of the alternatives it starts with can. known are the
+// ones found so far; it grows until no rule is added.
+func emptyRules(rules Array[readRule], known HashSet[string] = EmptyHashSet[string]()) HashSet[string] {
+    val next = rules.FoldLeft(known, (acc, rr) =>
+        if (rr.Alts.Exists((a) => altCanBeEmpty(a, known))) acc.Add(rr.Rule.Name) else acc)
+    if (next.Size() == known.Size()) known else emptyRules(rules, next)
+}
+
+// eofRules are the names of the rules that can start with EOF, given the
+// rules in empty that can match the empty string: a rule can when one of the
+// alternatives it starts with can or, if one of them can match nothing, one
+// of its loop's. known grows as in emptyRules.
+func eofRules(rules Array[readRule], empty HashSet[string], known HashSet[string] = EmptyHashSet[string]()) HashSet[string] {
+    val next = rules.FoldLeft(known, (acc, rr) => {
+        val starts = rr.Alts.Exists((a) => altStartsWithEOF(a, empty, known))
+        val throughLoop = rr.Alts.Exists((a) => altCanBeEmpty(a, empty)) && rr.Tails.Exists((a) => altStartsWithEOF(a, empty, known))
+        if (starts || throughLoop) acc.Add(rr.Rule.Name) else acc
+    })
+    if (next.Size() == known.Size()) known else eofRules(rules, empty, next)
+}
+
+func altCanBeEmpty(elements Array[g4.Element], empty HashSet[string]) bool = elements.ForAll((e) => canBeEmpty(e, empty))
+
+// canBeEmpty says whether e can match the empty string, when the rules in
+// empty can.
+func canBeEmpty(e g4.Element, empty HashSet[string]) bool = e match {
+    case g4.RuleRef(n) => empty.Contains(n)
+    case g4.TokenRef(n) => empty.Contains(n)
+    case g4.Block(alts) => alts.Exists((a) => altCanBeEmpty(a.Elements, empty))
+    case g4.Repeat(inner, g4.Plus(_)) => canBeEmpty(inner, empty)
+    case g4.Repeat(_, _) => true
+    case g4.Labeled(_, _, inner) => canBeEmpty(inner, empty)
+    case g4.Action(_) | g4.Predicate(_) => true
+    case _ => false
+}
+
+// altStartsWithEOF says whether elements can start with EOF: one of them
+// can, after elements that can all match the empty string.
+func altStartsWithEOF(elements Array[g4.Element], empty HashSet[string], eof HashSet[string]) bool =
+    elements.ZipWithIndex().Exists((ei) =>
+        startsWithEOF(ei.V1, empty, eof) && altCanBeEmpty(elements.Take(ei.V2), empty))
+
+// startsWithEOF says whether e can start with EOF, when the rules in eof
+// can.
+func startsWithEOF(e g4.Element, empty HashSet[string], eof HashSet[string]) bool = e match {
+    case g4.RuleRef(n) => eof.Contains(n)
+    case g4.TokenRef(n) => n == "EOF" || eof.Contains(n)
+    case g4.Block(alts) => alts.Exists((a) => altStartsWithEOF(a.Elements, empty, eof))
+    case g4.Repeat(inner, _) => startsWithEOF(inner, empty, eof)
+    case g4.Labeled(_, _, inner) => startsWithEOF(inner, empty, eof)
+    case _ => false
+}
+
+// LiteralEscapeProblems are ANTLR's errors 156 for the escape sequences in
+// the literals of g's rules that galop cannot decode, each at its backslash.
+// ANTLR finds them reading the grammar, and reports nothing else then.
+// Ranges' bounds are left out (see HasRangeEscapeProblem). The rules are
+// walked once without allocating, and their elements are listed with their
+// positions only when there is one to report (badLiteral).
+func LiteralEscapeProblems(g g4.Grammar) Array[diag.Diagnostic] {
+    if !g.Rules.Exists((r) => r.AnyNode(badLiteral)) {
+        return EmptyArray[diag.Diagnostic]()
+    }
+    g.Rules.FlatMap(_.Located()).FlatMap((l) => l.Element match {
+        case g4.Literal(v) => LiteralEscapeErrors(v).Map((di) => g4.At(di.V1, l.Pos.Copy(Col = l.Pos.Col + 1 + di.V2)))
+        case _ => EmptyArray[diag.Diagnostic]()
+    })
+}
+
+// HasRangeEscapeProblem says whether a range of g's rules (`'a'..'z'`) has a
+// bound with an escape sequence galop cannot decode, which ANTLR, as for a
+// literal, finds reading the grammar.
+func HasRangeEscapeProblem(g g4.Grammar) bool = g.Rules.Exists((r) => r.AnyNode(badRange))
+
+func badLiteral(e g4.Element) bool = e match {
+    case g4.Literal(v) => hasBadEscape(v)
+    case _ => false
+}
+
+func badRange(e g4.Element) bool = e match {
+    case g4.Range(from, to) => hasBadEscape(from) || hasBadEscape(to)
+    case _ => false
+}
+
+// hasBadEscape says whether the literal body v has an escape sequence galop
+// cannot decode; one without a backslash is not decoded.
+func hasBadEscape(v string) bool = strings.Contains(v, "\\") && LiteralEscapeErrors(v).NonEmpty()

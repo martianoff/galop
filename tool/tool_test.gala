@@ -467,7 +467,7 @@ func TestWarningsAloneSucceed(t T) T {
 
 func TestCheckCompiles(t T) T {
     val m = newMemory(("L.g4", "lexer grammar L;\nA : '\\q' ;\n"))
-    Eq(t, run(m, ArrayOf(fakeGo), "-check L.g4"), Outcome("", "error(156): L.g4:2:4: invalid escape sequence \\q\n", 1))
+    Eq(t, run(m, ArrayOf(fakeGo), "-check L.g4"), Outcome("", "error(156): L.g4:2:5: invalid escape sequence \\q\n", 1))
 }
 
 func TestCheckRoundTrip(t T) T {
@@ -611,9 +611,10 @@ func TestRewriteProblemsInANTLRsOrder(t T) T = RunCases[GrammarFile, string](t,
     ),
 )
 
-// TestNetworkChecksInANTLRsOrder checks the errors ANTLR finds building its
-// networks and its left-recursion rewrite's other causes of error 169, each
-// case as the ANTLR jar reports it.
+// TestNetworkChecksInANTLRsOrder checks the problems ANTLR finds building its
+// networks, with the other problems it reports with them, and its
+// left-recursion rewrite's other causes of error 169, each case as the ANTLR
+// jar reports it.
 func TestNetworkChecksInANTLRsOrder(t T) T = RunCases[GrammarFile, string](t,
     (sub, in, want) => Eq(sub, run(newMemory((in.Name + ".g4", in.Src)), ArrayOf(fakeGo), s"-check ${in.Name}.g4"), Outcome("", want, 1)),
     Case[GrammarFile, string](
@@ -641,25 +642,88 @@ func TestNetworkChecksInANTLRsOrder(t T) T = RunCases[GrammarFile, string](t,
             "error(169): N1.g4:3:0: rule f is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
             "error(169): N1.g4:4:0: rule g is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
             "error(169): N1.g4:5:0: rule h is left recursive but doesn't conform to a pattern ANTLR can handle\n",
-    ),
-)
-
-// TestNetworkChecksDifferences checks where galop reports fewer of these
-// errors than ANTLR, as docs/DESIGN.md describes: it checks the loops only
-// when the checks found no error.
-func TestNetworkChecksDifferences(t T) T = RunCases[GrammarFile, string](t,
-    (sub, in, want) => Eq(sub, run(newMemory((in.Name + ".g4", in.Src)), ArrayOf(fakeGo), s"-check ${in.Name}.g4"), Outcome("", want, 1)),
-    Case[GrammarFile, string](
-        // ANTLR also reports error 153 for ID, before this one.
+    ),    Case[GrammarFile, string](
         Name = "a lexer loop with an error of the parser's checks",
         Input = GrammarFile("D1", "grammar D1;\ns : t ;\nID : ('a'?)* 'x' ;\n"),
-        Expected = "error(56): D1.g4:2:4: reference to undefined rule: t\n",
+        Expected = "error(153): D1.g4:3:0: rule ID contains a closure with at least one alternative that can match an empty string\n" +
+            "error(56): D1.g4:2:4: reference to undefined rule: t\n",
     ),
     Case[GrammarFile, string](
-        // ANTLR also reports error 119 for a and b, after this one.
         Name = "a loop with mutually left-recursive rules",
         Input = GrammarFile("D2", "grammar D2;\na : b ID | ID ;\nb : a ID | ID ;\ns : (ID?)* ;\nID : [a-z]+ ;\n"),
-        Expected = "error(153): D2.g4:4:0: rule s contains a closure with at least one alternative that can match an empty string\n",
+        Expected = "error(153): D2.g4:4:0: rule s contains a closure with at least one alternative that can match an empty string\n" +
+            "error(119): D2.g4::: The following sets of rules are mutually left-recursive [a, b]\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "loops that can start with EOF, inner loops first, and optional blocks",
+        Input = GrammarFile("R1", "grammar R1;\ns : (EOF)* ;\nt : (u)+ ;\nu : ID? EOF ;\nv : ((EOF)*)* ;\nw : ID? ;\nx : (ID? | ID)? (u)? ;\nID : [a-z]+ ;\n"),
+        Expected = "error(186): R1.g4:2:0: rule s contains a closure with at least one alternative that can match EOF\n" +
+            "error(186): R1.g4:3:0: rule t contains a closure with at least one alternative that can match EOF\n" +
+            "error(186): R1.g4:5:0: rule v contains a closure with at least one alternative that can match EOF\n" +
+            "error(153): R1.g4:5:0: rule v contains a closure with at least one alternative that can match an empty string\n" +
+            "error(186): R1.g4:5:0: rule v contains a closure with at least one alternative that can match EOF\n" +
+            "warning(154): R1.g4:7:0: rule x contains an optional block with at least one alternative that can match an empty string\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "the rewrite's loop, optional blocks, then the analysis",
+        Input = GrammarFile("R2", "grammar R2;\ne : e (ID?)? | e EOF | ID ;\nf : ( ID* )? f? EOF* ;\nID : [a-z]+ ;\n"),
+        Expected = "error(148): R2.g4:2:0: left recursive rule e contains a left recursive alternative which can be followed by the empty string\n" +
+            "error(186): R2.g4:2:0: rule e contains a closure with at least one alternative that can match EOF\n" +
+            "error(186): R2.g4:3:0: rule f contains a closure with at least one alternative that can match EOF\n" +
+            "warning(154): R2.g4:2:0: rule e contains an optional block with at least one alternative that can match an empty string\n" +
+            "warning(154): R2.g4:3:0: rule f contains an optional block with at least one alternative that can match an empty string\n" +
+            "warning(154): R2.g4:3:0: rule f contains an optional block with at least one alternative that can match an empty string\n" +
+            "error(119): R2.g4::: The following sets of rules are mutually left-recursive [f]\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "a lexer's loops, which it does not check for optional blocks",
+        Input = GrammarFile("R3", "lexer grammar R3;\nA : ('a'*)? 'x' ;\nB : 'b' EOF* ;\n"),
+        Expected = "error(186): R3.g4:3:0: rule B contains a closure with at least one alternative that can match EOF\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an unknown mode, found building the lexer's network, and the loops",
+        Input = GrammarFile("R4", "grammar R4;\ns : (ID?)* ;\nL : ('a'?)* 'x' ;\nID : 'a' -> mode(M) ;\n"),
+        Expected = "error(176): R4.g4:4:17: M is not a recognized mode name\n" +
+            "error(153): R4.g4:3:0: rule L contains a closure with at least one alternative that can match an empty string\n" +
+            "error(153): R4.g4:2:0: rule s contains a closure with at least one alternative that can match an empty string\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "the lexer's loops before the parser's errors",
+        Input = GrammarFile("R5", "grammar R5;\ns : (ID?)* ;\nL : ('a'?)* 'x' ;\nID : 'a' ;\nt : x=ID x+=s ;\n"),
+        Expected = "error(153): R5.g4:3:0: rule L contains a closure with at least one alternative that can match an empty string\n" +
+            "error(75): R5.g4:5:9: label x type mismatch with previous definition: RULE_LIST_LABEL!=TOKEN_LABEL\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an escape in a set, found building the lexer's network, and the loops",
+        Input = GrammarFile("R6", "grammar R6;\ns : (ID?)* ;\nL : ('a'?)* 'x' ;\nID : [\\q] ;\n"),
+        Expected = "error(156): R6.g4:4:5: invalid escape sequence \\q\n" +
+            "error(153): R6.g4:3:0: rule L contains a closure with at least one alternative that can match an empty string\n" +
+            "error(153): R6.g4:2:0: rule s contains a closure with at least one alternative that can match an empty string\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "each invalid escape in a literal, alone",
+        Input = GrammarFile("R7", "grammar R7;\ns : ID 'xy\\q' (ID?)* ;\nID : 'ab\\qc\\z' ;\nJ : 'a\\u12' ;\n"),
+        Expected = "error(156): R7.g4:2:10: invalid escape sequence \\q\n" +
+            "error(156): R7.g4:3:8: invalid escape sequence \\q\n" +
+            "error(156): R7.g4:3:11: invalid escape sequence \\z\n" +
+            "error(156): R7.g4:4:6: invalid escape sequence \\u12\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "left-recursive rules with throws, block options or block actions",
+        Input = GrammarFile("R8", "grammar R8;\ne throws a.B, C : e '+' e | ID ;\nf : f '*' ( ( options { x=1; } @init {} @after {} : ID ) )? f | ID ;\ng : g ( options { greedy=false; } : '+' ) g | ID ;\nh : h '+' ( @init {} : h ) | ID ;\ns : e f g h ;\nID : [a-z]+ ;\n"),
+        Expected = "warning(83): R8.g4:3:24: unsupported option x\n" +
+            "warning(83): R8.g4:4:18: unsupported option greedy\n" +
+            "error(169): R8.g4:2:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+            "error(169): R8.g4:3:0: rule f is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+            "error(169): R8.g4:4:0: rule g is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+            "error(169): R8.g4:5:0: rule h is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "an unknown mode and a lexer loop with the rewrite's error",
+        Input = GrammarFile("W1", "grammar W1;\ne : e ;\nL : ('a'?)* 'x' ;\nID : 'a' -> mode(M) ;\n"),
+        Expected = "error(176): W1.g4:4:17: M is not a recognized mode name\n" +
+            "error(153): W1.g4:3:0: rule L contains a closure with at least one alternative that can match an empty string\n" +
+            "error(169): W1.g4:2:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n",
     ),
 )
 

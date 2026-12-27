@@ -25,6 +25,19 @@ lists every merged pull request.
   faster (was 3.5×) and 29× warm (was 26×), SigNoz's expressions 20× fresh
   and 13× warm (were 12× and 8.9×), and recovering from their syntax errors
   6.6× and 6.2× (were 4.4× and 4.2×).
+- **Fixed:** `-check` and generation report ANTLR's error 186 for a `*` or
+  `+` loop whose body can start with EOF, and its warning 154 for a `?`
+  block with an alternative that can match the empty string.
+- **Fixed:** errors 153 and 148 for loops that can match the empty string
+  come with the other errors ANTLR reports with them, as ANTLR reports
+  them: a lexer's loops with the parser's errors, and with errors found
+  building the lexer's network (176); the parser's loops with error 119.
+  An invalid escape sequence in a literal (156) is reported alone, at each
+  escape, as in ANTLR, rather than give way to the loops' errors.
+- **Fixed:** a left-recursive rule with `throws`, or with a block that has
+  options or an action, is ANTLR's error 169 (with warning 83 for each block
+  option), rather than galop's error 500.
+
 - **Fixed:** a Rust parser of a grammar with a rule or label named `new`
   failed Clippy (`new_ret_no_self`): its getter is now `new_()`, as a
   keyword's is. A getter named like a std trait's method (`not()`, `next()`)

@@ -137,6 +137,9 @@ func awaited(path string, f Future[Either[FrontEnd, g4.Grammar]]) Either[FrontEn
     case Failure(e) => Left(futureFailed(path, e))
 }
 
+// unformattable is what -format reports for a construct it cannot print.
+val unformattable = diag.Unsupported.New("'throws', block options or actions in a block")
+
 // futureFailed reports a front-end Future that failed on path's grammar.
 func futureFailed(path string, e error) FrontEnd =
     done(problemsOnly(ArrayOf(diag.InternalError.New(s"$path: ${e.Error()}"))))
@@ -144,13 +147,18 @@ func futureFailed(path string, e error) FrontEnd =
 // parseStage is the front end's first step: the grammar in path parsed from text
 // (None when the file could not be read), or what to report when there is no
 // more to do (the file is unreadable or has a syntax error, or the action is
-// -format, which prints the grammar as written, without its imports).
+// -format, which prints the grammar as written, without its imports). The
+// model does not hold what g4.Unwalkable marks in a left-recursive rule, so
+// -format reports the first as unsupported.
 func parseStage(stage Stage, path string, text Option[string]) Either[FrontEnd, g4.Grammar] = text match {
     case None() => Left(done(problemsOnly(ArrayOf(diag.CannotOpenFile.New(path)))))
     case Some(t) => g4.Parse(t) match {
         case Left(d) => Left(done(problemsOnly(ArrayOf(located(d, path)))))
         case Right(g) => stage.Action match {
-            case PrintFormatted() => Left(done(printed(g4.Format(g))))
+            case PrintFormatted() => g.Rules.FlatMap(_.LeftRecursionBlockers()).HeadOption() match {
+                case Some(at) => Left(done(problemsOnly(ArrayOf(located(g4.At(unformattable, at), path)))))
+                case None() => Left(done(printed(g4.Format(g))))
+            }
             case _ => Right(g)
         }
     }
@@ -185,7 +193,7 @@ func checked(stage Stage, path string, root g4.Grammar, imported Imported, vocab
     // first, then each imported file's.
     val inOrder = (ds Array[diag.Diagnostic]) => diag.InFileOrder(ds, (d) => importFiles.IndexOf(d.File) + 1)
     val options = optionProblems(g).FlatMap(inOrder)
-    val ordered = inOrder(nameProblems(path, g)).AppendAll(options).AppendAll(vocab.Problems).AppendAll(checksAndRewrites(g, inOrder))
+    val ordered = inOrder(nameProblems(path, g)).AppendAll(options).AppendAll(vocab.Problems).AppendAll(checksAndRewrites(g, path, inOrder))
     val problems = importProblems.AppendAll(ordered).Map((d) => located(d, path))
     val stop = diag.HasErrors(problems) || (stage.Werror && problems.NonEmpty())
     if stop {
@@ -241,44 +249,99 @@ val afterRewrite = ArrayOf(57, 63, 64, 65, 66, 67, 69, 70, 72, 73, 74, 75, 76, 7
 // parser rule (160), a mode it does not know (176).
 val lexerChecks = ArrayOf(160, 176)
 
+// lexerNetworkChecks are the kinds of check problem ANTLR finds in a lexer
+// only building its network, so that they do not stop it from checking the
+// network's loops: a mode it does not know (176).
+val lexerNetworkChecks = ArrayOf(176)
+
 // checksAndRewrites are g's semantic check problems, with inOrder sorting
-// them, and, when its left-recursive rules' rewrite fails
-// (rewriteProblems), the problems ANTLR reports with or instead of the
-// rewrite's. ANTLR checks a combined grammar's lexer first, its errors not
-// stopping the parser's checks, then its parser: it runs its basic checks
-// (and finds a label on a block that is not a set, error 130), rewrites
-// left-recursive rules, then runs the rest of its checks, and stops after
-// any of these steps that found an error. So the parser's checks after the
-// rewrite are left out, the lexer's problems are kept (unless one of its
-// checks failed, which stops it before its errors 94 and its network), and
-// the rewrite's problems are reported only when the parser's checks before
-// it found no error and no escape sequence is invalid (error 156, which
-// ANTLR finds reading the grammar). The networks are built, for the
-// problems only they find, only when the checks found no error but of the
-// kinds the networks do not depend on (atn.Compile needs a grammar that
-// passes them; a parser rule's reference to a fragment rule, error 501,
-// does not). When the checks and the rewrite found no error, the networks'
-// loops are checked (atn.ClosureProblems), the lexer's first, as ANTLR
-// builds its networks after its checks.
-func checksAndRewrites(g g4.Grammar, inOrder func(Array[diag.Diagnostic]) Array[diag.Diagnostic]) Array[diag.Diagnostic] {
-    val checks = inOrder(g4.Check(g))
-    val rewrites = rewriteProblems(g)
-    val lexerClosures = () => atn.ClosureProblems(g.Rules.Filter(_.IsLexer()))
-    if rewrites.IsEmpty() {
-        return if (diag.HasErrors(checks)) checks
-            else checks.AppendAll(lexerClosures()).AppendAll(atn.ClosureProblems(g.Rules.Filter((r) => !r.IsLexer())))
+// them, and the problems ANTLR finds after its checks, as it finds them.
+//
+// ANTLR reads the grammar first: an invalid escape sequence in a literal
+// (error 156, atn.LiteralEscapeProblems) stops it there, and is all it
+// reports. Then it processes a combined grammar's lexer, then its parser,
+// each the same way: it checks it, stopping at an error, then builds its
+// network, checking its loops (atn.ClosureProblems), and analyzes the
+// parser's, finding mutually left-recursive rules (error 119). The lexer's
+// errors do not stop the parser. So the lexer's problems come first (see
+// inLexerPass), each recognizer's loops after its other problems, and a
+// recognizer's loops only when its checks found no error.
+//
+// In the parser, ANTLR runs its basic checks (and finds a label on a block
+// that is not a set, error 130), rewrites left-recursive rules, then runs the
+// rest of its checks. When the rewrite fails (rewriteProblems), the parser's
+// checks after the rewrite are left out, and the rewrite's problems are
+// reported only when the parser's checks before it found no error. The
+// networks are built, for the problems only they find, only when the checks
+// found no error but of the kinds the networks do not depend on (atn.Compile
+// needs a grammar that passes them; a parser rule's reference to a fragment
+// rule, error 501, does not); when the loops' errors stop galop before it
+// builds them (see checked), they are built here as well, for the problems
+// ANTLR reports with those errors and for error 119.
+func checksAndRewrites(g g4.Grammar, path string, inOrder func(Array[diag.Diagnostic]) Array[diag.Diagnostic]) Array[diag.Diagnostic] {
+    val escapes = atn.LiteralEscapeProblems(g)
+    if escapes.NonEmpty() {
+        return inOrder(escapes)
     }
-    val before = checks.Filter((d) => !afterRewrite.Contains(d.Code))
-    val (inLexer, inParser) = before.Partition((d) => lexerChecks.Contains(d.Code))
+    val checks = g4.Check(g)
+    val inLexer = inLexerPass(g)
+    val (lexerPass, parserPass) = checks.Partition(inLexer)
+    val lexerRules = g.Rules.Filter(_.IsLexer())
+    val parserRules = g.Rules.Filter((r) => !r.IsLexer())
+    val lexerStopped = lexerPass.Exists((d) => d.IsError() && !lexerNetworkChecks.Contains(d.Code))
+    // A range with an escape galop cannot decode stops ANTLR as a literal's
+    // does; galop reports the range as atn.Compile finds it.
+    val loopsChecked = !atn.HasRangeEscapeProblem(g)
+    val lexerLoops = if (lexerStopped || !loopsChecked) EmptyArray[diag.Diagnostic]() else atn.ClosureProblems(lexerRules, false)
+    val rewrites = rewriteProblems(g)
+    if rewrites.IsEmpty() {
+        val parserLoops = if (diag.HasErrors(parserPass) || !loopsChecked) EmptyArray[diag.Diagnostic]()
+            else atn.ClosureProblems(parserRules, true)
+        if !diag.HasErrors(lexerLoops) && !diag.HasErrors(parserLoops) {
+            return inOrder(lexerPass).AppendAll(lexerLoops).AppendAll(inOrder(parserPass)).AppendAll(parserLoops)
+        }
+        val compiled = if (diag.HasErrors(checks)) None[Either[atn.Problems, atn.Compiled]]() else Some(atn.CompileByOrigin(g))
+        val found = compiled.Map((c) => c.Fold((p) => p, (_) => noProblems)).GetOrElse(noProblems)
+        val parserOk = !diag.HasErrors(parserPass) && !diag.HasErrors(found.Parser)
+        val cycles = compiled match {
+            case Some(Right(c)) if parserOk => leftRecursionProblem(leftrec.FindLeftRecursion(g, c), c, path).Map((d) => ArrayOf(d)).GetOrElse(EmptyArray[diag.Diagnostic]())
+            case _ => EmptyArray[diag.Diagnostic]()
+        }
+        val lexerNetwork = if (lexerStopped) EmptyArray[diag.Diagnostic]() else found.Lexer
+        return inOrder(lexerPass.AppendAll(lexerNetwork)).AppendAll(lexerLoops)
+            .AppendAll(inOrder(parserPass.AppendAll(found.Parser))).AppendAll(if (parserOk) parserLoops else EmptyArray[diag.Diagnostic]())
+            .AppendAll(cycles)
+    }
+    val before = parserPass.Filter((d) => !afterRewrite.Contains(d.Code))
     val blocks = (d diag.Diagnostic) => !afterRewrite.Contains(d.Code) || d.Code == diag.FragmentRefInParserRule.Code
     val compiled = if (checks.Exists((d) => d.IsError() && blocks(d))) noProblems
         else atn.CompileByOrigin(g).Fold((p) => p, (_) => noProblems)
     val parser = compiled.Parser.Filter((d) => !afterRewrite.Contains(d.Code))
-    val lexer = if (diag.HasErrors(inLexer)) EmptyArray[diag.Diagnostic]()
-        else g4.LexerActionRedefinitions(g).AppendAll(compiled.Lexer).AppendAll(lexerClosures())
-    if (diag.HasErrors(inParser) || diag.HasErrors(parser) || lexer.Exists(_.Code == diag.InvalidEscapeSequence.Code))
-        inOrder(before.AppendAll(parser).AppendAll(lexer))
-    else inOrder(before.AppendAll(lexer)).AppendAll(rewrites)
+    val redefinitions = if (lexerStopped) EmptyArray[diag.Diagnostic]() else g4.LexerActionRedefinitions(g)
+    val lexer = if (lexerStopped) EmptyArray[diag.Diagnostic]() else redefinitions.AppendAll(compiled.Lexer)
+    val lexerSection = inOrder(lexerPass.AppendAll(lexer)).AppendAll(if (diag.HasErrors(redefinitions)) EmptyArray[diag.Diagnostic]() else lexerLoops)
+    if (diag.HasErrors(before) || diag.HasErrors(parser)) lexerSection.AppendAll(inOrder(before.AppendAll(parser)))
+    else lexerSection.AppendAll(inOrder(before)).AppendAll(rewrites)
+}
+
+// inLexerPass says whether ANTLR finds d processing g's lexer, not its
+// parser: in a lexer grammar, every problem; in a combined grammar, those of
+// the kinds only its lexer has (lexerChecks) and those in a lexer rule, from
+// the rule's name to the next rule's in the same file; in a parser grammar,
+// none.
+func inLexerPass(g g4.Grammar) func(diag.Diagnostic) bool = g.Kind match {
+    case g4.LexerOnly() => (_ diag.Diagnostic) => true
+    case g4.ParserOnly() => (_ diag.Diagnostic) => false
+    case _ => {
+        val before = (a g4.Pos, b g4.Pos) => a.Line < b.Line || (a.Line == b.Line && a.Col < b.Col)
+        val nextAfter = (p g4.Pos) => g.Rules.Collect({ case o if o.Pos.File == p.File && before(p, o.Pos) => o.Pos })
+            .ReduceOption((a, b) => if (before(a, b)) a else b)
+        val spans = g.Rules.Collect({ case r if r.IsLexer() && r.Pos.IsKnown() => (r.Pos, nextAfter(r.Pos)) })
+        (d diag.Diagnostic) => lexerChecks.Contains(d.Code) || spans.Exists((sp) => {
+            val at = g4.Pos(d.Line, d.Col, d.File)
+            d.File == sp.V1.File && !before(at, sp.V1) && sp.V2.ForAll((n) => before(at, n))
+        })
+    }
 }
 
 // noProblems is atn.Problems with none.
@@ -306,14 +369,15 @@ func nameProblems(path string, g g4.Grammar) Array[diag.Diagnostic] =
 // BasicSemanticChecks does: an option galop does not know is warning 83, a
 // caseInsensitive option whose value is not `true` or `false` warning 84 (and
 // ignored). A lexer rule takes only caseInsensitive, warning 187 when it has
-// the grammar's value; a parser rule takes no option. ANTLR checks a combined
+// the grammar's value; a parser rule takes no option, and a block none. ANTLR checks a combined
 // grammar's lexer rules in the lexer it extracts (when the grammar has lexer
 // rules or literals), first, and that lexer has a copy of the grammar's
 // caseInsensitive option, so a bad value of it is reported twice. The result
 // has the problems of each pass, the lexer's first.
 func optionProblems(g g4.Grammar) Array[Array[diag.Diagnostic]] {
     val grammarCase = g4.GrammarCaseInsensitive(g)
-    val ruleProblems = (rules Array[g4.Rule]) => rules.FlatMap((r) => r.Options.Collect((o) => ruleOptionProblem(r, o, grammarCase)))
+    val ruleProblems = (rules Array[g4.Rule]) => rules.FlatMap((r) => r.Options.Collect((o) => ruleOptionProblem(r, o, grammarCase))
+        .AppendAll(r.BlockOptions().Map((o) => g4.At(diag.IllegalOption.New(o.Name), o.Pos))))
     val own = g.Options.Collect((o) => grammarOptionProblem(o))
     g.Kind match {
         case g4.Combined() => {

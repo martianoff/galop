@@ -360,6 +360,9 @@ func TestParseErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "element options other than assoc", Input = "grammar g;\na: <fail=x> b;", Expected = "2:5: galop does not support the element option fail yet"),
     Case[string, string](Name = "block options", Input = "grammar g;\na: (options {greedy=false;} : b);", Expected = "2:5: galop does not support block options yet"),
     Case[string, string](Name = "block actions", Input = "grammar g;\na: (@init {x();} : b);", Expected = "2:5: galop does not support actions in a block yet"),
+    Case[string, string](Name = "qualified throws", Input = "grammar g;\na throws x.E, F: b;", Expected = "2:3: galop does not support 'throws' yet"),
+    // galop reports those when the rule ends, so an earlier error in the rule comes first.
+    Case[string, string](Name = "throws, then a syntax error", Input = "grammar g;\na throws E: (b;", Expected = "2:15: syntax error: expected ')', found ';'"),
     Case[string, string](Name = "import without a name", Input = "grammar g;\nimport ;", Expected = "2:8: syntax error: expected a grammar name, found ';'"),
     Case[string, string](Name = "import without a semicolon", Input = "grammar g;\nimport A\na: b;", Expected = "3:1: syntax error: expected ';', found 'a'"),
     // ANTLR's grammar reads lexer rules before the first mode, and only lexer rules in a mode.
@@ -367,6 +370,37 @@ func TestParseErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "parser rule in a mode", Input = "lexer grammar g;\nA: 'a';\nmode M;\nb: 'b';", Expected = "4:1: syntax error: 'b' came as a complete surprise to me"),
     Case[string, string](Name = "bad range", Input = "grammar g;\nA: 'a'..B;", Expected = "2:9: syntax error: expected a literal after '..', found 'B'"),
     Case[string, string](Name = "lex error surfaces", Input = "grammar g;\nA: 'a", Expected = "2:4: unterminated string literal"),
+)
+
+// TestLeftRecursionBlockers checks what Parse keeps, for error 169, of
+// `throws` and of blocks with options or actions in a parser rule that starts
+// with a call of itself: where each is and the blocks' option names.
+// TestNodeWalks: AnyNode and FoldNodes walk the elements Nodes lists, in its
+// order, nested ones included.
+func TestNodeWalks(t T) T {
+    val (t1, g) = parseOrFail(t, "grammar g;\ns : x='a'* (B | ~C) | D ;\n")
+    val r = g.Rules.Get(0)
+    val folded = FoldNodes(r, EmptyArray[string](), (acc Array[string], e Element) => acc.Append(FormatElement(e)))
+    val t2 = Eq(t1, folded, r.Nodes().Map(FormatElement))
+    val t3 = Eq(t2, r.AnyNode((e) => FormatElement(e) == "C"), true)
+    Eq(t3, r.AnyNode((e) => FormatElement(e) == "E"), false)
+}
+
+func TestLeftRecursionBlockers(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, Parse("grammar g;\n" + in) match {
+        case Right(g) => {
+            val r = g.Rules.Head()
+            r.LeftRecursionBlockers().Map((p) => s"${p.Line}:${p.Col}").MkString(",") + " " + r.BlockOptions().Map(_.Name).MkString(",")
+        }
+        case Left(d) => d.String()
+    }, want),
+    Case[string, string](Name = "throws", Input = "e throws a.B, C : e '+' e | ID ;", Expected = "2:3 "),
+    Case[string, string](
+        Name = "block options and actions",
+        Input = "e : e '*' ( options { x=1; y=2; } @init {} @after {} : ID ) e | ID ;",
+        Expected = "2:13,2:35,2:44 x,y",
+    ),
+    Case[string, string](Name = "none", Input = "e : e '*' ( : ID ) e | ID ;", Expected = " "),
 )
 
 func TestParseErrorCodes(t T) T = RunCases[string, int](t,
