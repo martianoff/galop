@@ -4491,7 +4491,21 @@ which return a `Tree` whatever the input, not a `Result`: the tree ANTLR's
 parser builds with its default error strategy, and `tree.syntax_errors()`,
 every syntax error it reports, in order, each a `ParseError` as above.
 Input without an error takes `parse_expr`'s path and gives its tree with no
-errors; lexer errors stay with the tokens (`tree.tokens().errors`). A
+errors; lexer errors stay with the tokens (`tree.tokens().errors`), and
+`tree.merged_errors()` lists them among the syntax errors where ANTLR
+reports them. ANTLR's token stream lexes as the parser reads, so it reports
+a lexer error once the parser has read the token after it (`token_index`):
+the recovering walk notes the furthest token it has read (prediction's
+lookahead, and the token after the current one that single-token deletion
+looks at) at each syntax error and at its end, where it has read at least
+to the token it stopped at; a lexer error past that is never reported. So
+that a parse spends nothing on it, `merged_errors` works it out when asked:
+where the tokens have no error, or the tree no syntax error and no lexer
+error past the token the parse ended at, it needs nothing more, and
+otherwise it runs the recovering walk again. A code grammar's parser runs
+the walk anyway, and records it as it goes, the tokens its code reads with
+`lt` included. `//differential/rust` and `rscode` check the merged list
+against the errors ANTLR's lexer and parser report to their listeners. A
 `Tree` with an empty error list is not the same as a `Result`, so the two
 pairs of entries stay apart: `parse_expr` keeps its `Result` for a program
 that wants the input or nothing, and the recovering pair does not make

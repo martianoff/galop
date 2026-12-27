@@ -23,6 +23,15 @@ lists every merged pull request.
   with TypeScript 5.0 under `--strict` on Node.js 22, and with Java 11
   (`--release 11`, both flavors). See
   [toolchain floors](docs/api/README.md#toolchain-floors).
+- **Added:** the Rust target's `Tree::merged_errors()` lists the lexer's
+  errors among the syntax errors in the order ANTLR's lexer and parser
+  report them (ANTLR's token stream lexes as the parser reads), each an
+  `AnyError::Lex` or `AnyError::Syntax` with `line()`, `column()`,
+  `message()` and ANTLR's `Display`, as `merge_errors` does in Python and
+  TypeScript and `mergeErrors` in Java. The Rust API reference documents
+  that a token's `start` and `end` are byte offsets, where ANTLR and the
+  other targets count code points, and that `LexOptions` starts in
+  `mode::DEFAULT_MODE`.
 - **Added:** an API reference, [docs/api](docs/api/README.md): the command
   line (options, grammar options, languages and flavors, output, exit
   codes), rules_gala's Bazel rules, and the generated API of each target and

@@ -32,13 +32,25 @@ written). Any number of threads may lex and parse at once; there is no
 | Item | What it is |
 |---|---|
 | `lex(src)` | Lexes `src`. Token recognition errors are recorded in `errors` and lexing goes on. |
-| `lex_with(src, LexOptions::default().line(l).column(c).mode(m).stop_at_error(true))` | Lexes text cut from a larger input, from a lexer mode, or stopping at the first error. |
+| `lex_with(src, LexOptions::default().line(l).column(c).mode(m).stop_at_error(true))` | Lexes text cut from a larger input, from a lexer mode (`mode::DEFAULT_MODE` unless `mode` says otherwise), or stopping at the first error. |
 | `Tokens<'src>` | `src`, `tokens` (the default channel's, ending with EOF), `hidden`, `errors`, `stopped`; `text(i)`, `hidden_text(i)`, `hidden_before(i)`. |
 | `Token` | `kind`, `start` and `end` (**byte** offsets into `src`), `line` (from 1), `column` (code points, from 0); `span()`, `text(src)`. |
 | `HiddenToken` | `token`, `channel`, `next`. |
 | `LexError`, `LexErrorKind` | `kind` (`TokenRecognition`, `PopModeWithNoSavedMode`, `InputTooLarge`; non-exhaustive), `line`, `column`, `message`, `token_index` (the token after it, where ANTLR reports it). `Display` is ANTLR's `line L:C message`. |
-| `token::EOF`, `token::ID`, ..., `channel::DEFAULT_CHANNEL`, ..., `mode::DEFAULT_MODE`, ... | Token types, channels and modes, numbered as ANTLR numbers them. |
+| `token::EOF`, `token::ID`, ..., `channel::DEFAULT_CHANNEL`, ..., `mode::DEFAULT_MODE`, ... | Token types, channels and modes (a constant per mode, the default mode's included), numbered as ANTLR numbers them. |
 | `LITERAL_NAMES`, `SYMBOLIC_NAMES`, `token_name(kind)` | Token names. |
+
+### Positions
+
+A `Token`'s `start` and `end` are **byte** offsets into `src`, which is
+UTF-8: `span()` is `start..end`, and `&src[tok.span()]` is the token's text
+(`text(src)`). They are not ANTLR's `startIndex` and `stopIndex`, which count
+code points (`stopIndex` is the last one, not the one after it); the Python,
+TypeScript and Java targets count code points too. `line` counts from 1 and
+`column` counts code points from 0, as ANTLR's `line` and
+`charPositionInLine` do, and so do the errors' `line` and `column`. For input
+that is all ASCII the two counts agree. Grammar code reads ANTLR's tokens
+(`CommonToken`), whose `start` and `stop` are ANTLR's code-point indexes.
 
 <!-- api-check: -Dlanguage=Rust -visitor differential/convert/grammars/Calc.g4 => calc_lexer.rs -->
 ```rust
@@ -104,7 +116,8 @@ pub fn lex_with(src: &str, opts: LexOptions) -> Tokens<'_> {
 | `parse_prog(src)`, `parse_prog_tokens(tokens)` | Parses as rule `prog`: `Ok(tree)`, or `Err` with the first syntax error ANTLR reports. One pair per rule. |
 | `parse_prog_with_recovery(src)`, `parse_prog_with_recovery_tokens(tokens)` | Recovers as ANTLR's default error strategy does: the tree ANTLR's recovery builds, with its error nodes, and `tree.syntax_errors()`, every syntax error ANTLR reports, in order. |
 | `ParseError`, `ParseErrorKind` | `kind` (`NoViableAlt`, `InputMismatch`, `FailedPredicate`, `ExtraneousInput`, `MissingToken`, `NoEof`, `Internal`; non-exhaustive), `line`, `column`, `message`, `token_index`, `start_index`. `Display` is ANTLR's `line L:C message`. |
-| `Tree<'src, R>` | Owns the tokens and the nodes: `root()` (of the rule's node type), `tokens()`, `into_tokens()`, `syntax_errors()`, `node_count()`, `node(i)`, `to_string_tree()`. |
+| `Tree<'src, R>` | Owns the tokens and the nodes: `root()` (of the rule's node type), `tokens()`, `into_tokens()`, `syntax_errors()`, `merged_errors()`, `node_count()`, `node(i)`, `to_string_tree()`. |
+| `tree.merged_errors()`, `AnyError<'t>` | The lexer's errors (`tokens().errors`) and `syntax_errors()` in the order ANTLR's lexer and parser report them: each an `AnyError::Lex(&LexError)` or `AnyError::Syntax(&ParseError)` (non-exhaustive), with `line()`, `column()`, `message()` and ANTLR's `Display`. ANTLR's token stream lexes as the parser reads, so a lexer error comes before the first syntax error reported once the parser had read the token after it (`token_index`), and one past where the parse stopped reading is not reported. |
 | `rule::prog`, ..., `RULE_NAMES` | Rule indexes and names. |
 
 ### Tree
@@ -141,10 +154,17 @@ pub column: u32,
 pub message: String,
 pub token_index: Option<usize>,
 pub start_index: Option<usize>,
+pub enum AnyError<'t> {
+Lex(&'t LexError),
+Syntax(&'t ParseError),
+pub fn line(self) -> u32 {
+pub fn column(self) -> u32 {
+pub fn message(self) -> &'t str {
 pub struct Tree<'src, R> {
 pub fn tokens(&self) -> &Tokens<'src> {
 pub fn into_tokens(self) -> Tokens<'src> {
 pub fn syntax_errors(&self) -> &[ParseError] {
+pub fn merged_errors(&self) -> Vec<AnyError<'_>> {
 pub fn node_count(&self) -> usize {
 pub fn node(&self, i: usize) -> Option<Node<'_>> {
 pub fn to_string_tree(&self) -> String {

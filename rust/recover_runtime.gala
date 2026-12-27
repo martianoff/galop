@@ -102,7 +102,11 @@ val recoveryTemplate = `
         recovering: bool,
         last_index: Option<usize>,
         last_states: Vec<usize>,
+/*p*/        // errors are the errors reported, and reads, where a replay asks
+/*p*/        // for them (see reads), how far ANTLR's token stream had read when
+/*p*/        // it reported each (see read).
 /*p*/        errors: Vec<Report>,
+/*p*/        reads: Option<Vec<usize>>,
     }
 
     impl<'a, 'src> Recovery<'a, 'src> {
@@ -125,7 +129,18 @@ val recoveryTemplate = `
                 last_index: None,
                 last_states: Vec::new(),
 /*p*/                errors: Vec::new(),
+/*p*/                reads: None,
             }
+        }
+
+        // read is the furthest token ANTLR's token stream has read: the
+        // current token, or one prediction or single-token deletion looked
+        // ahead to. The stream lexes as it reads, so ANTLR has reported the
+        // lexer's errors whose token_index is up to there before it reports
+        // the next syntax error.
+        fn read(&self) -> usize {
+            let last = self.e.pr.ts.tokens.len().saturating_sub(1);
+            self.e.pr.pos.max(self.e.pr.peek()).min(last)
         }
 
         // parse walks the ATN from the start of rule, as Replay::run does,
@@ -658,9 +673,13 @@ val recoveryTemplate = `
                 return;
             }
             self.recovering = true;
+            let read = self.read();
 /*p*/            self.errors.push(err);
+/*p*/            if let Some(reads) = &mut self.reads {
+/*p*/                reads.push(read);
+/*p*/            }
 /*P*/            let err = to_error(self.e.pr.ts, err);
-/*P*/            self.e.pr.host.galop.report(err);
+/*P*/            self.e.pr.host.galop.report(err, read);
         }
 
         // make_up is the token ANTLR's GetMissingSymbol makes up at match
@@ -974,6 +993,7 @@ val recoveryTemplate = `
             }
             let mut data = nodes.data(tokens, 0);
             data.errors.push(no_eof());
+/*P*/            data.reads.push(0);
             return data;
         }
 /*P{*/
@@ -987,9 +1007,10 @@ val recoveryTemplate = `
         pr.fresh = Some(HashMap::default());
         let mut r = Recovery::new(pr);
         let root = r.parse(rule);
+        let read = r.read();
         let nodes = r.nodes;
         CACHE.with(|c| *c.borrow_mut() = Some(cache));
-        let errors = p.galop.errors.clone();
+        let (errors, reads) = (p.galop.errors.clone(), p.galop.reads.clone());
 /*}*/
 /*p{*/
         let (nodes, root, errors) = CACHE.with(|cache| {
@@ -1008,6 +1029,41 @@ val recoveryTemplate = `
 /*}*/
         let mut data = nodes.data(tokens, root);
         data.errors = errors;
+/*P*/        data.reads = reads;
+/*P*/        data.read = read;
         data
+    }
+
+    // reads is how far ANTLR's token stream had read when ANTLR reported
+    // each of data's syntax errors, and how far it read in all (see
+    // Recovery::read), which say where ANTLR reports the lexer's errors.
+/*P*/    // The parse recorded them.
+/*p*/    // They are worked out when asked for, so that a parse spends nothing
+/*p*/    // on them: ANTLR reads at least to the token the parse ended at, so
+/*p*/    // where no lexer error is past it and there is no syntax error that
+/*p*/    // is all; otherwise the recovering walk runs again.
+    pub(super) fn reads(data: &Data<'_>) -> (Vec<usize>, usize) {
+/*P*/        (data.reads.clone(), data.read)
+/*p{*/
+        let tokens = &data.tokens;
+        if tokens.tokens.last().map(|t| t.kind) != Some(token::EOF) {
+            return (vec![0; data.errors.len()], 0);
+        }
+        let end = data.end[data.root as usize] as usize;
+        if data.errors.is_empty() && !tokens.errors.last().is_some_and(|e| e.token_index > end) {
+            return (Vec::new(), end);
+        }
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let cache = cache.get_or_insert_with(Cache::new);
+            let mut pr = Predictor::new(cache, tokens, false);
+            pr.fresh = Some(HashMap::default());
+            let mut r = Recovery::new(pr);
+            r.reads = Some(Vec::new());
+            r.parse(usize::from(data.rule[data.root as usize]));
+            let read = r.read();
+            (r.reads.take().unwrap_or_default(), read)
+        })
+/*}*/
     }
 `

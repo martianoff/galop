@@ -33,7 +33,8 @@
 //
 // Then, for the parse with error recovery, "J <n>", the n syntax errors it
 // reports, each as "X <kind> <line> <column> <token index> <bytes>" and its
-// message, and its tree as above, where the walk's events include "err
+// message; "M <n>", the n errors of merged_errors, each as "Y <line>
+// <column> <bytes>" and its message; and its tree as above, where the walk's events include "err
 // <token>" for an error token (visit_error_node).
 //
 // Tokens are numbered by their index in Tokens::tokens: t<index>, or
@@ -300,6 +301,13 @@ fn main() {
             let index = e.token_index.map_or(-1, |i| i as i64);
             writeln!(out, "X {:?} {} {} {} {}", e.kind, e.line, e.column, index, e.message.len()).unwrap();
             writeln!(out, "{}", e.message).unwrap();
+        }
+        let merged = tree.merged_errors();
+        writeln!(out, "M {}", merged.len()).unwrap();
+        for e in merged {
+            assert_eq!(e.to_string(), format!("line {}:{} {}", e.line(), e.column(), e.message()));
+            writeln!(out, "Y {} {} {}", e.line(), e.column(), e.message().len()).unwrap();
+            writeln!(out, "{}", e.message()).unwrap();
         }
         dump(&mut out, tree.root().into(), &tree.to_string_tree());
     }

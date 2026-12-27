@@ -2,9 +2,9 @@
 // RsPreds.g4's, for rscode/rscode_test.go. For each input (in
 // galop-sample's format, in the file its argument names) it writes what
 // the parse with recovery gave (prog's count, -1 for RsPreds.g4, the trace
-// the actions recorded, the tree and the syntax errors), then what
-// parse_prog gave (the trace, the error, empty for none, and the count),
-// each text a line with its length and a line with the text.
+// the actions recorded, the tree, the syntax errors and merged_errors),
+// then what parse_prog gave (the trace, the error, empty for none, and the
+// count), each text a line with its length and a line with the text.
 
 use std::io::Write as _;
 
@@ -98,6 +98,13 @@ fn main() {
             .map(|e| e.to_string())
             .collect();
         put_all(&mut out, &errors);
+        let merged: Vec<String> = parsed
+            .tree
+            .merged_errors()
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        put_all(&mut out, &merged);
 
         let mut p = grammar_parse::new(src);
         let first = grammar_parse::first(&mut p);
