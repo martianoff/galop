@@ -4,6 +4,7 @@ load(":defs.bzl", "EDITION", "rust_lexer_test", "rust_parser_test")
 
 exports_files([
     "RsActions.g4",
+    "bench.rs",
     "dump.rs",
 ])
 
@@ -371,6 +372,7 @@ _RELEASE = [
     crate_root = name + "_parser/lib.rs",
     edition = EDITION,
     rustc_flags = _RELEASE,
+    visibility = ["//differential/antlr4rust:__pkg__"],
 ) for name in [
     "filterquery",
     "gala",
@@ -383,6 +385,7 @@ _RELEASE = [
     crate_features = ["parse"],
     edition = EDITION,
     rustc_flags = _RELEASE,
+    visibility = ["//differential/antlr4rust:__pkg__"],
     deps = [":" + name + "_parser_release"],
 ) for name in [
     "filterquery",
@@ -400,7 +403,10 @@ _RELEASE = [
 # parsed with error recovery (parse-signoz-errors).
 go_binary(
     name = "perfgate",
-    srcs = ["perfgate/main.go"],
+    srcs = [
+        "perfgate/main.go",
+        "perfgate/versus.go",
+    ],
     args = [
         "-judge=$(rlocationpath //differential/cmd/perfjudge)",
         "-baseline=$(rlocationpath //differential/perf:rust_baseline.json)",
@@ -420,6 +426,60 @@ go_binary(
         "//differential:corpus",
         "//differential/cmd/perfjudge",
         "//differential/perf:rust_baseline.json",
+        "//differential/signoz:exprs.json",
+    ],
+    deps = [
+        ":filterquery_antlr",
+        ":filterquery_parser_antlr",
+        ":gala_antlr",
+        ":gala_parser_antlr",
+        "//differential/corpus",
+        "//differential/perf",
+        "@com_github_antlr4_go_antlr_v4//:antlr",
+    ],
+)
+
+# galop's Rust parsers against antlr4rust's, the community's ANTLR target for
+# Rust (see //differential/antlr4rust and perfgate/versus.go), on the parsing
+# workloads of the gate above; it prints a table and judges nothing:
+#   bazel run //differential/rust:vs_antlr4rust
+_A4R = "//differential/antlr4rust"
+
+go_binary(
+    name = "vs_antlr4rust",
+    srcs = [
+        "perfgate/main.go",
+        "perfgate/versus.go",
+    ],
+    args = ["-versus=antlr4rust"] + [
+        "-workload={name},{key},$(rlocationpath {a4r}:galop_{g}_bench_opt),{inputs},$(rlocationpath {a4r}:{g}_bench_opt),$(rlocationpath {a4r}:galop_{g}_dump_opt),$(rlocationpath {a4r}:{g}_dump_opt)".format(
+            name = name,
+            key = key,
+            g = g,
+            inputs = inputs,
+            a4r = _A4R,
+        )
+        for name, key, g, inputs in [
+            ("parse-signoz", "parse:filterquery", "filterquery", "json:$(rlocationpath //differential/signoz:exprs.json)"),
+            ("parse-signoz-1k", "parse:filterquery", "filterquery", "join:1000:100:$(rlocationpath //differential/signoz:exprs.json)"),
+            ("parse-gala", "parse:gala", "gala", "nth:3:$(rlocationpath //differential:corpus)"),
+            ("parse-signoz-errors", "recover:filterquery", "filterquery", "mutants:300:json:$(rlocationpath //differential/signoz:exprs.json)"),
+        ]
+    ],
+    data = [
+        _A4R + ":" + b
+        for g in [
+            "filterquery",
+            "gala",
+        ]
+        for b in [
+            "galop_" + g + "_bench_opt",
+            g + "_bench_opt",
+            "galop_" + g + "_dump_opt",
+            g + "_dump_opt",
+        ]
+    ] + [
+        "//differential:corpus",
         "//differential/signoz:exprs.json",
     ],
     deps = [

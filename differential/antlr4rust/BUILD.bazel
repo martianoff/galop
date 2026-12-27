@@ -1,0 +1,98 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+load(":defs.bzl", "EDITION", "antlr4rust_parser", "opt_binary")
+
+# galop's Rust parsers against antlr4rust (github.com/rrevenantt/antlr4rust),
+# the community's ANTLR target for Rust: its tool, a fork of ANTLR 4.8
+# (@antlr4rust_tool), and its runtime crate, antlr-rust 0.3.0-beta
+# (@antlr4rust_crates, pinned by Cargo.lock). The trees are compared here
+# (agree_test); the times by bazel run //differential/rust:vs_antlr4rust,
+# which reports and judges nothing.
+
+package(default_visibility = ["//differential/rust:__pkg__"])
+
+go_library(
+    name = "rename_lib",
+    srcs = ["rename/main.go"],
+    importpath = "github.com/martianoff/galop/differential/antlr4rust/rename",
+    visibility = ["//visibility:private"],
+)
+
+# rename copies a grammar with its rules named like Rust keywords renamed,
+# for antlr4rust's tool (see rename/main.go).
+go_binary(
+    name = "rename",
+    embed = [":rename_lib"],
+    visibility = ["//visibility:private"],
+)
+
+go_test(
+    name = "rename_test",
+    size = "small",
+    srcs = ["rename/main_test.go"],
+    embed = [":rename_lib"],
+)
+
+[antlr4rust_parser(
+    name = name,
+    grammar = grammar,
+    grammar_name = grammar_name,
+    start = start,
+) for name, grammar, grammar_name, start in [
+    ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery", "query"),
+    ("gala", "//testdata/grammars:gala.g4", "gala", "sourceFile"),
+]]
+
+# galop's side: dump.rs over the parser crates of the performance gate's
+# bench programs, and those bench programs, all in opt mode.
+[rust_binary(
+    name = "galop_" + name + "_dump",
+    srcs = ["dump.rs"],
+    aliases = {"//differential/rust:" + name + "_parser_release": "grammar"},
+    edition = EDITION,
+    deps = ["//differential/rust:" + name + "_parser_release"],
+) for name in [
+    "filterquery",
+    "gala",
+]]
+
+[opt_binary(
+    name = "galop_" + name + "_dump_opt",
+    binary = ":galop_" + name + "_dump",
+) for name in [
+    "filterquery",
+    "gala",
+]]
+
+[opt_binary(
+    name = "galop_" + name + "_bench_opt",
+    binary = "//differential/rust:" + name + "_parse_bench",
+) for name in [
+    "filterquery",
+    "gala",
+]]
+
+# The trees of galop's parsers and antlr4rust's on SigNoz's expressions and
+# the GALA corpus (see agree_test.go).
+go_test(
+    name = "agree_test",
+    size = "medium",
+    srcs = ["agree_test.go"],
+    args = [
+        "-exprs=$(rlocationpath //differential/signoz:exprs.json)",
+        "-manifest=$(rlocationpath //differential:corpus)",
+        "-filterquery_galop=$(rlocationpath :galop_filterquery_dump_opt)",
+        "-filterquery_antlr4rust=$(rlocationpath :filterquery_dump_opt)",
+        "-gala_galop=$(rlocationpath :galop_gala_dump_opt)",
+        "-gala_antlr4rust=$(rlocationpath :gala_dump_opt)",
+    ],
+    data = [
+        ":filterquery_dump_opt",
+        ":gala_dump_opt",
+        ":galop_filterquery_dump_opt",
+        ":galop_gala_dump_opt",
+        "//differential:corpus",
+        "//differential/signoz:exprs.json",
+    ],
+    deps = ["//differential/corpus"],
+)

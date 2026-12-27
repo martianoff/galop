@@ -41,6 +41,9 @@
 //     lexer and parser) allocates in one warm pass, counted by the bench
 //     program's allocator.
 //     It does not depend on the machine's speed or load.
+//
+// With -versus it times galop's parsers against another Rust parser instead,
+// and judges nothing (see versus.go).
 package main
 
 import (
@@ -114,8 +117,8 @@ var workloads [][]string
 func init() {
 	flag.Func("workload", "a workload: name,lexer,bench,inputs (repeatable)", func(v string) error {
 		f := strings.Split(v, ",")
-		if len(f) != 4 {
-			return fmt.Errorf("a workload has four comma-separated fields, got %q", v)
+		if len(f) != 4 && len(f) != 7 {
+			return fmt.Errorf("a workload has four comma-separated fields (seven with -versus), got %q", v)
 		}
 		workloads = append(workloads, f)
 		return nil
@@ -142,6 +145,9 @@ func main() {
 		fmt.Println(ms(time.Since(t0)))
 		return
 	}
+	if *versus != "" {
+		os.Exit(runVersus())
+	}
 	os.Exit(run())
 }
 
@@ -156,6 +162,9 @@ func run() int {
 	check(err)
 	defer os.RemoveAll(dir)
 	for _, wl := range workloads {
+		if len(wl) != 4 {
+			check(fmt.Errorf("without -versus a workload has four fields, got %q", strings.Join(wl, ",")))
+		}
 		name, key, bench, spec := wl[0], wl[1], corpus.Locate(wl[2]), wl[3]
 		do := engine(key)
 		texts, err := inputs(spec)

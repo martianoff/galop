@@ -4534,6 +4534,41 @@ their type; `parser_api_test.rs` covers what that comparison cannot reach
 tree twice). Each parser is
 also linted with Clippy, checked with rustfmt, and built with Rust 1.70.
 
+#### Against antlr4rust
+
+ANTLR ships no Rust target; antlr4rust, a community fork of ANTLR 4.8's tool
+with a Rust runtime (`antlr-rust` 0.3.0-beta, 2022), is the one Rust users
+have. `//differential/antlr4rust` builds its parsers of `FilterQuery.g4` and
+`gala.g4`, and `bazel run //differential/rust:vs_antlr4rust` times galop's
+against them (see [the comparison](FUZZ_AND_PERF.md#against-antlr4rust)).
+Bazel fetches the fork's tool jar from its GitHub release (pinned by version
+and checksum) and the runtime from crates.io (pinned by `Cargo.lock`); nothing
+of antlr4rust is copied into the repository.
+
+`agree_test` compares the two's trees (ANTLR's `toStringTree`) on every SigNoz
+expression and every GALA corpus file, and the comparison counts its inputs'
+trees and errors again. Where they differ, antlr4rust departs from ANTLR:
+
+- **Rules named like Rust keywords.** The tool names a parser rule's method
+  after the rule, and `gala.g4`'s rule `type` gives `fn type`, which does not
+  compile (the tool reports error 134 and writes it anyway). The build gives
+  the tool a copy of the grammar with such rules renamed (`type_`, by
+  `rename`), and the dump program prints the tree with the grammar's names.
+  galop's Rust target names such a getter `type_()` itself.
+- **A comment first.** antlr4rust's `CommonTokenStream` gives its parser the
+  token at the stream's start as the first token without skipping the tokens
+  off the parser's channel, as ANTLR's runtimes do when they first fill the
+  stream. An input that starts with a comment (three GALA corpus files) is a
+  syntax error there. The test accepts exactly this: galop parses the input,
+  antlr4rust rejects it, and the input starts with a comment. The timing
+  leaves out the inputs antlr4rust rejects and says how many.
+- **Recovery.** Its runtime's error strategy is ANTLR 4.8's. On the 131
+  SigNoz mutants with a syntax error, the two build the same recovered tree
+  for 120, and report the same errors for 57: antlr4rust's messages often
+  list a wider set of expected tokens (`expecting {'(', ')', NOT, …}` where
+  ANTLR 4.13 says `expecting ')'`). galop's recovery is checked against ANTLR
+  4.13's (above), so the comparison reports these counts and judges nothing.
+
 #### Parser code in the Rust target
 
 The Rust parser of a grammar with code in its parser rules (embedded
