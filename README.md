@@ -535,8 +535,10 @@ galop options:
   `ID()`, labels); `-listener` and `-visitor` add a listener with `walk`
   and a visitor. Both modules need only `std`; any number of threads may
   lex and parse at once, with no `unsafe` code and no lock. They build with
-  Rust 1.70 and later, pass `cargo clippy` with no warning, and `rustfmt`
-  leaves them unchanged (but for a parser rule's code, pasted as written).
+  Rust 1.70 and later, pass `cargo clippy` with no warning, in a library
+  that declares them `pub` or a binary that declares them privately, and
+  `rustfmt` leaves them unchanged (but for a parser rule's code, pasted as
+  written).
   A crate declares them side by side (`pub mod
   calc_lexer; pub mod calc_parser;`) or includes them from `build.rs`'s
   output; `-package` does not apply. The lexer runs the grammar's lexer

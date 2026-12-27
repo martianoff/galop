@@ -5,6 +5,14 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** a Rust parser module declared privately, as in a binary
+  (`mod calc_parser;`), failed Clippy on lints Clippy skips on a library's
+  exported API: a labeled rule's enum (`Stat::Stat`) met
+  `enum_variant_names`, an alternative labeled `CALL` met
+  `upper_case_acronyms`, and getters named `from_...`, `to_..._mut` or
+  `into_..._attrs` met `wrong_self_convention`. Each allows its lint on
+  itself, and CI now lints every generated module declared privately in a
+  binary too (see [design](docs/DESIGN.md#the-rust-parser)).
 - **Added:** the README documents the Rust target as it does the others:
   getting started with the CLI, Cargo (the generated modules need no
   dependency and Rust 1.70) and Bazel, and the API (tokens, the tree, the

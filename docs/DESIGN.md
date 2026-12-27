@@ -4127,7 +4127,12 @@ module of one crate. Raising it will be a breaking change in the CHANGELOG.
 Bazel builds the lexers with the latest stable Rust (1.101 in
 `MODULE.bazel`), where `cargo clippy` at its default lint level passes with
 no warning (`rust_clippy` targets, which rules_rust builds with
-`-Dwarnings`, so `bazel test //...` fails on a lint) and `rustfmt` leaves
+`-Dwarnings`, so `bazel test //...` fails on a lint), both in a library that
+declares the modules `pub` (`<name>_clippy`) and in a binary that declares
+them privately (`<name>_private_clippy`, `mod calc_lexer;` with
+`#[allow(dead_code)]`): Clippy exempts a crate's exported API from some
+lints (`enum_variant_names`, `wrong_self_convention`), which only the
+binary meets. And `rustfmt` leaves
 each file unchanged (each lexer's test runs `rustfmt --check`): the emitter
 writes the code as rustfmt lays it out, arrays included
 (`lexgen.RustArray`: on one line when the elements take at most 60 columns,
@@ -4378,12 +4383,29 @@ parse makes a few vectors, not an allocation per node.
   `should_implement_trait` on itself alone: it is the rule's child, which
   takes no operand and cannot be the trait's method, and renaming it would
   part it from the rule's name for a lint that has nothing to fix. The
-  conversion prefixes (`as_x()`, `into_x()`, `from_x()`) need nothing: a
-  node is `Copy`, which `wrong_self_convention` accepts `self` for.
-  `RsNames.g4` covers these names, its crate linted with Clippy. A label is a getter of its own: the last match for `x=`,
+  conversion prefixes `as_`, `into_`, `to_` and `is_` mostly need
+  nothing: a node is `Copy`, which `wrong_self_convention` accepts `self`
+  for. Where a name wants another `self` than its method takes, the method
+  allows `wrong_self_convention` on itself and keeps the rule's name, for
+  the same reason: a node's getter named `from_...` (`from_x()`,
+  `from_x_all()`; the lint wants no `self`, as a constructor takes) or
+  `to_..._mut` (it wants `&mut self`), and the Parser's attribute getter
+  of a rule named `from_...` or `into_...` (`into_x_attrs(&self)`; it wants
+  `self` by value). The lint skips a crate's exported API, so it fires
+  only where the module is private, as in a binary. `RsNames.g4` covers
+  these names, its crate linted with Clippy as a library and as a binary. A label is a getter of its own: the last match for `x=`,
   as ANTLR's field holds it, and every match, in order, for `xs+=`. A
   labeled rule's node type has `typed()`, an enum of its alternatives'
-  node types, `#[non_exhaustive]`.
+  node types, `#[non_exhaustive]`, which allows Clippy's
+  `enum_variant_names`: the variants are named as the grammar names the
+  alternatives, and the last as the rule (`Stat::Stat`), which
+  ends with the enum's name, so the lint fires on every such enum in a
+  private module (and on an alternative named after its rule, `exprAdd`
+  in `Expr`), and renaming a variant would part it from the alternative
+  it is. For the same reason an enum with a variant Clippy's
+  `upper_case_acronyms` takes for an acronym, over 3 capital letters (a
+  label `CALL`, as ANTLR's `CALLContext` keeps it), allows that lint too,
+  which also skips a crate's exported API.
 - Token getters keep ANTLR's names, `ID()` and `ID_all()`, with
   `#[allow(non_snake_case)]` on the impl. Snake case would make them meet
   the rule getters: six corpus grammars have a rule and a token whose
