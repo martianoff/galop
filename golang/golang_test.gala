@@ -192,8 +192,8 @@ func TestLongCaseInPrecedenceDecision(t T) T {
 
 func TestLongCaseInNativeFlavor(t T) T {
     val code = nativeFiles(s"grammar B;\ns : (A | C | D | E | F | G | H | I | J) X | K ;\n$longCaseTokens K : 'k' ; X : 'x' ;\n").Get("b_parser.go").GetOrElse("")
-    val t1 = IsTrue(t, strings.Contains(code, "\tswitch t1 {\n\tcase BK:\n\t\treturn 2\n\t}\n\tif BGalopInLook(0, t1) {\n\t\treturn 1\n\t}\n"))
-    IsTrue(t1, strings.Contains(code, "var BGalopLookSets = [...][1]uint64{\n\t{0x7fc},\n}"))
+    val t1 = IsTrue(t, strings.Contains(code, "\tswitch t1 {\n\tcase BK:\n\t\treturn 2\n\t}\n\tif bGalopInLook(0, t1) {\n\t\treturn 1\n\t}\n"))
+    IsTrue(t1, strings.Contains(code, "var bGalopLookSets = [...][1]uint64{\n\t{0x7fc},\n}"))
 }
 
 func TestLongCasesShareASet(t T) T {
@@ -318,6 +318,30 @@ func TestNativeIsTheDefault(t T) T {
     IsTrue(t4, strings.Contains(lexer, "func ExprLex(src string) *ExprTokens"))
 }
 
+// TestNativeAPIOfModesStringsAndMerging checks the native flavor's lexer
+// modes (a constant per mode, the default one's included, and ExprLexWith),
+// the string entry points, ExprMergeErrors, and that no exported name starts
+// with the antlr flavor's prefix ExprGalop: the native internals are unexported.
+func TestNativeAPIOfModesStringsAndMerging(t T) T {
+    val lexer = nativeFiles("lexer grammar ExprLexer;\nX : 'x' -> pushMode(IN) ;\nModeX : 'm' ;\nmode IN;\nY : 'y' -> popMode ;\n")
+        .Get("expr_lexer.go").GetOrElse("")
+    val parser = nativeFiles("grammar Expr;\ns : X* EOF ;\nX : 'x' ;\n").Get("expr_parser.go").GetOrElse("")
+    val t1 = ArrayOf(
+        "\tExprDefaultMode = 0\n",
+        "\tExprModeIN      = 1\n",
+        // A token named like a mode constant gets an underscore.
+        "\tExprModeX_ = 2 // 'm'\n",
+        "func ExprLexWith(src string, line, column, mode int, stopAtError bool) *ExprTokens {",
+    ).FoldLeft(t, (acc, want) => IsTrue(acc, strings.Contains(lexer, want)))
+    val t2 = ArrayOf(
+        "func ParseSString(src string) (SNode, error) {\n\treturn ParseS(ExprLex(src))\n}",
+        "func ParseSStringWithRecovery(src string) (SNode, []ExprParseError) {\n\treturn ParseSWithRecovery(ExprLex(src))\n}",
+        "func ExprMergeErrors(ts *ExprTokens, root ExprNodeRef, errs []ExprParseError) []ExprSyntaxError {",
+        "func newexprGalopParser(ts *ExprTokens) *exprGalopParser {",
+    ).FoldLeft(t1, (acc, want) => IsTrue(acc, strings.Contains(parser, want)))
+    IsFalse(t2, strings.Contains(parser, "ExprGalop") || strings.Contains(lexer, "ExprGalop"))
+}
+
 func TestNativeTokenTypesAndRules(t T) T {
     val files = nativeFiles(exprGrammar)
     val lexer = files.Get("expr_lexer.go").GetOrElse("")
@@ -393,7 +417,7 @@ func TestNativeAccessorNamesAvoidHandleMethods(t T) T {
 func TestNativeTokenLabelHelpersAreFilled(t T) T {
     // The label helpers go in through a placeholder; theirs must be filled too.
     val parser = nativeFiles(exprGrammar).Get("expr_parser.go").GetOrElse("")
-    val t1 = IsTrue(t, strings.Contains(parser, "func (p *ExprGalopParser) labelToken(label int32, tok int32)"))
+    val t1 = IsTrue(t, strings.Contains(parser, "func (p *exprGalopParser) labelToken(label int32, tok int32)"))
     val t2 = IsFalse(t1, strings.Contains(parser, "@X@"))
     IsFalse(t2, strings.Contains(parser, "*PARSER)"))
 }
@@ -447,7 +471,7 @@ a : '(' a ')' | X ;
 b : '(' b ')' | Y ;
 X : 'x' ; Y : 'y' ;
 `, EmptyArray[g4.OptionEntry]()))
-    IsTrue(t, strings.Contains(code, "p.pairs, balanced = AGalopBracketMatch(p.types, p.pairs)"))
+    IsTrue(t, strings.Contains(code, "p.pairs, balanced = aGalopBracketMatch(p.types, p.pairs)"))
 }
 
 func TestTokenTypesAboveTheVocabularyAreRejected(t T) T {
@@ -628,15 +652,15 @@ WS : ' ' -> skip ;
         "func LParseWithRecovery(ts *LTokens, rule int) (LNodeRef, []LParseError)",
         "func ParseRWithRecovery(ts *LTokens) (RNode, []LParseError)",
         // ANTLR's literal names, up to the last token that has one (WS is one literal).
-        "var LGalopLiteralNames = []string{\n\t\"\", \"'if'\", \"'+'\", \"'-'\", \"'x'\", \"' '\",\n}",
+        "var lGalopLiteralNames = []string{\n\t\"\", \"'if'\", \"'+'\", \"'-'\", \"'x'\", \"' '\",\n}",
         // r's top-level decision is labeled: If is alternative 1, Bare 2.
-        "var LGalopOuterAlt = []uint8{\n\t1, 2,\n}",
+        "var lGalopOuterAlt = []uint8{\n\t1, 2,\n}",
         // No label of r matches more than once, so no node is aligned.
-        "var LGalopAlignKinds = map[uint32]*LGalopAlignNFA{}",
+        "var lGalopAlignKinds = map[uint32]*lGalopAlignNFA{}",
     )
     val t1 = expected.FoldLeft(t, (acc, s) => IsTrue(acc, strings.Contains(parser, s)))
     // Labels by state: cond is label 1, ops a list (256) and label 2.
-    val labels = tableValues(parser, "LGalopStateLabel").Filter(_ != "0")
+    val labels = tableValues(parser, "lGalopStateLabel").Filter(_ != "0")
     Eq(t1, labels.Sorted(), ArrayOf("1", "258"))
 }
 
@@ -692,8 +716,8 @@ func TestLeftRecursivePredictionTables(t T) T {
     val t2 = IsTrue(t1, tableValues(code, "StateLoopReturn").Exists(_ != "-1"))
     // Neither decision is an LL(1) switch in ANTLR's generated code.
     val t3 = IsTrue(t2, tableValues(code, "DecisionLL1").Count(_ == "false") >= 2)
-    val t4 = IsTrue(t3, strings.Contains(code, "func (p *AGalopParser) predictAt(d int, prec int32) int"))
-    IsTrue(t4, strings.Contains(code, "pred := \"p.Precpred(p.GetParserRuleContext(), \" + AGalopItoa(level) + \")\""))
+    val t4 = IsTrue(t3, strings.Contains(code, "func (p *aGalopParser) predictAt(d int, prec int32) int"))
+    IsTrue(t4, strings.Contains(code, "pred := \"p.Precpred(p.GetParserRuleContext(), \" + aGalopItoa(level) + \")\""))
 }
 
 func TestPredictAtOnlyWithLeftRecursion(t T) T =
@@ -843,27 +867,30 @@ func TestRuleMethodsTakeRuntimeNames(t T) T = baseMethodRules.FoldLeft(t, (acc, 
 // constructor sets it through the superclass's field.
 func TestRuleNamedLikeTheEmbeddedParser(t T) T {
     val native = parserOf(generate("grammar R;\ns : rBaseParser rBaseParser_ EOF ;\nrBaseParser : X {_ = 1} ;\nrBaseParser_ : X ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
-    val t1 = ArrayOf("type RBaseParser__ = RBaseParser\n", "type RParser struct {\n\t*RBaseParser__\n}", "\tthis.RBaseParser__ = RGalopNewBaseParser(ts, this)")
+    val t1 = ArrayOf("type RBaseParser__ = RBaseParser\n", "type RParser struct {\n\t*RBaseParser__\n}", "\tthis.RBaseParser__ = rGalopNewBaseParser(ts, this)")
         .FoldLeft(t, (a, want) => IsTrue(a, strings.Contains(native, want)))
     val antlrCode = parserOf(generate("grammar R;\ns : rParser EOF ;\nrParser : X ;\nX : 'x' ;\n", antlrDefines))
     val t2 = ArrayOf("type RParser_ = RParser\n", "\t*RParser_\n", "p := &RGalopParser{RParser_: NewRParser(input), input: input}", "NewRParserContext(p.RParser_, ")
         .FoldLeft(t1, (a, want) => IsTrue(a, strings.Contains(antlrCode, want)))
     val superClass = parserOf(generate("grammar R;\ns : rBaseParser EOF ;\nrBaseParser : X {p.Seen()} ;\nX : 'x' ;\n", ArrayOf(g4.OptionEntry("superClass", "B"))))
-    val t3 = IsTrue(t2, strings.Contains(superClass, "type RParser struct {\n\tB\n}") && strings.Contains(superClass, "\tthis.B.RBaseParser = RGalopNewBaseParser(ts, this)"))
+    val t3 = IsTrue(t2, strings.Contains(superClass, "type RParser struct {\n\tB\n}") && strings.Contains(superClass, "\tthis.B.RBaseParser = rGalopNewBaseParser(ts, this)"))
     // Without such a rule the names are the types'.
     val plain = parserOf(generate("grammar R;\ns : X {_ = 1} EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
-    IsTrue(t3, strings.Contains(plain, "\tthis.RBaseParser = RGalopNewBaseParser(ts, this)") && !strings.Contains(plain, "type RBaseParser_"))
+    IsTrue(t3, strings.Contains(plain, "\tthis.RBaseParser = rGalopNewBaseParser(ts, this)") && !strings.Contains(plain, "type RBaseParser_"))
 }
 
 // TestEntryNameClash checks that rules whose entry points would have the same
 // name are an error in either flavor, not Go that fails to compile: the
-// native flavor's ParseX and ParseXWithRecovery, the antlr flavor's X and
-// ParseX.
+// native flavor's ParseX, ParseXWithRecovery and ParseXString, the antlr
+// flavor's X and ParseX.
 func TestEntryNameClash(t T) T {
     val messages = (src string, defines Array[g4.OptionEntry]) => generate(src, defines).Fold((msgs) => msgs.MkString("; "), (_) => "")
     val t1 = Eq(t, messages("grammar C;\ns : x xWithRecovery EOF ;\nx : ID ;\nxWithRecovery : ID ;\nID : [a-z]+ ;\n", EmptyArray[g4.OptionEntry]()),
         "Go target: rules x and xWithRecovery both get the name ParseXWithRecovery; rename one of them")
-    Eq(t1, messages("grammar C;\ns : x parseX EOF ;\nx : ID ;\nparseX : ID ;\nID : [a-z]+ ;\n", antlrDefines),
+    val t2 = Eq(t1, messages("grammar C;\ns : x xString EOF ;\nx : ID ;\nxString : ID ;\nID : [a-z]+ ;\n", EmptyArray[g4.OptionEntry]()),
+        "Go target: rules x and xString both get the name ParseXString; rename one of them; " +
+            "Go target: rules x and xString both get the name ParseXStringWithRecovery; rename one of them")
+    Eq(t2, messages("grammar C;\ns : x parseX EOF ;\nx : ID ;\nparseX : ID ;\nID : [a-z]+ ;\n", antlrDefines),
         "Go target: rules x and parseX both get the name ParseX; rename one of them")
 }
 
@@ -938,7 +965,7 @@ func TestNativeFlavorRunsCode(t T) T {
     // contexts; the rules get no functions of their own.
     val code = parserOf(generate(attrGrammar, EmptyArray[g4.OptionEntry]()))
     val wants = ArrayOf(
-        "const AGalopHasCode = true",
+        "const aGalopHasCode = true",
         "func NewAParser(ts *ATokens) *AParser {",
         "func (p *AParser) S(depth int) ISContext {",
         "func (p *AParser) ParseS(depth int) (ISContext, error) {",
@@ -947,7 +974,7 @@ func TestNativeFlavorRunsCode(t T) T {
         "return NewSContext(p, parent, invoking, depth)",
     )
     val t1 = wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
-    IsFalse(t1, strings.Contains(code, "func (p *AGalopParser) ruleS("))
+    IsFalse(t1, strings.Contains(code, "func (p *aGalopParser) ruleS("))
 }
 
 func TestNativeFlavorDefersPlainActions(t T) T {
@@ -955,12 +982,12 @@ func TestNativeFlavorDefersPlainActions(t T) T {
     // passes and run once the parse has succeeded.
     val code = parserOf(generate("grammar A;\n@parser::members {\nvar N int\n}\ns : (X {N++})* EOF ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
     val wants = ArrayOf(
-        "const AGalopDefers = true",
-        "func (p *AGalopParser) ruleS(",
+        "const aGalopDefers = true",
+        "func (p *aGalopParser) ruleS(",
         "p.acts = append(p.acts, 0)",
-        "func AGalopRunAction(a int32) {\n\tswitch a {\n\tcase 0:\n\t\tN++\n\t}\n}",
-        "func ParseS(ts *ATokens) (SNode, error) {\n\tif t, root, ok := AGalopDeferred(ts, 0); ok {",
-        "func (p *AGalopParser) attempt(rule func(*AGalopParser) int32) (root int32, err error) {\n\tp.pos = 0\n\tp.acts = p.acts[:0]",
+        "func aGalopRunAction(a int32) {\n\tswitch a {\n\tcase 0:\n\t\tN++\n\t}\n}",
+        "func ParseS(ts *ATokens) (SNode, error) {\n\tif t, root, ok := aGalopDeferred(ts, 0); ok {",
+        "func (p *aGalopParser) attempt(rule func(*aGalopParser) int32) (root int32, err error) {\n\tp.pos = 0\n\tp.acts = p.acts[:0]",
     )
     wants.FoldLeft(t, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
 }
@@ -977,11 +1004,11 @@ func TestNativeFlavorDefersOnlyWhatCannotSeeTheParser(t T) T {
         // @members that keep a parser, which an action could reach through
         // a function of theirs.
         "grammar A;\n@parser::members {\nvar Last *AParser\n\nfunc note() { _ = Last }\n}\ns : (X {note()})* EOF ;\nX : 'x' ;\n",
-        "grammar A;\ns : (X {_ = AGalopParsers.Get()})* EOF ;\nX : 'x' ;\n",
+        "grammar A;\ns : (X {_ = aGalopParsers.Get()})* EOF ;\nX : 'x' ;\n",
     )
     grammars.FoldLeft(t, (acc, src) => {
         val code = parserOf(generate(src, EmptyArray[g4.OptionEntry]()))
-        IsFalse(IsTrue(acc, strings.Contains(code, "const AGalopDefers = false")), strings.Contains(code, "func (p *AGalopParser) ruleS("))
+        IsFalse(IsTrue(acc, strings.Contains(code, "const aGalopDefers = false")), strings.Contains(code, "func (p *aGalopParser) ruleS("))
     })
 }
 
@@ -1021,7 +1048,7 @@ func TestNativeFlavorParserSuperClass(t T) T {
     val code = parserOf(generate(action, superClass))
     val wants = ArrayOf(
         "type AParser struct {\n\tB\n}",
-        "\tthis.ABaseParser = AGalopNewBaseParser(ts, this)",
+        "\tthis.ABaseParser = aGalopNewBaseParser(ts, this)",
         "\t\tp.Seen()",
     )
     val embedded = wants.FoldLeft(t, (acc, want) => IsTrue(acc, strings.Contains(code, want)))
@@ -1083,15 +1110,15 @@ func TestPredicateTables(t T) T {
     // Prediction evaluates the predicates by number, through sempred; the
     // closure lists each as an item of its own.
     val code = parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]()))
-    val t1 = IsTrue(t, strings.Contains(code, "const AGalopHasPreds = true"))
+    val t1 = IsTrue(t, strings.Contains(code, "const aGalopHasPreds = true"))
     val t2 = Eq(t1, tableValues(code, "PredText"), ArrayOf("\"big()\"", "\"ok()\"", "\"small()\""))
     val t3 = IsTrue(t2, tableValues(code, "ClosKind").Contains("5"))
-    val t4 = IsTrue(t3, strings.Contains(code, "func (p *AGalopParser) sempred(k int32) bool {\n\tswitch k {\n\tcase 0:\n\t\treturn big()"))
+    val t4 = IsTrue(t3, strings.Contains(code, "func (p *aGalopParser) sempred(k int32) bool {\n\tswitch k {\n\tcase 0:\n\t\treturn big()"))
     // The fail option's message, and the native rules' check.
     val t5 = IsTrue(t4, strings.Contains(code, "\tcase 2:\n\t\treturn \"too small\""))
     val t6 = IsTrue(t5, strings.Contains(code, "if ok, fail := p.checkPredicate(2); !ok {"))
     // A replay's fallbacks depend on the predicates too: they are not cached.
-    IsTrue(t6, strings.Contains(code, "if AGalopHasPreds || len(types) > AGalopFallbackMaxTokens {"))
+    IsTrue(t6, strings.Contains(code, "if aGalopHasPreds || len(types) > aGalopFallbackMaxTokens {"))
 }
 
 func TestGrammarWithoutPredicatesHasNoPredicateItems(t T) T {
@@ -1155,7 +1182,7 @@ func TestANTLRFlavorWithMembersOnlyKeepsDecisions(t T) T {
 
 func TestNativeFlavorWithPredicatesStartsInSLLMode(t T) T =
     // Its first pass is SLL, as in a grammar without predicates (see llFirst).
-    IsTrue(t, strings.Contains(parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]())), "\n\tp.ll = !AGalopRuleEndsWithEOF[AGalopStateRule[start]]"))
+    IsTrue(t, strings.Contains(parserOf(generate(predGrammar, EmptyArray[g4.OptionEntry]())), "\n\tp.ll = !aGalopRuleEndsWithEOF[aGalopStateRule[start]]"))
 
 func TestNativeFlavorRunsActionsWithPredicates(t T) T {
     // The recovering walk runs actions and predicates alike, in order.

@@ -76,6 +76,7 @@ func nativeParser(
         if (opts.Visitor) nativeVisitor(e) else "",
         if (opts.Listener) nativeListener(e) else "",
         if (e.hasCode()) nativeCodeParts(e) else e.rules.Map((r) => nativeEntry(e, r)).MkString("\n"),
+        nativeStringEntries(e, tokenSource),
         nativeParserCore(e),
         ruleCode.MkString("\n"),
         lookSets(e, decisionCode.MkString("\n")),
@@ -125,6 +126,37 @@ func ParseMETHODWithRecovery(ts *@X@Tokens) (HANDLE, []@X@ParseError) {
 `, "RULEINDEX", s"${r.Index}", "METHOD", e.names.RuleMethod(r.Name), "RULEREF", nativeRuleRef(e, r), "RULE", r.Name,
     "HANDLE", nodeType(r.Name), "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported(),
     "REPAIR", s"${e.repairPlan.Repairs(r.Index)}", "START", s"${e.parser.RuleStart.Get(r.Index)}")
+
+// nativeStringEntries are the functions that lex a string and parse its
+// tokens as one rule, ParseMETHODString and ParseMETHODStringWithRecovery
+// per rule; none for a parser grammar without a lexer to call (one whose
+// tokens come from no tokenVocab lexer).
+func nativeStringEntries(e env, tokenSource ParserTokens) string {
+    val lexer = tokenSource match {
+        case LexerFile() => Some(e.exported() + "Lex")
+        case VocabLexer(x) => Some(x + "Lex")
+        case OwnRuntime() => None[string]()
+    }
+    lexer.Map((lex) => e.rules.Map((r) => {
+        val (params, pass) = if (e.hasCode()) ruleArgs(e, r.Index) else ("", "")
+        // The string is src, unless the rule has an argument of that name.
+        val src = if (ArrayFromSlice(strings.Split(pass, ", ")).Contains("src")) "galopSrc" else "src"
+        fill(`// ParseMETHODString lexes SRC with LEX and parses its tokens as ParseMETHOD
+// does. The lexer's errors are not reported: lex with LEX to read them.
+func ParseMETHODString(SRC stringCOMMAPARAMS) (HANDLE, error) {
+	return ParseMETHOD(LEX(SRC)COMMAPASS)
+}
+
+// ParseMETHODStringWithRecovery lexes SRC with LEX and parses its tokens as
+// ParseMETHODWithRecovery does. The lexer's errors are the root's
+// Tree().Errors; @X@MergeErrors puts them among the syntax errors.
+func ParseMETHODStringWithRecovery(SRC stringCOMMAPARAMS) (HANDLE, []@X@ParseError) {
+	return ParseMETHODWithRecovery(LEX(SRC)COMMAPASS)
+}
+`, "METHOD", e.names.RuleMethod(r.Name), "HANDLE", nodeType(r.Name), "LEX", lex, "SRC", src, "@X@", e.exported(),
+            "COMMAPARAMS", if (params == "") "" else ", " + params, "COMMAPASS", if (pass == "") "" else ", " + pass)
+    }).MkString("\n")).GetOrElse("")
+}
 
 // nodeType is the handle type of a rule or labeled alternative: `CaseClauseNode`.
 func nodeType(ruleOrLabel string) string = capitalize(ruleOrLabel) + "Node"
@@ -303,8 +335,8 @@ type PARSER struct {
 /*P*/	acts []int32
 }
 
-// PFXParse parses the tokens of ts as the rule with index rule (an @X@RULE_
-// constant), SLL first and LL on a syntax error (LL from the start for a rule
+// PFXParse parses the tokens of ts as the rule with index rule (one of the
+// @X@RULE_ constants), SLL first and LL on a syntax error (LL from the start for a rule
 // that does not end with EOF), as the antlr flavor does.
 func PFXParse(ts *@X@Tokens, rule int) (*@X@Tree, int32, error) {
 /*P*/	// A code grammar is parsed by the recovering walk alone (see codeParse),
@@ -647,6 +679,7 @@ func (n @X@NodeRef) Alt() int { return int(n.t.Nodes[n.i].Alt) }
 // a node that spans no token, StopIndex is StartIndex-1.
 func (n @X@NodeRef) StartIndex() int { return int(n.t.Nodes[n.i].Start) }
 
+// StopIndex is the index of n's last token (see StartIndex).
 func (n @X@NodeRef) StopIndex() int { return int(n.t.Nodes[n.i].Stop) }
 
 // Start is n's first token (the next token, for a node that spans none).

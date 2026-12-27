@@ -47,6 +47,14 @@ func flavorOf(opts codegen.Options, g g4.Grammar) Option[Flavor] = opts.Define("
 // nativeExported is the native flavor's exported prefix for grammar g: `Expr`.
 func nativeExported(g g4.Grammar) string = capitalize(baseName(g))
 
+// internalPrefix starts the names of flavor f's parser that are not its API:
+// `ExprGalop` in the antlr flavor, whose public parser type is
+// `ExprGalopParser`, and the unexported `exprGalop` in the native flavor.
+func internalPrefix(g g4.Grammar, f Flavor) string = f match {
+    case ANTLRFlavor() => baseName(g) + "Galop"
+    case NativeFlavor(_) => decapitalize(baseName(g)) + "Galop"
+}
+
 // Generate returns the Go files for in in the chosen flavor, or what Check
 // lists.
 func (t goTarget) Generate(in codegen.Input, opts codegen.Options) Either[Array[string], Array[codegen.OutputFile]] =
@@ -221,12 +229,15 @@ func flavorParserFile(in codegen.Input, opts codegen.Options, version string, f 
                 return Left(ArrayOf(s"Go target: mutually left-recursive rules: $names"))
             }
             val grammar = in.Grammar.Name
-            val base = baseName(in.Grammar)
+            // The antlr flavor's own names start with `<Base>Galop`, its public
+            // parser type `<Base>GalopParser` among them; the native flavor's
+            // internals start with `<base>Galop`, unexported.
+            val internals = internalPrefix(in.Grammar, f)
             // The code sites are worked out once (see withSites).
             val e = withSites(env(
                 names = Names(Grammar = grammar, Combined = isCombined(in.Grammar)),
-                pfx = base + "Galop",
-                parserType = base + "GalopParser",
+                pfx = internals,
+                parserType = internals + "Parser",
                 vocab = compiled.Vocab,
                 parser = parser,
                 rules = compiled.Rules,
@@ -285,12 +296,13 @@ func parserProblems(g g4.Grammar, c atn.Compiled, f Flavor, converter bool, supe
     if crowded.NonEmpty() {
         return ArrayOf(s"Go target: a rule may have at most $maxRuleLabels labels: ${crowded.MkString(", ")}")
     }
-    // Rule x's native entry functions are ParseX and ParseXWithRecovery, so
-    // rules x and xWithRecovery clash; the antlr flavor's parser, and a native
+    // Rule x's native entry functions are ParseX, ParseXWithRecovery,
+    // ParseXString and ParseXStringWithRecovery, so rules x and xWithRecovery
+    // clash, as do x and xString; the antlr flavor's parser, and a native
     // code grammar's, has methods X and ParseX, so rules x and parseX do.
     val names = Names(Grammar = g.Name, Combined = isCombined(g))
     codegen.NameClashes("Go target", c.Rules.Map(_.Name), (r) => f match {
-        case NativeFlavor(_) => ArrayOf("Parse" + names.RuleMethod(r), "Parse" + names.RuleMethod(r) + "WithRecovery")
+        case NativeFlavor(_) => ArrayOf("", "WithRecovery", "String", "StringWithRecovery").Map((s) => "Parse" + names.RuleMethod(r) + s)
             .AppendAll(if (native) ArrayOf(names.RuleMethod(r)) else EmptyArray[string]())
         case ANTLRFlavor() => ArrayOf(names.RuleMethod(r), "Parse" + names.RuleMethod(r))
     })

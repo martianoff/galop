@@ -2944,8 +2944,14 @@ so several grammars can share a package:
   '<text>'` error after the errors before it, an EOF where the token starts,
   and `Stopped` set. The native flavor has no ANTLR contract to keep there,
   and a panic on input text is no way to report it.
+- `GalaLexWith(src, line, column, mode, stopAtError)` starts in lexer mode
+  `mode`, as ANTLR's lexer does after `SetMode` (`differential/modes`).
 - The token types are `GalaIDENTIFIER`-style constants, numbered as ANTLR numbers
-  them, with `GalaLiteralNames`, `GalaSymbolicNames` and `GalaTokenName(t)`.
+  them, with `GalaLiteralNames`, `GalaSymbolicNames` and `GalaTokenName(t)`. The
+  modes are `GalaDefaultMode` and a `GalaMode<NAME>` per other mode, as the
+  channels are `GalaDefaultChannel`, `GalaHiddenChannel` and `GalaChannel<NAME>`;
+  a token named `Mode...` or `Channel...` gets a trailing underscore so that it
+  cannot clash with them.
 
 A program may change token types before parsing, as GALA's line-break rule does.
 

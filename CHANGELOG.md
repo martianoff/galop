@@ -46,6 +46,23 @@ lists every merged pull request.
   token named `DEFAULT_MODE` is now `DEFAULT_MODE_`), and
   [docs/api/python.md](docs/api/python.md) says that positions count code
   points (see [API](docs/api/python.md)).
+- **Changed:** the Go native flavor's internals are unexported:
+  `<Grammar>GalopParse`, `<Grammar>GalopParser`, `<Grammar>GalopParsers`, the
+  tables (`<Grammar>GalopStateRule`, ...) and the rest of its `<Grammar>Galop...`
+  names are now `<grammar>Galop...` (`calcGalopParse`). They were never API
+  ([docs/api/go.md](docs/api/go.md#not-part-of-the-api)); the `<Grammar>Galop`
+  prefix is left to the antlr flavor, whose `<Grammar>GalopParser` is its public
+  parser type. A Go native token whose name starts with `Mode` gets a trailing
+  underscore (`CalcModeX_`), as one starting with `Channel` does, so that it
+  cannot clash with a mode constant.
+- **Added:** the Go native flavor's API matches the other targets': a string
+  entry point per rule next to the tokens one (`ParseProgString(src)`,
+  `ParseProgStringWithRecovery(src)`); `CalcMergeErrors(ts, root, errs)`,
+  the lexer's errors among a recovering parse's in the order ANTLR reports
+  them; and lexer modes, `CalcLexWith(src, line, column, mode, stopAtError)`
+  starting in any mode with a constant per mode, `CalcDefaultMode` for the
+  default one and `CalcMode<NAME>` for the others. Generated doc comments
+  cover every exported declaration.
 - **Added:** an API reference, [docs/api](docs/api/README.md): the command
   line (options, grammar options, languages and flavors, output, exit
   codes), rules_gala's Bazel rules, and the generated API of each target and
