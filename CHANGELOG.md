@@ -16,6 +16,13 @@ lists every merged pull request.
   warnings 131, 146, 158, 178-180, 184, 185), and what a lexer error stops
   (125 and 119). `TestKnownDifferencesFromANTLR` checks each against both
   outputs, so a change that removes a difference shows.
+- **Added:** toolchain floors for the Go, TypeScript and Java targets,
+  checked in CI as Rust 1.70 is: the code generated for `Calc.g4` and the
+  target's API test build and run with Go 1.21 (both flavors; the `antlr`
+  flavor with ANTLR's Go runtime v4.13.0, as v4.13.1 requires Go 1.22),
+  with TypeScript 5.0 under `--strict` on Node.js 22, and with Java 11
+  (`--release 11`, both flavors). See
+  [toolchain floors](docs/api/README.md#toolchain-floors).
 - **Added:** an API reference, [docs/api](docs/api/README.md): the command
   line (options, grammar options, languages and flavors, output, exit
   codes), rules_gala's Bazel rules, and the generated API of each target and

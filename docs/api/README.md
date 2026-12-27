@@ -63,6 +63,21 @@ says fails there:
 | Java | `//differential/java:api_test` | `native` and `antlr` |
 | Rust | `//differential/rust:calc_api_test` | `native` |
 
+## Toolchain floors
+
+The oldest toolchain each target's generated code builds and runs on. CI
+checks the floor where the table says so: after the target's Bazel tests,
+it builds the code generated for `Calc.g4` with that toolchain and runs the
+target's API test on it (`.github/scripts`).
+
+| Target | Floor | Checked in CI |
+|---|---|---|
+| Go | Go 1.21 (the native flavor uses the `min`/`max` builtins and the `slices` package). The `antlr` flavor needs ANTLR's Go runtime `github.com/antlr4-go/antlr/v4` v4.13.0 or later; v4.13.1 itself requires Go 1.22, so on Go 1.21 use v4.13.0. | Go 1.21.0, both flavors with runtime v4.13.0: `go vet`, and the API test (`go-floor.sh`) |
+| TypeScript | Node.js 22, the oldest maintained LTS line, and TypeScript 5.0 with `--strict`, `--target ES2022` | Node.js 22.0.0 and TypeScript 5.0.4, the native flavor and its API test (`typescript-floor.sh`) |
+| Java | Java 11. The `antlr` flavor needs ANTLR's 4.13 Java runtime. | JDK 11's `javac --release 11`, both flavors (galop's code with `-Xlint:all -Werror`), and the API test run on Java 11 (`java-floor.sh`) |
+| Rust | Rust 1.70, edition 2021 | Rust 1.70.0, every lexer and parser the Rust tests generate, and the lexer's API test (`rust-msrv.sh`) |
+| Python | Python 3.10. The `antlr` flavor needs `antlr4-python3-runtime` 4.7.2 or later. | no: the tests run on Python 3.12 |
+
 ## What is not part of the API
 
 Each page ends with what is internal for its target. In every target, names

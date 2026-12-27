@@ -484,7 +484,8 @@ galop options:
   tree and every error it reports (`mergeErrors` adds the lexer's). The tree
   has a class per rule and labeled alternative with ANTLR's getters, a
   listener and, with `-visitor`, a visitor ([below](#flavors)). Both pass
-  `tsc --strict`. A grammar with code in its parser rules (actions,
+  `tsc --strict` with TypeScript 5.0 and later, and run on Node.js 22 and
+  later. A grammar with code in its parser rules (actions,
   predicates, rule arguments, return values, locals, `@init`, `@after`)
   gets ANTLR's `<Grammar>Parser` and context classes too, and runs the
   code as ANTLR's TypeScript target does ([below](#code-in-parser-rules)).
@@ -648,6 +649,7 @@ ANTLR's own contexts, for programs written against them. In Go:
 |---|---|---|
 | Files | `expr_lexer.go`, `expr_parser.go` | `expr_galop_lexer.go`, `expr_galop_parser.go` |
 | Dependencies | none | ANTLR's Go runtime (`github.com/antlr4-go/antlr/v4`, v4.13.0 or later), and ANTLR's generated code in the same package |
+| Go | 1.21 or later | 1.21 or later with runtime v4.13.0; v4.13.1 requires Go 1.22 |
 | Tokens | a slice of 20-byte tokens; comments and other off-channel tokens in a side slice | `antlr.CommonToken`s from an `antlr.TokenStream` |
 | Tree | galop's compact tree, with typed accessors per rule | ANTLR's own context types |
 | For | new code, and speed | a drop-in for ANTLR's parser in programs written against its trees |

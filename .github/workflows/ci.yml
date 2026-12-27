@@ -176,6 +176,57 @@ jobs:
           rustup toolchain install 1.70.0 --profile minimal
           bash .github/scripts/rust-msrv.sh 1.70.0 "$(bazel info bazel-bin)/differential/rust"
 
+      # The other targets' floors (docs/api/README.md), each checked on the
+      # Calc.g4 code its shard generated and its API test, with the oldest
+      # toolchain the target supports. The files the checks read are built
+      # first (a shard whose tests all hit the cache need not have them on
+      # disk), before the toolchains are installed: the build passes PATH to
+      # its actions (.bazelrc), so a changed PATH would rebuild them.
+      - name: Code for the toolchain floor checks
+        if: matrix.shard == 'differential' || matrix.shard == 'typescript' || matrix.shard == 'java'
+        run: |
+          case "${{ matrix.shard }}" in
+          differential) bazel build //differential/convert:calc_native_go //differential/convert:calc_antlr_go //differential/convert:calc_galop_go ;;
+          typescript) bazel build //differential/typescript:calc_api_ts ;;
+          java) bazel build //differential/java:calc_parser_galop_java //differential/java:calc_parser_flavor_antlr_java //differential/java:calc_parser_flavor_galop_java @antlr4_runtime//jar ;;
+          esac
+          echo "BAZEL_BIN=$(bazel info bazel-bin)" >> "$GITHUB_ENV"
+          echo "BAZEL_OUTPUT_BASE=$(bazel info output_base)" >> "$GITHUB_ENV"
+
+      # Go 1.21: both flavors built and vetted, and the API test run, with
+      # ANTLR's Go runtime v4.13.0 (v4.13.1 needs Go 1.22).
+      - uses: actions/setup-go@v6
+        if: matrix.shard == 'differential'
+        with:
+          go-version: '1.21.0'
+          cache: false
+      - name: Go code builds with Go 1.21
+        if: matrix.shard == 'differential'
+        run: bash .github/scripts/go-floor.sh 1.21 "$BAZEL_BIN/differential/convert"
+
+      # Node.js 22, the oldest maintained LTS line, and TypeScript 5.0 under
+      # --strict: the native flavor and its API test.
+      - uses: actions/setup-node@v4
+        if: matrix.shard == 'typescript'
+        with:
+          node-version: '22.0.0'
+      - name: TypeScript code builds with TypeScript 5.0 and runs on Node.js 22
+        if: matrix.shard == 'typescript'
+        run: bash .github/scripts/typescript-floor.sh 5.0.4 "$BAZEL_BIN/differential/typescript/calc_api/ts"
+
+      # Java 11: both flavors compiled by JDK 11's javac with --release 11,
+      # and the API test run on Java 11.
+      - uses: actions/setup-java@v4
+        if: matrix.shard == 'java'
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Java code builds and runs with Java 11
+        if: matrix.shard == 'java'
+        run: |
+          bash .github/scripts/java-floor.sh 11 "$BAZEL_BIN/differential/java/calc_parser" \
+            "$BAZEL_OUTPUT_BASE/external/+http_jar+antlr4_runtime/jar/downloaded.jar"
+
       # BUILD files are generated; a stale one means someone added or removed a
       # .gala file without running gazelle.
       - name: BUILD files are up to date
