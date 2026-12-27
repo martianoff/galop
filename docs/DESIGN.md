@@ -256,9 +256,13 @@ what that rewrite means:
   (`g4.LeftRecursionConforms`). galop reports the element options of such a
   rule as this error 169, not as unsupported. The walker also fails, and
   ANTLR reports 169, on a left-recursive rule with `throws`, or with a block
-  that has options or an action (`( options {...} : ... )`); galop does not
-  support those constructs in any rule and reports them as unsupported
-  (error 500) where it reads the grammar. A rule whose every
+  that has options or an action (`( options {...} : ... )`,
+  `( @init {...} : ... )`). galop does not support those constructs, and
+  reports them as unsupported (error 500) in any other rule; in a rule that
+  starts with itself it notes where they are (`g4.Unwalkable`)
+  and reports this error 169, with ANTLR's warning 83 for each block option
+  (ANTLR 4.13.1 takes none). Such a rule cannot be printed, so `-format`
+  reports it as unsupported. A rule whose every
   alternative is binary or suffix is error 147. galop reports both as ANTLR
   does, in rule order. ANTLR checks a combined grammar's lexer first, and
   its errors do not stop the parser's checks. In the parser it runs its
@@ -268,20 +272,36 @@ what that rewrite means:
   parser's later checks (missing or unexpected rule arguments, attribute
   references, implicit tokens, the parser's redefined actions). An error
   of a basic check (an undefined rule, a label on a block that is not a
-  set) or an invalid escape sequence is reported in place of the rewrite's.
+  set) is reported in place of the rewrite's.
   One difference remains: an empty literal in a parser rule (error 174)
   comes with error 169, where ANTLR reports it alone.
-- **Loops that can match nothing.** Building its networks, after its
-  checks, ANTLR reports error 153 for each `*` or `+` loop of a rule whose
-  body can match the empty string (`(ID?)*`, `(a)+` for a rule `a` that can),
-  and error 148 instead in a rule that starts with itself, where the loop its
-  rewrite makes counts too: `e : e ID? | INT` (`atn.ClosureProblems`). It
-  checks a combined grammar's lexer first, and its errors there do not stop
-  the parser's checks; galop reports the loops only when the checks found no
-  error, so a combined grammar with both a lexer loop's error and an error of
-  the parser's checks reports the latter alone, and a grammar whose loop
-  errors come with mutually left-recursive rules (error 119) reports the
-  loops alone.
+- **Loops that can match nothing, or EOF.** Building a recognizer's
+  network, after its checks, ANTLR reports error 153 for each `*` or `+`
+  loop of a rule whose body can match the empty string (`(ID?)*`, `(a)+`
+  for a rule `a` that can), and error 148 instead in a rule that starts with
+  itself, where the loop its rewrite makes counts too: `e : e ID? | INT`.
+  After either it reports error 186 for the loop when the body can start
+  with EOF (`EOF*`, `(a)+` for `a : ID? EOF`). The loops of a rule come
+  inner first, the rewrite's last. Then, in a parser only, it warns (154)
+  about each `?` block with an alternative that can match the empty string
+  (`(ID?)?`). All are at the rule's name (`atn.ClosureProblems`).
+- **Which errors stop what.** ANTLR reads the grammar first, and an invalid
+  escape sequence in a literal or a range (error 156) stops it there: it is
+  all ANTLR reports (`atn.LiteralEscapeProblems`; an escape in a set is found
+  building the lexer's network and stops nothing). galop does not report a
+  range's bad escape as 156 yet, but as a range it cannot read (error 503);
+  such a range stops its loop checks too. It then processes a
+  combined grammar's lexer, then its parser, each the same way: checks, then
+  the network and its loops, then (in the parser) the analysis that finds
+  mutually left-recursive rules (error 119). An error stops only the
+  recognizer it is in, and only at the step it is found in. So galop
+  reports a lexer's problems before the parser's, and a recognizer's loops
+  after its other problems, whenever that recognizer's checks found no
+  error: with the other recognizer's errors, with errors found building the
+  network (an unknown mode, error 176), and with error 119. It counts a
+  problem as the lexer's when it is in a lexer rule. When the loops' errors
+  are reported, galop builds the networks then, for the problems found there
+  and for error 119.
 - **Rewrite.**
   `e[_p] : ( {} prefix-and-other alts ) ( {precpred(_ctx, prec)}?<p=prec> op-alt )* ;`
   The loop's alternatives are the binary and suffix ones in their original order,

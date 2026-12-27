@@ -15,7 +15,8 @@ import (
 // rather than ignored. The diagnostic has a position but no file.
 func Parse(src string) Either[diag.Diagnostic, Grammar] =
     Lex(src).FlatMap((toks) => {
-        val p = &parser{toks: toks, pos: 0, err: None[diag.Diagnostic](), nodePos: EmptyArray[Pos](), nodeOpts: EmptyArray[Option[NodeOptions]](), nodeArgs: EmptyArray[Option[ArgAction]]()}
+        val p = &parser{toks: toks, pos: 0, err: None[diag.Diagnostic](), nodePos: EmptyArray[Pos](), nodeOpts: EmptyArray[Option[NodeOptions]](), nodeArgs: EmptyArray[Option[ArgAction]](),
+            blockers: EmptyArray[Tuple[Pos, string]](), blockOptions: EmptyArray[OptionEntry]()}
         val g = p.grammar()
         p.err match {
             case Some(d) => Left[diag.Diagnostic, Grammar](d)
@@ -34,6 +35,12 @@ type parser struct {
     var nodeOpts Array[Option[NodeOptions]]
     // nodeArgs holds, beside nodePos, the arguments written on each rule call.
     var nodeArgs Array[Option[ArgAction]]
+    // blockers are the current rule's constructs that ANTLR's
+    // LeftRecursiveRuleWalker cannot read (see Unwalkable),
+    // each with what to call it if galop reports it as unsupported, and
+    // blockOptions the options of its blocks.
+    var blockers Array[Tuple[Pos, string]]
+    var blockOptions Array[OptionEntry]
 }
 
 // --- token helpers ---
@@ -358,8 +365,10 @@ func (p Ptr[parser]) rule() Rule {
         p.advance()
         p.expectArgAction("returns")
     } else None[ArgAction]()
+    p.blockers = EmptyArray[Tuple[Pos, string]]()
+    p.blockOptions = EmptyArray[OptionEntry]()
     if p.peek().IsId("throws") {
-        p.unsupported("'throws'")
+        p.throwsSpec()
     }
     val locals = if (!lexerRule && p.peek().IsId("locals")) {
         p.advance()
@@ -386,13 +395,20 @@ func (p Ptr[parser]) rule() Rule {
     p.nodeArgs = EmptyArray[Option[ArgAction]]()
     val alts = p.alternatives()
     p.expectPunct(";")
+    val unread = Rule(name, isFragment, alts)
+    val blocked = !lexerRule && StartsWithItself(unread)
+    if !blocked {
+        p.blockers.HeadOption().ForEach((b) => p.reportAtPos(b.V1, diag.Unsupported.New(b.V2)))
+    }
     if p.peek().IsId("catch") || p.peek().IsId("finally") {
         p.unsupported(s"'${p.peek().Text}'")
     }
     val options = p.nodeOpts.ZipWithIndex().Collect({ case (Some(o), i) => o.Copy(Node = i) })
     val callArgs = p.nodeArgs.ZipWithIndex().Collect({ case (Some(a), i) => NodeArgs(i, a) })
     val r = Rule(name, isFragment, alts, posOf(nameTok), p.nodePos, ElementOptions = options, Options = ruleOptions,
-        Attached = AttachCode(RuleCode(args, returns, locals, ruleActions, callArgs)))
+        Attached = AttachCode(RuleCode(args, returns, locals, ruleActions, callArgs)),
+        Unwalkable = if (blocked && p.blockers.NonEmpty()) ArrayOf(Unwalkable(p.blockers.Map(_.V1), p.blockOptions))
+            else EmptyArray[Unwalkable]())
     if p.ok() {
         leftRecursiveCallOptions(r).ForEach((o) =>
             p.reportAtPos(o.Pos, diag.Unsupported.New(s"element options on rule ${r.Name}'s call of itself at the start or end of its alternative")))
@@ -426,6 +442,13 @@ func leftRecursiveCallOptions(r Rule) Array[NodeOptions] {
         ArrayOf(first, last).Collect({ case Some(i) => i })
     })
     r.ElementOptions.Filter((o) => ends.Contains(o.Node))
+}
+
+// throwsSpec reads `throws a.B, C`, which galop does not support (see
+// Unwalkable).
+func (p Ptr[parser]) throwsSpec() {
+    p.blockers = p.blockers.Append((posOf(p.advance()), "'throws'"))
+    sepBy1(p, ",", () => sepBy1(p, ".", () => p.expectId("an exception name")))
 }
 
 // atModeDeclaration says whether a lexer mode starts here (`mode NAME;`),
@@ -655,16 +678,28 @@ func (p Ptr[parser]) atom() Element {
 // blockPrefix reads what may come between a block's `(` and its
 // alternatives, ANTLR's `(optionsSpec? ruleAction* ':')?`. An empty prefix,
 // `(: a | b)`, means the same as `(a | b)`; galop does not support block
-// options or actions yet.
+// options or actions (see Unwalkable).
 func (p Ptr[parser]) blockPrefix() {
     val t = p.peek()
-    if t.IsPunct(":") {
-        p.advance()
-    } else if t.Kind.isTokId() && t.Text == "options" && p.peekAt(1).IsPunct("{") {
-        p.unsupported("block options")
-    } else if t.IsPunct("@") {
-        p.unsupported("actions in a block")
+    val options = t.Kind.isTokId() && t.Text == "options" && p.peekAt(1).IsPunct("{")
+    if !options && !t.IsPunct("@") {
+        p.acceptPunct(":")
+        return
     }
+    if options {
+        p.blockers = p.blockers.Append((posOf(t), "block options"))
+        p.blockOptions = p.blockOptions.AppendAll(p.optionsBlock())
+    }
+    for p.ok() && p.isPunct("@") {
+        p.blockers = p.blockers.Append((posOf(p.advance()), "actions in a block"))
+        p.expectId("an action name")
+        if !p.peek().Kind.isTokAction() {
+            p.fail(s"expected an action block, found ${describe(p.peek())}")
+            return
+        }
+        p.advance()
+    }
+    p.expectPunct(":")
 }
 
 func (p Ptr[parser]) punctAtom(t Token) Element = t.Text match {

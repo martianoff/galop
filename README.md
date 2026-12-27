@@ -895,8 +895,9 @@ sources for a `go_library`.
   ANTLR's error 156 (see [design](docs/DESIGN.md#unicode-property-escapes))
 
 Not supported yet, and reported as errors rather than ignored: rule actions
-other than `@init` and `@after`, `throws`, `catch` and `finally`, options at
-the start of an
+other than `@init` and `@after`, `throws` and options and actions at the
+start of a block (`( options {...} : ...)`; all three are ANTLR's error 169 in
+a left-recursive rule), `catch` and `finally`, options at the start of an
 alternative other than `<assoc=left|right>`, element options on a
 left-recursive rule's call of itself at the start or end of an alternative
 (where they change how ANTLR's rewrite reads it), and the target code
@@ -1137,9 +1138,9 @@ ANTLR (error 119), and so is a left-recursive rule with no other alternative
 (147), and so is one with an argument list (`e[int d] : e '+' e | INT`) or
 with no binary or suffix alternative (`e : e | INT`), which ANTLR's rewrite
 does not take (169), and one whose loop can match the empty string
-(`e : e INT? | INT`, 148). A rule with `throws`, or with a block that has
-options or an action, is unsupported in galop (error 500) where ANTLR
-reports 169 for a left-recursive one (see
+(`e : e INT? | INT`, 148), and so is a left-recursive rule with `throws` or
+with a block that has options or an action (169), which galop does not
+support in other rules (error 500, see
 [design](docs/DESIGN.md#left-recursive-rules)).
 
 ## Development
