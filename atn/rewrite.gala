@@ -22,11 +22,12 @@ import (
 // every alternative is binary or suffix has nothing to start from.
 val NoNonLeftRecursiveAlts = diag.Kind(147, diag.Error(), "left recursive rule <arg> must contain an alternative which is not left recursive")
 
-// NonconformingLeftRecursiveRule is ANTLR's error 169: a left-recursive rule
-// its rewrite cannot read. galop reports it for the one shape ANTLR 4.13.1's
-// LeftRecursiveRuleWalker rejects that galop could otherwise rewrite: a rule
-// with an argument list (`e[int d]`, even `e[]`), which the walker's rule
-// pattern leaves out ("shouldn't allow args, right?").
+// NonconformingLeftRecursiveRule is ANTLR's error 169: a rule that starts
+// with a call of itself and that ANTLR 4.13.1's LeftRecursiveRuleWalker
+// cannot read as left-recursive (see g4.LeftRecursionConforms): one with an
+// argument list (`e[int d]`, even `e[]`), which the walker's rule pattern
+// leaves out ("shouldn't allow args, right?"), or one with no binary or
+// suffix alternative (`e : e | ID`, `e : e<p=1> '+' e | ID`).
 val NonconformingLeftRecursiveRule = diag.Kind(169, diag.Error(), "rule <arg> is left recursive but doesn't conform to a pattern ANTLR can handle")
 
 // OpKind is how the rewrite reads an outer alternative of a left-recursive
@@ -60,25 +61,22 @@ struct RecAlt(
 // suffix ones, each in the rule's order, as the rewrite collects them.
 struct Rewrite(Primary Array[RecAlt], Ops Array[RecAlt])
 
-// StartsWithItself is ANTLR's test for a rule to rewrite: some alternative's
-// first element is a call of the rule, labeled or not.
-func StartsWithItself(r g4.Rule) bool = r.Alts.Exists((a) => isRecurse(a.Elements.HeadOption(), r.Name))
-
-// RewriteOf is the rewrite of r, None when ANTLR leaves r as it is: when no
-// alternative is binary or suffix. Error 169 when r has an argument list, as
-// ANTLR's walker fails on it before it reads any alternative; error 147 when
-// every alternative is binary or suffix. Both are at r's name, as in ANTLR.
+// RewriteOf is the rewrite of r, None when ANTLR leaves r as it is: when r
+// does not start with a call of itself (g4.StartsWithItself). Error 169 when
+// it does but ANTLR's walker cannot read it (g4.LeftRecursionConforms);
+// error 147 when every alternative is binary or suffix. Both are at r's
+// name, as in ANTLR.
 func RewriteOf(r g4.Rule) Either[diag.Diagnostic, Option[Rewrite]] {
-    if r.Args().IsDefined() {
+    if !g4.StartsWithItself(r) {
+        return Right(None[Rewrite]())
+    }
+    if !g4.LeftRecursionConforms(r) {
         return Left(g4.At(NonconformingLeftRecursiveRule.New(r.Name), r.Pos))
     }
     val n = r.Alts.Size()
     val alts = r.Alts.ZipWithIndex().Map((ai) => recAlt(r.Name, ai.V1, ai.V2, n))
     val ops = alts.Filter((a) => isKind(a, Binary())).AppendAll(alts.Filter((a) => isKind(a, Suffix())))
     val primary = alts.Filter((a) => isKind(a, Prefix()) || isKind(a, Other()))
-    if ops.IsEmpty() {
-        return Right(None[Rewrite]())
-    }
     if primary.IsEmpty() {
         return Left(g4.At(NoNonLeftRecursiveAlts.New(r.Name), r.Pos))
     }
@@ -303,3 +301,65 @@ func withoutContextSteps(steps Array[Step]) Array[Step] = steps.Filter((s) => s 
     case ReplaceContext(_) => false
     case _ => true
 })
+
+// EpsilonClosure is ANTLR's error 153: a `*` or `+` loop whose body can
+// match the empty string.
+val EpsilonClosure = diag.Kind(153, diag.Error(), "rule <arg> contains a closure with at least one alternative that can match an empty string")
+
+// EpsilonLeftRecursiveFollow is ANTLR's error 148: error 153 in a rule that
+// starts with a call of itself, the loop its rewrite makes included (`e : e
+// ID? | INT`).
+val EpsilonLeftRecursiveFollow = diag.Kind(148, diag.Error(), "left recursive rule <arg> contains a left recursive alternative which can be followed by the empty string")
+
+// ClosureProblems are the errors 153 and 148 ANTLR 4.13.1 reports building
+// the network of rules, the rules of one recognizer (its parser's or its
+// lexer's) whose checks found no error (ParserATNFactory.checkEpsilonClosure):
+// one at a rule's name for each `*` or `+` loop of the rule whose body can
+// match the empty string, the op loop of a rewritten left-recursive rule
+// included, error 148 in a rule that starts with itself. A call of a rule can
+// match the empty string when the rule can.
+func ClosureProblems(rules Array[g4.Rule]) Array[diag.Diagnostic] {
+    val rewrites = rules.Map((r) => RewriteOf(r).Fold((_) => None[Rewrite](), (rw) => rw))
+    val empty = emptyRules(rules, rewrites)
+    rules.Zip(rewrites).FlatMap((rr) => {
+        val (r, rw) = rr
+        val loops = r.Nodes().Count((e) => e match {
+            case g4.Repeat(inner, g4.Star(_)) => canBeEmpty(inner, empty)
+            case g4.Repeat(inner, g4.Plus(_)) => canBeEmpty(inner, empty)
+            case _ => false
+        })
+        val opLoop = if (rw.Exists(_.Ops.Exists((a) => altCanBeEmpty(a.Elements, empty)))) 1 else 0
+        val kind = if (g4.StartsWithItself(r)) EpsilonLeftRecursiveFollow else EpsilonClosure
+        ArrayTabulate(loops + opLoop, (_) => g4.At(kind.New(r.Name), r.Pos))
+    })
+}
+
+// emptyRules are the names of the rules that can match the empty string,
+// each rule read as its rewrite, if it has one: a rewritten rule can when
+// one of its prefix or other alternatives can. known are the ones found so
+// far; it grows until no rule is added.
+func emptyRules(rules Array[g4.Rule], rewrites Array[Option[Rewrite]], known HashSet[string] = EmptyHashSet[string]()) HashSet[string] {
+    val next = rules.Zip(rewrites).FoldLeft(known, (acc, rr) => {
+        val alts = rr.V2 match {
+            case Some(w) => w.Primary.Map(_.Elements)
+            case None() => rr.V1.Alts.Map(_.Elements)
+        }
+        if (alts.Exists((a) => altCanBeEmpty(a, known))) acc.Add(rr.V1.Name) else acc
+    })
+    if (next.Size() == known.Size()) known else emptyRules(rules, rewrites, next)
+}
+
+func altCanBeEmpty(elements Array[g4.Element], empty HashSet[string]) bool = elements.ForAll((e) => canBeEmpty(e, empty))
+
+// canBeEmpty says whether e can match the empty string, when the rules in
+// empty can.
+func canBeEmpty(e g4.Element, empty HashSet[string]) bool = e match {
+    case g4.RuleRef(n) => empty.Contains(n)
+    case g4.TokenRef(n) => empty.Contains(n)
+    case g4.Block(alts) => alts.Exists((a) => altCanBeEmpty(a.Elements, empty))
+    case g4.Repeat(inner, g4.Plus(_)) => canBeEmpty(inner, empty)
+    case g4.Repeat(_, _) => true
+    case g4.Labeled(_, _, inner) => canBeEmpty(inner, empty)
+    case g4.Action(_) | g4.Predicate(_) => true
+    case _ => false
+}

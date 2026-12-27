@@ -35,7 +35,203 @@ func Check(g Grammar) Array[diag.Diagnostic] {
     val all = noRules.AppendAll(redefinitions).AppendAll(kindErrors).AppendAll(refErrors).AppendAll(assocProblems(g))
         .AppendAll(elementOptionProblems(g))
         .AppendAll(repeatedSections(g)).AppendAll(actionRedefinitions(g)).AppendAll(modeProblems(g))
-    diag.InSourceOrder(all.AppendAll(tokenRedefinitions(g)).AppendAll(implicitTokens(g)).AppendAll(AttributeProblems(g)))
+    diag.InSourceOrder(all.AppendAll(tokenRedefinitions(g)).AppendAll(implicitTokens(g)).AppendAll(SymbolProblems(g))
+        .AppendAll(AttributeProblems(g)))
+}
+
+// StartsWithItself is ANTLR's test for a rule to rewrite as left-recursive
+// (LeftRecursiveRuleAnalyzer.hasImmediateRecursiveRuleRefs): some
+// alternative's first element is a call of the rule, labeled or not.
+func StartsWithItself(r Rule) bool = r.Alts.Exists((a) => a.Elements.HeadOption().Exists((e) => isSelfCall(e, r.Name)))
+
+// LeftRecursionConforms says whether ANTLR's LeftRecursiveRuleWalker reads
+// r, a rule that StartsWithItself, as left-recursive, rather than report
+// error 169. Its pattern for a rule leaves out an argument list, and the rule
+// needs a binary or suffix alternative: one that starts with a call of r,
+// labeled or not, with neither element options nor arguments, and has
+// another element after it. The walker reads a call with options or
+// arguments as an ordinary element.
+func LeftRecursionConforms(r Rule) bool =
+    r.Args().IsEmpty() && r.Alts.Zip(AltStarts(r.Alts, 0)).Exists((ab) =>
+        ab.V1.Elements.Size() >= 2 && isPlainSelfCall(r, ab.V1.Elements.Head(), ab.V2))
+
+// isPlainSelfCall says whether e, node at of r, is a call of r, labeled or
+// not, with no element options and no arguments.
+func isPlainSelfCall(r Rule, e Element, at int) bool {
+    val bare = (i int) => r.OptionsOf(i).IsEmpty() && r.ArgsOf(i).IsEmpty()
+    e match {
+        case RuleRef(n) => n == r.Name && bare(at)
+        case Labeled(_, _, RuleRef(n)) => n == r.Name && bare(at + 1)
+        case _ => false
+    }
+}
+
+// SymbolProblems are ANTLR's errors about names that conflict in g's parser
+// rules, as its SymbolChecks finds them: a rule's arguments, return values
+// and locals named like a rule or a token (136-141) or like each other (76,
+// 142, 143), and labels named like a rule, a token or an attribute of their
+// rule (69, 70, 72-74) or defined again with another type (75). The rules
+// and tokens are those of the parser ANTLR checks: its parser rules, and the
+// `tokens {}` names and the tokens the parser rules use (in a combined
+// grammar, not the lexer rules no parser rule uses).
+func SymbolProblems(g Grammar) Array[diag.Diagnostic] {
+    val rules = g.Rules.Filter((r) => !r.IsLexer())
+    if g.Kind == LexerOnly() || rules.IsEmpty() {
+        return EmptyArray[diag.Diagnostic]()
+    }
+    val ruleNames = setOf(rules.Map(_.Name))
+    val tokens = setOf(g.Tokens.AppendAll(rules.FlatMap(_.Nodes()).Collect({ case TokenRef(n) => n })))
+    rules.FlatMap((r) => attributeConflicts(r, ruleNames, tokens).AppendAll(labelConflicts(r, ruleNames, tokens)))
+}
+
+// declaredAttrs are the attributes of kind k that r declares, each with where
+// its name is. As in ANTLR's AttributeDict, a name declared twice is one
+// attribute, at its last declaration.
+func declaredAttrs(r Rule, k AttrKind) Array[Tuple[string, Pos]] {
+    val action = k match {
+        case ArgAttrKind() => r.Args()
+        case RetAttrKind() => r.Returns()
+        case LocalAttrKind() => r.Locals()
+    }
+    val all = action.Map((a) => attrDeclsAt(a.Text).Map((da) => (da.V1.Name, attrPos(a, da.V2))))
+        .GetOrElse(EmptyArray[Tuple[string, Pos]]())
+    all.ZipWithIndex().Collect({ case (d, i) if !all.Drop(i + 1).Exists(_.V1 == d.V1) => d })
+}
+
+// attributeConflicts are SymbolChecks.checkForAttributeConflicts' errors for
+// r, each at the attribute's name.
+func attributeConflicts(r Rule, ruleNames HashSet[string], tokens HashSet[string]) Array[diag.Diagnostic] {
+    val args = declaredAttrs(r, ArgAttrKind())
+    val rets = declaredAttrs(r, RetAttrKind())
+    val locals = declaredAttrs(r, LocalAttrKind())
+    val named = (attrs Array[Tuple[string, Pos]], names HashSet[string], k diag.Kind) =>
+        attrs.Collect({ case (n, p) if names.Contains(n) => At(k.New(n), p) })
+    val shared = (attrs Array[Tuple[string, Pos]], others Array[Tuple[string, Pos]], k diag.Kind) =>
+        attrs.Collect({ case (n, p) if others.Exists(_.V1 == n) => At(k.New(n), p) })
+    named(args, ruleNames, diag.ArgConflictsWithRule).AppendAll(named(args, tokens, diag.ArgConflictsWithToken))
+        .AppendAll(named(rets, ruleNames, diag.RetvalConflictsWithRule)).AppendAll(named(rets, tokens, diag.RetvalConflictsWithToken))
+        .AppendAll(named(locals, ruleNames, diag.LocalConflictsWithRule)).AppendAll(named(locals, tokens, diag.LocalConflictsWithToken))
+        .AppendAll(shared(rets, args, diag.RetvalConflictsWithArg)).AppendAll(shared(locals, args, diag.LocalConflictsWithArg))
+        .AppendAll(shared(locals, rets, diag.LocalConflictsWithRetval))
+}
+
+// labelUse is one label definition of a rule: its name and type, where the
+// name is, and the label of the outer alternative it is in.
+struct labelUse(Name string, Kind LabelKind, Pos Pos, AltLabel Option[string])
+
+// labelsOfAlt are the label definitions of outer alternative a, whose first
+// element is node base of located, in source order.
+func labelsOfAlt(located Array[Located], a Alt, base int) Array[labelUse] =
+    located.Drop(base).Take(altNodes(a).Size()).Collect({
+        case Located(Labeled(l, app, inner), p) => labelUse(l, labelKind(app, inner), p, a.Label)
+    })
+
+// ruleLabels are r's label definitions in the order ANTLR's SymbolChecks
+// sees them, split into the groups it checks apart: one group for the whole
+// rule, or with alternative labels one per outer alternative. ANTLR checks a
+// left-recursive rule after its rewrite, which makes it one alternative: the
+// labels of the leading calls of its binary and suffix alternatives come
+// first, then its other alternatives' labels, then its binary ones', then its
+// suffix ones' (leading calls left out); with alternative labels, the labels
+// under one alternative label are a group.
+func ruleLabels(r Rule) Array[Array[labelUse]] {
+    val located = r.Located()
+    val alts = r.Alts.Zip(AltStarts(r.Alts, 0))
+    val labeled = r.Alts.Exists(_.Label.IsDefined())
+    if !StartsWithItself(r) {
+        val perAlt = alts.Map((ab) => labelsOfAlt(located, ab.V1, ab.V2))
+        return if (labeled) perAlt else ArrayOf(perAlt.FlatMap((l) => l))
+    }
+    val isOp = (a Alt) => a.Elements.Size() >= 2 && a.Elements.HeadOption().Exists((e) => isSelfCall(e, r.Name))
+    val isBinary = (a Alt) bool => {
+        val body = a.Elements.Reverse().DropWhile(isCode).Reverse()
+        body.Size() >= 2 && body.LastOption().Exists((e) => isSelfCall(e, r.Name))
+    }
+    // An op alternative's first label is its leading call's, if that has one.
+    val leadCount = (a Alt) => a.Elements.Head() match {
+        case Labeled(_, _, _) => 1
+        case _ => 0
+    }
+    val ops = alts.Filter((ab) => isOp(ab.V1))
+    val leading = ops.FlatMap((ab) => labelsOfAlt(located, ab.V1, ab.V2).Take(leadCount(ab.V1)))
+    val rest = (ab Tuple[Alt, int]) Array[labelUse] => {
+        val own = labelsOfAlt(located, ab.V1, ab.V2)
+        if (isOp(ab.V1)) own.Drop(leadCount(ab.V1)) else own
+    }
+    val ordered = leading.AppendAll(alts.Filter((ab) => !isOp(ab.V1)).FlatMap(rest))
+        .AppendAll(ops.Filter((ab) => isBinary(ab.V1)).FlatMap(rest))
+        .AppendAll(ops.Filter((ab) => !isBinary(ab.V1)).FlatMap(rest))
+    if (!labeled) ArrayOf(ordered)
+    else ordered.Map(_.AltLabel).Distinct().Map((l) => ordered.Filter(_.AltLabel == l))
+}
+
+func isCode(e Element) bool = e match {
+    case Action(_) | Predicate(_) => true
+    case _ => false
+}
+
+// labelConflicts are SymbolChecks.checkForLabelConflicts' errors for r: for
+// every label definition, 69, 70 and 72-74 at the label; and 75 for one
+// whose name an earlier definition in its group has with another type, or
+// (both labeling rule calls) another rule, at the label, or at the rule's
+// name for a left-recursive rule. Each group is checked a name at a time,
+// names in the order they first appear.
+func labelConflicts(r Rule, ruleNames HashSet[string], tokens HashSet[string]) Array[diag.Diagnostic] {
+    val attrs = (k AttrKind) => setOf(declaredAttrs(r, k).Map(_.V1))
+    val args = attrs(ArgAttrKind())
+    val rets = attrs(RetAttrKind())
+    val locals = attrs(LocalAttrKind())
+    val mismatchAt = (u labelUse) => if (StartsWithItself(r)) r.Pos else u.Pos
+    ruleLabels(r).FlatMap((group) => {
+        val names = group.Map(_.Name).Distinct()
+        names.FlatMap((name) => {
+            val uses = group.Filter(_.Name == name)
+            val first = uses.Head()
+            uses.ZipWithIndex().FlatMap((ui) => {
+                val (u, i) = ui
+                val clashes = ArrayOf(
+                    (ruleNames, diag.LabelConflictsWithRule),
+                    (tokens, diag.LabelConflictsWithToken),
+                    (args, diag.LabelConflictsWithArg),
+                    (rets, diag.LabelConflictsWithRetval),
+                    (locals, diag.LabelConflictsWithLocal),
+                ).Collect({ case (set, k) if set.Contains(name) => At(k.New(name), u.Pos) })
+                if (i == 0) clashes else clashes.AppendAll(labelTypeConflicts(first, u).Map((d) => At(d, mismatchAt(u))))
+            })
+        })
+    })
+}
+
+// setOf is the set of names.
+func setOf(names Array[string]) HashSet[string] = names.FoldLeft(EmptyHashSet[string](), (s, n) => s.Add(n))
+
+// labelTypeConflicts are SymbolChecks.checkForTypeMismatch's errors 75 for
+// label definition u after prev, the first one of its name in its group.
+func labelTypeConflicts(prev labelUse, u labelUse) Array[diag.Diagnostic] {
+    val kind = if (labelTypeName(u.Kind) != labelTypeName(prev.Kind))
+        ArrayOf(diag.LabelTypeConflict.New(u.Name, labelTypeName(u.Kind) + "!=" + labelTypeName(prev.Kind)))
+    else EmptyArray[diag.Diagnostic]()
+    (labeledRule(prev), labeledRule(u)) match {
+        case (Some(p), Some(c)) if p.V2 != c.V2 =>
+            kind.Append(diag.LabelTypeConflict.New(u.Name + c.V1 + c.V2, prev.Name + p.V1 + p.V2))
+        case _ => kind
+    }
+}
+
+// labeledRule is the operator and rule of a label on a rule call: (`=`,
+// `e`) for `x=e`, (`+=`, `e`) for `xs+=e`.
+func labeledRule(u labelUse) Option[Tuple[string, string]] = u.Kind match {
+    case RuleLabel(rule) => Some(("=", rule))
+    case RuleListLabel(rule) => Some(("+=", rule))
+    case _ => None()
+}
+
+// labelTypeName is ANTLR's name of a label's type (LabelType).
+func labelTypeName(k LabelKind) string = k match {
+    case TokenLabel() => "TOKEN_LABEL"
+    case RuleLabel(_) => "RULE_LABEL"
+    case TokenListLabel() => "TOKEN_LIST_LABEL"
+    case RuleListLabel(_) => "RULE_LIST_LABEL"
 }
 
 // modeProblems are ANTLR's errors about lexer modes: 120 for each `mode`

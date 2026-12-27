@@ -1098,8 +1098,8 @@ Python or TypeScript parser module of a grammar with code it rejects only
 raises an error when loaded, and generation and `-check` say so (warning
 509); the native Java target rejects such a grammar (error 505).
 A left-recursive rule cannot declare arguments in any target: ANTLR
-rejects it (error 169), and so does `-check`. ANTLR's errors
-for conflicting names (69-76, 136-143) are not reported yet.
+rejects it (error 169), and so does `-check`, which also reports ANTLR's
+errors for conflicting names (69-76, 136-143).
 
 Directly left-recursive rules (`e : e '+' e | INT`) are rewritten into a
 precedence loop as ANTLR rewrites them, which `-report` shows, and both flavors
@@ -1108,10 +1108,13 @@ generate them, error recovery and the converter included (see
 a grammar with each shape of alternative and on Milvus's, CEL's, SigNoz's and
 Grule's grammars. Mutually left-recursive rules are an error, as in
 ANTLR (error 119), and so is a left-recursive rule with no other alternative
-(147), and so is one with an argument list (`e[int d] : e '+' e | INT`),
-which ANTLR's rewrite does not take (169); `-check` does not report ANTLR's
-other errors for left recursion its rewrite cannot handle (148, and 169 for
-other causes).
+(147), and so is one with an argument list (`e[int d] : e '+' e | INT`) or
+with no binary or suffix alternative (`e : e | INT`), which ANTLR's rewrite
+does not take (169), and one whose loop can match the empty string
+(`e : e INT? | INT`, 148). A rule with `throws`, or with a block that has
+options or an action, is unsupported in galop (error 500) where ANTLR
+reports 169 for a left-recursive one (see
+[design](docs/DESIGN.md#left-recursive-rules)).
 
 ## Development
 

@@ -611,6 +611,58 @@ func TestRewriteProblemsInANTLRsOrder(t T) T = RunCases[GrammarFile, string](t,
     ),
 )
 
+// TestNetworkChecksInANTLRsOrder checks the errors ANTLR finds building its
+// networks and its left-recursion rewrite's other causes of error 169, each
+// case as the ANTLR jar reports it.
+func TestNetworkChecksInANTLRsOrder(t T) T = RunCases[GrammarFile, string](t,
+    (sub, in, want) => Eq(sub, run(newMemory((in.Name + ".g4", in.Src)), ArrayOf(fakeGo), s"-check ${in.Name}.g4"), Outcome("", want, 1)),
+    Case[GrammarFile, string](
+        Name = "loops that can match the empty string, the rewrite's loop included",
+        Input = GrammarFile("C1", "grammar C1;\ne : e (ID? | a) | a ;\na : (ID?)+ ;\nb : (ID | {true}?)* ;\nID : [a-z]+ ;\n"),
+        Expected = "error(148): C1.g4:2:0: left recursive rule e contains a left recursive alternative which can be followed by the empty string\n" +
+            "error(153): C1.g4:3:0: rule a contains a closure with at least one alternative that can match an empty string\n" +
+            "error(153): C1.g4:4:0: rule b contains a closure with at least one alternative that can match an empty string\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "the lexer's loops first",
+        Input = GrammarFile("C2", "grammar C2;\ns : (ID?)* ;\nID : ('a'?)* 'x' ;\n"),
+        Expected = "error(153): C2.g4:3:0: rule ID contains a closure with at least one alternative that can match an empty string\n" +
+            "error(153): C2.g4:2:0: rule s contains a closure with at least one alternative that can match an empty string\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "a loop through a fragment that can match the empty string",
+        Input = GrammarFile("C3", "lexer grammar C3;\nA : ('a' | B)+ 'x' ;\nfragment B : 'b'* ;\n"),
+        Expected = "error(153): C3.g4:2:0: rule A contains a closure with at least one alternative that can match an empty string\n",
+    ),
+    Case[GrammarFile, string](
+        Name = "left-recursive rules with no binary or suffix alternative",
+        Input = GrammarFile("N1", "grammar N1;\ne : e | ID ;\nf : f<p=1> '+' f | ID ;\ng : g[1] '+' g | ID ;\nh : x=h # A | ID # B ;\nID : [a-z]+ ;\n"),
+        Expected = "error(169): N1.g4:2:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+            "error(169): N1.g4:3:0: rule f is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+            "error(169): N1.g4:4:0: rule g is left recursive but doesn't conform to a pattern ANTLR can handle\n" +
+            "error(169): N1.g4:5:0: rule h is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+    ),
+)
+
+// TestNetworkChecksDifferences checks where galop reports fewer of these
+// errors than ANTLR, as docs/DESIGN.md describes: it checks the loops only
+// when the checks found no error.
+func TestNetworkChecksDifferences(t T) T = RunCases[GrammarFile, string](t,
+    (sub, in, want) => Eq(sub, run(newMemory((in.Name + ".g4", in.Src)), ArrayOf(fakeGo), s"-check ${in.Name}.g4"), Outcome("", want, 1)),
+    Case[GrammarFile, string](
+        // ANTLR also reports error 153 for ID, before this one.
+        Name = "a lexer loop with an error of the parser's checks",
+        Input = GrammarFile("D1", "grammar D1;\ns : t ;\nID : ('a'?)* 'x' ;\n"),
+        Expected = "error(56): D1.g4:2:4: reference to undefined rule: t\n",
+    ),
+    Case[GrammarFile, string](
+        // ANTLR also reports error 119 for a and b, after this one.
+        Name = "a loop with mutually left-recursive rules",
+        Input = GrammarFile("D2", "grammar D2;\na : b ID | ID ;\nb : a ID | ID ;\ns : (ID?)* ;\nID : [a-z]+ ;\n"),
+        Expected = "error(153): D2.g4:4:0: rule s contains a closure with at least one alternative that can match an empty string\n",
+    ),
+)
+
 // directLeftRecursion has two left-recursive alternatives, which the analysis
 // could not finish as written: it runs on the rule ANTLR's rewrite makes.
 val directLeftRecursion = "grammar L;\ns : e EOF ;\ne : e '*' e | e '+' e | X ;\nX : 'x' ;\n"

@@ -10,6 +10,21 @@ lists every merged pull request.
   keyword's is. A getter named like a std trait's method (`not()`, `next()`)
   allows `should_implement_trait` on itself rather than on its node's whole
   `impl` (see [design](docs/DESIGN.md#the-rust-parser)).
+- **Fixed:** `-check` and generation report ANTLR's errors for conflicting
+  names: labels named like a rule, a token or an attribute of their rule
+  (69, 70, 72-74), labels redefined with another type (75), and rule
+  arguments, return values and locals named like a rule, a token or each
+  other (76, 136-143), with ANTLR's messages and positions (see
+  [design](docs/DESIGN.md#code-in-parser-rules)).
+- **Fixed:** a `*` or `+` loop whose body can match the empty string is
+  ANTLR's error 153 (148 in a left-recursive rule, the loop of its rewrite
+  included). galop accepted such a parser rule, and crashed on such a lexer
+  rule.
+- **Fixed:** a rule that starts with a call of itself but has no binary or
+  suffix alternative as ANTLR reads it (`e : e | ID`, `e : e<p=1> '+' e |
+  ID`) is error 169, as in ANTLR, rather than error 119 or 500.
+- **Fixed:** comments in attribute declarations (`returns [int x // ...]`)
+  are left out, as ANTLR leaves them out.
 
 ## 0.19.0
 
