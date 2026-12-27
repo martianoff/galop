@@ -6,6 +6,15 @@ default) and `native`. What the code means is ANTLR's, as
 names and signatures 1.0 promises. See [the index](README.md) for the
 conventions and [STABILITY.md](../STABILITY.md) for what "promised" means.
 
+**Positions are in code points**, in both flavors: a token's `start` and
+`end` (the antlr flavor's ANTLR tokens' `start` and `stop`) index the input
+as a Python `str` does, so `src[start:end]` is the token's text, and every
+column (of a token, a `LexError`, a `ParseError`, a syntax error) counts code
+points from 0, as ANTLR's do. Lines count from 1. Where Go and Rust count
+bytes (their offsets index UTF-8), Python, like TypeScript and Java, does
+not: the same input gives other offsets there past its first non-ASCII
+character, and the same lines and columns.
+
 The examples are what galop generates for
 [`Calc.g4`](../../differential/convert/grammars/Calc.g4). Replace `Calc`,
 `prog`, `stat`, `Assign`, ... with the grammar's names.
@@ -21,13 +30,13 @@ at once.
 
 | Item | What it is |
 |---|---|
-| `lex(src, line=1, column=0, mode=0, stop_at_error=False)` | Lexes `src`, counting from `line` and `column` (for text cut from a larger input), from lexer mode `mode`. Token recognition errors are recorded in `errors` and lexing goes on; with `stop_at_error` it stops at the first. A `popMode` with no saved mode raises `LexerModeError`. |
-| `Tokens` | The result: parallel lists `types`, `starts`, `ends`, `lines`, `columns` (positions in code points, lines from 1, columns from 0) ending with EOF; `hidden`, `errors`, `error_at`, `stopped`, `src`; `len(tokens)`, `token(i)`, `text(i)`, `hidden_text(i)`, `hidden_before(i)`. |
+| `lex(src, line=1, column=0, mode=0, stop_at_error=False)` | Lexes `src`, counting from `line` and `column` (for text cut from a larger input), from lexer mode `mode` (`DEFAULT_MODE`, 0, or a mode's constant). Token recognition errors are recorded in `errors` and lexing goes on; with `stop_at_error` it stops at the first. A `popMode` with no saved mode raises `LexerModeError`. |
+| `Tokens` | The result: parallel lists `types`, `starts`, `ends`, `lines`, `columns` (code points: `src[starts[i]:ends[i]]` is token i's text; lines from 1, columns from 0) ending with EOF; `hidden`, `errors`, `error_at`, `stopped`, `src`; `len(tokens)`, `token(i)`, `text(i)`, `hidden_text(i)`, `hidden_before(i)`. |
 | `Token`, `HiddenToken` | Named tuples: `type start end line column`, and `channel next`. |
 | `LexError` | `line`, `column`, `msg`; `str()` is ANTLR's `line L:C msg`. |
 | `LexerModeError` | `errors` (those before it, then itself), `line`, `column`, `msg`. |
 | `EOF`, `T__0`, `ID`, ... | The token types, numbered as ANTLR numbers them. |
-| `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL`, a constant per `channels {}` name and per `mode` (`TAG = 1`; the default mode is 0) | Channels and modes. |
+| `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL`, a constant per `channels {}` name; `DEFAULT_MODE` (0) and a constant per `mode` (`TAG = 1`) | Channels and modes, numbered as ANTLR's lexer class numbers them. |
 | `LITERAL_NAMES`, `SYMBOLIC_NAMES`, `token_name(t)` | Token names. |
 
 <!-- api-check: -Dlanguage=Python3 -Dflavor=native -visitor differential/convert/grammars/Calc.g4 => calc_lexer.py -->
@@ -36,6 +45,7 @@ EOF = -1
 ID = 15
 DEFAULT_CHANNEL = 0
 HIDDEN_CHANNEL = 1
+DEFAULT_MODE = 0
 LITERAL_NAMES = [
 SYMBOLIC_NAMES = [
 def token_name(t):
@@ -164,11 +174,14 @@ ANTLR's tool of the runtime's version). They run on `antlr4-python3-runtime`
 
 | Item | What it is |
 |---|---|
-| `CalcGalopLexer(input)` | A subclass of `antlr4.Lexer` that stands in for ANTLR's `CalcLexer`: the same tokens, the same errors to the error listeners. |
+| `CalcGalopLexer(input)` | A subclass of `antlr4.Lexer` that stands in for ANTLR's `CalcLexer`: the same tokens, the same errors to the error listeners. Its modes are ANTLR's: `CalcGalopLexer.DEFAULT_MODE` (0, from `antlr4.Lexer`) and a class constant per `mode` (`TAG = 1`); `lexer.mode(m)` before the first token starts it in mode `m`. |
 | `CalcGalopParser(input)` | A subclass of ANTLR's `CalcParser`: its rule methods (`prog()`, ...) return ANTLR's contexts, and parse listeners, visitors and error listeners see what they see with `CalcParser`, error recovery and `BailErrorStrategy` included. |
+| `parser.parse_prog()` | The first-error entry, one per rule, as Go's `ParseProg()`: `prog()`'s context on input without a syntax error; on one, raises `CalcGalopSyntaxError`, the first error ANTLR reports, and builds no context. It reports the lexer's errors, all of them, first, and nothing else to the error listeners; the parser's error strategy is not used. |
+| `CalcGalopSyntaxError` | An `Exception`: `token` (ANTLR's offending `Token`), `msg` (ANTLR's message), `line`, `column`; `str()` is ANTLR's `line L:C msg`. |
 
 For a grammar with code in its parser rules, `CalcGalopParser` is ANTLR's
-parser, which runs the code itself. What differs from ANTLR's parser is in
+parser, which runs the code itself; its `parse_prog()` runs `prog()` with
+ANTLR's default error strategy and stops at the first error it reports. What differs from ANTLR's parser is in
 [DESIGN.md](../DESIGN.md#the-python-parser-antlr-flavor).
 
 <!-- api-check: -Dlanguage=Python3 -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopLexer.py -->
@@ -180,9 +193,16 @@ def nextToken(self):
 
 <!-- api-check: -Dlanguage=Python3 -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopParser.py -->
 ```python
+class CalcGalopSyntaxError(Exception):
+def __init__(self, token, msg):
+def line(self):
+def column(self):
+__all__ = ["CalcGalopParser", "CalcGalopSyntaxError"]
 class CalcGalopParser(_ANTLRParser):
 def prog(self):
+def parse_prog(self):
 def stat(self):
+def parse_stat(self):
 ```
 
 ## Grammar code
@@ -226,5 +246,7 @@ def parse_prog_with_recovery(tokens, *args, **kw):
 
 Names starting with `_`, the lists `Tree` holds (`rule`, `kids`,
 `token_labels`, ...), and, in the antlr flavor's `CalcGalopParser.py`, every
-name but `CalcGalopParser` (the module also defines `lex`, `ParseError`,
-`Tree`, `Node` and `parse_<rule>` functions for its own use) are internal.
+name but those its `__all__` lists, `CalcGalopParser` and
+`CalcGalopSyntaxError`, are internal: the module's own classes are private
+there (`_Node`, `_Tree`, `_ParseError`, ...), and its token and rule
+constants are ANTLR's, which `CalcParser` declares.

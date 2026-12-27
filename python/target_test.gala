@@ -110,14 +110,23 @@ func TestNativeFlavorWritesAModule(t T) T {
     }
 }
 
-// TestNativeLexerReservesItsNames checks that a token named like a class the
-// native lexer declares, LexerModeError among them, gets a trailing
-// underscore, so it does not shadow the class.
+// TestNativeLexerReservesItsNames checks that a token named like a class or
+// constant the native lexer declares, LexerModeError and DEFAULT_MODE among
+// them, gets a trailing underscore, so it does not shadow it.
 func TestNativeLexerReservesItsNames(t T) T {
-    val code = nativeFiles("grammar R;\ns : LexerModeError LexError EOF ;\nLexerModeError : 'm' ;\nLexError : 'e' ;\n").HeadOption().Map(_.Content).GetOrElse("")
+    val code = nativeFiles("grammar R;\ns : LexerModeError LexError DEFAULT_MODE EOF ;\nLexerModeError : 'm' ;\nLexError : 'e' ;\nDEFAULT_MODE : 'd' ;\n").HeadOption().Map(_.Content).GetOrElse("")
     val t1 = IsTrue(t, strings.Contains(code, "\nLexerModeError_ = 1"))
     val t2 = IsTrue(t1, strings.Contains(code, "\nLexError_ = 2"))
-    IsTrue(t2, strings.Contains(code, "\nclass LexerModeError(Exception):"))
+    val t3 = IsTrue(t2, strings.Contains(code, "\nDEFAULT_MODE_ = 3"))
+    IsTrue(t3, strings.Contains(code, "\nclass LexerModeError(Exception):"))
+}
+
+// TestNativeLexerModes checks that the native lexer declares a constant per
+// lexer mode, the default mode's included, numbered as ANTLR numbers them.
+func TestNativeLexerModes(t T) T {
+    val (g, c) = grammartest.Compile("lexer grammar M;\nA : 'a' -> pushMode(TAG) ;\nmode TAG;\nB : 'b' -> popMode ;\n")
+    val code = Target().Generate(codegen.Input(g, c, None()), nativeOptions).Fold((_) => "", (files) => files.HeadOption().Map(_.Content).GetOrElse(""))
+    IsTrue(t, strings.Contains(code, "\nDEFAULT_MODE = 0\nTAG = 1\n"))
 }
 
 // nativeOptions pick the native flavor.
@@ -311,7 +320,7 @@ func TestCodeImplicitLabels(t T) T {
 // TestAntlrParser checks the antlr flavor's parser module: a subclass of
 // ANTLR's generated parser with a method per rule (a left-recursive rule's
 // takes the precedence, a rule named like a reserved word is escaped as
-// ANTLR's Python target escapes it), and the tables the replay reads: each
+// ANTLR's Python target escapes it) and its first-error parse_<rule>, and the tables the replay reads: each
 // rule's context classes, its labels, and whether it is left-recursive.
 func TestAntlrParser(t T) T {
     val src = "grammar E;\ninput : xs+=e (',' xs+=e)* EOF ;\ne : e op=('*'|'/') e # Mul | ID # Id ;\nID : [a-z]+ ;\n"
@@ -323,17 +332,42 @@ func TestAntlrParser(t T) T {
     val t4 = IsTrue(t3, strings.Contains(code, "    def input_(self):\n        return _galop_parse(self, 0)\n"))
     val t5 = IsTrue(t4, strings.Contains(code, "    def e(self, _p:int=0):\n        return _galop_parse(self, 1)\n"))
     val t6 = IsTrue(t5, strings.Contains(code, "_CONTEXT_NAMES = (\n    (\"InputContext\", ),\n    (\"EContext\", \"MulContext\", \"IdContext\", ),\n)\n"))
-    val t7 = IsTrue(t6, strings.Contains(code, "_LABELS = (\n    ((\"xs\", True, True), ),\n    ((\"op\", False, False), ),\n)\n"))
-    IsTrue(t7, strings.Contains(code, "_RECURSIVE = (\n    0, 1,\n)\n"))
+    val t7 = IsTrue(t6, strings.Contains(code, "    def parse_input(self):\n") && strings.Contains(code, "        return _galop_parse(self, 0, True)\n"))
+    val t8 = IsTrue(t7, strings.Contains(code, "_LABELS = (\n    ((\"xs\", True, True), ),\n    ((\"op\", False, False), ),\n)\n"))
+    IsTrue(t8, strings.Contains(code, "_RECURSIVE = (\n    0, 1,\n)\n"))
 }
 
 // TestAntlrParserNotSupported checks that the antlr flavor's parser for a
-// grammar with actions is ANTLR's parser, unchanged, and says so.
+// grammar with actions is ANTLR's parser, unchanged, and says so, with the
+// first-error methods over ANTLR's rule methods.
 func TestAntlrParserNotSupported(t T) T {
     val code = antlrFiles("grammar E;\ne : ID {print(1)} ;\nID : [a-z]+ ;\n").HeadOption().Map(_.Content).GetOrElse("")
     val t1 = IsTrue(t, strings.Contains(code, "galop cannot parse the E grammar itself, so EGalopParser is\nEParser, unchanged:\n"))
     val t2 = IsTrue(t1, strings.Contains(code, "class EGalopParser(_ANTLRParser):"))
-    IsTrue(t2, !strings.Contains(code, "_galop_parse"))
+    val t3 = IsTrue(t2, !strings.Contains(code, "_galop_parse"))
+    val t4 = IsTrue(t3, strings.Contains(code, "class EGalopSyntaxError(Exception):"))
+    IsTrue(t4, strings.Contains(code, "    def parse_e(self):\n") && strings.Contains(code, "        return _antlr_parse_first(self, self.e)\n"))
+}
+
+// TestAntlrModuleAPI checks that the antlr flavor's module declares its API
+// in __all__, the parser class and its syntax error, and that the names it
+// shares with the native parser's module are private there: an attribute
+// keeps its name.
+func TestAntlrModuleAPI(t T) T {
+    val code = antlrFiles(labeled).HeadOption().Map(_.Content).GetOrElse("")
+    RunCases(t, (sub T, want string, present bool) => Eq(sub, strings.Contains(code, want), present),
+        Case[string, bool](Name = "__all__", Input = "__all__ = [\"CalcGalopParser\", \"CalcGalopSyntaxError\"]\n", Expected = true),
+        Case[string, bool](Name = "error class", Input = "\nclass CalcGalopSyntaxError(Exception):\n", Expected = true),
+        Case[string, bool](Name = "private node", Input = "\nclass _Node:\n", Expected = true),
+        Case[string, bool](Name = "private tree", Input = "\nclass _Tree:\n", Expected = true),
+        Case[string, bool](Name = "private error", Input = "\nclass _ParseError(Exception):\n", Expected = true),
+        Case[string, bool](Name = "private kind", Input = "\n_NO_VIABLE_ALT = 1\n", Expected = true),
+        Case[string, bool](Name = "no node", Input = "\nclass Node:", Expected = false),
+        Case[string, bool](Name = "no lex", Input = "def lex(", Expected = false),
+        Case[string, bool](Name = "no entry function", Input = "\ndef parse_prog(", Expected = false),
+        Case[string, bool](Name = "no merge_errors", Input = "def merge_errors(", Expected = false),
+        Case[string, bool](Name = "attribute kept", Input = "antlr4.tree.Tree import", Expected = true),
+    )
 }
 
 // TestAntlrParserDirectBuild checks which overridden Parser methods send a
@@ -367,10 +401,20 @@ func TestElementOptionsChangeNothing(t T) T {
 }
 
 // TestEntryNameClash checks that rules whose entry functions would have the
-// same name are an error: the second definition would replace the first.
-func TestEntryNameClash(t T) T =
-    Eq(t, generate("grammar C;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n").V2.Fold((msgs) => msgs.MkString("; "), (_) => ""),
-        "Python3 target: rules x and x_with_recovery both get the name parse_x_with_recovery; rename one of them")
+// same name are an error: the second definition would replace the first. In
+// the native flavor rules x and x_with_recovery clash; in the antlr flavor,
+// whose parser class has methods x and parse_x, rules x and parse_x do.
+func TestEntryNameClash(t T) T {
+    val clash = (src string, opts codegen.Options) string => {
+        val (g, c) = grammartest.Compile(src)
+        Target().Check(g, c, opts).MkString("; ")
+    }
+    val recovery = "grammar C;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n"
+    val first = "grammar C;\ns : x parse_x EOF ;\nx : ID ;\nparse_x : ID ;\nID : [a-z]+ ;\n"
+    val t1 = Eq(t, clash(recovery, nativeOptions), "Python3 target: rules x and x_with_recovery both get the name parse_x_with_recovery; rename one of them")
+    val t2 = Eq(t1, clash(recovery, codegen.Options()), "")
+    Eq(t2, clash(first, codegen.Options()), "Python3 target: rules x and parse_x both get the name parse_x; rename one of them")
+}
 
 // labeled is a grammar with labeled alternatives, rule and token labels, list
 // labels and left recursion, for the typed API's tests.
@@ -420,10 +464,10 @@ func TestVisitorAndListener(t T) T {
 }
 
 // TestAntlrFlavorHasNoTypedAPI checks that the antlr flavor's module, which
-// builds ANTLR's contexts, gets only Node as its nodes' class.
+// builds ANTLR's contexts, gets only _Node as its nodes' class.
 func TestAntlrFlavorHasNoTypedAPI(t T) T {
     val code = antlrFiles(labeled).Map(_.Content).MkString("")
-    val t1 = IsTrue(t, strings.Contains(code, "    (Node, Node, Node, ),\n"))
+    val t1 = IsTrue(t, strings.Contains(code, "    (_Node, _Node, _Node, ),\n"))
     IsFalse(t1, strings.Contains(code, "class AssignNode"))
 }
 
@@ -489,9 +533,14 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
         Expected = ArrayOf("Python3 target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"),
     ),
     Case[CheckCase, Array[string]](
-        Name = "entry names clash",
-        Input = CheckCase("grammar C;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n"),
+        Name = "native entry names clash",
+        Input = CheckCase("grammar C;\ns : x x_with_recovery EOF ;\nx : ID ;\nx_with_recovery : ID ;\nID : [a-z]+ ;\n", nativeOptions),
         Expected = ArrayOf("Python3 target: rules x and x_with_recovery both get the name parse_x_with_recovery; rename one of them"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "antlr flavor method names clash",
+        Input = CheckCase("grammar C;\ns : x parse_x EOF ;\nx : ID ;\nparse_x : ID ;\nID : [a-z]+ ;\n"),
+        Expected = ArrayOf("Python3 target: rules x and parse_x both get the name parse_x; rename one of them"),
     ),
 )
 

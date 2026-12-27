@@ -1,8 +1,8 @@
 """The Python target's API as docs/api/python.md documents it.
 
 It calls, on Calc.g4's parsers, every documented name of the native flavor's
-modules (calc_lexer, calc_parser) and the antlr flavor's CalcGalopParser on
-ANTLR's lexer, and fails when one is renamed or removed or stops doing what
+modules (calc_lexer, calc_parser) and the antlr flavor's CalcGalopParser
+module on ANTLR's lexer, and fails when one is renamed or removed or stops doing what
 the reference says.
 """
 
@@ -13,7 +13,8 @@ from antlr4.error.ErrorListener import ErrorListener
 
 import calc_lexer
 import calc_parser
-from CalcGalopParser import CalcGalopParser
+import CalcGalopParser as galop_module
+from CalcGalopParser import CalcGalopParser, CalcGalopSyntaxError
 from CalcLexer import CalcLexer
 from CalcParser import CalcParser
 
@@ -44,8 +45,14 @@ class LexerTest(unittest.TestCase):
         self.assertEqual(calc_lexer.SYMBOLIC_NAMES[calc_lexer.ID], "ID")
 
     def test_positions_and_errors(self):
-        at = calc_lexer.lex("y", line=3, column=7, mode=0)
+        at = calc_lexer.lex("y", line=3, column=7, mode=calc_lexer.DEFAULT_MODE)
+        self.assertEqual(calc_lexer.DEFAULT_MODE, 0)
         self.assertEqual((at.lines[0], at.columns[0]), (3, 7))
+        # Positions count code points: src[start:end] is a token's text.
+        wide = calc_lexer.lex("\U0001f600 x = 1;")
+        self.assertEqual(wide.errors[0].column, 0)
+        self.assertEqual((wide.starts[0], wide.ends[0], wide.columns[0]), (2, 3, 2))
+        self.assertEqual(wide.src[wide.starts[0]:wide.ends[0]], "x")
         bad = calc_lexer.lex("x = 1 # 2;")
         self.assertEqual(len(bad.errors), 1)
         err = bad.errors[0]
@@ -198,6 +205,47 @@ class ANTLRFlavorTest(unittest.TestCase):
         self.assertEqual(len(ctx.stat()), 2)
         stat = CalcGalopParser(antlr4.CommonTokenStream(CalcLexer(antlr4.InputStream("y = 2;")))).stat()
         self.assertIsInstance(stat, CalcParser.AssignContext)
+
+    def test_first_error(self):
+        def parser(src):
+            p = CalcGalopParser(antlr4.CommonTokenStream(CalcLexer(antlr4.InputStream(src))))
+            p.removeErrorListeners()
+            p.addErrorListener(errors)
+            return p
+
+        errors = Errors()
+        prog = parser("x = 1; print x, 2;").parse_prog()
+        self.assertIsInstance(prog, CalcParser.ProgContext)
+        self.assertEqual(len(prog.stat()), 2)
+        self.assertIsInstance(parser("y = 2;").parse_stat(), CalcParser.AssignContext)
+
+        with self.assertRaises(CalcGalopSyntaxError) as caught:
+            parser("x = ; print 1;").parse_prog()
+        err = caught.exception
+        self.assertIsInstance(err, Exception)
+        self.assertEqual(err.msg, "mismatched input ';' expecting {'-', '(', ID, INT}")
+        self.assertEqual((err.line, err.column, err.token.text), (1, 4, ";"))
+        self.assertEqual(str(err), "line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}")
+        # Nothing reported to the error listeners.
+        self.assertEqual(errors.msgs, [])
+
+        # The lexer's errors, all of them, go to its error listeners first.
+        lexer_errors = Errors()
+        lexer = CalcLexer(antlr4.InputStream("x = # ; print 1 #;"))
+        lexer.removeErrorListeners()
+        lexer.addErrorListener(lexer_errors)
+        with self.assertRaises(CalcGalopSyntaxError):
+            CalcGalopParser(antlr4.CommonTokenStream(lexer)).parse_prog()
+        self.assertEqual(
+            lexer_errors.msgs,
+            ["line 1:4 token recognition error at: '#'", "line 1:16 token recognition error at: '#'"],
+        )
+
+    def test_module_api(self):
+        self.assertEqual(sorted(galop_module.__all__), ["CalcGalopParser", "CalcGalopSyntaxError"])
+        # What the module uses only itself is private.
+        for name in ("lex", "ParseError", "Tree", "Terminal", "Node", "merge_errors", "parse_prog"):
+            self.assertFalse(hasattr(galop_module, name), name)
 
 
 if __name__ == "__main__":

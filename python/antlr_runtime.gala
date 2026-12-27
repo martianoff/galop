@@ -747,19 +747,30 @@ def _bail(parser, ts, rule):
     return _Cancel(e)
 
 
-def _galop_parse(parser, rule):
+def _galop_parse(parser, rule, first=False):
     """Parses parser's token stream as rule and returns rule's context, as
-    ANTLR's rule method does."""
+    ANTLR's rule method does. With first, for a parse_<rule> method, a
+    syntax error raises _SyntaxError, the first error ANTLR reports, and
+    builds no context; the lexer's errors are reported first, all of them,
+    and nothing else is reported, whatever the error strategy."""
     ts = _stream_tokens(parser._input)
+    if first:
+        for call in ts.errors:
+            call[0].getErrorListenerDispatch().syntaxError(*call)
     try:
         np = _first_pass(ts, rule)
     except _Stop:
+        if first:
+            e = _syntax_error(ts, rule)
+            raise _SyntaxError(ts.antlr[max(e.token, 0)], e.msg) from None
         np = None
     if np is None and isinstance(parser._errHandler, _Bail):
         raise _bail(parser, ts, rule) from None
     events = []
     exc_states = ()
-    if np is not None and not ts.errors:
+    # A parse without errors to report.
+    valid = np is not None and (first or not ts.errors)
+    if valid:
         tree, root, calls = np._tree(), np.root, np.calls
     else:
         # The recovering walk, also for a valid parse with lexer errors: it
@@ -785,7 +796,7 @@ def _galop_parse(parser, rule):
         for node, kids, errs, lexed in reversed(tree.open_iterations):
             events.insert(max(at_error[errs], at_lexed[lexed]) + 1, (node, kids, 0, None))
     tables = _tables(parser)
-    if np is not None and not ts.errors and tables.direct and not parser._parseListeners and parser.buildParseTrees:
+    if valid and tables.direct and not parser._parseListeners and parser.buildParseTrees:
         d = _Direct(parser, tables, tree, calls)
         ctx = d.build(root, parser._ctx, parser.state)
         if _RECURSIVE[rule]:

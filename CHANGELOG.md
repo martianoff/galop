@@ -32,6 +32,20 @@ lists every merged pull request.
   that a token's `start` and `end` are byte offsets, where ANTLR and the
   other targets count code points, and that `LexOptions` starts in
   `mode::DEFAULT_MODE`.
+- **Added:** the Python `antlr` flavor's parser has a first-error entry
+  per rule, as the Go `antlr` flavor's `Parse<Rule>()`:
+  `parser.parse_prog()` returns `prog()`'s context, or raises
+  `CalcGalopSyntaxError` (`token`, `msg`, `line`, `column`), the first error
+  ANTLR reports, and builds no context. The module declares its API in
+  `__all__` (the parser class and that error); the names it defines for its
+  own use are now private (`_Node`, `_Tree`, `_ParseError`, ...), and its
+  unused `lex` stub and module-level `parse_<rule>` functions are gone. In
+  that flavor, rules `x` and `parse_x` are now an error (their methods
+  clash), and rules `x` and `x_with_recovery` no longer are. The native
+  lexer declares `DEFAULT_MODE = 0` beside the other modes' constants (a
+  token named `DEFAULT_MODE` is now `DEFAULT_MODE_`), and
+  [docs/api/python.md](docs/api/python.md) says that positions count code
+  points (see [API](docs/api/python.md)).
 - **Added:** an API reference, [docs/api](docs/api/README.md): the command
   line (options, grammar options, languages and flavors, output, exit
   codes), rules_gala's Bazel rules, and the generated API of each target and
