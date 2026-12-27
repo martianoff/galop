@@ -1,0 +1,138 @@
+# BUILD.bazel
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+load(":galop_rust.bzl", "galop_rust")
+load("@rules_gala//galop:toolchain.bzl", "galop_toolchain")
+load("@rules_go//go:def.bzl", "go_test")
+load(":defs.bzl", "on_this_checkout")
+
+# The Rust snippets of the README, built and run. The targets calc_rs and
+# calc are the README's Bazel example; readme_test checks that each of the
+# README's rust and antlr blocks is one of the files here, byte for byte, and
+# that the lines of each starlark block are, in order, lines of
+# galop_rust.bzl or of this file; and it runs the programs, whose
+# assertions are the README's claims. Calc.g4 is
+# differential/convert/grammars/Calc.g4, which the test checks too.
+#
+# galop_rust runs rules_gala's galop toolchain, and the snippets need this
+# checkout's galop: GALA's module registers a release without the Rust
+# target, for its own parser. So the targets that run galop are manual, and
+# the test builds them for :this_checkout_platform, the host with the
+# constraint :this_checkout, which only this checkout's galop toolchain
+# accepts. Registering it for every target would make GALA's compiler, which
+# galop is built with, need galop.
+
+galop_rust(
+    name = "calc_rs",
+    galop_opts = ["-visitor"],
+    grammar = "Calc.g4",
+    tags = ["manual"],
+)
+
+rust_binary(
+    name = "calc",
+    srcs = [
+        "main.rs",
+        ":calc_rs",
+    ],
+    tags = ["manual"],
+)
+
+# galop built from this checkout, as the toolchain galop_rust runs on
+# :this_checkout_platform (registered in MODULE.bazel).
+constraint_setting(name = "galop_source")
+
+constraint_value(
+    name = "this_checkout",
+    constraint_setting = ":galop_source",
+)
+
+platform(
+    name = "this_checkout_platform",
+    constraint_values = [":this_checkout"],
+    parents = ["@platforms//host"],
+)
+
+galop_toolchain(
+    name = "galop_impl",
+    galop = "//cmd/galop",
+)
+
+toolchain(
+    name = "galop_toolchain",
+    target_compatible_with = [":this_checkout"],
+    toolchain = ":galop_impl",
+    toolchain_type = "@rules_gala//galop:toolchain_type",
+)
+
+galop_rust(
+    name = "sum_rs",
+    grammar = "Sum.g4",
+    tags = ["manual"],
+)
+
+# The API snippets, each with a crate root that declares the modules as
+# main.rs does.
+[rust_binary(
+    name = name,
+    srcs = [
+        name + ".rs",
+        name + "_main.rs",
+        ":" + modules,
+    ],
+    crate_root = name + "_main.rs",
+    tags = ["manual"],
+) for name, modules in [
+    ("tour", "calc_rs"),
+    ("walk", "calc_rs"),
+    ("sum", "sum_rs"),
+]]
+
+# build.rs is compiled, not run: it runs galop in Cargo's build.
+rust_binary(
+    name = "build_rs",
+    srcs = ["build.rs"],
+    crate_root = "build.rs",
+)
+
+# The files the README's blocks are, and the programs the test runs.
+_SNIPPETS = [
+    "BUILD.bazel",
+    "Calc.g4",
+    "Sum.g4",
+    "build.rs",
+    "galop_rust.bzl",
+    "main.rs",
+    "sum.rs",
+    "tour.rs",
+    "walk.rs",
+]
+
+_PROGRAMS = [
+    "calc",
+    "sum",
+    "tour",
+    "walk",
+]
+
+[on_this_checkout(
+    name = p + "_here",
+    binary = ":" + p,
+) for p in _PROGRAMS]
+
+go_test(
+    name = "readme_test",
+    size = "small",
+    srcs = ["readme_test.go"],
+    args = [
+        "-readme=$(rlocationpath //:README.md)",
+        "-calc=$(rlocationpath //differential/convert:grammars/Calc.g4)",
+        "-snippets=" + ",".join(["$(rlocationpath %s)" % f for f in _SNIPPETS]),
+        "-programs=" + ",".join(["$(rlocationpath :%s_here)" % p for p in _PROGRAMS]),
+    ],
+    data = _SNIPPETS + [":" + p + "_here" for p in _PROGRAMS] + [
+        ":build_rs",
+        "//:README.md",
+        "//differential/convert:grammars/Calc.g4",
+    ],
+    deps = ["//differential/corpus"],
+)

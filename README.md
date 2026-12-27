@@ -627,6 +627,8 @@ Each target writes one of two kinds of lexer and parser, picked with
 | Go (`-Dlanguage=Go`, `native` by default) | `expr_lexer.go`, `expr_parser.go` | `expr_galop_lexer.go`, `expr_galop_parser.go`, with ANTLR's Go parser |
 | Python (`-Dlanguage=Python3`, `antlr` by default) | `expr_lexer.py`, `expr_parser.py` | `ExprGalopLexer.py`, `ExprGalopParser.py`, with ANTLR's Python parser |
 | TypeScript (`-Dlanguage=TypeScript`, `native` by default) | `expr_lexer.ts`, `expr_parser.ts` | `ExprGalopLexer.ts`, `ExprGalopParser.ts`, with ANTLR's TypeScript parser |
+| Java (`-Dlanguage=Java`, `native` by default) | `ExprLexer.java`, `ExprParser.java` | `ExprGalopLexer.java`, `ExprGalopParser.java`, with ANTLR's Java parser |
+| Rust (`-Dlanguage=Rust`, `native` only) | `expr_lexer.rs`, `expr_parser.rs` (see [Rust](#rust)) | none: ANTLR has no Rust runtime |
 
 The `native` flavor has no dependency and builds galop's own tree, with
 ANTLR's getters; the `antlr` flavor runs on ANTLR's runtime and builds
@@ -835,11 +837,283 @@ error tokens, which an editor needs while a file is being typed (see
 [design](docs/DESIGN.md#from-antlrs-tree-to-the-native-tree)); the native
 flavor's `Parse<Rule>WithRecovery` builds the same tree without ANTLR.
 
+### Rust
+
+The Rust target writes the native flavor: a lexer module and a parser module
+that need only `std`, for Rust 1.70 and later, with ANTLR's tokens, trees,
+first error and error recovery, and the grammar's code run as ANTLR runs it.
+
+**Getting started.** galop writes the modules into a crate's source tree
+(`-visitor` adds the visitor; the listener comes by default):
+
+```sh
+galop -Dlanguage=Rust -visitor -o src Calc.g4   # src/calc_lexer.rs, src/calc_parser.rs
+```
+
+The crate needs no dependency, and the modules need nothing newer than Rust
+1.70, which the crate may declare as its MSRV:
+
+```toml
+[package]
+name = "calc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+```
+
+The crate declares the two modules side by side, as the parser module reads
+the lexer module as `super::calc_lexer`. A binary that uses part of their
+API allows `dead_code`, as for any generated module; a library declares them
+`pub mod`. For [`Calc.g4`](differential/convert/grammars/Calc.g4):
+
+```rust
+// src/main.rs
+#[allow(dead_code)]
+mod calc_lexer;
+#[allow(dead_code)]
+mod calc_parser;
+
+fn main() {
+    match calc_parser::parse_prog("x = 1; print x * 2;") {
+        Ok(tree) => println!("{}", tree.to_string_tree()),
+        Err(e) => eprintln!("{e}"), // line 1:4 mismatched input ...
+    }
+}
+```
+
+To keep generated code out of the source tree, a `build.rs` runs galop into
+`OUT_DIR`, and the crate includes the modules from there,
+`mod calc_lexer { include!(concat!(env!("OUT_DIR"), "/calc_lexer.rs")); }`
+and the same for `calc_parser`:
+
+```rust
+// build.rs
+use std::process::Command;
+
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    println!("cargo:rerun-if-changed=Calc.g4");
+    let status = Command::new("galop")
+        .args([
+            "-Dlanguage=Rust",
+            "-visitor",
+            "-Xexact-output-dir",
+            "-o",
+            &out,
+            "Calc.g4",
+        ])
+        .status()
+        .expect("galop runs");
+    assert!(status.success(), "galop failed");
+}
+```
+
+With Bazel, rules_gala's `galop_parser` generates Go. For Rust, a rule over
+its galop toolchain writes the modules, and `rust_library` or `rust_binary`
+takes them as sources. The toolchain is galop 0.19.0 or later, registered as
+[rules_gala's README](https://github.com/martianoff/rules-gala) describes;
+rules_gala's table of release checksums ends before 0.19.0, so
+`galop.toolchain(version = ...)` takes the release's in its `sha256`:
+
+```starlark
+# galop_rust.bzl
+"""galop_rust: galop's Rust lexer and parser modules of a combined grammar."""
+
+def _galop_rust_impl(ctx):
+    grammar = ctx.file.grammar
+    base = grammar.basename.removesuffix(".g4").lower()
+    outs = [ctx.actions.declare_file(base + "_lexer.rs"), ctx.actions.declare_file(base + "_parser.rs")]
+    args = ctx.actions.args()
+    args.add("-Dlanguage=Rust")
+    args.add_all(ctx.attr.galop_opts)
+    args.add_all(["-Xexact-output-dir", "-o", outs[0].dirname, grammar])
+    ctx.actions.run(
+        executable = ctx.toolchains["@rules_gala//galop:toolchain_type"].galopinfo.galop,
+        arguments = [args],
+        inputs = [grammar],
+        outputs = outs,
+        mnemonic = "GalopRust",
+    )
+    return [DefaultInfo(files = depset(outs))]
+
+galop_rust = rule(
+    implementation = _galop_rust_impl,
+    attrs = {
+        "grammar": attr.label(allow_single_file = [".g4"], mandatory = True),
+        "galop_opts": attr.string_list(doc = "More of galop's options, such as -visitor."),
+    },
+    toolchains = ["@rules_gala//galop:toolchain_type"],
+)
+```
+
+```starlark
+# BUILD.bazel
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+load(":galop_rust.bzl", "galop_rust")
+
+galop_rust(
+    name = "calc_rs",
+    galop_opts = ["-visitor"],
+    grammar = "Calc.g4",
+)
+
+rust_binary(
+    name = "calc",
+    srcs = [
+        "main.rs",
+        ":calc_rs",
+    ],
+)
+```
+
+**The API.** `lex` gives the tokens; `parse_<rule>` the tree or ANTLR's
+first syntax error; `parse_<rule>_with_recovery` the tree ANTLR's error
+recovery builds and every error it reports. A tree's nodes are `Copy`
+handles, with a type per rule and labeled alternative carrying ANTLR's
+getters (snake case, `stat_all()` for ANTLR's list `stat()`, token getters
+as ANTLR names them, `ID()`), and labels; `typed()` gives a labeled rule's
+alternative as an enum. With the modules declared as above:
+
+```rust
+use calc_lexer::{lex, token};
+use calc_parser::{parse_prog, parse_prog_with_recovery, ParseErrorKind, Stat};
+
+fn main() {
+    // Tokens: ANTLR's, the default channel's in `tokens`, ending with EOF,
+    // with byte spans into the source and ANTLR's line and column.
+    let toks = lex("x = 10;");
+    assert_eq!(toks.tokens[2].kind, token::INT);
+    assert_eq!(toks.text(2), "10");
+
+    // A tree: Copy node handles, a type per rule and labeled alternative,
+    // with ANTLR's getters (`stat_all()` is ANTLR's `stat()` list).
+    let tree = parse_prog("x = 1; print x, 2;").unwrap();
+    for stat in tree.root().stat_all() {
+        match stat.typed() {
+            Stat::Assign(a) => assert_eq!(a.target().unwrap().text(), "x"),
+            Stat::Print(p) => assert_eq!(p.args().count(), 2),
+            _ => {}
+        }
+    }
+
+    // The first syntax error, as ANTLR reports it.
+    let err = parse_prog("x = ;").unwrap_err();
+    assert_eq!(err.kind, ParseErrorKind::InputMismatch);
+    assert_eq!(
+        err.to_string(),
+        "line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}"
+    );
+
+    // Recovery, as ANTLR's default error strategy recovers: every error it
+    // reports, and the tree it builds, with its error nodes.
+    let tree = parse_prog_with_recovery("x = ; print 1;");
+    assert_eq!(tree.syntax_errors().len(), 1);
+    println!("{}", tree.to_string_tree());
+}
+```
+
+The listener has an `enter_` and `exit_` method per rule and labeled
+alternative, which `walk` calls, and the visitor (`-visitor`) a `visit_`
+method each, as ANTLR's generated listener and visitor have:
+
+```rust
+use calc_parser::{parse_prog, walk, AssignNode, CalcListener, CalcVisitor, ProgNode, Terminal};
+
+// A listener: walk calls enter_ and exit_ per rule and labeled alternative.
+struct Targets(Vec<String>);
+
+impl<'t> CalcListener<'t> for Targets {
+    fn enter_assign(&mut self, node: AssignNode<'t>) {
+        self.0.push(node.target().unwrap().text().to_string());
+    }
+}
+
+// A visitor (galop -visitor): visit calls visit_ per rule and labeled
+// alternative, as ANTLR's generated visitor does.
+struct Printer;
+
+impl<'t> CalcVisitor<'t> for Printer {
+    type Output = String;
+
+    fn default_result(&mut self) -> String {
+        String::new()
+    }
+
+    fn aggregate_result(&mut self, aggregate: String, next: String) -> String {
+        aggregate + &next
+    }
+
+    fn visit_terminal(&mut self, terminal: Terminal<'t>) -> String {
+        terminal.text().to_string()
+    }
+
+    fn visit_prog(&mut self, node: ProgNode<'t>) -> String {
+        let stats: Vec<String> = node.stat_all().map(|s| self.visit(s.node())).collect();
+        stats.join("\n")
+    }
+
+    fn visit_assign(&mut self, node: AssignNode<'t>) -> String {
+        let value = self.visit(node.value().unwrap().node());
+        format!("{} := {}", node.target().unwrap().text(), value)
+    }
+}
+
+fn main() {
+    let tree = parse_prog("x = 1; y = x * 2;").unwrap();
+    let mut targets = Targets(Vec::new());
+    walk(&mut targets, tree.root());
+    assert_eq!(targets.0, ["x", "y"]);
+    assert_eq!(Printer.visit(tree.root().node()), "x := 1\ny := x*2");
+}
+```
+
+**Code in grammars.** The lexer runs the grammar's lexer actions and
+predicates, its named actions and its `superClass`; the parser runs the
+code in parser rules: actions, predicates, arguments, return values, locals,
+`@init` and `@after`. The code is Rust: `$x` references mean what they mean
+in ANTLR, and ANTLR's lexer and parser members are methods in Rust's style
+(`self.lt(1)`, `self.la(1)`, `self.context()`, ...; see the design of
+[lexer code](docs/DESIGN.md#lexer-code-in-the-rust-target) and [parser
+code](docs/DESIGN.md#parser-code-in-the-rust-target)). The
+`@parser::structmembers` are fields of the module's `Parser`, which a
+program reads after the parse:
+
+```antlr
+// Sum.g4
+grammar Sum;
+
+@parser::structmembers {
+    pub total: i64,
+}
+
+prog : (n=INT { self.total += i64::from($n.int); })+ EOF ;
+
+INT : [0-9]+ ;
+WS : [ \t\r\n]+ -> skip ;
+```
+
+```rust
+use sum_parser::Parser;
+
+fn main() {
+    let mut parser = Parser::new(sum_lexer::lex("1 2 39"));
+    let parsed = parser.parse_prog().unwrap();
+    assert_eq!(parser.total, 42);
+    println!("{}", parsed.tree.to_string_tree());
+}
+```
+
+`differential/readme` builds and runs these snippets, and checks that the
+README shows them as they are there. Where the Rust target differs from ANTLR,
+in one list: [design](docs/DESIGN.md#where-the-rust-target-differs-from-antlr).
+Its speed against ANTLR's Go runtime and against antlr4rust is in the
+Rust tables at the top of this README.
+
 ### Bazel
 
 [rules_gala](https://github.com/martianoff/rules-gala) provides
 `galop_parser`, which runs galop on a `.g4` file and yields the generated Go
-sources for a `go_library`.
+sources for a `go_library`. For Rust, see [Rust](#rust).
 
 ## Supported `.g4` syntax
 
