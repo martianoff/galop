@@ -83,10 +83,11 @@ func (t pythonTarget) Generate(in codegen.Input, opts codegen.Options) Either[Ar
         case problems => Left(problems)
     }
 
-// Check lists what Generate rejects: names that clash (entryClashes), what
-// the lexer uses that galop's lexers do not support (lexgen.Problems), and a
-// native parser grammar without the tokenVocab option.
-func (t pythonTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = entryClashes(c, opts) match {
+// Check lists what Generate rejects: names that clash (entryClashes,
+// tokenClashes), what the lexer uses that galop's lexers do not support
+// (lexgen.Problems), and a native parser grammar without the tokenVocab
+// option.
+func (t pythonTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = entryClashes(c, opts).AppendAll(tokenClashes(g, c, opts)) match {
     case Array() => c.Lexer match {
         case Some(_) => lexgen.Problems(c, g.Channels, opts)
         case None() if native(opts) && vocabLexerModule(g).IsEmpty() => ArrayOf(noVocab)
@@ -128,6 +129,61 @@ func entryClashes(c atn.Compiled, opts codegen.Options) Array[string] = c.Parser
             .AppendAll(apiClashes(c, opts))
     case Some(_) => codegen.NameClashes("Python3 target", c.Rules.Map(_.Name), (r) => ArrayOf(lexgen.PyName(r), "parse_" + r))
     case None() => EmptyArray[string]()
+}
+
+// tokenConst is token name's constant in a module that declares reserved
+// itself (see penv): lexgen.NativePyName's, with another trailing
+// underscore when it is one of reserved (a token named like the antlr
+// flavor's parser class).
+func tokenConst(name string, reserved Array[string]) string {
+    val c = lexgen.NativePyName(name)
+    if (reserved.Contains(c)) c + "_" else c
+}
+
+// tokenClashes says which token, channel and mode constants would get a
+// name their module already declares, once escaped (tokenConst): another
+// constant's (tokens `Node` and `Node_` both get `Node_`), or one the
+// module declares for the grammar (moduleNames). The native parser module
+// imports the lexer's constants, so a declaration of its own would replace
+// one; the antlr flavor's lexer keeps them in its class, and only its
+// parser module declares the token constants.
+func tokenClashes(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] = (native(opts), c.Parser) match {
+    case (false, None()) => EmptyArray[string]()
+    case (nat, _) => {
+        val reserved = if (nat) EmptyArray[string]() else antlrReserved(g)
+        val tokens = ArrayTabulate(c.Vocab.MaxType(), (k) => c.Vocab.Name(k + 1)).Map((n) => Tuple(tokenConst(n, reserved), s"token $n"))
+        val lexer = if (nat) c.Lexer.Map((l) => g.Channels.Map((ch) => Tuple(lexgen.NativePyName(ch), s"channel $ch"))
+            .AppendAll(l.ModeNames.Drop(1).Map((m) => Tuple(lexgen.NativePyName(m), s"mode $m")))).GetOrElse(EmptyArray[Tuple[string, string]]())
+            else EmptyArray[Tuple[string, string]]()
+        // The module's names clash with each other only where APIClashes
+        // says so: each is declared here once, by the first that declares it.
+        val own = moduleNames(g, c, opts).FoldLeft(Tuple(EmptyHashMap[string, string](), EmptyArray[Tuple[string, string]]()), (acc, d) =>
+            if (acc.V1.Get(d.V1).IsDefined()) acc else Tuple(acc.V1.Put(d.V1, d.V2), acc.V2.Append(d))).V2
+        codegen.DeclClashes("Python3 target", own.AppendAll(tokens).AppendAll(lexer))
+    }
+}
+
+// moduleNames are the names, with what declares each, that the modules
+// holding g's token constants declare for g beside the names every grammar's
+// do (lexgen.NativePyName): in the native flavor, a rule's number and class
+// (`RULE_prog`, `ProgNode`), a labeled alternative's class and number
+// (`AddNode`, `ALT_Add`), a label's number (`LABEL_stat_target`), the
+// listener and visitor classes, the parser class of a grammar with code and
+// the lexer class of a lexer with code; in the antlr flavor's parser module,
+// the rules' numbers.
+func moduleNames(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[Tuple[string, string]] {
+    val rules = c.Parser.Map((_) => c.Rules).GetOrElse(EmptyArray[atn.RuleIR]())
+    val numbers = rules.Map((r) => Tuple("RULE_" + r.Name, s"rule ${r.Name}"))
+    if (!native(opts)) numbers
+    else numbers.AppendAll(rules.FlatMap((r) => ArrayOf(Tuple(codegen.NodeClass(r.Name), s"rule ${r.Name}"))
+        .AppendAll(codegen.AltLabels(r).FlatMap((l) => ArrayOf(codegen.NodeClass(l), "ALT_" + l).Map((n) => Tuple(n, s"labeled alternative $l of rule ${r.Name}"))))
+        .AppendAll(codegen.RuleLabels(r).Map((l) => Tuple(s"LABEL_${r.Name}_$l", s"label $l of rule ${r.Name}")))))
+        .AppendAll(ArrayOf(
+            When(c.Parser.IsDefined() && opts.Listener, Tuple(g.Name + "Listener", "the listener class")),
+            When(c.Parser.IsDefined() && opts.Visitor, Tuple(g.Name + "Visitor", "the visitor class")),
+            c.Parser.Filter((p) => HasCode(g, p)).Map((_) => Tuple(ParserClass(g), "the parser class")),
+            lexgen.NativePyLexerClass(g, c, opts).Map((n) => Tuple(n, "the lexer class")),
+        ).Collect((o) => o))
 }
 
 // generateFiles is Generate for a grammar whose names do not clash.

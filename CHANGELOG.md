@@ -5,6 +5,23 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** in both Python flavors, a token named like a class or
+  constant of the generated modules replaced it, or was replaced by it: a
+  token `Node`, `Tree`, `Terminal` or `ParseError` broke the native parser,
+  whose module imports the lexer's constants and then declares those
+  classes; a token `Exception` broke the native lexer; and in the antlr
+  flavor's parser, whose own copies of those classes are private (`_Node`),
+  a token `Node` became `_Node` too, and a literal `'Node'` read `'_Node'`
+  in error messages. Token, channel and mode constants named like a name
+  the modules declare or import for every grammar, like a built-in they use
+  (`Exception`, `RuntimeError`, ...) or, in the antlr flavor's parser, like
+  its parser class or syntax error now get a trailing underscore (`Node_`),
+  as the Java and TypeScript targets' do; their names in `SYMBOLIC_NAMES`
+  and in messages are the grammar's. A token named like a name the modules
+  declare for the grammar (`ProgNode`, `RULE_prog`, `CalcListener`, ...),
+  and two constants that escaping gives one name (`Node` and `Node_`), are
+  now a generation error that names both (see
+  [Name clashes](docs/api/python.md#name-clashes)).
 - **Documentation:** every known difference between what `galop -check`
   reports and what the ANTLR 4.13.1 tool reports is listed in one place,
   [Known differences from ANTLR's diagnostics](docs/DESIGN.md#known-differences-from-antlrs-diagnostics),

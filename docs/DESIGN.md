@@ -3065,10 +3065,19 @@ evaluation of the native flavor
 
 The module declares every token type of the grammar, the parser's
 `tokens {}` names included, with `LITERAL_NAMES` and `SYMBOLIC_NAMES` indexed
-by type and `token_name(t)`, since the native parser will share them. A token
-named like one of the module's own names (`Tokens`, `LexerModeError`) gets a
-trailing `_`. The
-same differential test checks it on every input against ANTLR's tokens,
+by type and `token_name(t)`, since the native parser will share them. The
+parser module imports the lexer's names and declares its own after them, so
+a token, channel or mode named like a name either module declares or
+imports for every grammar (`Tokens`, `LexerModeError`, `Node`, `ParseError`,
+`walk`, the runtime classes of a grammar with code; `lexgen.NativePyName`),
+or like a built-in they use (`Exception`; `lexgen.PyGlobals`), gets a
+trailing `_` (`Node_`), as a reserved word does; `SYMBOLIC_NAMES` and error
+messages keep the grammar's name. A token named like a name the parser
+module declares for the grammar (`ProgNode`, `RULE_prog`, `ALT_Assign`,
+`LABEL_stat_target`, `CalcListener`, the parser or lexer class of a grammar
+with code), and two constants that escaping gives one name (`Node` and
+`Node_`), are a generation error: the module would declare the name twice.
+The same differential test checks it on every input against ANTLR's tokens,
 split into default-channel and hidden ones; on the GALA corpus it lexes in
 about a sixth of ANTLR's time.
 
@@ -3307,7 +3316,10 @@ flowchart LR
   Otherwise the contexts are built as the rule method builds them. The
   module's `__all__` lists the parser class and that error; the native
   parser's classes and constants it holds for its own use are private there
-  (`_Node`, `_Tree`, `_ParseError`).
+  (`_Node`, `_Tree`, `_ParseError`). Its token constants are named as the
+  native modules' are (`Node_`), and a token named like the parser class or
+  the syntax error gets a trailing `_` too; a token named like a rule's
+  number (`RULE_prog`) is a generation error.
 - A grammar with code in its parser rules, which the antlr flavor does not
   run, gets a subclass that is ANTLR's parser, unchanged, with the reasons in
   the module's docstring (the native flavor runs it). Its `parse_<rule>()`

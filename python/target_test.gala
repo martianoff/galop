@@ -1,6 +1,7 @@
 package python
 
 import (
+    "regexp"
     "strings"
 
     . "martianoff/gala/collection_immutable"
@@ -10,6 +11,7 @@ import (
     "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/grammartest"
+    "github.com/martianoff/galop/lexgen"
     "github.com/martianoff/galop/repair"
 )
 
@@ -138,10 +140,11 @@ func nativeFiles(src string) Array[codegen.OutputFile] = filesOf(src, nativeOpti
 // antlrFiles generates the antlr flavor's parser for src.
 func antlrFiles(src string) Array[codegen.OutputFile] = filesOf(src, codegen.Options()).Filter((f) => strings.HasSuffix(f.Name, "GalopParser.py"))
 
-// filesOf generates src's files with opts, with the grammar's analysis.
+// filesOf generates src's files with opts, with the parser's analysis.
 func filesOf(src string, opts codegen.Options) Array[codegen.OutputFile] {
     val (g, c) = grammartest.Compile(src)
-    Target().Generate(codegen.Input(g, c, Some(analysis.Analyze(c.Parser.Get(), repair.PlanFor(g, c), true))), opts).Fold((_) => EmptyArray[codegen.OutputFile](), (files) => files)
+    val analyzed = c.Parser.Map((p) => analysis.Analyze(p, repair.PlanFor(g, c), true))
+    Target().Generate(codegen.Input(g, c, analyzed), opts).Fold((_) => EmptyArray[codegen.OutputFile](), (files) => files)
 }
 
 // TestNativeParserRules checks the parser module's rule methods: a labeled
@@ -542,7 +545,160 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[CheckCase, Array[string]](t,
         Input = CheckCase("grammar C;\ns : x parse_x EOF ;\nx : ID ;\nparse_x : ID ;\nID : [a-z]+ ;\n"),
         Expected = ArrayOf("Python3 target: rules x and parse_x both get the name parse_x; rename one of them"),
     ),
+    Case[CheckCase, Array[string]](
+        Name = "native tokens named like a rule's class and number",
+        Input = CheckCase("grammar C;\ns : SNode RULE_s EOF ;\nSNode : 'n' ;\nRULE_s : 'r' ;\n", nativeOptions),
+        Expected = ArrayOf(
+            "Python3 target: rule s and token SNode both get the name SNode; rename one of them",
+            "Python3 target: rule s and token RULE_s both get the name RULE_s; rename one of them",
+        ),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "antlr flavor token named like a rule's number",
+        Input = CheckCase("grammar C;\ns : SNode RULE_s EOF ;\nSNode : 'n' ;\nRULE_s : 'r' ;\n"),
+        Expected = ArrayOf("Python3 target: rule s and token RULE_s both get the name RULE_s; rename one of them"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "native tokens named like an alternative's class and number, and a label's",
+        Input = CheckCase("grammar C;\ns : x=ID EOF # A ;\nANode : 'a' ;\nALT_A : 'b' ;\nLABEL_s_x : 'c' ;\nID : [a-z]+ ;\n", nativeOptions),
+        Expected = ArrayOf(
+            "Python3 target: labeled alternative A of rule s and token ANode both get the name ANode; rename one of them",
+            "Python3 target: labeled alternative A of rule s and token ALT_A both get the name ALT_A; rename one of them",
+            "Python3 target: label x of rule s and token LABEL_s_x both get the name LABEL_s_x; rename one of them",
+        ),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "native tokens named like the listener, visitor and parser classes",
+        Input = CheckCase("grammar C;\ns : CListener CVisitor CParser {pass} EOF ;\nCListener : 'l' ;\nCVisitor : 'v' ;\nCParser : 'p' ;\n",
+            codegen.Options(Defines = nativeOptions.Defines, Listener = true, Visitor = true)),
+        Expected = ArrayOf(
+            "Python3 target: the listener class and token CListener both get the name CListener; rename one of them",
+            "Python3 target: the visitor class and token CVisitor both get the name CVisitor; rename one of them",
+            "Python3 target: the parser class and token CParser both get the name CParser; rename one of them",
+        ),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "native token named like the lexer class",
+        Input = CheckCase("lexer grammar L;\nL : 'a' {pass} ;\n", nativeOptions),
+        Expected = ArrayOf("Python3 target: the lexer class and token L both get the name L; rename one of them"),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "token named like a lexer grammar without code",
+        Input = CheckCase("lexer grammar L;\nL : 'a' ;\n", nativeOptions),
+        Expected = EmptyArray[string](),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "escaped names clash",
+        Input = CheckCase("lexer grammar L;\nchannels { walk_ }\nNode : 'a' ;\nNode_ : 'b' ;\nX : 'x' -> channel(walk_) ;\nY : 'y' -> mode(walk) ;\nmode walk;\nZ : 'z' ;\n", nativeOptions),
+        Expected = ArrayOf(
+            "Python3 target: token Node and token Node_ both get the name Node_; rename one of them",
+            "Python3 target: channel walk_ and mode walk both get the name walk_; rename one of them",
+        ),
+    ),
+    Case[CheckCase, Array[string]](
+        Name = "antlr flavor tokens named like its API",
+        Input = CheckCase("grammar C;\ns : CGalopParser CGalopSyntaxError EOF ;\nCGalopParser : 'p' ;\nCGalopSyntaxError : 'e' ;\n"),
+        Expected = EmptyArray[string](),
+    ),
 )
+
+// TestNativePyName checks the names the Python modules escape in token,
+// channel and mode constants: ANTLR's reserved words, the modules' own names
+// and the built-ins they use.
+func TestNativePyName(t T) T = RunCases(t, (sub, name, want) => Eq(sub, lexgen.NativePyName(name), want),
+    Case[string, string](Name = "plain", Input = "ID", Expected = "ID"),
+    Case[string, string](Name = "reserved word", Input = "None", Expected = "None_"),
+    Case[string, string](Name = "lexer module", Input = "Tokens", Expected = "Tokens_"),
+    Case[string, string](Name = "lexer import", Input = "bisect_left", Expected = "bisect_left_"),
+    Case[string, string](Name = "parser module class", Input = "Node", Expected = "Node_"),
+    Case[string, string](Name = "parser module constant", Input = "NO_VIABLE_ALT", Expected = "NO_VIABLE_ALT_"),
+    Case[string, string](Name = "parser module function", Input = "walk", Expected = "walk_"),
+    Case[string, string](Name = "code runtime class", Input = "RuleContext", Expected = "RuleContext_"),
+    Case[string, string](Name = "built-in", Input = "Exception", Expected = "Exception_"),
+    Case[string, string](Name = "built-in not used", Input = "KeyError", Expected = "KeyError"),
+)
+
+// reservedNames is a grammar whose tokens are named like names of the
+// modules: the native parser's classes, a built-in, the antlr flavor's
+// parser class; 'Node' is a literal too.
+val reservedNames = "grammar R;\ns : Node Tree ParseError Exception RGalopParser 'Node' EOF ;\n" +
+    "Node : [n]+ ;\nTree : 't' ;\nParseError : 'p' ;\nException : 'e' ;\nRGalopParser : 'g' ;\n"
+
+// TestReservedTokenNames checks that tokens named like the modules' names
+// get constants with a trailing underscore in the native lexer and parser
+// and the antlr flavor's parser, which keep their names in the vocabulary
+// and in error messages, and that the antlr flavor's private names leave
+// string literals as they are.
+func TestReservedTokenNames(t T) T {
+    val native = nativeFiles(reservedNames)
+    val lexer = native.Find(_.Name == "r_lexer.py").Map(_.Content).GetOrElse("")
+    val parser = native.Find(_.Name == "r_parser.py").Map(_.Content).GetOrElse("")
+    val antlr = antlrFiles(reservedNames).HeadOption().Map(_.Content).GetOrElse("")
+    RunCases(t, (sub T, in Tuple[string, string], present bool) => Eq(sub, strings.Contains(in.V1, in.V2), present),
+        Case[Tuple[string, string], bool](Name = "lexer constants", Input = (lexer, "Node_ = 2\nTree_ = 3  # 't'\nParseError_ = 4  # 'p'\nException_ = 5  # 'e'\nRGalopParser = 6  # 'g'\n"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "lexer names", Input = (lexer, "    \"\", \"\", \"Node\", \"Tree\", \"ParseError\", \"Exception\", \"RGalopParser\",\n"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "native match", Input = (parser, "        self._match(Node_)\n        self._match(Tree_)\n"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "native class", Input = (parser, "\nclass Node:"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "antlr constants", Input = (antlr, "Node_ = 2\nTree_ = 3\nParseError_ = 4\nException_ = 5\nRGalopParser_ = 6\n"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "antlr match", Input = (antlr, "self._match(Node_)"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "antlr display names", Input = (antlr, "    \"<INVALID>\", \"'Node'\", \"Node\", \"'t'\","), Expected = true),
+        Case[Tuple[string, string], bool](Name = "antlr private class", Input = (antlr, "\nclass _Node:"), Expected = true),
+        Case[Tuple[string, string], bool](Name = "antlr API", Input = (antlr, "\nclass RGalopParser(_ANTLRParser):"), Expected = true),
+    )
+}
+
+// pyBuiltins are Python's built-ins (`dir(builtins)` of Python 3.12, but
+// the private ones), which a generated module could use.
+val pyBuiltins = ArrayOf(
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BaseExceptionGroup", "BlockingIOError",
+    "BrokenPipeError", "BufferError", "BytesWarning", "ChildProcessError", "ConnectionAbortedError", "ConnectionError",
+    "ConnectionRefusedError", "ConnectionResetError", "DeprecationWarning", "EOFError", "Ellipsis", "EncodingWarning",
+    "EnvironmentError", "Exception", "ExceptionGroup", "False", "FileExistsError", "FileNotFoundError",
+    "FloatingPointError", "FutureWarning", "GeneratorExit", "IOError", "ImportError", "ImportWarning",
+    "IndentationError", "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt",
+    "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "None", "NotADirectoryError", "NotImplemented",
+    "NotImplementedError", "OSError", "OverflowError", "PendingDeprecationWarning", "PermissionError",
+    "ProcessLookupError", "RecursionError", "ReferenceError", "ResourceWarning", "RuntimeError", "RuntimeWarning",
+    "StopAsyncIteration", "StopIteration", "SyntaxError", "SyntaxWarning", "SystemError", "SystemExit", "TabError",
+    "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError", "UnicodeEncodeError",
+    "UnicodeError", "UnicodeTranslateError", "UnicodeWarning", "UserWarning", "ValueError", "Warning",
+    "WindowsError", "ZeroDivisionError", "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool",
+    "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod", "compile", "complex", "copyright",
+    "credits", "delattr", "dict", "dir", "divmod", "enumerate", "eval", "exec", "exit", "filter", "float",
+    "format", "frozenset", "getattr", "globals", "hasattr", "hash", "help", "hex", "id", "input", "int",
+    "isinstance", "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview", "min",
+    "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit", "range", "repr", "reversed",
+    "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super", "tuple", "type", "vars", "zip",
+)
+
+// pyLiterals matches Python's strings and comments, which
+// TestModulesUseOnlyTheirGlobals leaves out.
+val pyLiterals = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|#[^\n]*`)
+
+// pyNames matches the names Python code uses, but attributes (`.type`).
+val pyNames = regexp.MustCompile(`(?:^|[^.\w])([A-Za-z_]\w*)`)
+
+// TestModulesUseOnlyTheirGlobals checks that the generated modules use no
+// built-in that a token, channel or mode constant could hide: none but
+// lexgen.PyGlobals and those ANTLR's Python3 target escapes (lexgen.PyName).
+// The modules are both flavors' lexers of a lexer with modes, more, a
+// recursive rule matched on the ATN and code, and their parsers of a
+// grammar with left recursion, a `~` set, labels and recovery, with the
+// listener and visitor, and of a grammar with code.
+func TestModulesUseOnlyTheirGlobals(t T) T {
+    val depth = codegen.Options(Defines = ArrayOf(g4.OptionEntry("lexerDepth", "1")))
+    val lexer = "lexer grammar M;\nNEST : '(' (NEST | ~[()])* ')' ;\nOPEN : '\"' -> more, pushMode(S) ;\nWS : ' '+ {pass} -> skip ;\nmode S;\nCLOSE : '\"' -> popMode ;\nCH : . -> more ;\n"
+    val parser = "grammar E;\ns : e (',' e)* EOF ;\ne : e '*' e | e '+' e | x=ID | '(' e ')' | ~(',' | ID)+ ;\nID : [a-z]+ ;\n"
+    val both = (opts codegen.Options) => ArrayOf(opts, opts.Copy(Defines = opts.Defines.AppendAll(nativeOptions.Defines)))
+    val files = both(depth).FlatMap((o) => filesOf(lexer, o))
+        .AppendAll(both(codegen.Options(Listener = true, Visitor = true)).FlatMap((o) => filesOf(parser, o)))
+        .AppendAll(both(codegen.Options()).FlatMap((o) => filesOf(codeGrammar, o)))
+    val code = files.Map(_.Content).MkString("\n")
+    val t1 = IsTrue(t, strings.Contains(code, "_DYNAMIC") && strings.Contains(code, "class KParser(_CodeParser):"))
+    val used = ArrayFromSlice(pyNames.FindAllStringSubmatch(pyLiterals.ReplaceAllString(code, " "), -1)).Map((m) => m[1])
+        .Filter((w) => pyBuiltins.Contains(w)).Distinct().Sorted()
+    Eq(t1, used.Filter((w) => !lexgen.PyGlobals.Contains(w) && lexgen.PyName(w) == w), EmptyArray[string]())
+}
 
 // TestShortfalls checks what the Python target leaves out of its output: the
 // native parser of a grammar with code it rejects (codeProblems), whose

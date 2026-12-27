@@ -5,7 +5,9 @@ import (
 
     . "martianoff/gala/collection_immutable"
 
+    "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
 )
 
 // The Python target's `native` flavor lexer: a module with no dependency that
@@ -19,17 +21,52 @@ func NativePythonLexerFile(in codegen.Input, opts codegen.Options, name string) 
     buildDFA(in, opts).Map((d) => codegen.OutputFile(name, EmitNativePython(d, in.Grammar.Name, in.Grammar.Channels,
         LexerNamedActions(in.Grammar), isCombined(in.Grammar), LexerSuperClass(in.Grammar, opts))))
 
-// pyNativeNames are the module-level names the native lexer declares itself.
-// A token named like one of them (`Tokens`) gets a trailing underscore.
+// pyNativeNames are the module-level names, the same for every grammar, that
+// the native lexer module declares or imports, and those of the parser
+// modules, which import the lexer's names (`from <lexer> import *`) and
+// declare their own after them: a declaration there would replace a lexer
+// constant of the same name. The antlr flavor's parser module declares the
+// token constants beside its own (private) copies of the native parser's.
+// A token, channel or mode named like one of them (`Node`) gets a trailing
+// underscore. Names that depend on the grammar (`ProgNode`, `RULE_prog`)
+// are checked where the parser is generated (python/target.gala).
 val pyNativeNames = ArrayOf(
+    // The lexer module's.
     "EOF", "Token", "Tokens", "HiddenToken", "LexError", "LexerModeError", "lex", "token_name",
     "LITERAL_NAMES", "SYMBOLIC_NAMES", "DEFAULT_CHANNEL", "HIDDEN_CHANNEL", "DEFAULT_MODE",
+    "bisect_left", "bisect_right", "namedtuple",
+    // The native parser module's.
+    "Node", "Tree", "Terminal", "ParseError", "NO_VIABLE_ALT", "INPUT_MISMATCH", "FAILED_PREDICATE",
+    "RULE_NAMES", "ALT_NAMES", "merge_errors", "walk",
+    // The classes of ANTLR's runtime that the parser module of a grammar with
+    // code declares for the code.
+    "BufferedTokenStream", "CommonToken", "CommonTokenStream", "ErrorNode", "ErrorNodeImpl",
+    "FailedPredicateException", "InputMismatchException", "NoViableAltException", "ParseTree",
+    "ParserRuleContext", "RecognitionException", "RuleContext", "RuleNode", "TerminalNode",
+    "TerminalNodeImpl", "TokenStream",
 )
 
-// NativePyName is token or channel name's constant in the native Python
-// modules: escaped as ANTLR's Python target escapes it (PyName), and with a
-// trailing underscore when the runtime declares the name itself.
-func NativePyName(name string) string = if (pyNativeNames.Contains(name)) name + "_" else PyName(name)
+// PyGlobals are the built-ins the generated Python modules use that ANTLR's
+// Python3 target does not escape (pyReserved escapes the others): a
+// module-level constant named like one would hide it from the module's own
+// code (`Exception = 5` breaks `class LexError(Exception)`). A test
+// (python/target_test.gala) checks that the generated modules use no other.
+val PyGlobals = ArrayOf("AttributeError", "Exception", "IndexError", "NotImplementedError", "RuntimeError")
+
+// NativePyName is a token, channel or mode name's constant in the Python
+// modules that declare them at module level (the native lexer and parser,
+// the antlr flavor's parser): escaped as ANTLR's Python target escapes it
+// (PyName), and with a trailing underscore when the modules declare the
+// name themselves (pyNativeNames) or use it as a built-in (PyGlobals).
+func NativePyName(name string) string =
+    if (pyNativeNames.Contains(name) || PyGlobals.Contains(name)) name + "_" else PyName(name)
+
+// NativePyLexerClass is the class the native Python lexer of g declares, if
+// any: a lexer with code (embedded actions, predicates, named actions or a
+// superclass) runs it in a class named as ANTLR's lexer class.
+func NativePyLexerClass(g g4.Grammar, c atn.Compiled, opts codegen.Options) Option[string] = c.Lexer.Filter((lexer) =>
+    LexerNamedActions(g).NonEmpty() || LexerSuperClass(g, opts).IsDefined() || NewModel(lexer, g.Channels).Fold((_) => false, (m) => m.HasCode())
+).Map((_) => NativePyName(if (isCombined(g)) g.Name + "Lexer" else g.Name))
 
 // EmitNativePython renders d as the native flavor's Python lexer module for
 // the grammar named grammar, with its `channels {}` names. Unlike the antlr
