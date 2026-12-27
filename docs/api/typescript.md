@@ -21,16 +21,28 @@ The native flavor mirrors the [Python native flavor](python.md#native-flavor)
 module for module, with TypeScript's names (`stopAtError`, `errorAt`,
 `hiddenBefore`, `parseProgWithRecovery`, `mergeErrors`).
 
+### Positions
+
+Every position the native flavor gives counts **code points**, as ANTLR's
+JavaScript runtime does (`CharStreams.fromString` decodes the string): a
+token's `starts[i]` and `ends[i]`, its `columns[i]`, and the columns of
+`LexError` and `ParseError`. They are not UTF-16 indexes into the
+JavaScript string, so for text outside the Basic Multilingual Plane (an
+emoji, for one) `src.slice(starts[i], ends[i])` is not the token's text: use
+`text(i)` (or index `Array.from(src)`). Lines count from 1, columns from 0.
+The antlr flavor's tokens are ANTLR's own, with ANTLR's positions. (The Go
+and Rust targets count a token's offsets in bytes; see their pages.)
+
 ### Lexer (`calc_lexer.ts`)
 
 | Item | What it is |
 |---|---|
-| `lex(src, line = 1, column = 0, mode = 0, stopAtError = false)` | Lexes `src`, counting from `line` and `column`, from lexer mode `mode`. Token recognition errors are recorded in `errors` and lexing goes on; with `stopAtError` it stops at the first. A `popMode` with no saved mode throws `LexerModeError`. |
-| `Tokens` | `types`, `starts`, `ends`, `lines`, `columns` (code points; lines from 1, columns from 0), ending with EOF; `hidden`, `errors`, `errorAt`, `stopped`, `src`; `length`, `token(i)`, `text(i)`, `hiddenText(i)`, `hiddenBefore(i)`. |
+| `lex(src, line = 1, column = 0, mode = 0, stopAtError = false)` | Lexes `src`, counting from `line` and `column`, starting in lexer mode `mode` (`DEFAULT_MODE`, or another mode's constant). Token recognition errors are recorded in `errors` and lexing goes on; with `stopAtError` it stops at the first. A `popMode` with no saved mode throws `LexerModeError`. |
+| `Tokens` | `types`, `starts`, `ends`, `lines`, `columns` (code points, see [Positions](#positions); lines from 1, columns from 0), ending with EOF; `hidden`, `errors`, `errorAt`, `stopped`, `src`; `length`, `token(i)`, `text(i)`, `hiddenText(i)`, `hiddenBefore(i)`. |
 | `Token`, `HiddenToken` | Interfaces: `type`, `start`, `end`, `line`, `column`; and `channel`, `next`. |
 | `LexError` | `line`, `column`, `msg`; `toString()` is ANTLR's `line L:C msg`. |
 | `LexerModeError` | `errors`, `line`, `column`, `msg`. |
-| `EOF`, `T__0`, `ID`, ..., `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL`, a constant per channel and per `mode` | Token types, channels and modes, numbered as ANTLR numbers them. |
+| `EOF`, `T__0`, `ID`, ..., `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL`, a constant per channel, `DEFAULT_MODE` and a constant per other `mode` | Token types, channels and modes, numbered as ANTLR numbers them (`DEFAULT_MODE` is 0). |
 | `LITERAL_NAMES`, `SYMBOLIC_NAMES`, `tokenName(t)` | Token names. |
 
 <!-- api-check: -Dlanguage=TypeScript -visitor differential/convert/grammars/Calc.g4 => calc_lexer.ts -->
@@ -39,6 +51,7 @@ export const EOF = -1;
 export const ID = 15;
 export const DEFAULT_CHANNEL = 0;
 export const HIDDEN_CHANNEL = 1;
+export const DEFAULT_MODE = 0;
 export const LITERAL_NAMES: readonly string[] = [
 export const SYMBOLIC_NAMES: readonly string[] = [
 export function tokenName(t: number): string {
@@ -202,11 +215,15 @@ ANTLR's TypeScript target generates (generate them as before), on the
 
 | Item | What it is |
 |---|---|
-| `CalcGalopLexer` (default export) | A subclass of the runtime's `Lexer` that stands in for ANTLR's `CalcLexer`. |
-| `CalcGalopParser` (default export) | A subclass of ANTLR's `CalcParser`; the module re-exports `CalcParser.js`, so the contexts come from the same import. Its rule methods return ANTLR's contexts, and listeners, visitors and error listeners see what they see with ANTLR's parser, error recovery and `BailErrorStrategy` included. |
+| `CalcGalopLexer` (default export) | A subclass of the runtime's `Lexer` that stands in for ANTLR's `CalcLexer`. Its modes are ANTLR's: `CalcGalopLexer.DEFAULT_MODE` (the runtime's) and a static constant per other mode; start in one with the runtime's `mode(m)` or `pushMode(m)`. |
+| `CalcGalopParser` (default export) | A subclass of ANTLR's `CalcParser`; the module re-exports `CalcParser.js`, so the contexts come from the same import. |
+| `parser.prog()` | ANTLR's rule method: ANTLR's context (`ProgContext`), error-recovered as ANTLR recovers, every error reported to the error listeners. Listeners, visitors and error listeners see what they see with ANTLR's parser, error recovery and `BailErrorStrategy` included. |
+| `parser.parseProg()` | The first syntax error ANTLR reports, thrown as a `CalcGalopSyntaxError`, reporting nothing to the parser's error listeners and using no error strategy; without one, what `prog()` returns. The lexer's errors all go to the lexer's error listeners first. One method per rule, as Go's `ParseProg()`. |
+| `CalcGalopSyntaxError` | An `Error`: `token` (ANTLR's offending `Token`) and `msg` (ANTLR's message); `message` is ANTLR's `line L:C msg`. |
 
 For a grammar with code in its parser rules, the parser subclass is ANTLR's
-parser, unchanged. What differs from ANTLR's parser is in
+parser, unchanged, without `parse<Rule>` methods. Otherwise rules `x` and
+`parseX` are an error: both would get a method `parseX`. What differs from ANTLR's parser is in
 [DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor).
 
 <!-- api-check: -Dlanguage=TypeScript -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopLexer.ts -->
@@ -219,9 +236,14 @@ nextToken(): Token {
 <!-- api-check: -Dlanguage=TypeScript -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopParser.ts -->
 ```ts
 export * from "./CalcParser.js";
+export class CalcGalopSyntaxError extends Error {
+readonly token: Token;
+readonly msg: string;
 export default class CalcGalopParser extends _ANTLRParser {
 prog(): _A.ProgContext {
+parseProg(): _A.ProgContext {
 stat(): _A.StatContext {
+parseStat(): _A.StatContext {
 ```
 
 ## Grammar code
@@ -260,6 +282,15 @@ export function parseProgWithRecovery(tokens: Tokens | string, level: number): [
 | `-listener` / `-no-listener`, `-visitor` / `-no-visitor` | The native flavor's listener (on by default) and visitor (off). |
 | `-DlexerDepth=n` | The lexer DFA's rule-call depth (12 by default). |
 | `-package` | Ignored. |
+
+## Toolchain
+
+The generated modules are ES modules for ES2022, compiled in galop's tests
+with `tsc --strict --target ES2022 --module ES2022 --moduleResolution
+Bundler`. galop tests them with TypeScript 5.9.3 on Node.js 22.23.4; the
+antlr flavor with the `antlr4` npm package 4.13.2 and ANTLR 4.13.1's
+TypeScript target. Those are the versions known to work, not floors that
+older versions were checked against.
 
 ## Not part of the API
 

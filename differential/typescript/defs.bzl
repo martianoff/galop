@@ -157,31 +157,42 @@ def ts_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = []):
         tools = ["@antlr4_tool//jar"],
     )
 
-    # ANTLR's modules are compiled without a type check, with declarations;
-    # galop's, next to those declarations, with TypeScript's strict checks.
+    _aflavor_compile(name + "_aflavor_js", name, name + "/aflavor", antlr, galop)
+
+def _aflavor_compile(name, flavor, out, antlr, galop, extra = None):
+    """Compiles ts_antlr_flavor(flavor)'s modules to the JavaScript in <out>/.
+
+    ANTLR's modules (antlr) are compiled without a type check, with
+    declarations; galop's (galop), and the module extra (a TypeScript source
+    that imports them), next to those declarations, with TypeScript's strict
+    checks.
+    """
+    module = [extra.rsplit("/", 1)[-1].rsplit(":", 1)[-1][:-len(".ts")]] if extra else []
     tsc = "$(execpath {node}) $(execpath {tsc})".format(node = _NODE, tsc = _TSC)
     native.genrule(
-        name = name + "_aflavor_js",
-        srcs = [":" + name + "_aflavor_ts"],
-        outs = [name + "/aflavor/" + f + ".js" for f in antlr + galop],
+        name = name,
+        srcs = [":" + flavor + "_aflavor_ts"] + ([extra] if extra else []),
+        outs = [out + "/" + f + ".js" for f in antlr + galop + module],
         cmd = """
             set -e
-            dir=$(RULEDIR)/{name}/aflavor
-            src=$(RULEDIR)/{name}_aflavor_src
+            dir=$(RULEDIR)/{out}
+            src=$(RULEDIR)/{name}_src
             {tsc} {antlr_flags} --declaration --outDir "$$dir" {antlr}
             rm -rf "$$src"
             {types}
-            cp {galop} "$$dir"/*.d.ts "$$src"/
+            cp {galop} {extra} "$$dir"/*.d.ts "$$src"/
             {tsc} {galop_flags} --outDir "$$dir" {galop_src}
             rm -rf "$$src" "$$dir"/*.d.ts
         """.format(
             name = name,
+            out = out,
             tsc = tsc,
             antlr_flags = _ANTLR_TSC,
             galop_flags = _GALOP_TSC,
-            antlr = " ".join(["$(RULEDIR)/" + name + "/aflavor_ts/" + f + ".ts" for f in antlr]),
-            galop = " ".join(["$(RULEDIR)/" + name + "/aflavor_ts/" + f + ".ts" for f in galop]),
-            galop_src = " ".join(['"$$src"/' + f + ".ts" for f in galop]),
+            antlr = " ".join(["$(RULEDIR)/" + flavor + "/aflavor_ts/" + f + ".ts" for f in antlr]),
+            galop = " ".join(["$(RULEDIR)/" + flavor + "/aflavor_ts/" + f + ".ts" for f in galop]),
+            extra = "$(location " + extra + ")" if extra else "",
+            galop_src = " ".join(['"$$src"/' + f + ".ts" for f in galop + module]),
             types = _ANTLR4_TYPES,
         ),
         tools = [_NODE, _TSC, "@npm_typescript//:files", "@npm_antlr4//:files", "@npm_antlr4//:package.json"],
@@ -400,6 +411,42 @@ def ts_api_test(name, parsers, grammar_name, test):
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + files + ["--", module + ".js"],
         data = [":" + m for m in modules] + [_NODE],
+        deps = ["@rules_python//python/runfiles"],
+    )
+
+def ts_antlr_api_test(name, parsers, grammar, grammar_name, test):
+    """Compiles and runs a module that uses galop's antlr-flavor parser's API.
+
+    It compiles test (a TypeScript module that imports the modules of
+    ts_antlr_flavor(parsers)) with tsc --strict, next to them and the antlr4
+    package's declarations, and runs it with Node.js as `<name>_test`: the
+    test fails when the module does not compile or throws.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      parsers: the name of the ts_antlr_flavor (or ts_parser_test) to use.
+      grammar: see ts_parsers.
+      grammar_name: see ts_parsers.
+      test: the module's TypeScript source.
+    """
+    api = _api_name(grammar)
+    antlr = [grammar_name + "Lexer", grammar_name + "Parser", api + "Listener", api + "Visitor"]
+    galop = [grammar_name + "GalopLexer", grammar_name + "GalopParser"]
+    module = test.rsplit("/", 1)[-1].rsplit(":", 1)[-1][:-len(".ts")]
+    _aflavor_compile(name + "_js", parsers, name + "/js", antlr, galop, test)
+    files = []
+    data = []
+    for f in antlr + galop + [module]:
+        label = ":" + name + "/js/" + f + ".js"
+        files += ["--file", f + ".js=$(rlocationpath " + label + ")"]
+        data.append(label)
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") + ["--", module + ".js"],
+        data = data + [_NODE, "@npm_antlr4//:files", "@npm_antlr4//:package.json"],
         deps = ["@rules_python//python/runfiles"],
     )
 

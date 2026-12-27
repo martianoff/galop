@@ -498,7 +498,9 @@ galop options:
   default-exports a subclass of its parser: its rule methods return ANTLR's
   contexts, and listeners, visitors and error listeners see what they see
   with ANTLR's parser, error recovery and `BailErrorStrategy` included (see
-  [design](docs/DESIGN.md#the-typescript-antlr-flavor) for what differs);
+  [design](docs/DESIGN.md#the-typescript-antlr-flavor) for what differs),
+  and its `parse<Rule>()` methods throw the first syntax error ANTLR reports
+  (a `<Grammar>GalopSyntaxError`), as Go's `Parse<Rule>()` returns it;
   for a grammar with code in its parser rules, the parser subclass is
   ANTLR's parser, unchanged, which runs the code itself.
 - **Java.** `-Dlanguage=Java` writes the native flavor:
@@ -705,6 +707,7 @@ parser.removeErrorListeners();
 parser.addErrorListener(myListener);   // called as ANTLR calls it
 const prog: ProgContext = parser.prog(); // ANTLR's context, error-recovered on bad input
 prog.accept(new MyVisitor());            // a visitor of ANTLR's ExprVisitor
+// or parser.parseProg(): throws ExprGalopSyntaxError, ANTLR's first syntax error
 ```
 
 With the `native` flavor, for `Expr.g4` in package `parser`:

@@ -116,11 +116,12 @@ func generateANTLR(in codegen.Input, opts codegen.Options) Either[Array[string],
 
 // Check lists what Generate rejects before analyzing g, in Generate's order:
 // what the lexer uses that galop's lexers do not support (lexgen.Problems),
-// and in the native flavor a parser grammar without the tokenVocab option
-// and names the parser module would declare twice (apiClashes).
+// in the native flavor a parser grammar without the tokenVocab option and
+// names the parser module would declare twice (apiClashes), and in the antlr
+// flavor methods the parser class would declare twice (antlrClashes).
 func (t typescriptTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
     val lexer = if (c.Lexer.IsDefined()) lexgen.Problems(c, g.Channels, opts) else EmptyArray[string]()
-    if (antlrFlavor(opts)) lexer
+    if (antlrFlavor(opts)) lexer.AppendAll(antlrClashes(g, c))
     else {
         val clashes = if (c.Parser.IsDefined()) apiClashes(c, opts) else EmptyArray[string]()
         c.Lexer match {
@@ -188,6 +189,16 @@ func nativeParserFile(in codegen.Input, opts codegen.Options, lexerModule string
 // both get parseXWithRecovery, and the module would not load.
 func entryClashes(rules Array[atn.RuleIR]) Array[string] =
     codegen.NameClashes("TypeScript target", rules.Map(_.Name), (r) => ArrayOf(EntryName(r), EntryName(r) + "WithRecovery"))
+
+// antlrClashes says which rules would get methods of the same name in the
+// antlr flavor's parser class: rule x's are x, ANTLR's, and parseX, so rules
+// x and parseX both get parseX. A grammar with code in its parser rules gets
+// ANTLR's parser, unchanged (see antlrParserFile), whose names are ANTLR's.
+func antlrClashes(g g4.Grammar, c atn.Compiled) Array[string] = c.Parser match {
+    case Some(p) if antlrCodeRules(g, p).IsEmpty() =>
+        codegen.NameClashes("TypeScript target", c.Rules.Map(_.Name), (r) => ArrayOf(lexgen.TsAntlrName(r), EntryName(r)))
+    case _ => EmptyArray[string]()
+}
 
 // unsupportedModule is a parser module that throws an Error, with problems,
 // when imported.

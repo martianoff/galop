@@ -88,6 +88,15 @@ lists every merged pull request.
   documented API on `Calc.g4`. A draft [stability policy](docs/STABILITY.md)
   for 1.0, pending approval, says what will be stable, how deprecation
   works, the toolchain floors and how differences from ANTLR are handled.
+- **Added:** the TypeScript `antlr` flavor's parser has a `parse<Rule>()`
+  method per rule, as Go's `antlr` flavor has `Parse<Rule>()`: it throws the
+  first syntax error ANTLR reports as a `<Grammar>GalopSyntaxError`, with
+  ANTLR's offending token and message, and reports nothing to the parser's
+  error listeners. Rules `x` and `parseX` are now an error in that flavor.
+  The TypeScript native lexer module exports `DEFAULT_MODE` beside its other
+  mode constants. docs/api/typescript.md says how positions count (code
+  points) and which TypeScript, Node.js and `antlr4` versions galop is
+  tested with.
 - **Fixed:** the README said the Java native parser rejects code in parser
   rules and the TypeScript `antlr` flavor's lexer does not run lexer code;
   both do.
