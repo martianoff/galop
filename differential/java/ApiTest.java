@@ -28,9 +28,9 @@ import galopgen.CalcParser.Terminal;
 /**
  * The Java target's API as docs/api/java.md documents it, called on Calc.g4's
  * classes: every documented name and signature of the native flavor, and the
- * antlr flavor's constructors and rule methods. It does not compile when a
- * documented name is renamed or removed, and fails when one stops doing what
- * the reference says.
+ * antlr flavor's constructors, rule methods and parse&lt;Rule&gt; methods. It
+ * does not compile when a documented name is renamed or removed, and fails
+ * when one stops doing what the reference says.
  */
 public final class ApiTest {
     private static final String SRC = "x = 1; print x, 2;";
@@ -75,8 +75,12 @@ public final class ApiTest {
         same(CalcLexer.LITERAL_NAMES.get(CalcLexer.T__0), "'='", "LITERAL_NAMES");
         same(CalcLexer.SYMBOLIC_NAMES.get(CalcLexer.ID), "ID", "SYMBOLIC_NAMES");
 
-        CalcLexer.Tokens at = CalcLexer.lex("y", 3, 7, 0, false);
-        same(Arrays.asList(at.lines[0], at.columns[0]), Arrays.asList(3, 7), "line and column");
+        CalcLexer.Tokens at = CalcLexer.lex("y", 3, 7, CalcLexer.DEFAULT_MODE, false);
+        same(Arrays.asList(at.lines[0], at.columns[0], CalcLexer.DEFAULT_MODE), Arrays.asList(3, 7, 0), "line and column");
+        // Spans are string (UTF-16) indexes, columns code points: U+1F600 is
+        // two chars and one column.
+        CalcLexer.Tokens wide = CalcLexer.lex("\uD83D\uDE00 y");
+        same(Arrays.asList(wide.errors.get(0).column, wide.starts[0], wide.columns[0]), Arrays.asList(0, 3, 2), "positions past the BMP");
         CalcLexer.Tokens bad = CalcLexer.lex("x = 1 # 2;");
         CalcLexer.LexError err = bad.errors.get(0);
         same(Arrays.asList(bad.errors.size(), err.line, err.column), Arrays.asList(1, 1, 6), "LexError");
@@ -257,5 +261,31 @@ public final class ApiTest {
         antlrflavor.CalcParser.StatContext stat = new antlrflavor.CalcGalopParser(
                 new CommonTokenStream(new antlrflavor.CalcGalopLexer(CharStreams.fromString("y = 2;")))).stat();
         same(stat instanceof antlrflavor.CalcParser.AssignContext, true, "stat()");
+
+        // parse<Rule>: the first syntax error ANTLR reports, thrown, and the
+        // parser's error listeners hear nothing.
+        antlrflavor.CalcGalopParser first = new antlrflavor.CalcGalopParser(
+                new CommonTokenStream(new antlrflavor.CalcGalopLexer(CharStreams.fromString("x = ; print 1 +;"))));
+        Errors heard = new Errors();
+        first.removeErrorListeners();
+        first.addErrorListener(heard);
+        antlrflavor.CalcGalopParser.SyntaxError err = null;
+        try {
+            first.parseProg();
+        } catch (antlrflavor.CalcGalopParser.SyntaxError e) {
+            err = e;
+        }
+        if (err == null) {
+            throw new AssertionError("parseProg: no SyntaxError");
+        }
+        same(Arrays.asList(err.line, err.column, err.token.getText()), Arrays.asList(1, 4, ";"), "SyntaxError");
+        same(err.msg, "mismatched input ';' expecting {'-', '(', ID, INT}", "SyntaxError.msg");
+        same(err.getMessage(), "line 1:4 " + err.msg, "SyntaxError.getMessage");
+        same(err.getCause() instanceof RecognitionException, true, "SyntaxError.getCause");
+        same(heard.msgs.size(), 0, "parseProg's listeners");
+        same(first.getErrorListeners().size(), 1, "parseProg restores the listeners");
+        antlrflavor.CalcParser.StatContext parsed = new antlrflavor.CalcGalopParser(
+                new CommonTokenStream(new antlrflavor.CalcGalopLexer(CharStreams.fromString("y = 2;")))).parseStat();
+        same(parsed.getText(), "y=2;", "parseStat");
     }
 }

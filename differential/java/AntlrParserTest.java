@@ -79,7 +79,10 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  * contexts as it parses when the parse has no errors. With BailErrorStrategy,
  * both must throw the same, after the same errors, with the same exception
  * set on the contexts. Where ANTLR reports an error, ANTLR parses again as in
- * a fresh process (see ParserTest.java), which is what galop parses as. The
+ * a fresh process (see ParserTest.java), which is what galop parses as.
+ * galop's parse&lt;Start&gt; must report the lexer's errors ANTLR reports
+ * before its first syntax error, then throw that error, telling the parser's
+ * error listeners nothing; with no syntax error, it returns ANTLR's tree. The
  * galop parser must also declare ANTLR's parser's public static fields, with
  * the same values, and its public methods.
  */
@@ -411,6 +414,49 @@ public final class AntlrParserTest {
         parser.getState(), parser.getNumberOfSyntaxErrors());
   }
 
+  // first is a parse of text with galop's parse<Start>: the lexer's errors
+  // and the parser's, and the tree's toStringTree or the line, column and
+  // message of the SyntaxError it threw.
+  String first(String text) throws ReflectiveOperationException {
+    List<Object> out = new ArrayList<>();
+    Lexer lexer = (Lexer) galopLexer.getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    lexer.addErrorListener(new Errors(out, "lexer"));
+    Parser parser = (Parser) galopParser.getConstructor(TokenStream.class).newInstance(new CommonTokenStream(lexer));
+    parser.removeErrorListeners();
+    parser.addErrorListener(new Errors(out, "parser"));
+    Method m = galopParser.getMethod("parse" + Character.toUpperCase(start.charAt(0)) + start.substring(1));
+    try {
+      out.add(((ParserRuleContext) m.invoke(parser)).toStringTree(parser));
+    } catch (InvocationTargetException x) {
+      Throwable e = x.getCause();
+      Class<?> c = e.getClass();
+      if (!c.getSimpleName().equals("SyntaxError")) {
+        throw x;
+      }
+      out.add(Arrays.asList("thrown", c.getField("line").get(e), c.getField("column").get(e), c.getField("msg").get(e)));
+    }
+    return out.toString();
+  }
+
+  // wantFirst is what first gives for a parse whose result is want (see
+  // parse): the lexer's errors before the first syntax error, then that
+  // error, thrown, or the tree's toStringTree if there is none.
+  static String wantFirst(List<?> want) {
+    List<Object> out = new ArrayList<>();
+    for (Object ev : (List<?>) want.get(0)) {
+      List<?> e = (List<?>) ev;
+      if (e.get(0).equals("lexer")) {
+        out.add(e);
+      } else if (e.get(0).equals("parser")) {
+        out.add(Arrays.asList("thrown", e.get(1), e.get(2), e.get(3)));
+        return out.toString();
+      }
+    }
+    out.add(want.get(2));
+    return out.toString();
+  }
+
   // parseAlone is parse(true, text, false, false, false) on a new thread.
   List<?> parseAlone(String text) throws Exception {
     Object[] out = new Object[1];
@@ -574,6 +620,11 @@ public final class AntlrParserTest {
         if (!wantBail.equals(gotBail)) {
           problems.add(brief + ": BailErrorStrategy:\n  ANTLR " + wantBail + "\n  galop " + gotBail);
         }
+      }
+      String wantFirst = wantFirst(want);
+      String gotFirst = t.first(text);
+      if (!wantFirst.equals(gotFirst)) {
+        problems.add(brief + ": parse<Start>:\n  ANTLR " + Debug.cut(wantFirst, 600) + "\n  galop " + Debug.cut(gotFirst, 600));
       }
       // Without parse listeners galop builds the contexts as it parses where
       // the parse has no errors: the same tree and errors. It parses on a

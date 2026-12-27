@@ -527,9 +527,12 @@ galop options:
   see with ANTLR's parser, error recovery and `BailErrorStrategy` included.
   ANTLR's rule methods are final, so the parser extends `Parser`, not
   `CalcParser`: a program declares it as `CalcGalopParser` (see
-  [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs); for a
-  grammar with code in its parser rules, the parser class is ANTLR's
-  parser, unchanged, which runs the code itself, at ANTLR's speed.
+  [design](docs/DESIGN.md#the-java-antlr-flavor) for what differs). Its
+  `parse<Rule>()` throws `CalcGalopParser.SyntaxError` with ANTLR's first
+  syntax error instead of recovering, as the Go antlr flavor's
+  `Parse<Rule>()` returns it. For a grammar with code in its parser rules,
+  the parser class is ANTLR's parser, unchanged but for `parse<Rule>`, which
+  runs the code itself, at ANTLR's speed.
 - **Rust.** `-Dlanguage=Rust` writes the native flavor: `<grammar>_lexer.rs`
   (`calc_lexer.rs`), whose `lex(src)` gives the tokens ANTLR's lexer gives,
   with byte spans into the `&str`, its token recognition errors included;

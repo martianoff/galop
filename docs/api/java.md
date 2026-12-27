@@ -16,7 +16,8 @@ grammar's names.
 Files: `CalcLexer.java` and, for a combined grammar or a parser grammar with
 `tokenVocab`, `CalcParser.java`, in the package `-package` names (none by
 default). No dependency; both compile with `javac -Xlint:all -Werror` for Java
-11 and later. Any number of threads may lex and parse at once.
+11 and later (see [Toolchain](#toolchain)). Any number of threads may lex and
+parse at once.
 
 The API mirrors the [TypeScript native flavor](typescript.md#native-flavor),
 with Java's types: lists are `List`, nodes' getters are methods, and the
@@ -26,12 +27,12 @@ classes are nested in `CalcLexer` and `CalcParser`.
 
 | Item | What it is |
 |---|---|
-| `CalcLexer.lex(src)`, `CalcLexer.lex(src, line, column, mode, stopAtError)` | Lexes `src`. Token recognition errors are recorded in `errors` and lexing goes on; with `stopAtError` it stops at the first. A `popMode` with no saved mode throws `LexerModeError`. |
-| `CalcLexer.Tokens` | `types`, `starts`, `ends`, `lines`, `columns` (code points; lines from 1, columns from 0), ending with EOF; `hidden`, `errors`, `errorAt`, `stopped`, `src`; `length()`, `token(i)`, `text(i)`, `hiddenText(i)`, `hiddenBefore(i)`. |
+| `CalcLexer.lex(src)`, `CalcLexer.lex(src, line, column, mode, stopAtError)` | Lexes `src`, from line 1, column 0, in `DEFAULT_MODE`; or from `line` and `column` (for text cut from a larger input), starting in lexer mode `mode` (`DEFAULT_MODE` or another mode constant). Token recognition errors are recorded in `errors` and lexing goes on; with `stopAtError` it stops at the first. A `popMode` with no saved mode throws `LexerModeError`. |
+| `CalcLexer.Tokens` | `types`, `starts`, `ends`, `lines`, `columns`, ending with EOF (see [Positions](#positions)); `hidden`, `errors`, `errorAt`, `stopped`, `src`; `length()`, `token(i)`, `text(i)`, `hiddenText(i)`, `hiddenBefore(i)`. |
 | `CalcLexer.Token`, `CalcLexer.HiddenToken` | `type`, `start`, `end`, `line`, `column`; and `channel`, `next`. |
 | `CalcLexer.LexError` | `line`, `column`, `msg`; `toString()` is ANTLR's `line L:C msg`. |
 | `CalcLexer.LexerModeError` | An unchecked exception: `errors`, `line`, `column`, `msg`. |
-| `EOF`, `T__0`, `ID`, ..., `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL`, a constant per channel and per `mode` | Token types, channels and modes, numbered as ANTLR numbers them. A name Java or the class already uses gets a trailing underscore (`String_`). |
+| `EOF`, `T__0`, `ID`, ..., `DEFAULT_CHANNEL`, `HIDDEN_CHANNEL`, a constant per channel, `DEFAULT_MODE` and a constant per other `mode` | Token types, channels and lexer modes, numbered as ANTLR numbers them (`DEFAULT_MODE` is 0). A name Java or the class already uses gets a trailing underscore (`String_`). |
 | `LITERAL_NAMES`, `SYMBOLIC_NAMES`, `tokenName(t)` | Token names. |
 
 <!-- api-check: -Dlanguage=Java -visitor -package calc differential/convert/grammars/Calc.g4 => CalcLexer.java -->
@@ -41,6 +42,7 @@ public static final int EOF = -1;
 public static final int ID = 15;
 public static final int DEFAULT_CHANNEL = 0;
 public static final int HIDDEN_CHANNEL = 1;
+public static final int DEFAULT_MODE = 0;
 public static final List<String> LITERAL_NAMES
 public static final List<String> SYMBOLIC_NAMES
 public static String tokenName(int t) {
@@ -78,6 +80,16 @@ public List<HiddenToken> hiddenBefore(int i) {
 public static Tokens lex(String src) {
 public static Tokens lex(String src, int line, int column, int mode, boolean stopAtError) {
 ```
+
+### Positions
+
+A token's `start` and `end` (and a hidden token's, and `Tokens.starts` and
+`ends`) are the span `[start, end)` of its text in `src`, as `String` indexes:
+UTF-16 chars, so `src.substring(start, end)` is the text. Lines count from 1,
+and columns count code points from 0, as ANTLR counts them: a character
+beyond the BMP (an emoji) is two chars of a span and one column. The same
+holds for the line and column of a `LexError`, a `ParseError` and a
+`Terminal`. `ParseError`'s `token`, `start` and `read` are token indexes.
 
 ### Parser (`CalcParser`)
 
@@ -209,9 +221,16 @@ Java runtime, 4.13.
 |---|---|
 | `new CalcGalopLexer(CharStream)` | A subclass of the runtime's `Lexer` that stands in for ANTLR's `CalcLexer`. |
 | `new CalcGalopParser(TokenStream)` | A subclass of the runtime's `Parser`. ANTLR's rule methods are final, so it extends `Parser`, not `CalcParser`: a program declares it as `CalcGalopParser`. Its rule methods (`prog()`, ...) return `CalcParser`'s contexts, and listeners, visitors and error listeners see what they see with ANTLR's parser, error recovery and `BailErrorStrategy` included. |
+| `p.parseProg()` | Parses as `prog()` does, but throws `CalcGalopParser.SyntaxError` at the first syntax error ANTLR reports, instead of reporting it and recovering; the parser's error listeners hear nothing during the parse and are back after it. The lexer's errors go to the lexer's error listeners as the parse reads the tokens, up to that error. Without a syntax error it returns `prog()`'s context. One method per rule (Go's `p.ParseProg()`). |
+| `CalcGalopParser.SyntaxError` | An unchecked exception: `token` (the offending `Token`), `line`, `column`, `msg`, as the error listeners would get them; `getMessage()` is ANTLR's `line L:C msg`, and `getCause()` the `RecognitionException` ANTLR reports the error with, or `null` (extraneous and missing tokens). |
+
+Positions are the runtime's: a `CharStream`'s indexes and a token's column
+count code points. Rules `x` and `parseX` in one grammar would get methods of
+the same name, so the antlr flavor rejects them.
 
 For a grammar with code in its parser rules, the parser class is ANTLR's
-parser, unchanged. What differs from ANTLR's parser is in
+parser, unchanged but for the `parse<Rule>` methods and `SyntaxError` (see
+[Grammar code](#grammar-code)). What differs from ANTLR's parser is in
 [DESIGN.md](../DESIGN.md#the-java-antlr-flavor).
 
 <!-- api-check: -Dlanguage=Java -Dflavor=antlr -package calc differential/convert/grammars/Calc.g4 => CalcGalopLexer.java -->
@@ -226,7 +245,14 @@ public Token nextToken() {
 public class CalcGalopParser extends Parser {
 public CalcGalopParser(TokenStream input) {
 public final CalcParser.ProgContext prog() throws RecognitionException {
+public final CalcParser.ProgContext parseProg() {
 public final CalcParser.StatContext stat() throws RecognitionException {
+public final CalcParser.StatContext parseStat() {
+public static final class SyntaxError extends RuntimeException {
+public final transient Token token;
+public final int line;
+public final int column;
+public final String msg;
 ```
 
 ## Grammar code
@@ -245,7 +271,8 @@ README's [Code in parser rules](../../README.md#code-in-parser-rules) and
   root (`parser.result` is ANTLR's context); the static `parseProg(tokens,
   args)` does the same with a new parser. The parser's `superClass`,
   `contextSuperClass` and `TokenLabelType` are rejected. In the antlr flavor,
-  ANTLR's parser runs the code.
+  ANTLR's parser runs the code: `CodeGalopParser` extends `CodeParser`, and
+  its `parseProg(level)` takes the rule's arguments.
 
 <!-- api-check: -Dlanguage=Java -package code differential/java/Code.g4 => CodeParser.java -->
 ```java
@@ -259,6 +286,14 @@ public static ProgNode parseProg(CodeLexer.Tokens _tokens, int level) {
 public static Recovered<ProgNode> parseProgWithRecovery(CodeLexer.Tokens _tokens, int level) {
 ```
 
+<!-- api-check: -Dlanguage=Java -Dflavor=antlr -package code differential/java/Code.g4 => CodeGalopParser.java -->
+```java
+public class CodeGalopParser extends CodeParser {
+public CodeGalopParser(TokenStream input) {
+public final CodeParser.ProgContext parseProg(int level) {
+public static final class SyntaxError extends RuntimeException {
+```
+
 ## Options
 
 | Option | Effect |
@@ -267,6 +302,12 @@ public static Recovered<ProgNode> parseProgWithRecovery(CodeLexer.Tokens _tokens
 | `-Dflavor=native\|antlr` | The flavor (`native` by default); error 508 for another. |
 | `-listener` / `-no-listener`, `-visitor` / `-no-visitor` | The native flavor's listener (on by default) and visitor (off). |
 | `-DlexerDepth=n` | The lexer DFA's rule-call depth (12 by default). |
+
+## Toolchain
+
+The generated code is meant to compile and run on Java 11 and later; the
+antlr flavor also needs ANTLR's Java runtime, 4.13. CI does not check Java 11
+yet: the tests compile and run on JDK 17.
 
 ## Not part of the API
 
