@@ -5,6 +5,24 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** the Rust parser runs the code in parser rules: embedded
+  actions, semantic predicates (in prediction too, as ANTLR's does),
+  arguments, return values, locals, `@init`, `@after`, and the parser's
+  `@header` and `@members`. The module of such a grammar has a `Parser`
+  with its `@parser::structmembers` as fields and the members of ANTLR's
+  parser in Rust's style (`lt(i)`, `la(i)`, `current_token()`, `context()`,
+  `state()`, `notify_error_listeners(msg, token)`, ...); each rule's
+  attributes and labels are the fields of a struct (`ExprAttrs`) the
+  `Parser` keeps per context, which `$x` reads and assigns, and which
+  `parser.expr_attrs(ctx)` reaches after the parse. Each rule's
+  `parse_<rule>` and `parse_<rule>_with_recovery` take its arguments. The
+  superClass, contextSuperClass and TokenLabelType options of a parser with
+  code, and attributes without a type, are error 505. It is checked
+  against ANTLR's Go parser on the attributes and predicates grammars the
+  other targets are checked on, with their code written in Rust
+  (`differential/rust/RsAttrs.g4`, `RsPreds.g4`), and parsers without code
+  are generated as before (see
+  [design](docs/DESIGN.md#parser-code-in-the-rust-target)).
 - **Added:** the Rust lexer runs the code in lexer rules: embedded actions
   and semantic predicates, the lexer's named actions and a lexer grammar's
   `superClass`. The module of a grammar with lexer code has a `Lexer` type
@@ -20,7 +38,7 @@ lists every merged pull request.
   actions set are the tokens' texts (`Tokens::texts`, `hidden_texts`).
   A combined grammar's unscoped `@header` and `@members`, which the Rust
   target used to leave out, now reach its lexer, as in ANTLR and the Go and
-  Java native lexers. Code in parser rules is still error 505. It is checked against ANTLR's
+  Java native lexers. It is checked against ANTLR's
   Go lexer on the actions grammar the other targets are checked on, with
   its code written in Rust (`differential/rust/RsActions.g4`), and lexers
   without code are generated as before (see

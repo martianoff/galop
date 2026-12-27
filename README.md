@@ -510,15 +510,19 @@ galop options:
   and a visitor. Both modules need only `std`; any number of threads may
   lex and parse at once, with no `unsafe` code and no lock. They build with
   Rust 1.70 and later, pass `cargo clippy` with no warning, and `rustfmt`
-  leaves them unchanged. A crate declares them side by side (`pub mod
+  leaves them unchanged (but for a parser rule's code, pasted as written).
+  A crate declares them side by side (`pub mod
   calc_lexer; pub mod calc_parser;`) or includes them from `build.rs`'s
   output; `-package` does not apply. The lexer runs the grammar's lexer
   actions and predicates in a `Lexer` type, with its
   `@lexer::structmembers` as fields, and extends its `superClass` by
   holding it as a field it derefs to (see
-  [design](docs/DESIGN.md#lexer-code-in-the-rust-target)). Code in parser
-  rules comes next; until then it is an error (see
-  [design](docs/DESIGN.md#the-rust-target)).
+  [design](docs/DESIGN.md#lexer-code-in-the-rust-target)). The parser runs
+  the code in parser rules (actions, predicates, arguments, return values,
+  locals, `@init` and `@after`) as ANTLR's parser does, in a `Parser` with
+  its `@parser::structmembers` as fields; each rule's attributes are a
+  struct the `Parser` keeps per context (see
+  [design](docs/DESIGN.md#parser-code-in-the-rust-target)).
 - **Output layout** follows ANTLR: files go next to the grammar; with `-o dir`
   they go to `dir` plus the grammar's relative directory (`-o gen sub/T.g4`
   writes to `gen/sub/`), unless `-Xexact-output-dir` is given.

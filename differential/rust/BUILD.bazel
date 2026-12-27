@@ -1,5 +1,5 @@
 load("@rules_go//go:def.bzl", "go_binary")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy", "rust_library", "rust_test")
 load(":defs.bzl", "EDITION", "rust_lexer_test", "rust_parser_test")
 
 exports_files([
@@ -209,6 +209,93 @@ rust_parser_test(
     grammar_name = "gala",
     sample_flags = "-n 200 -seed 1 -nesting 3 -tokens 200",
     start = "sourceFile",
+)
+
+# Parser code: RsAttrs.g4 and RsPreds.g4, the rules of differential/attrs's
+# Attrs.g4 and differential/preds's Preds.g4 with their Go code written in
+# Rust, against ANTLR's Go parsers of those (see rscode/rscode_test.go): what
+# the actions record, the trees and the syntax errors, with recovery and
+# stopping at the first error; and RsCodeApi.g4, whose code calls what those
+# have no counterpart for (see parser_code_api_test.rs). <name>_crate is
+# galop's lexer and parser, <name>_clippy Clippy's lints on them, every
+# warning an error, and <name>_dump code_dump.rs over them, which
+# rscode_test runs.
+[genrule(
+    name = name + "_rs",
+    srcs = [
+        "//cmd/galop",
+        grammar,
+    ],
+    outs = [
+        name + "/" + name + "_lexer.rs",
+        name + "/" + name + "_parser.rs",
+        name + "/lib.rs",
+    ],
+    cmd = """
+        $(location //cmd/galop) -Dlanguage=Rust -Xexact-output-dir -o $(RULEDIR)/{name} $(location {grammar})
+        printf 'pub mod {name}_lexer;\\npub mod {name}_parser;\\n' > $(RULEDIR)/{name}/lib.rs
+    """.format(
+        name = name,
+        grammar = grammar,
+    ),
+) for name, grammar in [
+    ("rsattrs", ":RsAttrs.g4"),
+    ("rspreds", ":RsPreds.g4"),
+    ("rscodeapi", ":RsCodeApi.g4"),
+]]
+
+[rust_library(
+    name = name + "_crate",
+    srcs = [":" + name + "_rs"],
+    crate_name = name,
+    crate_root = name + "/lib.rs",
+    edition = EDITION,
+) for name in [
+    "rsattrs",
+    "rspreds",
+    "rscodeapi",
+]]
+
+[rust_clippy(
+    name = name + "_clippy",
+    deps = [":" + name + "_crate"],
+) for name in [
+    "rsattrs",
+    "rspreds",
+    "rscodeapi",
+]]
+
+[rust_binary(
+    name = name + "_dump",
+    srcs = ["code_dump.rs"],
+    aliases = {":" + name + "_crate": "grammar"},
+    crate_features = features,
+    edition = EDITION,
+    visibility = ["//differential/rust/rscode:__pkg__"],
+    deps = [":" + name + "_crate"],
+) for name, features in [
+    ("rsattrs", []),
+    ("rspreds", ["preds"]),
+]]
+
+# What the comparison of parsers with code cannot reach (see
+# parser_code_api_test.rs), on RsAttrs.g4's and RsCodeApi.g4's parsers: a
+# Parser that parses several inputs, the attributes and contexts a parse
+# leaves, notify_error_listeners, a parse that an action runs, and the
+# members that read where the parse is.
+rust_test(
+    name = "parser_code_api_test",
+    size = "small",
+    srcs = ["parser_code_api_test.rs"],
+    aliases = {
+        ":rsattrs_crate": "attrs",
+        ":rscodeapi_crate": "code",
+    },
+    edition = EDITION,
+    deps = [
+        ":rsattrs_crate",
+        ":rscodeapi_crate",
+    ],
 )
 
 # What ANTLR's lexer has no counterpart for (see api_test.rs), on Modes.g4's

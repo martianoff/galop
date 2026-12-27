@@ -1,0 +1,547 @@
+package rust
+
+// codeTopTemplate is the part of a code grammar's parser module the program
+// and the grammar's code use (see code_emit.gala): ANTLR's contexts as Ctx,
+// ANTLR's tokens as CommonToken, what a parse returns, and the Parser, whose
+// fields after the first are the grammar's @parser::structmembers
+// (@STRUCTMEMBERS@), with the methods of ANTLR's parser the code calls.
+val codeTopTemplate = `
+/// Ctx is the context of a rule invocation, ANTLR's ParserRuleContext: a
+/// handle into the Parser that parsed it, valid until that parser parses
+/// again. Its methods read it from the parser; the rule's attributes and
+/// labels are the parser's <rule>_attrs(ctx).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ctx {
+    id: u32,
+    slot: u32,
+}
+
+impl Ctx {
+    /// slot is where the context's attributes are in its rule's (see
+    /// Parser::<rule>_attrs).
+    pub fn slot(self) -> usize {
+        self.slot as usize
+    }
+
+    /// rule_index is the number of the context's rule (see the rule module).
+    pub fn rule_index(self, p: &Parser<'_>) -> usize {
+        usize::from(p.galop.ctxs[self.id as usize].rule)
+    }
+
+    /// parent is the context of the rule invocation that called this one;
+    /// None for the entry rule's.
+    pub fn parent(self, p: &Parser<'_>) -> Option<Ctx> {
+        p.galop.ctxs[self.id as usize].parent
+    }
+
+    /// invoking_state is the state of ANTLR's ATN that called the rule, -1
+    /// for the entry rule's.
+    pub fn invoking_state(self, p: &Parser<'_>) -> i32 {
+        p.galop.ctxs[self.id as usize].invoking
+    }
+
+    /// start is the context's first token: the current token when the rule
+    /// started.
+    pub fn start(self, p: &Parser<'_>) -> CommonToken {
+        p.galop.token(p.galop.ctxs[self.id as usize].start)
+    }
+
+    /// stop is the context's last token, the one before the current token
+    /// when the rule ended; None before it ended, or where it ended before
+    /// the first token.
+    pub fn stop(self, p: &Parser<'_>) -> Option<CommonToken> {
+        p.galop.ctxs[self.id as usize]
+            .stop
+            .map(|i| p.galop.token(i))
+    }
+
+    /// text is ANTLR's GetText: the texts of the context's tokens, those
+    /// error recovery made up included, without the hidden tokens between
+    /// them.
+    pub fn text(self, p: &Parser<'_>) -> String {
+        let mut s = String::new();
+        p.galop.ctx_text(self.id, &mut s);
+        s
+    }
+
+    /// child_count is the number of the context's children: the contexts of
+    /// the rules it called, and its tokens.
+    pub fn child_count(self, p: &Parser<'_>) -> usize {
+        p.galop.ctxs[self.id as usize].kids.len()
+    }
+}
+
+/// CommonToken is a token as ANTLR's runtime gives it to the grammar's code.
+/// A token error recovery made up has index, start and stop -1.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CommonToken {
+    /// The token's type: one of the token constants.
+    pub kind: i32,
+    /// The token's channel.
+    pub channel: i32,
+    /// The token's text: "<EOF>" for EOF.
+    pub text: String,
+    /// The line where the token starts, from 1.
+    pub line: u32,
+    /// The column where the token starts, in code points, from 0.
+    pub column: u32,
+    /// ANTLR's index of the token: its place among all the lexer's tokens,
+    /// those on other channels included.
+    pub index: i32,
+    /// The code point the token starts at.
+    pub start: i32,
+    /// The code point the token ends at, inclusive.
+    pub stop: i32,
+}
+
+impl fmt::Display for CommonToken {
+    /// fmt writes the token as ANTLR's Go runtime's String does:
+    /// [@index,start:stop='text',<type>,line:column].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = if self.text.is_empty() {
+            "<no text>".to_string()
+        } else {
+            self.text
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
+        };
+        let channel = if self.channel > 0 {
+            format!(",channel={}", self.channel)
+        } else {
+            String::new()
+        };
+        write!(
+            f,
+            "[@{},{}:{}='{}',<{}>{},{}:{}]",
+            self.index, self.start, self.stop, text, self.kind, channel, self.line, self.column
+        )
+    }
+}
+
+/// Parsed is what a Parser's parse returns: the tree, and the entry rule's
+/// context, whose attributes hold its return values (None where the
+/// tokens do not end with EOF, and nothing was parsed).
+pub struct Parsed<'src, R> {
+    /// The parse tree.
+    pub tree: Tree<'src, R>,
+    /// The entry rule's context.
+    pub ctx: Option<Ctx>,
+}
+
+/// Parser parses its tokens as any rule of the @GRAMMAR@ grammar, running the
+/// grammar's code as ANTLR's parser runs it: once, in ANTLR's order, as its
+/// generated code runs it, on valid input and on input with syntax errors.
+/// Its fields after the first are the grammar's @parser::structmembers,
+/// which the code reads and changes through self; the contexts of its last
+/// parse, with their attributes, stay until it parses again.
+#[derive(Default)]
+pub struct Parser<'src> {
+    galop: imp::Galop<'src>,
+@STRUCTMEMBERS@}
+
+impl<'src> Parser<'src> {
+    /// new is a parser of tokens, whose fields start at their Default.
+    pub fn new(tokens: Tokens<'src>) -> Self {
+        Parser {
+            galop: imp::Galop::new(tokens),
+@DEFAULTS@        }
+    }
+
+    /// tokens is the tokens the parser parses.
+    pub fn tokens(&self) -> &Tokens<'src> {
+        &self.galop.ts
+    }
+
+    /// lt is ANTLR's LT(i): the token i ahead (from 1, EOF past the end), or
+    /// i behind for i < 0; None for 0 and before the first token.
+    pub fn lt(&self, i: isize) -> Option<CommonToken> {
+        self.galop.lt(i)
+    }
+
+    /// la is ANTLR's LA(i): the type of lt(i), 0 for none.
+    pub fn la(&self, i: isize) -> i32 {
+        self.galop.lt(i).map_or(0, |t| t.kind)
+    }
+
+    /// current_token is the token the parser is at.
+    pub fn current_token(&self) -> CommonToken {
+        self.galop.token(self.galop.pos)
+    }
+
+    /// context is the context of the rule being parsed, None outside a
+    /// parse.
+    pub fn context(&self) -> Option<Ctx> {
+        self.galop.stack.last().copied()
+    }
+
+    /// state is ANTLR's GetState: the state of ANTLR's ATN the parser is at,
+    /// as its generated code sets it; -1 outside a parse.
+    pub fn state(&self) -> i32 {
+        if self.galop.stack.is_empty() {
+            return -1;
+        }
+        imp::antlr_state(self.galop.state)
+    }
+
+    /// number_of_syntax_errors is the number of syntax errors reported so
+    /// far in this parse, those the code reported included.
+    pub fn number_of_syntax_errors(&self) -> usize {
+        self.galop.errors.len()
+    }
+
+    /// notify_error_listeners reports a syntax error with message msg at
+    /// token (the current token for None), as ANTLR's NotifyErrorListeners
+    /// does: it is one of the parse's errors, a Notified one, or the error
+    /// a parse that stops at its first error returns.
+    pub fn notify_error_listeners(&mut self, msg: &str, token: Option<&CommonToken>) {
+        let tok = token.cloned().unwrap_or_else(|| self.current_token());
+        let err = ParseError {
+            kind: ParseErrorKind::Notified,
+            line: tok.line,
+            column: tok.column,
+            message: msg.to_string(),
+            token_index: self.galop.position(tok.index),
+            start_index: None,
+        };
+        self.galop.report(err);
+    }
+
+    /// invoking_context is the innermost context of rule (its number) being
+    /// parsed, if any.
+    pub fn invoking_context(&self, rule: usize) -> Option<Ctx> {
+        let mut c = self.context();
+        while let Some(x) = c {
+            if x.rule_index(self) == rule {
+                return Some(x);
+            }
+            c = x.parent(self);
+        }
+        None
+    }
+
+    /// rule_invocation_stack is the names of the rules being parsed, the
+    /// innermost first.
+    pub fn rule_invocation_stack(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        let mut c = self.context();
+        while let Some(x) = c {
+            names.push(RULE_NAMES[x.rule_index(self)]);
+            c = x.parent(self);
+        }
+        names
+    }
+
+    /// in_context says whether name is the name of the rule being parsed.
+    pub fn in_context(&self, name: &str) -> bool {
+        self.context()
+            .is_some_and(|c| RULE_NAMES[c.rule_index(self)] == name)
+    }
+
+    // galop_parse parses the tokens as rule, whose entry attributes the
+    // caller made, and stops at the first syntax error.
+    fn galop_parse<R>(&mut self, rule: usize) -> Result<Parsed<'src, R>, ParseError> {
+        let parsed = self.galop_recover(rule);
+        match parsed.tree.data.errors.first() {
+            Some(err) => Err(err.clone()),
+            None => Ok(parsed),
+        }
+    }
+
+    // galop_recover parses the tokens as rule, whose entry attributes the
+    // caller made, recovering from syntax errors.
+    fn galop_recover<R>(&mut self, rule: usize) -> Parsed<'src, R> {
+        let data = imp::parse_with_recovery(self, rule);
+        Parsed {
+            tree: Tree {
+                data,
+                root: PhantomData,
+            },
+            ctx: self.galop.root,
+        }
+    }
+
+    // galop_eval evaluates semantic predicate k for prediction, with the
+    // input at token at, in the context of the rule being parsed.
+    fn galop_eval(&mut self, k: usize, at: usize) -> bool {
+        let Some(c) = self.context() else {
+            return true;
+        };
+        if self.galop.stopped {
+            return true;
+        }
+        let pos = self.galop.pos;
+        self.galop.pos = at;
+        let holds = self.galop_sempred(k, c);
+        self.galop.pos = pos;
+        holds
+    }
+}
+`
+
+// codeImpTemplate is the part of a code grammar's imp module that keeps
+// what the grammar's code reads: the Parser's Galop.
+val codeImpTemplate = `
+    // Kid is a child of a context, as ANTLR adds it: the context of a rule it
+    // called, a token (error recovery's too), or a token error recovery made
+    // up (Galop::made).
+    #[derive(Clone, Copy)]
+    pub(super) enum Kid {
+        Ctx(u32),
+        Token(u32),
+        Made(u32),
+    }
+
+    // CtxData is a context: its rule, its parent, ANTLR's invoking state, its
+    // first token and its last, and its children.
+    pub(super) struct CtxData {
+        pub(super) rule: u16,
+        pub(super) parent: Option<Ctx>,
+        pub(super) invoking: i32,
+        pub(super) start: usize,
+        pub(super) stop: Option<usize>,
+        pub(super) kids: Vec<Kid>,
+    }
+
+    // Galop is what a Parser keeps for the grammar's code: its tokens, where
+    // the parse is (the token and the walk's state), the contexts made so
+    // far and those of the rules being parsed (the innermost last), each
+    // rule's attributes, the syntax errors reported, the tokens error
+    // recovery made up, and the entry rule's context. A parse that stops at
+    // its first error is stopped once it reported it.
+    pub(super) struct Galop<'src> {
+        pub(super) ts: Rc<Tokens<'src>>,
+        pub(super) pos: usize,
+        pub(super) state: usize,
+        pub(super) ctxs: Vec<CtxData>,
+        pub(super) stack: Vec<Ctx>,
+        pub(super) attrs: GalopAttrs,
+        pub(super) errors: Vec<ParseError>,
+        pub(super) made: Vec<CommonToken>,
+        pub(super) root: Option<Ctx>,
+        pub(super) stop_first: bool,
+        pub(super) stopped: bool,
+        // points are the code points each token starts and ends at, where
+        // the source is not ASCII (its byte offsets are not code points);
+        // none otherwise.
+        points: Vec<(i32, i32)>,
+    }
+
+    // code_points are Galop::points for ts, worked out in one pass.
+    fn code_points(ts: &Tokens) -> Vec<(i32, i32)> {
+        if ts.src.is_ascii() {
+            return Vec::new();
+        }
+        let (mut byte, mut count) = (0, 0);
+        let mut at = |b: u32| {
+            let b = b as usize;
+            if b < byte {
+                (byte, count) = (0, 0);
+            }
+            count += ts.src[byte..b].chars().count() as i32;
+            byte = b;
+            count
+        };
+        ts.tokens
+            .iter()
+            .map(|t| {
+                let start = at(t.start);
+                (start, at(t.end))
+            })
+            .collect()
+    }
+
+    impl Default for Galop<'_> {
+        fn default() -> Self {
+            Galop::new(lex(""))
+        }
+    }
+
+    // antlr_state is the number of galop's state s in ANTLR's ATN.
+    pub(super) fn antlr_state(s: usize) -> i32 {
+        ANTLR_STATE[s]
+    }
+
+    impl<'src> Galop<'src> {
+        pub(super) fn new(tokens: Tokens<'src>) -> Self {
+            Galop {
+                points: code_points(&tokens),
+                ts: Rc::new(tokens),
+                pos: 0,
+                state: 0,
+                ctxs: Vec::new(),
+                stack: Vec::new(),
+                attrs: GalopAttrs::default(),
+                errors: Vec::new(),
+                made: Vec::new(),
+                root: None,
+                stop_first: false,
+                stopped: false,
+            }
+        }
+
+        // reset starts a parse, which stops at its first error if
+        // stop_first.
+        pub(super) fn reset(&mut self, stop_first: bool) {
+            self.pos = 0;
+            self.state = 0;
+            self.ctxs.clear();
+            self.stack.clear();
+            self.attrs = GalopAttrs::default();
+            self.errors.clear();
+            self.made.clear();
+            self.root = None;
+            self.stop_first = stop_first;
+            self.stopped = false;
+        }
+
+        // new_ctx is a new context of rule, starting at the current token.
+        pub(super) fn new_ctx(
+            &mut self,
+            rule: usize,
+            parent: Option<Ctx>,
+            invoking: i32,
+            slot: usize,
+        ) -> Ctx {
+            self.ctxs.push(CtxData {
+                rule: rule as u16,
+                parent,
+                invoking,
+                start: self.pos,
+                stop: None,
+                kids: Vec::new(),
+            });
+            Ctx {
+                id: (self.ctxs.len() - 1) as u32,
+                slot: slot as u32,
+            }
+        }
+
+        // report records syntax error err, unless the parse stopped.
+        pub(super) fn report(&mut self, err: ParseError) {
+            if self.stopped {
+                return;
+            }
+            self.errors.push(err);
+            self.stopped = self.stop_first;
+        }
+
+        // index is ANTLR's index of token i: the tokens on other channels
+        // before it count too.
+        fn index(&self, i: usize) -> i32 {
+            (i + self.ts.hidden.partition_point(|h| h.next <= i)) as i32
+        }
+
+        // position is the token of ANTLR's index, if it is one of the
+        // parser's.
+        pub(super) fn position(&self, index: i32) -> Option<usize> {
+            let n = self.ts.tokens.len();
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if self.index(mid) < index {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo < n && self.index(lo) == index).then_some(lo)
+        }
+
+        // token is token i as a CommonToken.
+        pub(super) fn token(&self, i: usize) -> CommonToken {
+            let t = self.ts.tokens[i];
+            let (start, end) = self
+                .points
+                .get(i)
+                .copied()
+                .unwrap_or((t.start as i32, t.end as i32));
+            let stop = if t.kind == token::EOF {
+                start - 1
+            } else {
+                end - 1
+            };
+            CommonToken {
+                kind: t.kind,
+                channel: 0,
+                text: self.ts.text(i).to_string(),
+                line: t.line,
+                column: t.column,
+                index: self.index(i),
+                start,
+                stop,
+            }
+        }
+
+        // lt is ANTLR's LT(k) at the parser's position.
+        pub(super) fn lt(&self, k: isize) -> Option<CommonToken> {
+            let last = self.ts.tokens.len() - 1;
+            match k {
+                0 => None,
+                k if k > 0 => Some(self.token((self.pos + k as usize - 1).min(last))),
+                k => self
+                    .pos
+                    .checked_sub(k.unsigned_abs())
+                    .map(|i| self.token(i)),
+            }
+        }
+
+        // text is ANTLR's GetTextFromTokens from token from through token
+        // to: their texts and those of the tokens on other channels between
+        // them, up to EOF.
+        pub(super) fn text(&self, from: usize, to: Option<usize>) -> String {
+            let mut s = String::new();
+            let Some(to) = to else {
+                return s;
+            };
+            for i in from..=to.min(self.ts.tokens.len() - 1) {
+                if i > from {
+                    let lo = self.ts.hidden.partition_point(|h| h.next < i);
+                    for j in lo..self.ts.hidden.len() {
+                        if self.ts.hidden[j].next != i {
+                            break;
+                        }
+                        s.push_str(self.ts.hidden_text(j));
+                    }
+                }
+                if self.ts.tokens[i].kind == token::EOF {
+                    break;
+                }
+                s.push_str(self.ts.text(i));
+            }
+            s
+        }
+
+        // rule_text is $text in context c: the text from its first token to
+        // the token before the current one.
+        #[allow(dead_code)]
+        pub(super) fn rule_text(&self, c: Ctx) -> String {
+            self.text(self.ctxs[c.id as usize].start, self.pos.checked_sub(1))
+        }
+
+        // ctx_text adds the texts of context c's tokens to s (ANTLR's
+        // GetText).
+        pub(super) fn ctx_text(&self, c: u32, s: &mut String) {
+            for k in &self.ctxs[c as usize].kids {
+                match *k {
+                    Kid::Ctx(x) => self.ctx_text(x, s),
+                    Kid::Token(i) => s.push_str(self.ts.text(i as usize)),
+                    Kid::Made(m) => s.push_str(&self.made[m as usize].text),
+                }
+            }
+        }
+
+        // label_text is $x.text for a label x holding context c: the text of
+        // its tokens, those between them on other channels included.
+        #[allow(dead_code)]
+        pub(super) fn label_text(&self, c: Option<Ctx>) -> String {
+            match c {
+                Some(c) => {
+                    let d = &self.ctxs[c.id as usize];
+                    self.text(d.start, d.stop)
+                }
+                None => String::new(),
+            }
+        }
+    }
+`
