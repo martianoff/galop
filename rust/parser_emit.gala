@@ -8,6 +8,7 @@ import (
 
     "github.com/martianoff/galop/analysis"
     "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/brackets"
     "github.com/martianoff/galop/codegen"
     "github.com/martianoff/galop/lexgen"
 )
@@ -95,6 +96,7 @@ func parserTables(e penv, setOf func(atn.IntervalSet) int, sets Array[atn.Interv
     constants(e),
     setTable(e, sets),
     atnTables(e, setOf),
+    bracketTables(e),
     errorTables(e, errors, setOf),
     recoveryTables(e),
     if (e.hasCode()) codeTables(e) else "",
@@ -399,6 +401,45 @@ func atnTables(e penv, setOf func(atn.IntervalSet) int) string {
         bools("S_PREC_LOOP", states.Map((st) => loops.Contains(st.Id)), "says which states are a left-recursive rule's loop entry."),
         ints("LOOP_RETURN", "i32", states.Map((st) => loopReturn(a, loops, st.Id, states.Size(), e.hasCode())), "is the loop entry each state leads straight back to, or -1."),
     ).MkString("")
+}
+
+// groups says whether the parser's SLL passes read bracketed groups: the
+// analysis found bracket families (only in a grammar whose parses may be
+// repaired, see repair.Plan.BracketsOff), and the grammar runs no code (its
+// parser has no SLL pass).
+func groups(e penv) bool = !e.hasCode() && e.analysis.Brackets.Families.NonEmpty()
+
+// bracketTables renders the bracket families an SLL pass reads groups by
+// (see groups), as the Go target's bracketTables does, openers numbered in
+// family order: by token type + 1, the opener's number, -2 for a closer or
+// -1 (BRACKET); by opener, its closer (BRACKET_CLOSER); and by transition,
+// in TRANS order, the states after the closer of the bracket it opens
+// (AFTER). Without groups the tables are empty but BRACKET, all -1, and a
+// code grammar's parser gets AFTER alone.
+func bracketTables(e penv) string {
+    val on = groups(e)
+    val families = if (on) e.analysis.Brackets.Families else EmptyArray[brackets.BracketFamily]()
+    val openers = families.FlatMap((f) => f.Openers.Values().Map((o) => (o, f.Closer)))
+    val closers = families.Map(_.Closer)
+    val opened = openers.Map(_.V1)
+    val bracket = ArrayTabulate(e.vocab.MaxType() + 2, (i) => opened.IndexOf(i - 1) match {
+        case -1 => if (closers.Contains(i - 1)) -2 else -1
+        case k => k
+    })
+    val states = e.parser.States
+    val starts = codegen.Offsets(states.Map(_.Out.Size()))
+    val sites = HashMapFromSlice(e.analysis.Brackets.Sites.Map((st) => (starts.Get(st.State) + st.Index, st.After)).ToGoSlice())
+    val afterLists = if (on) ArrayTabulate(starts.Get(states.Size()), (i) => sites.Get(i).GetOrElse(EmptyArray[int]()))
+        else EmptyArray[Array[int]]()
+    val after = offsets("AFTER", "i32", afterLists, "are, by transition, the states after the closer of the bracket it\n// opens.")
+    // A code grammar's parser has no SLL pass: its reach reads AFTER, empty.
+    if (e.hasCode()) "// NUM_SYMS is the number of a DFA state's edges: one per token type.\nconst NUM_SYMS: usize = NUM_EDGES;\n" + after
+    else "// GROUPS says whether SLL passes read bracketed groups, OPENERS is the\n// number of opening brackets, and NUM_SYMS the number of a DFA state's\n// edges: one per token type, then one per opener for the bracketed group it\n// opens.\n" +
+        s"const GROUPS: bool = $on;\n" +
+        s"const OPENERS: usize = ${openers.Size()};\n" +
+        "const NUM_SYMS: usize = NUM_EDGES + OPENERS;\n" +
+        ints("BRACKET", "i16", bracket, "is, by token type + 1, the number of the opener a token is, -2\n// for a closer, or -1.") +
+        ints("BRACKET_CLOSER", "i32", openers.Map(_.V2), "is each opener's closer.") + after
 }
 
 // loopReturn is the loop entry of a left-recursive rule that state s leads

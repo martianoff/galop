@@ -41,6 +41,7 @@ val predictTemplate = `
 
     // Cache is a thread's prediction caches: contexts, the decisions' SLL
     // DFAs, and full-context prediction (see Predictor::full).
+/*p*/    // It keeps the thread's Pool of parse buffers too.
     pub(super) struct Cache {
         cx: Contexts,
         dfas: Vec<Dfa>,
@@ -48,6 +49,7 @@ val predictTemplate = `
         full_seen: HashSet<Vec<i32>>,
         full_states: Vec<FullState>,
 /*p*/        fresh: HashMap<Vec<i32>, i32>,
+/*p*/        pool: Pool,
 /*P*/        // full_pred holds the keys whose start state collects a semantic
 /*P*/        // predicate: what it holds depends on what the predicate evaluates
 /*P*/        // to, so their prediction is never cached.
@@ -63,11 +65,12 @@ val predictTemplate = `
             Cache {
                 cx: Contexts::new(),
                 dfas: (0..DEC_STATE.len()).map(|_| Dfa::default()).collect(),
-                full: HashMap::new(),
-                full_seen: HashSet::new(),
+                full: HashMap::default(),
+                full_seen: HashSet::default(),
                 full_states: Vec::new(),
-/*p*/                fresh: HashMap::new(),
-/*P*/                full_pred: HashSet::new(),
+/*p*/                fresh: HashMap::default(),
+/*p*/                pool: Pool::default(),
+/*P*/                full_pred: HashSet::default(),
             }
         }
     }
@@ -75,8 +78,10 @@ val predictTemplate = `
     // Contexts are prediction contexts, graph-structured stacks, interned so
     // that equal contexts have equal ids: rets[id] and pars[id] are a
     // context's return states, ascending, and their parents' ids. Context 0
-    // is EMPTY, whose only pair is (EMPTY_RET, -1). merged_sll and merged_ll
-    // cache merges, by the pair of contexts.
+    // is EMPTY, whose only pair is (EMPTY_RET, -1). singles finds a
+    // singleton by its (parent, return state), ids another context by its
+    // return states and parents; merged_sll and merged_ll cache merges, by
+    // the pair of contexts.
 /*P*/    //
 /*P*/    // It interns semantic contexts too: conjunctions of semantic predicates
 /*P*/    // (ANTLR's AND, which keeps each operand once), sem_and[id] holding a
@@ -88,6 +93,8 @@ val predictTemplate = `
         rets: Vec<Box<[i32]>>,
         pars: Vec<Box<[i32]>>,
         ids: HashMap<Box<[i32]>, i32>,
+        singles: HashMap<(i32, i32), i32>,
+        key: Vec<i32>,
         merged_sll: HashMap<u64, i32>,
         merged_ll: HashMap<u64, i32>,
 /*P*/        sem_and: Vec<Box<[i32]>>,
@@ -99,11 +106,13 @@ val predictTemplate = `
             let mut cx = Contexts {
                 rets: Vec::new(),
                 pars: Vec::new(),
-                ids: HashMap::new(),
-                merged_sll: HashMap::new(),
-                merged_ll: HashMap::new(),
+                ids: HashMap::default(),
+                singles: HashMap::default(),
+                key: Vec::new(),
+                merged_sll: HashMap::default(),
+                merged_ll: HashMap::default(),
 /*P*/                sem_and: vec![Box::new([])],
-/*P*/                sem_ids: HashMap::new(),
+/*P*/                sem_ids: HashMap::default(),
             };
             cx.intern(&[EMPTY_RET], &[-1]);
 /*P*/            for k in 0..PRED_TEXT.len() as i32 {
@@ -142,15 +151,34 @@ val predictTemplate = `
 /*P*/            self.sem_id(&ks)
 /*P*/        }
 
+        // intern is the id of the context with rets and pars, added if new.
+        // A lookup allocates nothing: a singleton's key is its pair, and
+        // another context's is built in key, which the map borrows.
         fn intern(&mut self, rets: &[i32], pars: &[i32]) -> i32 {
-            let key: Box<[i32]> = rets.iter().chain(pars).copied().collect();
-            if let Some(&id) = self.ids.get(&key) {
+            if let [ret] = rets {
+                if let Some(&id) = self.singles.get(&(pars[0], *ret)) {
+                    return id;
+                }
+                let id = self.push(rets, pars);
+                self.singles.insert((pars[0], *ret), id);
                 return id;
             }
+            self.key.clear();
+            self.key.extend_from_slice(rets);
+            self.key.extend_from_slice(pars);
+            if let Some(&id) = self.ids.get(self.key.as_slice()) {
+                return id;
+            }
+            let id = self.push(rets, pars);
+            self.ids.insert(self.key.as_slice().into(), id);
+            id
+        }
+
+        // push adds the context with rets and pars and gives its id.
+        fn push(&mut self, rets: &[i32], pars: &[i32]) -> i32 {
             let id = self.rets.len() as i32;
             self.rets.push(rets.into());
             self.pars.push(pars.into());
-            self.ids.insert(key, id);
             id
         }
 
@@ -302,7 +330,7 @@ val predictTemplate = `
         fn new(full: bool) -> Self {
             Configs {
                 items: Vec::new(),
-                index: HashMap::new(),
+                index: HashMap::default(),
                 full,
             }
         }
@@ -569,7 +597,7 @@ val predictTemplate = `
 /*P*/        let mut w = Walk {
 /*P*/            pr,
 /*P*/            cx: &mut *cx,
-/*P*/            busy: HashSet::new(),
+/*P*/            busy: HashSet::default(),
 /*P*/            collect: true,
 /*P*/            full,
 /*P*/            // The Walk borrows cx shorter than ev lives.
@@ -580,7 +608,7 @@ val predictTemplate = `
 /*p*/            let mut w = Walk {
 /*p*/                pr,
 /*p*/                cx: &mut *cx,
-/*p*/                busy: HashSet::new(),
+/*p*/                busy: HashSet::default(),
 /*p*/                collect: true,
 /*p*/                full,
 /*p*/            };
@@ -600,7 +628,7 @@ val predictTemplate = `
 /*p*/            return out;
 /*P*/            return (out, met);
         }
-        let mut alt1 = HashMap::new();
+        let mut alt1 = HashMap::default();
         let mut kept = Configs::new(false);
         for c in &out.items {
             if c.alt == 1 {
@@ -618,12 +646,15 @@ val predictTemplate = `
     }
 
     // reach is ANTLR's computeReachSet: the configurations after token t, or
-    // None.
+    // None. With group set, t is an opener and the configurations move over
+    // the whole bracketed group it opens: from a transition that matches it
+    // to the states after the matching closer (AFTER).
     fn reach(
         cx: &mut Contexts,
         pr: &Pred,
         configs: &[Config],
         t: i32,
+        group: bool,
         full: bool,
     ) -> Option<Configs> {
         let mut intermediate = Configs::new(full);
@@ -638,12 +669,19 @@ val predictTemplate = `
             }
             for i in TRANS_START[st] as usize..TRANS_START[st + 1] as usize {
                 let (kind, arg) = (TRANS[3 * i], TRANS[3 * i + 2]);
-                if (kind == 2 && arg == t) || (kind == 3 && has(arg as usize, t)) {
+                if !((kind == 2 && arg == t) || (kind == 3 && has(arg as usize, t))) {
+                    continue;
+                }
+                if !group {
                     let next = Config {
                         state: TRANS[3 * i + 1],
                         ..*c
                     };
                     intermediate.add(cx, next);
+                    continue;
+                }
+                for &state in &AFTER[AFTER_START[i] as usize..AFTER_START[i + 1] as usize] {
+                    intermediate.add(cx, Config { state, ..*c });
                 }
             }
         }
@@ -658,7 +696,7 @@ val predictTemplate = `
             let mut w = Walk {
                 pr,
                 cx: &mut *cx,
-                busy: HashSet::new(),
+                busy: HashSet::default(),
                 collect: false,
                 full,
 /*P*/                ev: None,
@@ -700,44 +738,61 @@ val predictTemplate = `
         }
     }
 
-    // alt_subsets is PredictionMode.getConflictingAltSubsets: the
-    // alternatives of each (state, context).
-    fn alt_subsets(items: &[Config]) -> Vec<BTreeSet<i32>> {
-        let mut groups: HashMap<(i32, i32), BTreeSet<i32>> = HashMap::new();
-        for c in items {
-            groups.entry((c.state, c.ctx)).or_default().insert(c.alt);
-        }
-        groups.into_values().collect()
+    // groups is items' (state, context, alternative) triples, sorted: the
+    // configurations of a state are a run, and so are those of a (state,
+    // context), whose alternatives are PredictionMode's conflicting alt
+    // subsets (getConflictingAltSubsets), lowest first.
+    fn groups(items: &[Config]) -> Vec<(i32, i32, i32)> {
+        let mut g: Vec<_> = items.iter().map(|c| (c.state, c.ctx, c.alt)).collect();
+        g.sort_unstable();
+        g
     }
 
     // sll_conflict is PredictionMode.hasSLLConflictTerminatingPrediction in
-    // LL mode.
+    // LL mode: some (state, context) has more than one alternative, and no
+    // state has only one.
     fn sll_conflict(items: &[Config]) -> bool {
         if items.iter().all(|c| S_STOP[c.state as usize]) {
             return true;
         }
-        if !alt_subsets(items).iter().any(|alts| alts.len() > 1) {
+        let g = groups(items);
+        if !g
+            .windows(2)
+            .any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1) && w[0].2 != w[1].2)
+        {
             return false;
         }
-        let mut by_state: HashMap<i32, BTreeSet<i32>> = HashMap::new();
-        for c in items {
-            by_state.entry(c.state).or_default().insert(c.alt);
+        let mut i = 0;
+        while i < g.len() {
+            let mut j = i + 1;
+            let mut one = true;
+            while j < g.len() && g[j].0 == g[i].0 {
+                one &= g[j].2 == g[i].2;
+                j += 1;
+            }
+            if one {
+                return false;
+            }
+            i = j;
         }
-        by_state.values().all(|alts| alts.len() != 1)
+        true
     }
 
     // single_viable is PredictionMode.resolvesToJustOneViableAlt: the
     // alternative every conflict subset's lowest is, or 0.
     fn single_viable(items: &[Config]) -> i32 {
-        let viable: BTreeSet<i32> = alt_subsets(items)
-            .iter()
-            .filter_map(|alts| alts.first().copied())
-            .collect();
-        if viable.len() == 1 {
-            viable.first().copied().unwrap_or(0)
-        } else {
-            0
+        let g = groups(items);
+        let mut alt = 0;
+        for (k, x) in g.iter().enumerate() {
+            let first = k == 0 || (x.0, x.1) != (g[k - 1].0, g[k - 1].1);
+            if first && alt != 0 && x.2 != alt {
+                return 0;
+            }
+            if first {
+                alt = x.2;
+            }
         }
+        alt
     }
 
     // finished_entry_rule is getAltThatFinishedDecisionEntryRule: ANTLR's
@@ -788,7 +843,7 @@ val predictTemplate = `
 /*P*/            };
             DfaState {
                 items,
-                edges: vec![UNSET; NUM_EDGES],
+                edges: vec![UNSET; NUM_SYMS],
                 alt: unique,
                 full,
 /*p*/                min_alt,
@@ -937,7 +992,8 @@ val predictTemplate = `
     // With sll set (an SLL pass, see parse), an SLL conflict takes the
     // smallest alternative left instead of predicting with full context, as
     // ANTLR's SLL mode does; see the Python target's Predictor for why a pass
-    // that parses the whole input that way has built the LL tree.
+    // that parses the whole input that way has built the LL tree. With group
+    // set too (see pass), it reads each bracketed group as one symbol.
 /*P*/    //
 /*P*/    // host is the parser whose code the predicates are: prediction
 /*P*/    // evaluates them with the input at the decision's first token.
@@ -947,10 +1003,23 @@ val predictTemplate = `
         pos: usize,
         stack: Vec<i32>,
 /*p*/        sll: bool,
+/*p*/        group: bool,
+/*p*/        pairs: Vec<i32>,
         fresh: Option<HashMap<(usize, u32), From>>,
 /*P*/        host: &'a mut super::Parser<'src>,
     }
 
+/*p{*/
+    impl Drop for Predictor<'_, '_> {
+        // drop gives the call stack and the brackets' pairs back to the
+        // thread's Pool.
+        fn drop(&mut self) {
+            self.cache.pool.stack = Pool::keep(&mut self.stack);
+            self.cache.pool.pairs = Pool::keep(&mut self.pairs);
+        }
+    }
+
+/*}*/
     impl<'a, 'src> Predictor<'a, 'src> {
 /*p*/        fn new(cache: &'a mut Cache, ts: &'a Tokens<'src>, sll: bool) -> Self {
 /*P*/        fn new(
@@ -958,12 +1027,18 @@ val predictTemplate = `
 /*P*/            ts: &'a Tokens<'src>,
 /*P*/            host: &'a mut super::Parser<'src>,
 /*P*/        ) -> Self {
+/*p*/            let mut stack = std::mem::take(&mut cache.pool.stack);
+/*p*/            stack.clear();
+/*p*/            let pairs = std::mem::take(&mut cache.pool.pairs);
+/*P*/            let stack = Vec::with_capacity(32);
             Predictor {
                 cache,
                 ts,
                 pos: 0,
-                stack: Vec::with_capacity(32),
+                stack,
 /*p*/                sll,
+/*p*/                group: false,
+/*p*/                pairs,
                 fresh: None,
 /*P*/                host,
             }
@@ -1046,22 +1121,21 @@ val predictTemplate = `
             let mut i = self.pos;
             loop {
                 let t = self.ts.tokens[i].kind;
-                let e = t.wrapping_add(1) as usize;
-                let mut next = if e < NUM_EDGES {
-                    self.cache.dfas[d].states[s as usize].edges[e]
-                } else {
-                    UNSET
+                let (e, group, after) = self.symbol(i, t);
+                let mut next = match e {
+                    Some(e) => self.cache.dfas[d].states[s as usize].edges[e],
+                    None => UNSET,
                 };
                 if next == UNSET {
                     let cache = &mut *self.cache;
                     let dfa = &mut cache.dfas[d];
-                    next = match reach(&mut cache.cx, &pr, &dfa.states[s as usize].items, t, false)
-                    {
+                    let items = &dfa.states[s as usize].items;
+                    next = match reach(&mut cache.cx, &pr, items, t, group, false) {
 /*p*/                        Some(r) => dfa.state(r),
 /*P*/                        Some(r) => dfa.state(r, &cache.cx),
                         None => ERROR,
                     };
-                    if e < NUM_EDGES {
+                    if let Some(e) = e {
                         dfa.states[s as usize].edges[e] = next;
                     }
                 }
@@ -1123,11 +1197,68 @@ val predictTemplate = `
                     return Ok(state.alt);
                 }
                 s = next;
-                if t != token::EOF {
-                    i += 1;
-                }
+                i = after;
             }
         }
+
+        // symbol is the DFA edge the input at token i, of type t, takes
+        // (None for a type no edge has), whether it is a bracketed group,
+        // and the index of the token after it. A pass that reads groups
+        // (group) reads an opener with a closer (see pair_brackets) and the
+        // tokens up to that closer as one symbol: the edge of the opener's
+        // group, after the tokens' edges.
+        fn symbol(&self, i: usize, t: i32) -> (Option<usize>, bool, usize) {
+            let e = t.wrapping_add(1) as usize;
+            if e >= NUM_EDGES {
+                return (None, false, i + 1);
+            }
+/*p*/            if self.group && BRACKET[e] >= 0 && self.pairs[i] >= 0 {
+/*p*/                let g = NUM_EDGES + BRACKET[e] as usize;
+/*p*/                return (Some(g), true, self.pairs[i] as usize + 1);
+/*p*/            }
+            (Some(e), false, if t == token::EOF { i } else { i + 1 })
+        }
+/*p{*/
+
+        // pair_brackets pairs the input's brackets for a pass that reads
+        // bracketed groups: pairs[i] is the index of the closer of the
+        // opener at token i, or -1. It says whether every bracket is paired,
+        // as every sentence of the language has them (see the brackets
+        // package of galop); a parse reads groups only then. The call
+        // stack, empty before a pass, holds the openers still open.
+        fn pair_brackets(&mut self) -> bool {
+            let toks = &self.ts.tokens;
+            // closes says whether a token of type c closes the bracket an
+            // opener of type o opens.
+            let closes =
+                |o: i32, c: i32| BRACKET_CLOSER[BRACKET[o.wrapping_add(1) as usize] as usize] == c;
+            self.pairs.clear();
+            self.pairs.resize(toks.len(), -1);
+            let mut balanced = true;
+            for (i, tok) in toks.iter().enumerate() {
+                let e = tok.kind.wrapping_add(1) as usize;
+                match BRACKET.get(e).copied().unwrap_or(-1) {
+                    -1 => {}
+                    -2 => match self.stack.pop() {
+                        Some(o) if closes(toks[o as usize].kind, tok.kind) => {
+                            self.pairs[o as usize] = i as i32;
+                        }
+                        // A closer of the wrong kind: no opener still open
+                        // can close around it.
+                        Some(_) => {
+                            self.stack.clear();
+                            balanced = false;
+                        }
+                        None => balanced = false,
+                    },
+                    _ => self.stack.push(i as i32),
+                }
+            }
+            balanced &= self.stack.is_empty();
+            self.stack.clear();
+            balanced
+        }
+/*}*/
 
         // fresh_alt is the alternative prediction falls back on at DFA state
         // s of decision d in a replay, from the configurations of s as a DFA
@@ -1158,7 +1289,7 @@ val predictTemplate = `
             let mut items = cache.dfas[d].states[at as usize].items.clone();
             for from in path.iter().rev() {
                 let pr = Pred::new(d, from.prec);
-                items = reach(&mut cache.cx, &pr, &items, from.token, false)
+                items = reach(&mut cache.cx, &pr, &items, from.token, false, false)
                     .map_or_else(Vec::new, |r| r.items);
             }
 /*p*/            let alt = finished_entry_rule(&cache.cx, &items);
@@ -1220,7 +1351,7 @@ val predictTemplate = `
 /*P*/                    let items = start.items;
                     cache.full_states.push(FullState {
                         items,
-                        edges: HashMap::new(),
+                        edges: HashMap::default(),
                     });
                     let st = cache.full_states.len() - 1;
                     cache.full.insert(key, st);
@@ -1233,26 +1364,23 @@ val predictTemplate = `
                 let edge = match cache.full_states[st].edges.get(&t) {
                     Some(&edge) => edge,
                     None => {
-                        let edge =
-                            match reach(&mut cache.cx, pr, &cache.full_states[st].items, t, true) {
-                                None => FullEdge::Alt(finished_entry_rule(
-                                    &cache.cx,
-                                    &cache.full_states[st].items,
-                                )),
-                                Some(r) => match unique_alt(&r.items) {
-                                    0 => match single_viable(&r.items) {
-                                        0 => {
-                                            cache.full_states.push(FullState {
-                                                items: r.items,
-                                                edges: HashMap::new(),
-                                            });
-                                            FullEdge::State(cache.full_states.len() - 1)
-                                        }
-                                        alt => FullEdge::Alt(alt),
-                                    },
+                        let items = &cache.full_states[st].items;
+                        let edge = match reach(&mut cache.cx, pr, items, t, false, true) {
+                            None => FullEdge::Alt(finished_entry_rule(&cache.cx, items)),
+                            Some(r) => match unique_alt(&r.items) {
+                                0 => match single_viable(&r.items) {
+                                    0 => {
+                                        cache.full_states.push(FullState {
+                                            items: r.items,
+                                            edges: HashMap::default(),
+                                        });
+                                        FullEdge::State(cache.full_states.len() - 1)
+                                    }
                                     alt => FullEdge::Alt(alt),
                                 },
-                            };
+                                alt => FullEdge::Alt(alt),
+                            },
+                        };
                         cache.full_states[st].edges.insert(t, edge);
                         edge
                     }
@@ -1283,7 +1411,7 @@ val predictTemplate = `
             let mut i = self.pos;
             loop {
                 let t = self.ts.tokens[i].kind;
-                let Some(r) = reach(&mut cache.cx, pr, &prev, t, true) else {
+                let Some(r) = reach(&mut cache.cx, pr, &prev, t, false, true) else {
                     return match finished_entry_rule(&cache.cx, &prev) {
                         0 => Err(Dead { at: i, full: true }),
                         alt => Ok(alt),

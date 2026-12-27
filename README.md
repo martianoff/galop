@@ -260,9 +260,9 @@ accepts, measured the same way:
 
 | Lex + parse | ANTLR 4.13 (Go), warm | galop (Rust), warm | ANTLR 4.13 (Go), fresh process | galop (Rust), fresh process |
 |---|---:|---:|---:|---:|
-| SigNoz filter expressions (845 inputs, 31 KB) | 5.19 ms | 0.59 ms (8.9×) | 9.7 ms | 0.79 ms (12×) |
+| SigNoz filter expressions (845 inputs, 31 KB) | 6.85 ms | 0.53 ms (13×) | 12.2 ms | 0.62 ms (20×) |
 | SigNoz, 1 KB queries (100 inputs, 103 KB) | 15.3 ms | 0.93 ms (16×) | 19.3 ms | 1.10 ms (18×) |
-| GALA compiler corpus, every third file (240 inputs, 560 KB) | 296 ms | 11.2 ms (26×) | 1,183 ms | 338 ms (3.5×) |
+| GALA compiler corpus, every third file (240 inputs, 560 KB) | 359 ms | 12.2 ms (29×) | 1,297 ms | 61.1 ms (21×) |
 
 With syntax errors, recovering: the same 300 mutants of SigNoz's expressions
 as the Java gate's, the 131 with a syntax error, lexed and parsed by
@@ -273,7 +273,7 @@ reports there:
 
 | Lex + parse, recovering | ANTLR 4.13 (Go), SLL, warm | galop (Rust), warm | ANTLR 4.13 (Go), SLL, fresh process | galop (Rust), fresh process |
 |---|---:|---:|---:|---:|
-| SigNoz filter expressions with errors (131 inputs, 5 KB) | 3.52 ms | 0.85 ms (4.2×) | 9.40 ms | 2.13 ms (4.4×) |
+| SigNoz filter expressions with errors (131 inputs, 5 KB) | 2.86 ms | 0.46 ms (6.2×) | 7.99 ms | 1.21 ms (6.6×) |
 
 **A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
 2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
