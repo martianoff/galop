@@ -365,6 +365,44 @@ def ts_port_test(name, parsers, grammar_name, port, samples):
         deps = ["@rules_python//python/runfiles"],
     )
 
+def ts_api_test(name, parsers, grammar_name, test):
+    """Compiles and runs a module that uses galop's native parser's API.
+
+    It compiles test (a TypeScript module that imports galop's parser of
+    ts_parsers(parsers)) with tsc --strict, next to galop's modules, and runs
+    it with Node.js as `<name>_test`: the test fails when the module does not
+    compile or throws.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      parsers: the name of the ts_parsers (or ts_parser_test) to use.
+      grammar_name: see ts_parsers.
+      test: the module's TypeScript source.
+    """
+    base = grammar_name.lower()
+    module = test.rsplit("/", 1)[-1].rsplit(":", 1)[-1][:-len(".ts")]
+    sources = [base + "_lexer.ts", base + "_parser.ts", module + ".ts"]
+    native.genrule(
+        name = name + "_ts",
+        srcs = [":" + parsers + "_galop_ts", test],
+        outs = [name + "/ts/" + f for f in sources],
+        cmd = "cp $(SRCS) $(RULEDIR)/{name}/ts/".format(name = name),
+    )
+    modules = [name + "/galop/" + f.replace(".ts", ".js") for f in sources]
+    _compile(name + "_js", [":" + name + "_ts"], modules, _GALOP_TSC)
+    files = []
+    for m in modules:
+        files += ["--file", m.rsplit("/", 1)[-1] + "=$(rlocationpath :" + m + ")"]
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + files + ["--", module + ".js"],
+        data = [":" + m for m in modules] + [_NODE],
+        deps = ["@rules_python//python/runfiles"],
+    )
+
 def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None):
     """Checks galop's native TypeScript parser of a grammar with code against ANTLR's.
 

@@ -1,0 +1,240 @@
+package targets
+
+import (
+    "errors"
+    "os"
+    "path/filepath"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    "martianoff/gala/fs"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/tool"
+)
+
+// The tests here check the API reference, docs/api, against galop: the
+// command line it documents, the command lines rules_gala's galop_parser
+// runs, and the generated code it lists. An `api-check` comment in a page
+// marks what follows it: a table (`flags`, `deprecated-flags`,
+// `grammar-options`, `languages`), or, after `<galop arguments> => <file>`,
+// a fenced block of lines of that file as galop generates it.
+
+// CheckedBlock is what follows an api-check comment of a page: the comment's
+// text, where it is, and the block's lines (a table's rows past its header,
+// or a fenced block's lines).
+struct CheckedBlock(Doc string, Line int, Check string, Lines Array[string])
+
+val checkPrefix = "<!-- api-check: "
+
+// checkedBlocks reads the api-check blocks of a page.
+func checkedBlocks(doc string, text string) Array[CheckedBlock] {
+    val lines = ArrayOf(strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")...)
+    lines.ZipWithIndex().Collect({
+        case (l, i) if strings.HasPrefix(l, checkPrefix) =>
+            CheckedBlock(doc, i + 1, strings.TrimSuffix(strings.TrimPrefix(l, checkPrefix), " -->"), blockAfter(lines.Drop(i + 1)))
+    })
+}
+
+// blockAfter is the fenced block or the table rows lines start with.
+func blockAfter(lines Array[string]) Array[string] = lines.HeadOption() match {
+    case Some(first) if strings.HasPrefix(first, "```") => lines.Drop(1).TakeWhile((l) => !strings.HasPrefix(l, "```"))
+    case _ => lines.TakeWhile((l) => strings.HasPrefix(l, "|")).Drop(2)
+}
+
+// cells are the cells of a table row, trimmed, without backticks.
+func cells(row string) Array[string] =
+    ArrayOf(strings.Split(strings.Trim(row, "|"), "|")...).Map((c) => strings.TrimSpace(strings.ReplaceAll(c, "`", "")))
+
+// normalized is line with its runs of spaces made one space, trimmed.
+func normalized(line string) string = strings.Join(strings.Fields(line), " ")
+
+// indexFrom is the index of the first of lines, from i on, that starts
+// with prefix, or -1.
+func indexFrom(lines Array[string], prefix string, i int) int =
+    if (i >= lines.Size()) -1
+    else if (strings.HasPrefix(lines.Get(i), prefix)) i
+    else indexFrom(lines, prefix, i + 1)
+
+// Search is where a block's lines are being looked for in a file: past
+// line From, with the block's lines not found so far.
+struct Search(From int, Missing Array[string])
+
+// missingLines are the lines of want that have does not have, spaces
+// aside, each looked for after the line the one before it matched.
+func missingLines(want Array[string], have Array[string]) Array[string] {
+    val lines = have.Map(normalized)
+    want.Map(normalized).Filter(_ != "").FoldLeft(Search(0, EmptyArray[string]()), (s, w) => indexFrom(lines, w, s.From) match {
+        case -1 => s.Copy(Missing = s.Missing.Append(w))
+        case i => s.Copy(From = i + 1)
+    }).Missing
+}
+
+// written collects the files a run writes, by base name.
+type written struct {
+    var files HashMap[string, string]
+}
+
+// generate runs galop with args on the files read reads, and returns its
+// outcome and the files it wrote, by base name.
+func generate(read func(string) Try[string], args Array[string]) Tuple[tool.Outcome, HashMap[string, string]] {
+    val out = &written{files: EmptyHashMap[string, string]()}
+    val files = tool.Files(
+        Read = read,
+        Write = (path, content) => {
+            out.files = out.files.Put(filepath.Base(path), content)
+            return Success[Void](Void())
+        },
+        Kind = (path) => if (read(path).IsSuccess()) tool.RegularFile() else tool.Missing(),
+    )
+    val outcome = runWith(files, args)
+    (outcome, out.files)
+}
+
+// osRead reads a file of the file system.
+func osRead(path string) Try[string] = fs.ReadFileString(path)
+
+// apiDocs are the pages of docs/api under root.
+func apiDocs(root string) Array[string] = fs.Glob(root + "/docs/api/*.md").GetOrElse(EmptyArray[string]())
+
+// defineIn is the value of the -D option name in args.
+func defineIn(args Array[string], name string) Option[string] =
+    args.FindLast((a) => strings.HasPrefix(a, "-D" + name + "=")).Map((a) => strings.TrimPrefix(a, "-D" + name + "="))
+
+// configurationOf is the language and flavor args pick, as "Go native".
+func configurationOf(args Array[string]) string {
+    val language = defineIn(args, "language").GetOrElse(tool.DefaultLanguage)
+    val flavors = All("9.9.9").Find(_.Language() == language).Map(_.Flavors()).GetOrElse(EmptyArray[string]())
+    language + " " + defineIn(args, "flavor").GetOrElse(flavors.HeadOption().GetOrElse(""))
+}
+
+// argsOf are the galop arguments of a code block's check, its grammar
+// files under root.
+func argsOf(root string, check string) Array[string] =
+    ArrayOf(strings.Fields(strings.Split(check, " => ")[0])...).Map((a) => if (strings.HasSuffix(a, ".g4")) root + "/" + a else a)
+
+// checkCode checks that galop generates the lines of a code block.
+func checkCode(t T, root string, b CheckedBlock) T {
+    val where = s"${filepath.Base(b.Doc)}:${b.Line}"
+    val file = strings.TrimSpace(strings.Split(b.Check, " => ")[1])
+    val (outcome, files) = generate(osRead, argsOf(root, b.Check).Append("-o").Append("api-out").Append("-Xexact-output-dir"))
+    val t1 = EqMsg(t, outcome.ExitCode, 0, s"$where: galop ${b.Check}: ${outcome.Stderr}")
+    files.Get(file) match {
+        case Some(text) => EqMsg(t1, missingLines(b.Lines, ArrayOf(strings.Split(text, "\n")...)).MkString("\n"), "", s"$where: lines $file does not have")
+        case None() => EqMsg(t1, files.Keys().MkString(", "), file, s"$where: galop did not write $file")
+    }
+}
+
+// TestGeneratedAPIReference checks each code block of docs/api against the
+// code galop generates, and that the blocks cover every target and flavor.
+// Bazel runs it with the pages as data; `gala test` runs tests in a build
+// workspace without them, so there it is skipped.
+func TestGeneratedAPIReference(t T) T {
+    val root = repositoryRoot(".", 4)
+    val docs = apiDocs(root)
+    if docs.IsEmpty() && os.Getenv("TEST_SRCDIR") == "" {
+        return t.Skip()
+    }
+    val blocks = docs.FlatMap((d) => checkedBlocks(d, osRead(d).GetOrElse(""))).Filter((b) => strings.Contains(b.Check, " => "))
+    val covered = blocks.Map((b) => configurationOf(argsOf(root, b.Check))).Distinct()
+    val wanted = configurations().Map(configurationOf)
+    val t1 = EqMsg(t, wanted.Filter((c) => !covered.Contains(c)).MkString(", "), "", "targets and flavors without an api-check block")
+    blocks.FoldLeft(t1, (acc, b) => checkCode(acc, root, b))
+}
+
+// tableOf is the rows of the table a page marks with check.
+func tableOf(blocks Array[CheckedBlock], check string) Array[Array[string]] =
+    blocks.Find(_.Check == check).Map((b) => b.Lines.Map(cells)).GetOrElse(EmptyArray[Array[string]]())
+
+// usageOptions are the options `galop -help` lists.
+func usageOptions() Array[string] =
+    ArrayOf(strings.Split(tool.Usage("9.9.9"), "\n")...).Collect({ case l if strings.HasPrefix(l, " -") => strings.Fields(l)[0] })
+
+// exampleArgs are an option as the reference writes it (`-o ___`) with a
+// value galop accepts.
+func exampleArgs(option string) Array[string] = ArrayOf(strings.Fields(option)...) match {
+    case Array("-D<option>=value") => ArrayOf("-Dlanguage=Go")
+    case Array("-message-format", _) => ArrayOf("-message-format", "gnu")
+    case Array(name, _) => ArrayOf(name, "x")
+    case other => other
+}
+
+// accepted checks that galop reads option with no problem.
+func accepted(t T, option string) T =
+    EqMsg(t, tool.ParseArgs(exampleArgs(option).Append("T.g4")).Problems.Map((d) => d.Render(tool.Config().MessageFormat)).MkString("\n"), "", option)
+
+// grammarFiles reads the in-memory grammars of a test.
+func grammarFiles(files HashMap[string, string]) func(string) Try[string] =
+    (path) => files.Get(path) match {
+        case Some(text) => Success(text)
+        case None() => Failure[string](errors.New("no such file: " + path))
+    }
+
+// TestCLIReference checks docs/api/cli.md against galop: its options are
+// exactly those `galop -help` lists, and each is accepted; its deprecated
+// options are accepted; its grammar options, languages and flavors are
+// galop's; and the exit codes are as it says.
+func TestCLIReference(t T) T {
+    val root = repositoryRoot(".", 4)
+    val doc = root + "/docs/api/cli.md"
+    val text = osRead(doc)
+    if text.IsFailure() && os.Getenv("TEST_SRCDIR") == "" {
+        return t.Skip()
+    }
+    val blocks = checkedBlocks(doc, text.GetOrElse(""))
+    val options = tableOf(blocks, "flags").Map(_.Head())
+    val deprecated = tableOf(blocks, "deprecated-flags").Map(_.Head())
+    val names = options.Map((o) => strings.Fields(o)[0])
+    val t1 = EqMsg(t, names.Sorted().MkString(" "), usageOptions().Sorted().MkString(" "), "cli.md's options and galop -help's")
+    val t2 = options.AppendAll(deprecated).FoldLeft(t1, accepted)
+    val t3 = EqMsg(t2, deprecated.Filter((o) => usageOptions().Contains(o)).MkString(" "), "", "deprecated options galop -help lists")
+    val t4 = EqMsg(t3, tableOf(blocks, "grammar-options").Map(_.Head()).MkString(" "), tool.GrammarOptions.MkString(" "), "grammar options")
+    val languages = tableOf(blocks, "languages").Map((r) => r.Get(0) + ": " + strings.ReplaceAll(r.Get(1), " ", ""))
+    val t5 = EqMsg(t4, languages.MkString("; "), All("9.9.9").Map((l) => l.Language() + ": " + l.Flavors().MkString(",")).MkString("; "), "languages and flavors")
+    val files = grammarFiles(HashMapOf(
+        ("G.g4", "grammar G;\ns : ID EOF ;\nID : [a-z]+ ;\n"),
+        ("Bad.g4", "grammar Bad;\ns : t EOF ;\nID : [a-z]+ ;\n"),
+        ("Warn.g4", "grammar Warn;\ns : X EOF ;\nID : [a-z]+ ;\n"),
+    ))
+    val exits = ArrayOf("-version", "-help", "-check G.g4", "-check Warn.g4", "-check -Werror Warn.g4", "-check Bad.g4", "-bogus G.g4", "-check")
+        .Map((line) => s"$line => ${generate(files, ArrayOf(strings.Fields(line)...)).V1.ExitCode}")
+    Eq(t5, exits.MkString("; "), "-version => 0; -help => 0; -check G.g4 => 0; -check Warn.g4 => 0; -check -Werror Warn.g4 => 1; -check Bad.g4 => 1; -bogus G.g4 => 1; -check => 1")
+}
+
+// bazelGrammars are the grammars of TestBazelRuleCommandLines: a combined
+// grammar, a lexer grammar, and a parser grammar with its lexer's tokens
+// file beside it.
+val bazelGrammars = grammarFiles(HashMapOf(
+    ("Calc.g4", "grammar Calc;\ns : ID EOF ;\nID : [a-z]+ ;\n"),
+    ("CalcLexer.g4", "lexer grammar CalcLexer;\nID : [a-z]+ ;\n"),
+    ("CalcParser.g4", "parser grammar CalcParser;\noptions { tokenVocab = CalcLexer; }\ns : ID EOF ;\n"),
+    ("CalcLexer.tokens", "ID=1\n"),
+))
+
+// BazelCase is a run of galop as rules_gala's galop_parser makes it: the
+// grammar, the rule's flavor and its defines.
+struct BazelCase(File string, Flavor string, Defines Array[string] = EmptyArray[string]())
+
+// TestBazelRuleCommandLines runs galop with the command lines rules_gala's
+// galop_parser builds (docs/api/bazel.md) and checks that galop accepts them
+// and writes exactly the files the rule declares as its outputs (rules_gala's
+// galop_go_outputs).
+func TestBazelRuleCommandLines(t T) T = RunCases[BazelCase, string](t,
+    (sub, in, want) => {
+        val args = ArrayOf("-o", "out", "-Xexact-output-dir", "-Dlanguage=Go", "-Dflavor=" + in.Flavor, "-package", "calc")
+            .AppendAll(in.Defines).Append(in.File)
+        val (outcome, files) = generate(bazelGrammars, args)
+        Eq(sub, outcome.Stderr + files.Keys().Sorted().MkString(" "), want)
+    },
+    Case[BazelCase, string](Name = "combined, native", Input = BazelCase("Calc.g4", "native"), Expected = "calc_lexer.go calc_parser.go"),
+    Case[BazelCase, string](
+        Name = "combined, antlr, with the converter",
+        Input = BazelCase("Calc.g4", "antlr", ArrayOf("-DnativePackage=example.com/calc")),
+        Expected = "calc_galop_lexer.go calc_galop_native.go calc_galop_parser.go",
+    ),
+    Case[BazelCase, string](Name = "lexer grammar", Input = BazelCase("CalcLexer.g4", "native"), Expected = "calc_lexer.go"),
+    Case[BazelCase, string](Name = "lexer grammar, antlr", Input = BazelCase("CalcLexer.g4", "antlr"), Expected = "calc_galop_lexer.go"),
+    Case[BazelCase, string](Name = "parser grammar", Input = BazelCase("CalcParser.g4", "native"), Expected = "calc_parser.go"),
+    Case[BazelCase, string](Name = "parser grammar, antlr", Input = BazelCase("CalcParser.g4", "antlr"), Expected = "calc_galop_parser.go"),
+)
+

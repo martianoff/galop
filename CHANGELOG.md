@@ -5,6 +5,20 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Added:** an API reference, [docs/api](docs/api/README.md): the command
+  line (options, grammar options, languages and flavors, output, exit
+  codes), rules_gala's Bazel rules, and the generated API of each target and
+  flavor (entry points, token, tree and error types, getters, listener and
+  visitor, options, and how grammar code plugs in). `//targets:targets_test`
+  fails when a documented flag, grammar option, flavor or generated
+  declaration is renamed or removed, and a test per target
+  (`differential/{convert,python,typescript,java,rust}`) calls the
+  documented API on `Calc.g4`. A draft [stability policy](docs/STABILITY.md)
+  for 1.0, pending approval, says what will be stable, how deprecation
+  works, the toolchain floors and how differences from ANTLR are handled.
+- **Fixed:** the README said the Java native parser rejects code in parser
+  rules and the TypeScript `antlr` flavor's lexer does not run lexer code;
+  both do.
 - **Fixed:** a Rust parser module declared privately, as in a binary
   (`mod calc_parser;`), failed Clippy on lints Clippy skips on a library's
   exported API: a labeled rule's enum (`Stat::Stat`) met

@@ -1,0 +1,204 @@
+"""The Python target's API as docs/api/python.md documents it.
+
+It calls, on Calc.g4's parsers, every documented name of the native flavor's
+modules (calc_lexer, calc_parser) and the antlr flavor's CalcGalopParser on
+ANTLR's lexer, and fails when one is renamed or removed or stops doing what
+the reference says.
+"""
+
+import unittest
+
+import antlr4
+from antlr4.error.ErrorListener import ErrorListener
+
+import calc_lexer
+import calc_parser
+from CalcGalopParser import CalcGalopParser
+from CalcLexer import CalcLexer
+from CalcParser import CalcParser
+
+SRC = "x = 1; print x, 2;"
+
+
+class LexerTest(unittest.TestCase):
+    def test_lex(self):
+        ts = calc_lexer.lex(SRC)
+        self.assertIsInstance(ts, calc_lexer.Tokens)
+        self.assertEqual(len(ts), 10)
+        self.assertEqual(ts.types[-1], calc_lexer.EOF)
+        self.assertEqual((ts.starts[0], ts.ends[0], ts.lines[0], ts.columns[0]), (0, 1, 1, 0))
+        self.assertEqual(ts.src, SRC)
+        self.assertFalse(ts.stopped)
+        tok = ts.token(0)
+        self.assertIsInstance(tok, calc_lexer.Token)
+        self.assertEqual((tok.type, tok.start, tok.end, tok.line, tok.column), (calc_lexer.ID, 0, 1, 1, 0))
+        self.assertEqual(ts.text(0), "x")
+        # No channel of Calc.g4 holds tokens.
+        self.assertEqual((ts.hidden, ts.hidden_before(1)), ([], []))
+        self.assertEqual(calc_lexer.HiddenToken._fields, ("type", "start", "end", "line", "column", "channel", "next"))
+        _ = ts.hidden_text
+        self.assertEqual((calc_lexer.DEFAULT_CHANNEL, calc_lexer.HIDDEN_CHANNEL), (0, 1))
+        self.assertEqual(calc_lexer.token_name(calc_lexer.ID), "ID")
+        self.assertEqual(calc_lexer.token_name(calc_lexer.T__0), "'='")
+        self.assertEqual(calc_lexer.LITERAL_NAMES[calc_lexer.T__0], "'='")
+        self.assertEqual(calc_lexer.SYMBOLIC_NAMES[calc_lexer.ID], "ID")
+
+    def test_positions_and_errors(self):
+        at = calc_lexer.lex("y", line=3, column=7, mode=0)
+        self.assertEqual((at.lines[0], at.columns[0]), (3, 7))
+        bad = calc_lexer.lex("x = 1 # 2;")
+        self.assertEqual(len(bad.errors), 1)
+        err = bad.errors[0]
+        self.assertIsInstance(err, calc_lexer.LexError)
+        self.assertEqual((err.line, err.column, err.msg), (1, 6, "token recognition error at: '#'"))
+        self.assertEqual(str(err), "line 1:6 token recognition error at: '#'")
+        self.assertEqual(bad.error_at, [3])
+        stop = calc_lexer.lex("x = 1 # 2;", stop_at_error=True)
+        self.assertTrue(stop.stopped)
+        self.assertEqual(stop.types[-1], calc_lexer.EOF)
+        self.assertTrue(issubclass(calc_lexer.LexerModeError, Exception))
+
+
+class ParserTest(unittest.TestCase):
+    def test_tree(self):
+        prog = calc_parser.parse_prog(calc_lexer.lex(SRC))
+        self.assertIsInstance(prog, calc_parser.ProgNode)
+        self.assertIsInstance(prog, calc_parser.Node)
+        self.assertEqual((prog.rule, prog.rule_name, prog.alt), (calc_parser.RULE_prog, "prog", 0))
+        self.assertEqual(calc_parser.RULE_NAMES[calc_parser.RULE_stat], "stat")
+        # As in ANTLR, the root stops at the last token before EOF.
+        self.assertEqual((prog.start, prog.stop), (0, 8))
+        self.assertEqual(prog.child_count, 3)
+        self.assertEqual(len(prog.children), 3)
+        self.assertIs(prog.parent, None)
+        self.assertEqual(prog.get_text(), "x=1;printx,2;<EOF>")
+        self.assertEqual(
+            prog.to_string_tree(),
+            "(prog (stat x = (expr (term (factor (primary 1)))) ;) "
+            "(stat print (expr (term (factor (primary x)))) , (expr (term (factor (primary 2)))) ;) <EOF>)",
+        )
+        self.assertIsNotNone(prog.tree)
+        self.assertIsInstance(prog.index, int)
+        self.assertEqual(len(prog.stat()), 2)
+
+        assign = prog.stat(0)
+        self.assertIsInstance(assign, calc_parser.AssignNode)
+        self.assertIsInstance(assign, calc_parser.StatNode)
+        self.assertEqual(assign.alt, calc_parser.ALT_Assign)
+        self.assertEqual(calc_parser.ALT_NAMES[calc_parser.RULE_stat][assign.alt], "Assign")
+        self.assertIsInstance(calc_parser.LABEL_stat_target, int)
+        self.assertEqual(assign.get_child(0).get_text(), "x")
+        self.assertIs(prog.get_child(5), None)
+        self.assertEqual(assign.parent.index, prog.index)
+        target = assign.target
+        self.assertIsInstance(target, calc_parser.Terminal)
+        self.assertEqual((target.type, target.text, target.line, target.column), (calc_lexer.ID, "x", 1, 0))
+        self.assertEqual((target.index, target.is_error, target.to_string_tree()), (0, False, "x"))
+        self.assertEqual(assign.ID().get_text(), "x")
+        self.assertEqual(assign.value.get_text(), assign.expr().get_text())
+
+        print_ = prog.stat(1)
+        self.assertIsInstance(print_, calc_parser.PrintNode)
+        self.assertEqual([a.get_text() for a in print_.args], ["x", "2"])
+        self.assertEqual(print_.expr(1).get_text(), "2")
+        self.assertEqual(prog.EOF().get_text(), "<EOF>")
+
+        # A string is lexed first; one function per rule.
+        self.assertEqual(calc_parser.parse_stat("y = 2;").get_text(), "y=2;")
+
+    def test_errors_and_recovery(self):
+        tokens = calc_lexer.lex("x = ; print 1 # ;")
+        with self.assertRaises(calc_parser.ParseError) as caught:
+            calc_parser.parse_prog(tokens)
+        err = caught.exception
+        self.assertEqual((err.line, err.column), (1, 4))
+        self.assertEqual(err.msg, "mismatched input ';' expecting {'-', '(', ID, INT}")
+        self.assertEqual((err.token, err.kind), (2, calc_parser.INPUT_MISMATCH))
+        self.assertEqual(
+            (calc_parser.NO_VIABLE_ALT, calc_parser.INPUT_MISMATCH, calc_parser.FAILED_PREDICATE), (1, 2, 3)
+        )
+
+        root, errors = calc_parser.parse_prog_with_recovery(tokens)
+        self.assertEqual(len(root.stat()), 2)
+        self.assertEqual(errors[0].msg, err.msg)
+        e = errors[0]
+        self.assertGreaterEqual(e.node, 0)
+        self.assertEqual(len(e.expected), 4)
+        _ = (e.kids, e.read, e.start, e.lexed)
+        merged = calc_parser.merge_errors(tokens, root, errors)
+        self.assertEqual(
+            [str(m) for m in merged],
+            [
+                "line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}",
+                "line 1:14 token recognition error at: '#'",
+            ],
+        )
+
+    def test_listener_and_visitor(self):
+        prog = calc_parser.parse_prog("x = 1; y = 2; print x;")
+
+        class Targets(calc_parser.CalcListener):
+            def __init__(self):
+                self.targets, self.rules, self.terminals = [], 0, 0
+
+            def enterEveryRule(self, node):
+                self.rules += 1
+
+            def visitTerminal(self, node):
+                self.terminals += 1
+
+            def enterAssign(self, node):
+                self.targets.append(node.target.text)
+
+        listener = Targets()
+        calc_parser.walk(listener, prog)
+        self.assertEqual((listener.targets, listener.rules, listener.terminals), (["x", "y"], 16, 12))
+        _ = (calc_parser.CalcListener.exitEveryRule, calc_parser.CalcListener.visitErrorNode)
+        _ = (calc_parser.CalcListener.enterProg, calc_parser.CalcListener.exitProg)
+
+        class Printer(calc_parser.CalcVisitor):
+            def defaultResult(self):
+                return ""
+
+            def aggregateResult(self, aggregate, nextResult):
+                return aggregate + nextResult
+
+            def visitTerminal(self, node):
+                return ""
+
+            def visitAssign(self, node):
+                return node.target.text + ";"
+
+        self.assertEqual(Printer().visit(prog), "x;y;")
+        v = calc_parser.CalcVisitor()
+        _ = (v.visitChildren, v.visitErrorNode, v.shouldVisitNextChild, v.visitProg)
+
+
+class Errors(ErrorListener):
+    """Records the syntax errors a recognizer reports."""
+
+    def __init__(self):
+        self.msgs = []
+
+    def syntaxError(self, recognizer, offendingSymbol, line, column, msg, e):
+        self.msgs.append("line %d:%d %s" % (line, column, msg))
+
+
+class ANTLRFlavorTest(unittest.TestCase):
+    def test_parser(self):
+        tokens = antlr4.CommonTokenStream(CalcLexer(antlr4.InputStream("x = ; print 1;")))
+        parser = CalcGalopParser(tokens)
+        self.assertIsInstance(parser, CalcParser)
+        errors = Errors()
+        parser.removeErrorListeners()
+        parser.addErrorListener(errors)
+        ctx = parser.prog()
+        self.assertIsInstance(ctx, CalcParser.ProgContext)
+        self.assertEqual(errors.msgs, ["line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}"])
+        self.assertEqual(len(ctx.stat()), 2)
+        stat = CalcGalopParser(antlr4.CommonTokenStream(CalcLexer(antlr4.InputStream("y = 2;")))).stat()
+        self.assertIsInstance(stat, CalcParser.AssignContext)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -398,6 +398,11 @@ Tagged releases publish binaries for Linux, macOS and Windows.
 galop is used like ANTLR's `antlr4` tool: the same options, the same output
 layout, the same message format.
 
+The [API reference](docs/api/README.md) lists the command line, the Bazel
+rules and the generated API of each target and flavor, as tests check them;
+[STABILITY.md](docs/STABILITY.md) is the draft of what 1.0 will promise about
+them.
+
 ```sh
 galop -o gen -package parser Expr.g4      # generate Go code into gen/
 galop -depend -o gen Expr.g4              # list the files it would write
@@ -483,8 +488,6 @@ galop options:
   predicates, rule arguments, return values, locals, `@init`, `@after`)
   gets ANTLR's `<Grammar>Parser` and context classes too, and runs the
   code as ANTLR's TypeScript target does ([below](#code-in-parser-rules)).
-  Its `antlr` flavor's lexer does not read lexer actions or predicates
-  yet.
   `-Dflavor=antlr` writes
   `<grammar>GalopLexer.ts`, a subclass of the `antlr4` runtime's `Lexer`
   that stands in for ANTLR's generated lexer, and `<grammar>GalopParser.ts`,
@@ -508,8 +511,10 @@ galop options:
   ANTLR's getters, a listener and, with `-visitor`, a visitor. Any number of
   threads may lex and parse at once. Both compile with
   `javac -Xlint:all -Werror` for Java 11 and later. The lexer runs the
-  grammar's lexer actions and predicates and extends its `superClass`; code
-  in parser rules is an error (see [design](docs/DESIGN.md#the-java-target)).
+  grammar's lexer actions and predicates and extends its `superClass`, and
+  the parser runs code in parser rules as ANTLR's Java target does
+  ([below](#code-in-parser-rules); see
+  [design](docs/DESIGN.md#the-java-target)).
   `-Dflavor=antlr` writes `<base>GalopLexer.java` and `<base>GalopParser.java`
   (`CalcGalopLexer`, `CalcGalopParser`), subclasses of ANTLR's Java
   runtime's `Lexer` and `Parser` that stand in for the classes ANTLR
