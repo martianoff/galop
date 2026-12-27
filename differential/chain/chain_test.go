@@ -10,14 +10,14 @@ import (
 
 // fresh empties the process's prediction caches.
 func fresh() {
-	ChainGalopDFA.mu.Lock()
-	ChainGalopDFA.gen.Store(ChainGalopNewDFAGen())
-	ChainGalopDFA.peak, ChainGalopDFA.resets = 0, 0
-	ChainGalopDFA.mu.Unlock()
-	ChainGalopFullReset()
-	ChainGalopFull.mu.Lock()
-	ChainGalopFull.peak, ChainGalopFull.resets = 0, 0
-	ChainGalopFull.mu.Unlock()
+	chainGalopDFA.mu.Lock()
+	chainGalopDFA.gen.Store(chainGalopNewDFAGen())
+	chainGalopDFA.peak, chainGalopDFA.resets = 0, 0
+	chainGalopDFA.mu.Unlock()
+	chainGalopFullReset()
+	chainGalopFull.mu.Lock()
+	chainGalopFull.peak, chainGalopFull.resets = 0, 0
+	chainGalopFull.mu.Unlock()
 }
 
 // trees parses srcs with galop and returns each tree as ANTLR prints it.
@@ -51,7 +51,7 @@ func TestInputParsesAsANTLR(t *testing.T) {
 
 // live counts the contexts of pool that the configurations of states reach,
 // their parents included, and the stacks' contexts outer.
-func live(pool *ChainGalopCtxPool, states map[string]*ChainGalopDFAState, outer []int32) int {
+func live(pool *chainGalopCtxPool, states map[string]*chainGalopDFAState, outer []int32) int {
 	seen := make([]bool, len(pool.kind))
 	var stack []int32
 	mark := func(c int32) {
@@ -92,11 +92,11 @@ func TestCachesKeepOnlyTheirStatesContexts(t *testing.T) {
 	if c.SLLResets > 0 || c.FullResets > 0 {
 		t.Errorf("the caches started over (SLL %d times, full-context %d times)", c.SLLResets, c.FullResets)
 	}
-	sll := ChainGalopDFA.gen.Load()
+	sll := chainGalopDFA.gen.Load()
 	if n := live(&sll.pr.pool, sll.states, nil); n != c.SLLContexts {
 		t.Errorf("the SLL DFA's states hold %d of its %d contexts", n, c.SLLContexts)
 	}
-	full := ChainGalopFull.gen.Load()
+	full := chainGalopFull.gen.Load()
 	var outer []int32
 	for _, e := range full.startList {
 		outer = append(outer, e.outer)
@@ -115,11 +115,11 @@ func TestBoundedCachesGiveTheSameTrees(t *testing.T) {
 	srcs := Input(Files, Statements)
 	want := trees(t, srcs)
 	defer func(sll, full int) {
-		ChainGalopDFAMaxContexts, ChainGalopFullMaxContexts = sll, full
+		chainGalopDFAMaxContexts, chainGalopFullMaxContexts = sll, full
 		fresh()
-	}(ChainGalopDFAMaxContexts, ChainGalopFullMaxContexts)
+	}(chainGalopDFAMaxContexts, chainGalopFullMaxContexts)
 	const bound = 1 << 12
-	ChainGalopDFAMaxContexts, ChainGalopFullMaxContexts = bound, bound
+	chainGalopDFAMaxContexts, chainGalopFullMaxContexts = bound, bound
 	fresh()
 	got := trees(t, srcs)
 	for i := range srcs {

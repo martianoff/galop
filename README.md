@@ -709,6 +709,7 @@ With the `native` flavor, for `Expr.g4` in package `parser`:
 ```go
 toks := parser.ExprLex(src)          // tokens; toks.Hidden holds the comments
 prog, err := parser.ParseProg(toks)  // a *parser.ExprSyntaxError with line and column
+// or parser.ParseProgString(src), which lexes src first
 for _, st := range prog.AllStat() {  // ANTLR's accessors, on typed handles
 	if a, ok := st.AsAssign(); ok {  // a labeled alternative
 		fmt.Println(a.ID().GetText(), a.Start().Line, a.Expr().GetText())
@@ -741,6 +742,10 @@ input without errors it is `Parse<Rule>` (see
 prog, errs := parser.ParseProgWithRecovery(toks) // errs: []parser.ExprParseError
 for _, e := range errs {
 	fmt.Println(e.Line, e.Column, e.Msg)
+}
+// The lexer's errors and the parser's, in the order ANTLR reports them:
+for _, e := range parser.ExprMergeErrors(toks, prog.Ref(), errs) {
+	fmt.Println(e.Error()) // "line 1:4 ..."
 }
 ```
 
@@ -823,7 +828,9 @@ To parse text cut from a larger file, such as an expression inside a string,
 start the lexer at the text's position so tokens and errors report positions in
 the enclosing file. The native flavor has `ExprLexAt(src, line, column)`, and
 `ExprLexStopAtError(src, line, column)` for a caller that needs only the first
-token recognition error: it stops there instead of lexing the rest. Where a
+token recognition error: it stops there instead of lexing the rest;
+`ExprLexWith(src, line, column, mode, stopAtError)` also starts in a lexer
+mode (`ExprDefaultMode`, or `ExprMode<NAME>` per mode). Where a
 token's `popMode` finds no saved mode, ANTLR's lexer panics; the native lexer
 ends lexing with a located error instead (`Tokens.Stopped`). The
 antlr flavor's lexer counts from its `Interpreter`'s `Line` and

@@ -22,7 +22,7 @@ X : 'x' ; Y : 'y' ;
 func TestGoTargetGeneratesLeftRecursion(t T) T =
     generate("grammar L;\ns : e EOF ;\ne : e '+' e | X ;\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()) match {
         case Left(errs) => t.Error(s"the rewritten rule was rejected: ${errs.MkString(", ")}")
-        case Right(files) => IsTrue(t, files.Exists((f) => strings.Contains(f.Content, "func (p *LGalopParser) ruleE(_p int32) int32 {")))
+        case Right(files) => IsTrue(t, files.Exists((f) => strings.Contains(f.Content, "func (p *lGalopParser) ruleE(_p int32) int32 {")))
     }
 
 func TestRepairInANTLRFlavor(t T) T {
@@ -49,17 +49,17 @@ func TestRepairInANTLRFlavor(t T) T {
 func TestRepairInNativeFlavor(t T) T {
     val code = nativeFiles(adaptiveGrammar).Get("a_parser.go").GetOrElse("")
     val expected = ArrayOf(
-        "t, root, err := AGalopRun(ts, (*AGalopParser).ruleS, 0, true)",
-        "t, root, err := AGalopRun(ts, (*AGalopParser).ruleR, 2, false)",
+        "t, root, err := aGalopRun(ts, (*aGalopParser).ruleS, 0, true)",
+        "t, root, err := aGalopRun(ts, (*aGalopParser).ruleR, 2, false)",
         // The exported entry point takes no repair flag and does not repair.
-        "func AGalopParse(ts *ATokens, rule int) (*ATree, int32, error) {",
-        "return AGalopRun(ts, AGalopRuleFuncs[rule], AGalopRuleStartState[rule], false)",
-        "var AGalopRuleFuncs = []func(*AGalopParser) int32{\n\t(*AGalopParser).ruleS,",
+        "func aGalopParse(ts *ATokens, rule int) (*ATree, int32, error) {",
+        "return aGalopRun(ts, aGalopRuleFuncs[rule], aGalopRuleStartState[rule], false)",
+        "var aGalopRuleFuncs = []func(*aGalopParser) int32{\n\t(*aGalopParser).ruleS,",
         "root, err = p.llParse(rule, repair, err)",
-        "func (p *AGalopParser) llParse(rule func(*AGalopParser) int32, repair bool, sllErr error) (int32, error)",
+        "func (p *aGalopParser) llParse(rule func(*aGalopParser) int32, repair bool, sllErr error) (int32, error)",
         "return -1, dead.err",
         "se, ok := e.(*ASyntaxError)",
-        "func AGalopFullStart(d int, stack []int32, prec int32, p *AGalopParser, answers []int8) (*AGalopFullGen, *AGalopDFAState) {",
+        "func aGalopFullStart(d int, stack []int32, prec int32, p *aGalopParser, answers []int8) (*aGalopFullGen, *aGalopDFAState) {",
     )
     val t1 = expected.FoldLeft(t, (acc, s) => IsTrue(acc, strings.Contains(code, s)))
     IsFalse(t1, strings.Contains(code, "@"))
@@ -98,6 +98,8 @@ func TestErrorReplayInBothFlavors(t T) T {
     // parse from the entry rule's start state, with the generated tables.
     val native = nativeFiles(adaptiveGrammar).Get("a_parser.go").GetOrElse("")
     val antlr = parserOf(generate(adaptiveGrammar, antlrDefines))
+    // The code is the same, under the antlr flavor's exported prefix AGalop
+    // and the native flavor's unexported aGalop.
     val shared = ArrayOf(
         "err = p.antlrError(start, err)",
         "func (e *AGalopEmu) run(s int32) *AGalopEmuError {",
@@ -105,7 +107,8 @@ func TestErrorReplayInBothFlavors(t T) T {
         "var AGalopTokenDisplay = []string{",
         "\"<INVALID>\", \"'('\", \"')'\", \"'x'\", \"'y'\",",
     )
-    val t1 = shared.FoldLeft(t, (acc, s) => IsTrue(IsTrue(acc, strings.Contains(native, s)), strings.Contains(antlr, s)))
+    val t1 = shared.FoldLeft(t, (acc, s) =>
+        IsTrue(IsTrue(acc, strings.Contains(native, strings.ReplaceAll(s, "AGalop", "aGalop"))), strings.Contains(antlr, s)))
     // gofmt aligns the field with its neighbours, which differ between the flavors.
     val t2 = IsTrue(IsTrue(t1, strings.Contains(native, "\tllBad   bool\n")), strings.Contains(antlr, "\tllBad bool\n"))
     val t3 = IsTrue(t2, strings.Contains(native, "return &ASyntaxError{Line: int(t.Line), Column: int(t.Column), Msg: msg}"))

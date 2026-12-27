@@ -62,6 +62,18 @@ func TestLexer(t *testing.T) {
 	if !stop.Stopped || len(stop.Tokens) != 4 || stop.Tokens[3].Type != calc.CalcEOF {
 		t.Fatalf("CalcLexStopAtError: %v", stop.Tokens)
 	}
+	// Calc.g4 has the default mode alone; CalcLexWith from it is CalcLexAt,
+	// or CalcLexStopAtError with stopAtError.
+	if calc.CalcDefaultMode != 0 {
+		t.Fatal("CalcDefaultMode")
+	}
+	with := calc.CalcLexWith("y", 3, 7, calc.CalcDefaultMode, false)
+	if len(with.Tokens) != 2 || with.Tokens[0] != at.Tokens[0] {
+		t.Fatalf("CalcLexWith: %+v", with.Tokens)
+	}
+	if w := calc.CalcLexWith("x = 1 # 2;", 1, 0, calc.CalcDefaultMode, true); !w.Stopped || len(w.Tokens) != 4 {
+		t.Fatalf("CalcLexWith, stopping at an error: %v", w.Tokens)
+	}
 }
 
 func TestParser(t *testing.T) {
@@ -159,6 +171,57 @@ func TestErrorsAndRecovery(t *testing.T) {
 	if root.ToStringTree() != prog.ToStringTree() || len(errs2) != 1 {
 		t.Fatal("CalcParseWithRecovery")
 	}
+}
+
+func TestStringEntriesAndMergedErrors(t *testing.T) {
+	// The string entry points lex with CalcLex, then parse.
+	prog, err := calc.ParseProgString(src)
+	if err != nil || prog.ToStringTree() != mustParse(t, src).ToStringTree() {
+		t.Fatalf("ParseProgString: %v", err)
+	}
+	if _, err := calc.ParseProgString("x = ; print 1;"); err == nil || err.Error() != "line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}" {
+		t.Fatalf("ParseProgString: %v", err)
+	}
+	if st, err := calc.ParseStatString("y = 2;"); err != nil || st.GetText() != "y=2;" {
+		t.Fatal("ParseStatString")
+	}
+
+	// A token recognition error ('#'), then a syntax error: ANTLR reports
+	// them in that order. The recovering parse returns the syntax error; the
+	// lexer's are in the tokens, and CalcMergeErrors puts them in order.
+	const bad = "x = # ; print 1; y = 2; #"
+	ts := calc.CalcLex(bad)
+	rprog, errs := calc.ParseProgWithRecovery(ts)
+	sprog, serrs := calc.ParseProgStringWithRecovery(bad)
+	if len(errs) != 1 || len(serrs) != 1 || serrs[0].Msg != errs[0].Msg || sprog.ToStringTree() != rprog.ToStringTree() {
+		t.Fatalf("ParseProgStringWithRecovery: %v, want %v", serrs, errs)
+	}
+	if len(sprog.Tree().Errors) != 2 {
+		t.Fatalf("the lexer's errors in the tree's tokens: %v", sprog.Tree().Errors)
+	}
+	var merged []calc.CalcSyntaxError = calc.CalcMergeErrors(ts, rprog.Ref(), errs)
+	var got []string
+	for _, e := range merged {
+		got = append(got, e.Error())
+	}
+	want := []string{
+		"line 1:4 token recognition error at: '#'",
+		"line 1:6 mismatched input ';' expecting {'-', '(', ID, INT}",
+		"line 1:24 token recognition error at: '#'",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("CalcMergeErrors:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// mustParse parses s as prog.
+func mustParse(t *testing.T, s string) calc.ProgNode {
+	t.Helper()
+	prog, err := calc.ParseProg(calc.CalcLex(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prog
 }
 
 // listener counts the assignments it enters.

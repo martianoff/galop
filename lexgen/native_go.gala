@@ -23,14 +23,24 @@ val nativeNames = ArrayOf(
     "EOF", "Token", "Tokens", "HiddenToken", "SyntaxError", "TokenName", "Lex", "LexAt",
     "LiteralNames", "SymbolicNames", "DefaultChannel", "HiddenChannel", "RuleNames", "AltNames",
     "Tree", "NodeData", "NodeRef", "Terminal", "Child", "TokenLabel", "EscapeWhitespace",
-    "Lexer", "CharStream", "LexStopAtError",
+    "Lexer", "CharStream", "LexStopAtError", "LexWith", "DefaultMode", "MergeErrors",
 )
 
 // NativeTokenName is token name's constant in the native flavor, after the
 // prefix: the name, escaped if the runtime declares it (see nativeNames) or
-// if it could clash with a channel or rule constant.
+// if it could clash with a channel, mode or rule constant.
 func NativeTokenName(name string) string =
-    if (nativeNames.Contains(name) || gostrings.HasPrefix(name, "Channel") || gostrings.HasPrefix(name, "RULE_")) name + "_" else name
+    if (nativeNames.Contains(name) || gostrings.HasPrefix(name, "Channel") || gostrings.HasPrefix(name, "Mode") ||
+        gostrings.HasPrefix(name, "RULE_")) name + "_" else name
+
+// NativeModeConstants are the constants of a native lexer's modes, after the
+// prefix exported: DefaultMode for the default mode, and Mode<name> for each
+// other mode, numbered as ANTLR numbers them.
+func NativeModeConstants(modes Array[string], exported string) string =
+    s"// ${exported}DefaultMode and the constants below are the lexer's modes, numbered as\n" +
+        s"// ANTLR numbers them, for ${exported}LexWith.\n" +
+        GoConstBlock(ArrayOf(ConstLine(exported + "DefaultMode", "0", ""))
+            .AppendAll(modes.ZipWithIndex().Drop(1).Map((mi) => ConstLine(s"${exported}Mode${mi.V1}", strconv.Itoa(mi.V2), "")))) + "\n"
 
 // NativeTokenRuntime renders the token runtime of vocab, with the grammar's
 // `channels {}` names, for the grammar named grammar; exported is the prefix
@@ -102,7 +112,7 @@ type @X@Token struct {
 // UTF-8, each byte that is not part of a valid encoding is U+FFFD, as ANTLR's
 // input stream reads it. The input's own
 // bytes are src[t.Start:t.End]. Text checks the text on every call; for the
-// tokens of an @X@Tokens, @X@Tokens.Text and @X@Tokens.HiddenText do not.
+// tokens of a lexed input, @X@Tokens.Text and @X@Tokens.HiddenText do not.
 func (t @X@Token) Text(src string) string {
 	if t.Type == @X@EOF && t.Start == t.End {
 		return "<EOF>"
@@ -158,6 +168,7 @@ type @X@SyntaxError struct {
 	Msg          string
 }
 
+// Error is the error as ANTLR's error listener prints it: "line L:C msg".
 func (e *@X@SyntaxError) Error() string {
 	return "line " + strconv.Itoa(e.Line) + ":" + strconv.Itoa(e.Column) + " " + e.Msg
 }
@@ -290,17 +301,28 @@ func @X@Lex(src string) *@X@Tokens { return @X@LexAt(src, 1, 0) }
 //
 // Matching runs a DFA computed when the code was generated (@STATS@).
 // Its tables are immutable, so lexing on many goroutines at once is safe.
-func @X@LexAt(src string, line, column int) *@X@Tokens { return @P@LexAt(src, line, column, false) }
+func @X@LexAt(src string, line, column int) *@X@Tokens { return @P@LexAt(src, line, column, 0, false) }
 
 // @X@LexStopAtError lexes src as @X@LexAt does, but stops at the first token
 // recognition error: Tokens are those before it, then EOF where it starts,
 // Errors holds that error alone, and Stopped is set. For a caller that needs
 // only the first error, it skips the work of lexing a long invalid input.
-func @X@LexStopAtError(src string, line, column int) *@X@Tokens { return @P@LexAt(src, line, column, true) }
+func @X@LexStopAtError(src string, line, column int) *@X@Tokens { return @P@LexAt(src, line, column, 0, true) }
 
-// @P@LexAt lexes src into new tokens, stopping at the first token recognition
-// error when stopAtError is set.
-func @P@LexAt(src string, line, column int, stopAtError bool) *@X@Tokens {
+// @X@LexWith lexes src as @X@LexAt does, starting in lexer mode mode (one of
+// the mode constants, @X@DefaultMode for the default mode), and, with
+// stopAtError, stops at the first token recognition error as
+// @X@LexStopAtError does. It panics for a mode the lexer does not have.
+func @X@LexWith(src string, line, column, mode int, stopAtError bool) *@X@Tokens {
+	if mode < 0 || mode >= len(@P@ModeStart) {
+		panic("@X@LexWith: no lexer mode " + strconv.Itoa(mode))
+	}
+	return @P@LexAt(src, line, column, mode, stopAtError)
+}
+
+// @P@LexAt lexes src into new tokens from lexer mode mode, stopping at the
+// first token recognition error when stopAtError is set.
+func @P@LexAt(src string, line, column, mode int, stopAtError bool) *@X@Tokens {
 	// The tokens are collected in an array kept for the next lexing and
 	// copied out at exactly their number: sized up front at a token per four
 	// bytes, a short input with short tokens outgrew the array and allocated
@@ -310,7 +332,7 @@ func @P@LexAt(src string, line, column int, stopAtError bool) *@X@Tokens {
 		*buf = make([]@X@Token, 0, len(src)/4+1)
 	}
 	ts := &@X@Tokens{Src: src, Tokens: (*buf)[:0]}
-	@P@Lex(ts, line, column, stopAtError)
+	@P@Lex(ts, line, column, mode, stopAtError)
 	*buf = ts.Tokens[:0]
 	ts.Tokens = slices.Clone(ts.Tokens)
 	@P@Scratch.Put(buf)
@@ -320,17 +342,16 @@ func @P@LexAt(src string, line, column int, stopAtError bool) *@X@Tokens {
 // @P@Scratch holds the arrays @X@LexAt collects tokens in.
 var @P@Scratch = sync.Pool{New: func() any { return new([]@X@Token) }}
 
-// @P@Lex lexes ts.Src into ts, as @X@LexAt describes, stopping at the first
-// token recognition error when stopAtError is set.
-func @P@Lex(ts *@X@Tokens, line, column int, stopAtError bool) {
+// @P@Lex lexes ts.Src into ts from lexer mode mode, as @X@LexAt describes,
+// stopping at the first token recognition error when stopAtError is set.
+func @P@Lex(ts *@X@Tokens, line, column, mode int, stopAtError bool) {
 	src := ts.Src
 	at := @P@Pos{line: line, colBase: -column}
 	var m @P@Result
 	// Every byte of src is read by some match, so the matches tell whether
 	// src is valid UTF-8 at no extra pass.
 	invalid := false
-	// The lexer mode, and the modes pushMode saved.
-	mode := 0
+	// The modes pushMode saved.
 	var saved []int
 	for at.off < len(src) {
 		start := at

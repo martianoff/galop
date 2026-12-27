@@ -17,11 +17,13 @@ and `prog`, `stat`, `Assign`, ... with its rules and labeled alternatives.
 Files: `calc_lexer.go` (a lexer grammar: `<name>_lexer.go`, with a trailing
 `Lexer` dropped from the name) and `calc_parser.go` (a parser grammar:
 `<name>_parser.go`, with a trailing `Parser` dropped), in the package
-`-package` names (`parser` by default). No dependency but the standard library.
+`-package` names (`parser` by default). No dependency but the standard library;
+the code needs Go 1.21 or later (it uses the `min` and `max` builtins).
 
 Every exported name starts with the grammar's name (`Calc`), except the node
 types (`ProgNode`, `AssignNode`) and the entry functions (`ParseProg`), so two
-grammars can share a package only if their rules and labels do not clash.
+grammars can share a package only if their rules and labels do not clash. The
+code's internals are unexported (`calcGalop...`, `galopCalcLexer...`).
 
 ### Lexer
 
@@ -30,12 +32,14 @@ grammars can share a package only if their rules and labels do not clash.
 | `CalcLex(src)` | Lexes the whole input. Never fails: token recognition errors are recorded in `Errors`, as ANTLR's lexer reports them, and lexing goes on. |
 | `CalcLexAt(src, line, column)` | Lexes text cut from a larger input, counting lines from `line` and the first line's columns from `column`. |
 | `CalcLexStopAtError(src, line, column)` | Stops at the first token recognition error: the tokens before it, then EOF, with `Stopped` set. |
+| `CalcLexWith(src, line, column, mode, stopAtError)` | Lexes from lexer mode `mode` (a mode constant), counting from `line` and `column`; with `stopAtError` it stops as `CalcLexStopAtError` does. It panics for a mode the lexer does not have. |
 | `CalcTokens` | The result: `Src`, `Tokens` (the default channel's tokens, ending with EOF), `Hidden` (the other channels' tokens), `Errors`, `ErrorAt`, `Stopped`. A `popMode` with no saved mode ends lexing with a located error and `Stopped` set, where ANTLR's lexer panics. |
 | `CalcToken` | `Type`, `Start`, `End` (byte offsets into `Src`), `Line` (from 1), `Column` (code points, from 0). `Text(src)` is its text as ANTLR gives it. |
 | `CalcHiddenToken` | A `CalcToken` with its `Channel` and `Next`, the index of the first default-channel token after it. |
 | `CalcSyntaxError` | `Line`, `Column`, `Msg`; `Error()` is ANTLR's `line L:C msg`. |
 | `CalcEOF`, `CalcT__0`, `CalcID`, ... | The token types, numbered as ANTLR numbers them. |
-| `CalcDefaultChannel`, `CalcHiddenChannel`, and `CalcChannelNOTES` per `channels {}` name | The channels. The native lexer always starts in the default mode, and has no mode constants. |
+| `CalcDefaultChannel`, `CalcHiddenChannel`, and `CalcChannelNOTES` per `channels {}` name | The channels. |
+| `CalcDefaultMode`, and `CalcModeISLAND` per `mode` | The lexer modes, numbered as ANTLR numbers them (`CalcDefaultMode` is 0). A token whose name starts with `Mode` or `Channel`, or is one of the lexer's own names (`DefaultMode`, `Tokens`), gets a trailing underscore (`CalcModeX_`). |
 | `CalcLiteralNames`, `CalcSymbolicNames`, `CalcTokenName(t)` | Token names as ANTLR lists them and names them in messages. |
 
 <!-- api-check: -visitor -package calc differential/convert/grammars/Calc.g4 => calc_lexer.go -->
@@ -70,9 +74,21 @@ ErrorAt []int32
 func (ts *CalcTokens) Text(i int) string
 func (ts *CalcTokens) HiddenText(i int) string
 func (ts *CalcTokens) HiddenBefore(i int) []CalcHiddenToken
+CalcDefaultMode = 0
 func CalcLex(src string) *CalcTokens
 func CalcLexAt(src string, line, column int) *CalcTokens
 func CalcLexStopAtError(src string, line, column int) *CalcTokens
+func CalcLexWith(src string, line, column, mode int, stopAtError bool) *CalcTokens
+```
+
+A lexer with modes, [`Modes.g4`](../../differential/modes/Modes.g4) (`mode TAG;`, ...):
+
+<!-- api-check: -package modes differential/modes/Modes.g4 => modes_lexer.go -->
+```go
+ModesDefaultMode = 0
+ModesModeTAG = 1
+ModesModeVALUE = 2
+func ModesLexWith(src string, line, column, mode int, stopAtError bool) *ModesTokens
 ```
 
 ### Parser
@@ -81,7 +97,9 @@ func CalcLexStopAtError(src string, line, column int) *CalcTokens
 |---|---|
 | `ParseProg(ts)` | Parses as rule `prog`: the tree's root, or the first syntax error ANTLR reports (a `*CalcSyntaxError`) and no tree. One function per rule. |
 | `ParseProgWithRecovery(ts)` | Recovers as ANTLR's default error strategy does: the tree ANTLR's recovery builds, with its error tokens and the tokens it made up (`<missing ';'>`), and every syntax error ANTLR reports, in order. Without a syntax error it is `ParseProg`'s tree. |
+| `ParseProgString(src)`, `ParseProgStringWithRecovery(src)` | Lex `src` with `CalcLex` and parse its tokens as `ParseProg` and `ParseProgWithRecovery` do. The lexer's errors are not among the returned errors: they are the root's `Tree().Errors` (see `CalcMergeErrors`). A parser grammar whose tokens come from no `tokenVocab` lexer has no lexer to call, and no string functions. |
 | `CalcParseWithRecovery(ts, rule)` | The same, for the rule with index `rule`. |
+| `CalcMergeErrors(ts, root, errs)` | The lexer's errors (`ts.Errors`) and those of a recovering parse that returned `root` and `errs`, in the order ANTLR reports them, as `CalcSyntaxError`s. |
 | `CalcParseError` | An error of a recovering parse: a `CalcSyntaxError`, with `Token`, `Node`, `Kids`, `Read` (how far ANTLR's parse had read; with `CalcTokens.ErrorAt` it places the lexer's errors among the syntax errors) and `Expected` (ANTLR's `GetExpectedTokens()`). See [DESIGN.md](../DESIGN.md#recovering-from-syntax-errors-as-antlr-does). |
 | `CalcRULE_prog`, ..., `CalcRuleNames`, `CalcAltNames` | Rule indexes and names, and each rule's labeled alternatives. |
 
@@ -186,6 +204,8 @@ func CalcWalk(n CalcNodeRef, l CalcListener)
 func ParseProg(ts *CalcTokens) (ProgNode, error)
 func ParseProgWithRecovery(ts *CalcTokens) (ProgNode, []CalcParseError)
 func ParseStat(ts *CalcTokens) (StatNode, error)
+func ParseProgString(src string) (ProgNode, error)
+func ParseProgStringWithRecovery(src string) (ProgNode, []CalcParseError)
 type CalcParseError struct
 CalcSyntaxError
 Token int
@@ -194,6 +214,7 @@ Kids int
 Read int
 Expected []int32
 func CalcParseWithRecovery(ts *CalcTokens, rule int) (CalcNodeRef, []CalcParseError)
+func CalcMergeErrors(ts *CalcTokens, root CalcNodeRef, errs []CalcParseError) []CalcSyntaxError
 ```
 
 ### Listener and visitor
@@ -220,7 +241,7 @@ ANTLR's generated code from ANTLR 4.13.0 or later.
 | `NewCalcGalopLexer(input antlr.CharStream)` | Stands in for `NewCalcLexer`: an `antlr.Lexer` with ANTLR's tokens and errors. |
 | `NewCalcGalopParser(input antlr.TokenStream)` | Stands in for `NewCalcParser`; `*CalcGalopParser` embeds ANTLR's `*CalcParser`, so error listeners and the rest of ANTLR's parser API work as before. |
 | `p.Prog()` | ANTLR's rule method: ANTLR's context (`IProgContext`), error-recovered as ANTLR recovers, every error reported to the error listeners. |
-| `p.ParseProg()` | The first syntax error and no tree, calling no listener (a `*CalcGalopSyntaxError`). |
+| `p.ParseProg()` | The first-error entry, one method per rule: parses as rule `prog` and returns ANTLR's context, or the first syntax error ANTLR reports (a `*CalcGalopSyntaxError`) and no tree, calling no error listener. It is the native flavor's `ParseProg` on ANTLR's tokens and contexts. |
 | `CalcToNative(root, stream, src)`, `CalcToNativeContexts(root, stream, src)` | With `-DnativePackage=<import path>`, in `calc_galop_native.go`: convert any tree of ANTLR's context types to the native tree of that package. See [DESIGN.md](../DESIGN.md#from-antlrs-tree-to-the-native-tree). |
 
 The contexts, listener and visitor are ANTLR's own. What differs from
@@ -307,9 +328,8 @@ func ParseProgWithRecovery(ts *AttrsTokens, depth int) (ProgNode, []AttrsParseEr
 
 ## Not part of the API
 
-Exported names that contain `Galop` after the grammar's name (`CalcGalopParse`,
-`CalcGalopParsers`, `CalcGalopCtxPool`, the tables `CalcGalopStateRule`, ...)
-other than those listed above, the fields of `CalcTree` and `CalcNodeData`,
-and the unexported names are internal: they may change in any release. In the
-native flavor `CalcGalopParser` is internal too (it is the antlr flavor's
-public parser type).
+The unexported names (the native flavor's `calcGalopParse`, `calcGalopParser`,
+the tables `calcGalopStateRule`, ...), the antlr flavor's exported names that
+contain `Galop` after the grammar's name (`CalcGalopCtxPool`, the tables
+`CalcGalopStateRule`, ...) other than those listed above, and the fields of
+`CalcTree` and `CalcNodeData` are internal: they may change in any release.

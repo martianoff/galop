@@ -9,7 +9,7 @@ const (
 )
 
 // Stats is the work one parse did, as the generated parser counts it.
-type Stats = ChainGalopStats
+type Stats = chainGalopStats
 
 // Parse lexes and parses src as prog, as ParseProg does, and reports the
 // parse's work.
@@ -18,9 +18,9 @@ func Parse(src string) (Stats, error) {
 	if len(ts.Errors) > 0 {
 		return Stats{}, &ts.Errors[0]
 	}
-	p := newChainGalopParser(ts)
+	p := newchainGalopParser(ts)
 	rule := ChainRULE_prog
-	_, _, err := p.run(ChainGalopRuleFuncs[rule], ChainGalopRuleStartState[rule], ChainGalopRuleRepairs[rule])
+	_, _, err := p.run(chainGalopRuleFuncs[rule], chainGalopRuleStartState[rule], chainGalopRuleRepairs[rule])
 	return p.stats, err
 }
 
@@ -35,13 +35,13 @@ type Caches struct {
 // CachesNow reports the prediction caches.
 func CachesNow() Caches {
 	var c Caches
-	c.SLLStates, _, c.SLLResets = ChainGalopDFAStats()
-	c.FullStates, _, c.FullResets = ChainGalopFullStats()
-	ChainGalopDFA.mu.Lock()
-	c.SLLContexts = len(ChainGalopDFA.gen.Load().pr.pool.kind)
-	ChainGalopDFA.mu.Unlock()
-	ChainGalopFull.mu.RLock()
-	c.FullContexts = len(ChainGalopFull.gen.Load().pr.pool.kind)
-	ChainGalopFull.mu.RUnlock()
+	c.SLLStates, _, c.SLLResets = chainGalopDFAStats()
+	c.FullStates, _, c.FullResets = chainGalopFullStats()
+	chainGalopDFA.mu.Lock()
+	c.SLLContexts = len(chainGalopDFA.gen.Load().pr.pool.kind)
+	chainGalopDFA.mu.Unlock()
+	chainGalopFull.mu.RLock()
+	c.FullContexts = len(chainGalopFull.gen.Load().pr.pool.kind)
+	chainGalopFull.mu.RUnlock()
 	return c
 }

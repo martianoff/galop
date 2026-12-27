@@ -115,8 +115,11 @@ func lex(l antlr.Lexer) (tokens, errors []string) {
 
 // native is the native lexer's tokens in input order, every channel, as
 // type, channel, line, column and text, and its errors.
-func native(src string) (tokens, errors []string) {
-	ts := mn.ModesLex(src)
+func native(src string) (tokens, errors []string) { return nativeFrom(src, mn.ModesDefaultMode) }
+
+// nativeFrom is native, lexing from lexer mode mode.
+func nativeFrom(src string, mode int) (tokens, errors []string) {
+	ts := mn.ModesLexWith(src, 1, 0, mode, false)
 	h := 0
 	for i, t := range ts.Tokens {
 		for ; h < len(ts.Hidden) && int(ts.Hidden[h].Next) == i; h++ {
@@ -168,4 +171,50 @@ func TestLexersMatchANTLR(t *testing.T) {
 	if withErrors < len(ins)/10 {
 		t.Errorf("only %d of %d inputs have token recognition errors", withErrors, len(ins))
 	}
+}
+
+// TestLexWithMode lexes every input from each of Modes.g4's modes with
+// ModesLexWith, as ANTLR's lexer does after SetMode. Started in a mode other
+// than the default, a popMode can find no saved mode, where the native lexer
+// stops with an error and ANTLR's does not (see ModesTokens.Stopped); those
+// inputs are not compared.
+func TestLexWithMode(t *testing.T) {
+	modes := []int{mn.ModesDefaultMode, mn.ModesModeTAG, mn.ModesModeVALUE, mn.ModesModeINTER, mn.ModesModeARGS, mn.ModesModeQUOTED}
+	for i, mode := range modes {
+		if mode != i {
+			t.Fatalf("mode %d is numbered %d", i, mode)
+		}
+	}
+	compared := 0
+	for _, src := range inputs(t) {
+		for _, mode := range modes {
+			want, wantErrs, ok := func() (tokens, errors []string, ok bool) {
+				defer func() { ok = recover() == nil }()
+				l := ma.NewModes(antlr.NewInputStream(src))
+				l.SetMode(mode)
+				tokens, errors = short(l)
+				return tokens, errors, true
+			}()
+			if !ok {
+				continue
+			}
+			got, gotErrs := nativeFrom(src, mode)
+			if mn.ModesLexWith(src, 1, 0, mode, false).Stopped {
+				continue
+			}
+			compared++
+			if fmt.Sprint(got, gotErrs) != fmt.Sprint(want, wantErrs) {
+				t.Errorf("mode %d, %q:\n galop %q %q\n ANTLR %q %q", mode, src, got, gotErrs, want, wantErrs)
+			}
+		}
+	}
+	if compared < 100 {
+		t.Errorf("only %d inputs compared", compared)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("ModesLexWith took a mode Modes.g4 does not have")
+		}
+	}()
+	mn.ModesLexWith("", 1, 0, len(modes), false)
 }
