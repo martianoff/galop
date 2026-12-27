@@ -4282,8 +4282,16 @@ parse makes a few vectors, not an allocation per node.
   newtype of `Node` that derefs to it, with `cast(node)` and the getters
   ANTLR's context has. A rule child is `expr()`, or `expr_all()` (an
   iterator) and `expr(i)` where the rule may occur more than once, in snake
-  case, with a trailing `_` for a Rust keyword or a node method
-  (`start_()`). A label is a getter of its own: the last match for `x=`,
+  case, with a trailing `_` for a Rust keyword, a node method
+  (`start_()`) or `new`, which Rust keeps for constructors (Clippy's
+  `new_ret_no_self`). A getter named like a std trait's method (`not()`,
+  `next()`, `add()`) keeps its name and allows Clippy's
+  `should_implement_trait` on itself alone: it is the rule's child, which
+  takes no operand and cannot be the trait's method, and renaming it would
+  part it from the rule's name for a lint that has nothing to fix. The
+  conversion prefixes (`as_x()`, `into_x()`, `from_x()`) need nothing: a
+  node is `Copy`, which `wrong_self_convention` accepts `self` for.
+  `RsNames.g4` covers these names, its crate linted with Clippy. A label is a getter of its own: the last match for `x=`,
   as ANTLR's field holds it, and every match, in order, for `xs+=`. A
   labeled rule's node type has `typed()`, an enum of its alternatives'
   node types, `#[non_exhaustive]`.
