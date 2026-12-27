@@ -248,7 +248,17 @@ what that rewrite means:
   (`e[int d]`, even `e[]`): its `LeftRecursiveRuleWalker` leaves arguments out
   of the rules it reads ("shouldn't allow args, right?"), so ANTLR reports
   error 169, "rule e is left recursive but doesn't conform to a pattern ANTLR
-  can handle", at the rule's name, in every target. A rule whose every
+  can handle", at the rule's name, in every target. It reports 169 too for a
+  rule that starts with itself but has no binary or suffix alternative as
+  the walker reads it, where a call with element options or arguments is an
+  ordinary element: `e : e | ID`, `e : x=e # A | ID # B`,
+  `e : e<p=1> '+' e | ID`, `e : e[1] '+' e | ID`
+  (`g4.LeftRecursionConforms`). galop reports the element options of such a
+  rule as this error 169, not as unsupported. The walker also fails, and
+  ANTLR reports 169, on a left-recursive rule with `throws`, or with a block
+  that has options or an action (`( options {...} : ... )`); galop does not
+  support those constructs in any rule and reports them as unsupported
+  (error 500) where it reads the grammar. A rule whose every
   alternative is binary or suffix is error 147. galop reports both as ANTLR
   does, in rule order. ANTLR checks a combined grammar's lexer first, and
   its errors do not stop the parser's checks. In the parser it runs its
@@ -260,8 +270,18 @@ what that rewrite means:
   of a basic check (an undefined rule, a label on a block that is not a
   set) or an invalid escape sequence is reported in place of the rewrite's.
   One difference remains: an empty literal in a parser rule (error 174)
-  comes with error 169, where ANTLR reports it alone. ANTLR's other causes
-  of error 169 and its error 148 are not reported yet.
+  comes with error 169, where ANTLR reports it alone.
+- **Loops that can match nothing.** Building its networks, after its
+  checks, ANTLR reports error 153 for each `*` or `+` loop of a rule whose
+  body can match the empty string (`(ID?)*`, `(a)+` for a rule `a` that can),
+  and error 148 instead in a rule that starts with itself, where the loop its
+  rewrite makes counts too: `e : e ID? | INT` (`atn.ClosureProblems`). It
+  checks a combined grammar's lexer first, and its errors there do not stop
+  the parser's checks; galop reports the loops only when the checks found no
+  error, so a combined grammar with both a lexer loop's error and an error of
+  the parser's checks reports the latter alone, and a grammar whose loop
+  errors come with mutually left-recursive rules (error 119) reports the
+  loops alone.
 - **Rewrite.**
   `e[_p] : ( {} prefix-and-other alts ) ( {precpred(_ctx, prec)}?<p=prec> op-alt )* ;`
   The loop's alternatives are the binary and suffix ones in their original order,
@@ -1350,9 +1370,24 @@ reports them, at ANTLR's position: in named actions, rule actions, actions and
 predicates (57, 63-67, 135), and for calls of rules with and without
 parameters (79, 80). A call's arguments are not checked by
 `AttributeChecks`; as in ANTLR, an unknown `$x.y` there is error 63 and other
-unknown references are dropped. **Not checked yet:** the conflicts between
-names (69-76, 136-143), for which ANTLR stops before generating; galop
-generates a parser, which may then not compile.
+unknown references are dropped.
+
+**Conflicting names.** `SymbolProblems` reports ANTLR's `SymbolChecks`
+errors: a rule's arguments, return values and locals named like a parser
+rule or a token the parser uses (136-141; a lexer rule no parser rule
+uses is no token here) or like each other (76, 142, 143), each at the
+attribute's name; labels named like a rule, a token or an attribute of
+their rule (69, 70, 72-74), at the label; and a label defined again with
+another type or on a call of another rule (75), within the rule, or within
+one alternative when the alternatives are labeled. A left-recursive rule is
+checked as ANTLR's rewrite makes it, one alternative whose labels come in
+the rewrite's order (the leading calls' labels, then the primary
+alternatives', then the binary ones', then the suffix ones'), grouped by
+alternative label, and error 75 is at the rule's name, as in ANTLR. One
+difference: ANTLR places errors 69, 70 and 72-74 for a label in a
+left-recursive rule, other than a leading call's, in the text of the rule
+its rewrite makes, a position that depends on the target's templates and
+on no place in the grammar; galop places them at the label.
 
 **The network.** Each action and predicate keeps its text on the transition
 that runs it (`CodeSite`: state, rule, outer alternative), and each state

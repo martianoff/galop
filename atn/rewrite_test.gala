@@ -72,6 +72,21 @@ func TestRewriteRejectsArguments(t T) T = g4.Parse("grammar P;\ns : e[1] EOF ;\n
     case Left(d) => Fail(t, d.String())
 }
 
+// TestRewriteRejectsNoOpAlternative checks error 169 for a rule that starts
+// with itself but has no binary or suffix alternative as ANTLR's walker reads
+// it: a call with element options or arguments is no recursion to it.
+func TestRewriteRejectsNoOpAlternative(t T) T = g4.Parse("grammar P;\ne : e | INT ;\nf : f<p=1> '+' f | INT ;\ng : g '+' g | INT ;\nINT : [0-9]+ ;\n") match {
+    case Right(g) => {
+        val rejected = g.Rules.Take(3).Map((r) => RewriteOf(r).Fold((d) => d.String(), (_) => "rewritten"))
+        Eq(t, rejected, ArrayOf(
+            "2:1: rule e is left recursive but doesn't conform to a pattern ANTLR can handle",
+            "3:1: rule f is left recursive but doesn't conform to a pattern ANTLR can handle",
+            "rewritten",
+        ))
+    }
+    case Left(d) => Fail(t, d.String())
+}
+
 func TestPrefixOnlyRuleIsNotRewritten(t T) T = g4.Parse("grammar P;\ne : '-' e | INT ;\nINT : [0-9]+ ;\n") match {
     case Right(g) => Eq(t, RewriteOf(g.Rules.Head()).Fold((_) => true, (rw) => rw.IsDefined()), false)
     case Left(d) => Fail(t, d.String())

@@ -315,13 +315,13 @@ func TestElementOptionErrors(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "unclosed", Input = "s : A<x ;", Expected = "2:9: syntax error: expected '>', found ';'"),
     Case[string, string](
         Name = "leading call",
-        Input = "e : e<x> '+' e | A ;",
-        Expected = "2:6: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
+        Input = "e : e '*' e | e<x> '+' e | A ;",
+        Expected = "2:16: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
     ),
     Case[string, string](
         Name = "labeled leading call",
-        Input = "e : l=e<> '+' e | A ;",
-        Expected = "2:8: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
+        Input = "e : e '*' e | l=e<> '+' e | A ;",
+        Expected = "2:18: galop does not support element options on rule e's call of itself at the start or end of its alternative yet",
     ),
     Case[string, string](
         Name = "trailing call, before a predicate",
@@ -732,6 +732,82 @@ func TestAttributeChecks(t T) T = RunCases[string, string](t,
     Case[string, string](Name = "missing arguments", Input = "a: b;\nb[int m]: ID;", Expected = "79 2:4: missing argument(s) on rule reference: b"),
     Case[string, string](Name = "no parameters", Input = "a: b[1];\nb: ID;", Expected = "80 2:4: rule b has no defined parameters"),
     Case[string, string](Name = "argument translation", Input = "a: b[$c.d];\nb[int m]: ID;", Expected = "63 2:7: unknown attribute reference c in rule"),
+)
+
+// TestSymbolChecks checks ANTLR's errors about conflicting names, with the
+// messages and positions the ANTLR 4.13.1 jar reports for each grammar.
+func TestSymbolChecks(t T) T = RunCases[string, string](t,
+    (sub, in, want) => Eq(sub, checkText("grammar g;\n" + in + "\nID: [a-z]+;"), want),
+    Case[string, string](
+        Name = "attributes named like rules, tokens and each other",
+        Input = "s[int s, int b, int ID] returns [int b, int r] locals [int b, int ID, int r]\n  : a ID ;\na: ID;\nb: ID;",
+        Expected = "138 2:7: parameter s conflicts with rule with same name; " +
+            "138 2:14: parameter b conflicts with rule with same name; " +
+            "139 2:21: parameter ID conflicts with token with same name; " +
+            "136 2:38: return value b conflicts with rule with same name; " +
+            "76 2:38: return value b conflicts with parameter with same name; " +
+            "140 2:60: local b conflicts with rule with same name; " +
+            "142 2:60: local b conflicts with parameter with same name; " +
+            "143 2:60: local b conflicts with return value with same name; " +
+            "141 2:67: local ID conflicts with rule token same name; " +
+            "142 2:67: local ID conflicts with parameter with same name; " +
+            "143 2:75: local r conflicts with return value with same name",
+    ),
+    Case[string, string](
+        Name = "labels named like rules, tokens and attributes",
+        Input = "s[int p] returns [int v] locals [int k]\n  : a=a b=ID ID=ID p=ID v=ID k=ID ;\na: ID;\nb: ID;",
+        Expected = "69 3:5: label a conflicts with rule with same name; " +
+            "69 3:9: label b conflicts with rule with same name; " +
+            "70 3:14: label ID conflicts with token with same name; " +
+            "72 3:20: label p conflicts with parameter with same name; " +
+            "73 3:25: label v conflicts with return value with same name; " +
+            "74 3:30: label k conflicts with local with same name",
+    ),
+    Case[string, string](
+        Name = "a label redefined with another type or rule",
+        Input = "s: x=ID x=a | y=a y+=a | z+=a z=b ;\na: ID;\nb: ID;",
+        Expected = "75 2:9: label x type mismatch with previous definition: RULE_LABEL!=TOKEN_LABEL; " +
+            "75 2:19: label y type mismatch with previous definition: RULE_LIST_LABEL!=RULE_LABEL; " +
+            "75 2:31: label z type mismatch with previous definition: RULE_LABEL!=RULE_LIST_LABEL; " +
+            "75 2:31: label z=b type mismatch with previous definition: z+=a",
+    ),
+    Case[string, string](
+        Name = "alternative labels check each alternative apart",
+        Input = "s: x=ID # Xa | x=a # Xb ;\nt: y=ID y=a # Yc | y=a # Yd ;\na: ID;",
+        Expected = "75 3:9: label y type mismatch with previous definition: RULE_LABEL!=TOKEN_LABEL",
+    ),
+    Case[string, string](
+        Name = "a left-recursive rule's labels, in the order of its rewrite, at the rule",
+        Input = "e: l=e q=ID | q=a | e r=e | r+=ID ;\na: ID;",
+        Expected = "75 2:1: label q type mismatch with previous definition: TOKEN_LABEL!=RULE_LABEL; " +
+            "75 2:1: label r type mismatch with previous definition: RULE_LABEL!=TOKEN_LIST_LABEL",
+    ),
+    Case[string, string](
+        Name = "a left-recursive rule's alternative labels group its labels",
+        Input = "e: x=e q=ID # Pa | q=a # Pa | e r=ID # Pb | r=a # Pc;\na: ID;",
+        Expected = "75 2:1: label q type mismatch with previous definition: TOKEN_LABEL!=RULE_LABEL",
+    ),
+    Case[string, string](
+        Name = "the leading call's label, at the label",
+        Input = "e: a=e '+' e | ID ;\na: ID;",
+        Expected = "69 2:4: label a conflicts with rule with same name",
+    ),
+    Case[string, string](
+        Name = "a name on a later line of the declarations, past a comment",
+        Input = "s returns [\n  int x, // the x, int y\n  String ID\n] : x=ID ;",
+        Expected = "137 4:10: return value ID conflicts with token with same name; 73 5:5: label x conflicts with return value with same name",
+    ),
+    Case[string, string](
+        Name = "only tokens the parser uses conflict",
+        Input = "tokens { T }\ns: INT=ID T=ID EOF=ID ;\nINT: [0-9]+;",
+        Expected = "70 3:11: label T conflicts with token with same name",
+    ),
+    Case[string, string](
+        // ANTLR places this one in the text of the rule its rewrite makes.
+        Name = "a left-recursive rule's later label, at the label",
+        Input = "e: e '+' a=e | ID ;\na: ID;",
+        Expected = "69 2:10: label a conflicts with rule with same name",
+    ),
 )
 
 // TestResolveCode checks how code's attribute references resolve, as

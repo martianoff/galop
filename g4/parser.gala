@@ -406,9 +406,11 @@ func (p Ptr[parser]) rule() Rule {
 // alternative, labeled or not, and the last one before any trailing actions
 // and predicates, in a rule that starts with a call of itself. There ANTLR
 // reads the call as an ordinary element, which changes how it classifies the
-// alternative, so galop reports them rather than parse differently.
+// alternative, so galop reports them rather than parse differently. A rule
+// that reading leaves with no binary or suffix alternative is error 169
+// instead (see LeftRecursionConforms), which the checks report.
 func leftRecursiveCallOptions(r Rule) Array[NodeOptions] {
-    if r.IsLexer() || r.ElementOptions.IsEmpty() {
+    if r.IsLexer() || r.ElementOptions.IsEmpty() || !StartsWithItself(r) || !LeftRecursionConforms(r) {
         return EmptyArray[NodeOptions]()
     }
     val callAt = (e Element, at int) => e match {
@@ -418,17 +420,12 @@ func leftRecursiveCallOptions(r Rule) Array[NodeOptions] {
     }
     val ends = r.Alts.Zip(AltStarts(r.Alts, 0)).FlatMap((ab) => {
         val (a, base) = ab
-        val trailing = a.Elements.Reverse().TakeWhile((e) => e match {
-            case Action(_) | Predicate(_) => true
-            case _ => false
-        }).Size()
+        val trailing = a.Elements.Reverse().TakeWhile(isCode).Size()
         val first = a.Elements.HeadOption().FlatMap((e) => callAt(e, base))
         val last = a.Elements.Zip(NodeStarts(a.Elements, base)).Take(a.Elements.Size() - trailing).LastOption().FlatMap((ei) => callAt(ei.V1, ei.V2))
         ArrayOf(first, last).Collect({ case Some(i) => i })
     })
-    val startsWithItself = r.Alts.Exists((a) => a.Elements.HeadOption().Exists((e) => callAt(e, 0).IsDefined()))
-    if (!startsWithItself) EmptyArray[NodeOptions]()
-    else r.ElementOptions.Filter((o) => ends.Contains(o.Node))
+    r.ElementOptions.Filter((o) => ends.Contains(o.Node))
 }
 
 // atModeDeclaration says whether a lexer mode starts here (`mode NAME;`),

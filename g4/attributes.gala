@@ -2,6 +2,7 @@ package g4
 
 import (
     "strings"
+    "unicode"
     "unicode/utf8"
 
     . "martianoff/gala/collection_immutable"
@@ -17,10 +18,45 @@ import (
 struct AttrDecl(Name string, Type string, Init Option[string])
 
 // ParseAttrDecls reads a `[...]` of attribute declarations, split at the
-// commas outside brackets, parentheses, braces, quotes and `<...>`, as
-// ANTLR's ScopeParser splits them.
-func ParseAttrDecls(text string) Array[AttrDecl] =
-    splitDecls(text).Filter((d) => strings.TrimSpace(d) != "").Map(parseAttrDecl)
+// commas outside brackets, parentheses, braces, quotes and `<...>`, with
+// `//` comments taken out first, as ANTLR's ScopeParser splits them.
+func ParseAttrDecls(text string) Array[AttrDecl] = attrDeclsAt(text).Map(_.V1)
+
+// attrDeclsAt is ParseAttrDecls with the byte offset in text of each
+// declaration's name, where ANTLR's ScopeParser places it: the declaration's
+// start in text, plus the name's offset in the declaration with its comments
+// taken out.
+func attrDeclsAt(text string) Array[Tuple[AttrDecl, int]] {
+    val (stripped, origin) = stripLineComments(text)
+    splitDecls(stripped).Filter((p) => strings.TrimSpace(p.V1) != "").Map((p) => {
+        val lead = p.V1.ByteSize() - strings.TrimLeftFunc(p.V1, unicode.IsSpace).ByteSize()
+        val (d, at) = parseAttrDecl(p.V1)
+        (d, origin.Get(p.V2 + lead) + at)
+    })
+}
+
+// stripLineComments is text without its `//` comments (up to, not
+// including, the line break), and the offset in text of each byte kept.
+func stripLineComments(text string) Tuple[string, Array[int]] {
+    val b = ToBytes(text)
+    var kept = EmptyArray[int]()
+    var i = 0
+    for i < b.Size() {
+        if b[i] == '/' && i + 1 < b.Size() && b[i + 1] == '/' {
+            for i < b.Size() && b[i] != '\n' {
+                i = i + 1
+            }
+        } else {
+            kept = kept.Append(i)
+            i = i + 1
+        }
+    }
+    (kept.Map((k) => sub(text, k, k + 1)).MkString(""), kept)
+}
+
+// attrPos is where byte offset at of a's text is, for a name attrDeclsAt
+// found there.
+func attrPos(a ArgAction, at int) Pos = posAt(bodyStart(a.Pos), a.Text, at)
 
 // RuleAttrs are the attributes r declares: arguments, return values and
 // locals, in that order.
@@ -38,8 +74,9 @@ sealed type AttrKind {
 
 // parseAttrDecl reads one declaration as ANTLR's parseAttributeDef does: an
 // initializer after the first '='; a name before a ':' (`x: T`, once "::"
-// is taken out) or else the last name (`T x`).
-func parseAttrDecl(decl string) AttrDecl {
+// is taken out) or else the last name (`T x`). The offset is the name's in
+// the declaration with its surrounding space trimmed.
+func parseAttrDecl(decl string) Tuple[AttrDecl, int] {
     val d = strings.TrimSpace(decl)
     val eq = strings.Index(d, "=")
     val (declarator, init) = if (eq > 0) (sub(d, 0, eq), Some(strings.TrimSpace(subFrom(d, eq + 1)))) else (d, None[string]())
@@ -56,7 +93,7 @@ func parseAttrDecl(decl string) AttrDecl {
             stop = stop + 1
         }
         val tpe = if (colon < 0) "" else strings.TrimSpace(subFrom(declarator, colon + 1))
-        return AttrDecl(sub(namePart, start, stop), tpe, init)
+        return (AttrDecl(sub(namePart, start, stop), tpe, init), start)
     }
     val bytes = ToBytes(declarator)
     var end = bytes.Size()
@@ -67,13 +104,14 @@ func parseAttrDecl(decl string) AttrDecl {
     for start > 0 && isIdentPart(bytes[start - 1]) {
         start = start - 1
     }
-    AttrDecl(sub(declarator, start, end), strings.TrimSpace(sub(declarator, 0, start) + subFrom(declarator, end)), init)
+    (AttrDecl(sub(declarator, start, end), strings.TrimSpace(sub(declarator, 0, start) + subFrom(declarator, end)), init), start)
 }
 
-// splitDecls splits text at top-level commas, as ScopeParser.splitDecls.
-func splitDecls(text string) Array[string] {
+// splitDecls splits text at top-level commas, as ScopeParser.splitDecls,
+// with the offset in text where each piece starts.
+func splitDecls(text string) Array[Tuple[string, int]] {
     val b = ToBytes(text)
-    var out = EmptyArray[string]()
+    var out = EmptyArray[Tuple[string, int]]()
     var depth = 0
     var last = 0
     var i = 0
@@ -92,12 +130,12 @@ func splitDecls(text string) Array[string] {
         } else if (c == ')' || c == ']' || c == '}' || c == '>') && depth > 0 {
             depth = depth - 1
         } else if c == ',' && depth == 0 {
-            out = out.Append(sub(text, last, i))
+            out = out.Append((sub(text, last, i), last))
             last = i + 1
         }
         i = i + 1
     }
-    out.Append(subFrom(text, last))
+    out.Append((subFrom(text, last), last))
 }
 
 // LabelKind is the kind of an element label, as ANTLR's LabelType.
