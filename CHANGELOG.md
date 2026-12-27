@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 0.19.0
 
 - **Added:** the Rust parser runs the code in parser rules: embedded
   actions, semantic predicates (in prediction too, as ANTLR's does),
