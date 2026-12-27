@@ -5,6 +5,17 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Documentation:** every known difference between what `galop -check`
+  reports and what the ANTLR 4.13.1 tool reports is listed in one place,
+  [Known differences from ANTLR's diagnostics](docs/DESIGN.md#known-differences-from-antlrs-diagnostics),
+  with ANTLR's output and galop's, as known differences for 1.0: positions
+  (69 in a left-recursive rule, 130), problems galop reports under another
+  code (503, 504, 505 and 507 where ANTLR reports 144, 149-151, 156, 174,
+  175, 177 or 183), syntax galop reads that ANTLR rejects, ANTLR checks
+  galop does not run (60, 122-124, 128, 133, 159, 161, 163, 164, 172 and
+  warnings 131, 146, 158, 178-180, 184, 185), and what a lexer error stops
+  (125 and 119). `TestKnownDifferencesFromANTLR` checks each against both
+  outputs, so a change that removes a difference shows.
 - **Added:** an API reference, [docs/api](docs/api/README.md): the command
   line (options, grammar options, languages and flavors, output, exit
   codes), rules_gala's Bazel rules, and the generated API of each target and

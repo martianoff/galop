@@ -1,0 +1,365 @@
+package targets
+
+import (
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+)
+
+// Difference is what `galop -check` and the ANTLR 4.13.1 tool (run with
+// -Dlanguage=Go) report for one grammar, line for line.
+struct Difference(Galop string, ANTLR string)
+
+// TestKnownDifferencesFromANTLR pins each known difference between the
+// diagnostics of `galop -check`, with the targets galop ships, and those of
+// the ANTLR 4.13.1 jar (docs/DESIGN.md, "Known differences from ANTLR's
+// diagnostics"). Each case checks what galop reports now and that it still
+// differs from what ANTLR reports. A change that makes galop report what
+// ANTLR does fails here: move the case to the tests of that check, with
+// ANTLR's output as the expected one, and take it out of the list in
+// DESIGN.md.
+func TestKnownDifferencesFromANTLR(t T) T = RunCases[RejectCase, Difference](t,
+    (sub, in, want) => {
+        val got = runWith(oneFile(in.Path, in.Src), ArrayOf("-check", in.Path)).Stderr
+        NotEq(Eq(sub, got, want.Galop), got, want.ANTLR)
+    },
+    // Positions.
+    Case[RejectCase, Difference](
+        Name = "label in a left-recursive rule (69) at the label, where ANTLR uses the rewritten rule's text",
+        Input = RejectCase("LabelLR.g4", "grammar LabelLR;\ns : e EOF ;\ne : e '+' a=e | ID ;\na : ID ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "error(69): LabelLR.g4:3:10: label a conflicts with rule with same name\n",
+            ANTLR = "error(69): LabelLR.g4:5:77: label a conflicts with rule with same name\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "label on a block (130) at the block, where ANTLR puts it at the label",
+        Input = RejectCase("LabelBlock.g4", "grammar LabelBlock;\ns : x=(ID ID) EOF ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "error(130): LabelBlock.g4:2:6: label x assigned to a block which is not a set\n",
+            ANTLR = "error(130): LabelBlock.g4:2:4: label x assigned to a block which is not a set\n",
+        ),
+    ),
+    // Other codes for the same problem.
+    Case[RejectCase, Difference](
+        Name = "invalid escape in a range bound: 503 at the range, where ANTLR reports 156 at the escape",
+        Input = RejectCase("RangeEscape.g4", "lexer grammar RangeEscape;\nA : 'a'..'\\q' ;\n"),
+        Expected = Difference(
+            Galop = "error(503): RangeEscape.g4:2:4: 'a'..'\\q' is not allowed in a lexer rule\n",
+            ANTLR = "error(156): RangeEscape.g4:2:10: invalid escape sequence \\q\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "reversed range in a set: 507, where ANTLR reports 174 twice",
+        Input = RejectCase("Reversed.g4", "lexer grammar Reversed;\nA : [z-a] ;\n"),
+        Expected = Difference(
+            Galop = "error(507): Reversed.g4:2:4: reversed range z-a in set [z-a]\n",
+            ANTLR = "error(174): Reversed.g4:2:4: string literals and sets cannot be empty: 'z'..'a'\n" +
+                "error(174): Reversed.g4:2:4: string literals and sets cannot be empty: []\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "reversed literal range: 504, where ANTLR reports 174",
+        Input = RejectCase("ReversedRange.g4", "lexer grammar ReversedRange;\nA : 'b'..'a' ;\n"),
+        Expected = Difference(
+            Galop = "error(504): ReversedRange.g4:2:4: set matches nothing: 'b'..'a'\n",
+            ANTLR = "error(174): ReversedRange.g4:2:7: string literals and sets cannot be empty: 'b'..'a'\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "set of every code point complemented: 504, where ANTLR reports nothing",
+        Input = RejectCase("Nothing.g4", "lexer grammar Nothing;\nA : ~[\\u0000-\\u{10FFFF}] ;\n"),
+        Expected = Difference(
+            Galop = "error(504): Nothing.g4:2:4: set matches nothing: ~[\\u0000-\\u{10FFFF}]\n",
+            ANTLR = "",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "multi-character literal in a lexer set: 503, where ANTLR reports 144",
+        Input = RejectCase("MultiChar.g4", "lexer grammar MultiChar;\nA : ~('ab' | 'c') ;\n"),
+        Expected = Difference(
+            Galop = "error(503): MultiChar.g4:2:4: ~('ab' | 'c') is not allowed in a lexer rule\n",
+            ANTLR = "error(144): MultiChar.g4:2:6: multi-character literals are not allowed in lexer sets: 'ab'\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "rule reference in a lexer set: 503, where ANTLR reports 183",
+        Input = RejectCase("RuleInSet.g4", "lexer grammar RuleInSet;\nA : ~(B | 'c') ;\nfragment B : 'b' ;\n"),
+        Expected = Difference(
+            Galop = "error(503): RuleInSet.g4:2:4: ~(B | 'c') is not allowed in a lexer rule\n",
+            ANTLR = "error(183): RuleInSet.g4:2:6: rule reference B is not currently supported in a set\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "unknown lexer command: 505, where ANTLR reports 149",
+        Input = RejectCase("Cmd149.g4", "lexer grammar Cmd149;\nA : 'a' -> foo ;\n"),
+        Expected = Difference(
+            Galop = "error(505): Cmd149.g4:1:14: Go code generation failed: lexer command foo: not supported\n",
+            ANTLR = "error(149): Cmd149.g4:2:11: lexer command foo does not exist or is not supported by the current target\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "lexer command missing its argument: 505, where ANTLR reports 150",
+        Input = RejectCase("Cmd150.g4", "lexer grammar Cmd150;\nA : 'a' -> pushMode ;\n"),
+        Expected = Difference(
+            Galop = "error(505): Cmd150.g4:1:14: Go code generation failed: lexer command pushMode: not supported\n",
+            ANTLR = "error(150): Cmd150.g4:2:11: missing argument for lexer command pushMode\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "lexer command with an unwanted argument: 505, where ANTLR reports 151",
+        Input = RejectCase("Cmd151.g4", "lexer grammar Cmd151;\nA : 'a' -> skip(X) ;\n"),
+        Expected = Difference(
+            Galop = "error(505): Cmd151.g4:1:14: Go code generation failed: lexer command skip: not supported\n",
+            ANTLR = "error(151): Cmd151.g4:2:11: lexer command skip does not take any arguments\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "unknown token in type(): 505, where ANTLR reports 175",
+        Input = RejectCase("Cmd175.g4", "lexer grammar Cmd175;\nA : 'a' -> type(Q) ;\n"),
+        Expected = Difference(
+            Galop = "error(505): Cmd175.g4:1:14: Go code generation failed: lexer command type(Q): unknown token type\n",
+            ANTLR = "error(175): Cmd175.g4:2:16: Q is not a recognized token name\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "unknown channel in channel(): 505, where ANTLR reports 177",
+        Input = RejectCase("Cmd177.g4", "lexer grammar Cmd177;\nA : 'a' -> channel(Q) ;\n"),
+        Expected = Difference(
+            Galop = "error(505): Cmd177.g4:1:14: Go code generation failed: lexer command channel(Q): unknown channel\n",
+            ANTLR = "error(177): Cmd177.g4:2:19: Q is not a recognized channel name\n",
+        ),
+    ),
+    // Syntax errors: galop reports the first, in its own words, and reads some syntax ANTLR rejects.
+    Case[RejectCase, Difference](
+        Name = "ANTLR 3 tokens syntax: one error in galop's words",
+        Input = RejectCase("V3Tokens.g4", "grammar V3Tokens;\ntokens { A; B; }\ns : A EOF ;\n"),
+        Expected = Difference(
+            Galop = "error(50): V3Tokens.g4:2:10: syntax error: expected ',' or '}', found ';'\n",
+            ANTLR = "error(50): V3Tokens.g4:2:10: syntax error: mismatched input ';' expecting RBRACE\n" +
+                "error(50): V3Tokens.g4:2:13: syntax error: mismatched input ';' expecting COLON while matching a lexer rule\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "a complement nested in a lexer set is accepted",
+        Input = RejectCase("NestedNot.g4", "lexer grammar NestedNot;\nA : ~('a' | ~[ab]) ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(50): NestedNot.g4:2:12: syntax error: '~' came as a complete surprise to me while looking for lexer rule element\n" +
+                "error(50): NestedNot.g4:2:17: syntax error: extraneous input ')' expecting SEMI while matching a lexer rule\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "a label in a lexer rule is accepted",
+        Input = RejectCase("LexerLabel.g4", "lexer grammar LexerLabel;\nA : x='a' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(50): LexerLabel.g4:2:5: syntax error: '=' came as a complete surprise to me while looking for lexer rule element\n",
+        ),
+    ),
+    // Checks galop does not run.
+    Case[RejectCase, Difference](
+        Name = "token name in lower case (60)",
+        Input = RejectCase("E60.g4", "grammar E60;\ntokens { a }\ns : ID EOF ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(60): E60.g4:2:9: token names must start with an uppercase letter: a\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "some alternatives labeled (122)",
+        Input = RejectCase("E122.g4", "grammar E122;\ns : ID # a | ID ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(122): E122.g4:2:0: rule s: must label all alternatives or none\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "alternative label used in two rules (123)",
+        Input = RejectCase("E123.g4", "grammar E123;\ns : ID # a | ID # b ;\nt : ID # a | ID # c ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(123): E123.g4:2:9: rule alt label a redefined in rule s, originally in rule t\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "alternative label named like a rule (124)",
+        Input = RejectCase("E124.g4", "grammar E124;\ns : ID # t | ID # b ;\nt : ID ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(124): E124.g4:2:9: rule alt label t conflicts with rule t\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "attribute reference in a lexer action (128)",
+        Input = RejectCase("E128.g4", "lexer grammar E128;\nA : 'a' {$x} ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(128): E128.g4:2:10: attribute references not allowed in lexer actions: $x\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "greedy loop over a wildcard (warning 131)",
+        Input = RejectCase("W131.g4", "grammar W131;\ns : (.)* EOF ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(131): W131.g4:2:7: greedy block ()* contains wildcard; the non-greedy syntax ()*? may be preferred\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "lexer command not at the end of the rule (133)",
+        Input = RejectCase("E133.g4", "lexer grammar E133;\nA : 'a' -> skip | 'b' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(133): E133.g4:2:11: ->command in lexer rule A must be last element of single outermost alt\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "non-fragment lexer rule that can match the empty string (warning 146)",
+        Input = RejectCase("W146.g4", "lexer grammar W146;\nA : 'a'* ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(146): W146.g4:2:0: non-fragment lexer rule A can match the empty string\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "command in a fragment rule (warning 158)",
+        Input = RejectCase("W158.g4", "lexer grammar W158;\nA : B ;\nfragment B : 'a' -> skip ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(158): W158.g4:3:20: fragment rule B contains an action or command which can never be executed\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "rule named EOF (159; ANTLR then fails with an exception)",
+        Input = RejectCase("E159.g4", "grammar E159;\ns : ID EOF ;\nID : [a-z]+ ;\nEOF : 'a' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(159): E159.g4:4:0: cannot declare a rule with reserved name EOF\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "channel named like a token (161)",
+        Input = RejectCase("E161.g4", "lexer grammar E161;\nchannels { A }\nA : 'a' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(161): E161.g4:2:11: channel A conflicts with token with same name\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "channels in a parser grammar (163)",
+        Input = RejectCase("E163.g4", "parser grammar E163;\nchannels { A }\ns : EOF ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(163): E163.g4:2:0: custom channels are not supported in parser grammars\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "channels in a combined grammar (164)",
+        Input = RejectCase("E164.g4", "grammar E164;\nchannels { A }\ns : X EOF ;\nX : 'x' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(164): E164.g4:2:0: custom channels are not supported in combined grammars\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "channel with a reserved name (172)",
+        Input = RejectCase("E172.g4", "lexer grammar E172;\nchannels { HIDDEN }\nA : 'a' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "error(172): E172.g4:2:11: cannot use or declare channel with reserved name HIDDEN\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "duplicated lexer command (warning 178)",
+        Input = RejectCase("W178.g4", "lexer grammar W178;\nA : 'a' -> skip, skip ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(178): W178.g4:2:17: duplicated command skip\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "incompatible lexer commands (warning 179)",
+        Input = RejectCase("W179.g4", "lexer grammar W179;\nA : 'a' -> skip, more ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(179): W179.g4:2:17: incompatible commands skip and more\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "character listed twice in a set (warning 180)",
+        Input = RejectCase("W180.g4", "lexer grammar W180;\nA : [aa] ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(180): W180.g4:2:4: chars a used multiple times in set [aa]\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "token always overlapped by an earlier one (warning 184)",
+        Input = RejectCase("W184.g4", "lexer grammar W184;\nA : 'a' ;\nB : 'a' ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(184): W184.g4:3:0: One of the token B values unreachable. a is always overlapped by token A\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "range of mixed case (warning 185)",
+        Input = RejectCase("W185.g4", "lexer grammar W185;\nA : [A-z] ;\n"),
+        Expected = Difference(
+            Galop = "",
+            ANTLR = "warning(185): W185.g4:2:4: Range A..z probably contains not implied characters [\\]^_`. Both bounds should be defined in lower or UPPER case\n",
+        ),
+    ),
+    // What an error stops.
+    Case[RejectCase, Difference](
+        Name = "after a lexer error, a token the lexer defines is not implicit (125)",
+        Input = RejectCase("LexFail.g4", "grammar LexFail;\ns : A B EOF ;\nA : 'a' ;\nX : s ;\n"),
+        Expected = Difference(
+            Galop = "error(160): LexFail.g4:4:4: reference to parser rule s in lexer rule X\n" +
+                "warning(125): LexFail.g4:2:6: implicit definition of token B in parser\n",
+            ANTLR = "error(160): LexFail.g4:4:4: reference to parser rule s in lexer rule X\n" +
+                "warning(125): LexFail.g4:2:4: implicit definition of token A in parser\n" +
+                "warning(125): LexFail.g4:2:6: implicit definition of token B in parser\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "after an error building the lexer's network, no 125 and no 119",
+        Input = RejectCase("LexNet.g4", "grammar LexNet;\na : b X | Y ;\nb : a Z | W ;\nQ : '' ;\nX : 'x' ;\nY : 'y' ;\nZ : 'z' ;\nW : 'w' ;\n"),
+        Expected = Difference(
+            Galop = "error(174): LexNet.g4:4:4: string literals and sets cannot be empty: ''\n",
+            ANTLR = "error(174): LexNet.g4:4:4: string literals and sets cannot be empty: ''\n" +
+                "warning(125): LexNet.g4:2:6: implicit definition of token X in parser\n" +
+                "warning(125): LexNet.g4:2:10: implicit definition of token Y in parser\n" +
+                "warning(125): LexNet.g4:3:6: implicit definition of token Z in parser\n" +
+                "warning(125): LexNet.g4:3:10: implicit definition of token W in parser\n" +
+                "error(119): LexNet.g4::: The following sets of rules are mutually left-recursive [a, b]\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "an empty literal in a parser rule: 174 once, where ANTLR reports it twice, once without a position",
+        Input = RejectCase("Empty.g4", "grammar Empty;\ns : '' EOF ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "error(174): Empty.g4:2:4: string literals and sets cannot be empty: ''\n",
+            ANTLR = "error(174): Empty.g4:0:: string literals and sets cannot be empty: ''\n" +
+                "error(174): Empty.g4:2:4: string literals and sets cannot be empty: ''\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "an empty literal in a parser rule with a nonconforming left-recursive rule: 174 with 169",
+        Input = RejectCase("EmptyLR.g4", "grammar EmptyLR;\ns : e EOF ;\ne : e | t ;\nt : '' ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "error(174): EmptyLR.g4:4:4: string literals and sets cannot be empty: ''\n" +
+                "error(169): EmptyLR.g4:3:0: rule e is left recursive but doesn't conform to a pattern ANTLR can handle\n",
+            ANTLR = "error(174): EmptyLR.g4:0:: string literals and sets cannot be empty: ''\n" +
+                "error(174): EmptyLR.g4:4:4: string literals and sets cannot be empty: ''\n",
+        ),
+    ),
+    Case[RejectCase, Difference](
+        Name = "every check runs: an implicit token (125) with an undefined rule (56), where ANTLR stops at 56",
+        Input = RejectCase("Stops.g4", "grammar Stops;\ns : X.y EOF ;\nID : [a-z]+ ;\n"),
+        Expected = Difference(
+            Galop = "warning(125): Stops.g4:2:4: implicit definition of token X in parser\n" +
+                "error(56): Stops.g4:2:6: reference to undefined rule: y\n",
+            ANTLR = "error(56): Stops.g4:2:6: reference to undefined rule: y\n",
+        ),
+    ),
+)

@@ -592,6 +592,9 @@ galop options:
   lists, as both come from the target's one check, so a grammar `-check`
   accepts generates; a test runs both over the corpus and the differential
   grammars, for every target and flavor.
+  Where its diagnostics differ from ANTLR 4.13.1's (a position, a code, a
+  check galop does not run), the difference is listed, with a test, in
+  [Known differences from ANTLR's diagnostics](docs/DESIGN.md#known-differences-from-antlrs-diagnostics).
 - **`-format`** prints a canonical form. Comments are not part of the grammar
   model, so they are not printed.
 
