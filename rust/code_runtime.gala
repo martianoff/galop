@@ -204,7 +204,8 @@ impl<'src> Parser<'src> {
             token_index: self.galop.position(tok.index),
             start_index: None,
         };
-        self.galop.report(err);
+        let read = self.galop.read();
+        self.galop.report(err, read);
     }
 
     /// invoking_context is the innermost context of rule (its number) being
@@ -308,7 +309,9 @@ val codeImpTemplate = `
     // far and those of the rules being parsed (the innermost last), each
     // rule's attributes, the syntax errors reported, the tokens error
     // recovery made up, and the entry rule's context. A parse that stops at
-    // its first error is stopped once it reported it.
+    // its first error is stopped once it reported it. peek is the furthest
+    // token prediction or the code has read, and reads how far ANTLR's
+    // token stream had read at each error (see Recovery::read).
     pub(super) struct Galop<'src> {
         pub(super) ts: Rc<Tokens<'src>>,
         pub(super) pos: usize,
@@ -317,6 +320,8 @@ val codeImpTemplate = `
         pub(super) stack: Vec<Ctx>,
         pub(super) attrs: GalopAttrs,
         pub(super) errors: Vec<ParseError>,
+        pub(super) peek: Cell<usize>,
+        pub(super) reads: Vec<usize>,
         pub(super) made: Vec<CommonToken>,
         pub(super) root: Option<Ctx>,
         pub(super) stop_first: bool,
@@ -373,6 +378,8 @@ val codeImpTemplate = `
                 stack: Vec::new(),
                 attrs: GalopAttrs::default(),
                 errors: Vec::new(),
+                peek: Cell::new(0),
+                reads: Vec::new(),
                 made: Vec::new(),
                 root: None,
                 stop_first: false,
@@ -389,6 +396,8 @@ val codeImpTemplate = `
             self.stack.clear();
             self.attrs = GalopAttrs::default();
             self.errors.clear();
+            self.peek.set(0);
+            self.reads.clear();
             self.made.clear();
             self.root = None;
             self.stop_first = stop_first;
@@ -417,13 +426,29 @@ val codeImpTemplate = `
             }
         }
 
-        // report records syntax error err, unless the parse stopped.
-        pub(super) fn report(&mut self, err: ParseError) {
+        // report records syntax error err, reported with ANTLR's token
+        // stream read to token read, unless the parse stopped.
+        pub(super) fn report(&mut self, err: ParseError, read: usize) {
             if self.stopped {
                 return;
             }
             self.errors.push(err);
+            self.reads.push(read);
             self.stopped = self.stop_first;
+        }
+
+        // note notes that prediction or the code read token i.
+        pub(super) fn note(&self, i: usize) {
+            if i > self.peek.get() {
+                self.peek.set(i);
+            }
+        }
+
+        // read is how far ANTLR's token stream has read (see
+        // Recovery::read).
+        pub(super) fn read(&self) -> usize {
+            let last = self.ts.tokens.len().saturating_sub(1);
+            self.pos.max(self.peek.get()).min(last)
         }
 
         // index is ANTLR's index of token i: the tokens on other channels
@@ -478,7 +503,11 @@ val codeImpTemplate = `
             let last = self.ts.tokens.len() - 1;
             match k {
                 0 => None,
-                k if k > 0 => Some(self.token((self.pos + k as usize - 1).min(last))),
+                k if k > 0 => {
+                    let i = self.pos + k as usize - 1;
+                    self.note(i);
+                    Some(self.token(i.min(last)))
+                }
                 k => self
                     .pos
                     .checked_sub(k.unsigned_abs())

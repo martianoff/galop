@@ -997,10 +997,16 @@ val predictTemplate = `
 /*P*/    //
 /*P*/    // host is the parser whose code the predicates are: prediction
 /*P*/    // evaluates them with the input at the decision's first token.
+    //
+    // peek is the furthest token prediction has read (see note), which
+    // decides how far ANTLR's token stream has lexed (see Recovery::read).
+/*P*/    // A code grammar's parser keeps it in its Galop, as the code reads
+/*P*/    // tokens too.
     struct Predictor<'a, 'src> {
         cache: &'a mut Cache,
         ts: &'a Tokens<'src>,
         pos: usize,
+/*p*/        peek: Cell<usize>,
         stack: Vec<i32>,
 /*p*/        sll: bool,
 /*p*/        group: bool,
@@ -1035,6 +1041,7 @@ val predictTemplate = `
                 cache,
                 ts,
                 pos: 0,
+/*p*/                peek: Cell::new(0),
                 stack,
 /*p*/                sll,
 /*p*/                group: false,
@@ -1042,6 +1049,20 @@ val predictTemplate = `
                 fresh: None,
 /*P*/                host,
             }
+        }
+
+        // note notes that prediction or the replay read token i.
+        fn note(&self, i: usize) {
+/*p*/            if i > self.peek.get() {
+/*p*/                self.peek.set(i);
+/*p*/            }
+/*P*/            self.host.galop.note(i);
+        }
+
+        // peek is the furthest token read so far (see note).
+        fn peek(&self) -> usize {
+/*p*/            self.peek.get()
+/*P*/            self.host.galop.peek.get()
         }
 /*P*/
 /*P*/        // eval_pred evaluates semantic predicate k for prediction, with the
@@ -1120,6 +1141,7 @@ val predictTemplate = `
             let mut s = start;
             let mut i = self.pos;
             loop {
+                self.note(i);
                 let t = self.ts.tokens[i].kind;
                 let (e, group, after) = self.symbol(i, t);
                 let mut next = match e {
@@ -1360,6 +1382,10 @@ val predictTemplate = `
             };
             let mut i = self.pos;
             loop {
+/*p*/                if i > self.peek.get() {
+/*p*/                    self.peek.set(i);
+/*p*/                }
+/*P*/                self.host.galop.note(i);
                 let t = self.ts.tokens[i].kind;
                 let edge = match cache.full_states[st].edges.get(&t) {
                     Some(&edge) => edge,
@@ -1410,6 +1436,10 @@ val predictTemplate = `
 /*P*/                .items;
             let mut i = self.pos;
             loop {
+/*p*/                if i > self.peek.get() {
+/*p*/                    self.peek.set(i);
+/*p*/                }
+/*P*/                self.host.galop.note(i);
                 let t = self.ts.tokens[i].kind;
                 let Some(r) = reach(&mut cache.cx, pr, &prev, t, false, true) else {
                     return match finished_entry_rule(&cache.cx, &prev) {

@@ -535,7 +535,8 @@ galop options:
   `<grammar>_parser.rs`, whose `parse_<rule>(src)` gives the tree ANTLR's
   parser builds or the first syntax error ANTLR's Go runtime reports, and
   `parse_<rule>_with_recovery(src)` the tree ANTLR's error recovery builds,
-  with its error nodes, and every syntax error it reports. The
+  with its error nodes, and every syntax error it reports
+  (`tree.merged_errors()` adds the lexer's where ANTLR reports them). The
   tree is flat, with `Copy` node handles and a node type per rule and
   labeled alternative carrying ANTLR's getters (`stat_all()`, `stat(i)`,
   `ID()`, labels); `-listener` and `-visitor` add a listener with `walk`

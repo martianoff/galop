@@ -9,7 +9,7 @@ use grammar::calc_lexer::{
 };
 use grammar::calc_parser::{
     parse_prog, parse_prog_tokens, parse_prog_with_recovery, parse_prog_with_recovery_tokens, parse_stat, rule, walk,
-    AssignNode, CalcListener, CalcVisitor, Child, Node, ParseError, ParseErrorKind, PrintNode, ProgNode, Stat, StatNode,
+    AnyError, AssignNode, CalcListener, CalcVisitor, Child, Node, ParseError, ParseErrorKind, PrintNode, ProgNode, Stat, StatNode,
     Terminal, Tree, RULE_NAMES,
 };
 
@@ -138,6 +138,39 @@ fn errors_and_recovery() {
         ParseErrorKind::Internal,
     ];
     assert!(!kinds.contains(&err.kind));
+}
+
+#[test]
+fn merged_errors() {
+    // ANTLR reads the ';' after '#' before it reports the syntax error there,
+    // and lexes up to it on the way.
+    let tree = parse_prog_with_recovery("x = # ; print 1;");
+    let merged: Vec<AnyError<'_>> = tree.merged_errors();
+    let lines: Vec<String> = merged.iter().map(|e| e.to_string()).collect();
+    assert_eq!(
+        lines,
+        [
+            "line 1:4 token recognition error at: '#'",
+            "line 1:6 mismatched input ';' expecting {'-', '(', ID, INT}",
+        ]
+    );
+    assert!(matches!(merged[0], AnyError::Lex(e) if e == &tree.tokens().errors[0]));
+    assert!(matches!(merged[1], AnyError::Syntax(e) if e == &tree.syntax_errors()[0]));
+    assert_eq!((merged[0].line(), merged[0].column(), merged[0].message()), (1, 4, "token recognition error at: '#'"));
+    // The syntax error comes first where the lexer's error is further on.
+    let tree = parse_prog_with_recovery("x = ; print 1 # ;");
+    let lines: Vec<String> = tree.merged_errors().iter().map(|e| e.to_string()).collect();
+    assert_eq!(
+        lines,
+        [
+            "line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}",
+            "line 1:14 token recognition error at: '#'",
+        ]
+    );
+    // Without a syntax error, the lexer's errors ANTLR reports.
+    let tree = parse_prog("x = 1 # ;").expect("parse_prog");
+    let lines: Vec<String> = tree.merged_errors().iter().map(|e| e.to_string()).collect();
+    assert_eq!(lines, ["line 1:6 token recognition error at: '#'"]);
 }
 
 // Targets records the assignments' targets and counts what it walks.

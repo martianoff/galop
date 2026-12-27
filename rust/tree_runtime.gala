@@ -25,7 +25,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 
-use super::@LEXER@::{lex, HiddenToken, Token, Tokens};
+use super::@LEXER@::{lex, HiddenToken, LexError, Token, Tokens};
 @HEADER@
 /// The token types of the @GRAMMAR@ grammar, numbered as ANTLR numbers them.
 #[allow(non_upper_case_globals)]
@@ -99,6 +99,52 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// AnyError is an error of the lexer or of the parser, as Tree::merged_errors
+/// lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AnyError<'t> {
+    /// A token recognition error, one of the tokens' errors.
+    Lex(&'t LexError),
+    /// A syntax error, one of the tree's syntax_errors.
+    Syntax(&'t ParseError),
+}
+
+impl<'t> AnyError<'t> {
+    /// line is the error's line, from 1.
+    pub fn line(self) -> u32 {
+        match self {
+            AnyError::Lex(e) => e.line,
+            AnyError::Syntax(e) => e.line,
+        }
+    }
+
+    /// column is the error's column, in code points, from 0.
+    pub fn column(self) -> u32 {
+        match self {
+            AnyError::Lex(e) => e.column,
+            AnyError::Syntax(e) => e.column,
+        }
+    }
+
+    /// message is ANTLR's message.
+    pub fn message(self) -> &'t str {
+        match self {
+            AnyError::Lex(e) => &e.message,
+            AnyError::Syntax(e) => &e.message,
+        }
+    }
+}
+
+impl fmt::Display for AnyError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnyError::Lex(e) => fmt::Display::fmt(e, f),
+            AnyError::Syntax(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
 /// Tree is a parse tree with the tokens it was parsed from. R is the node
 /// type of its root, the node type of the rule it was parsed as: root gives
 /// the root as one.
@@ -124,6 +170,38 @@ impl<'src, R> Tree<'src, R> {
     /// parse_<rule>_with_recovery gave. The lexer's errors are the tokens'.
     pub fn syntax_errors(&self) -> &[ParseError] {
         &self.data.errors
+    }
+
+    /// merged_errors are the lexer's errors (the tokens' errors) and
+    /// syntax_errors, in the order ANTLR's lexer and parser report them to
+    /// their error listeners. ANTLR's token stream lexes as the parser
+    /// reads, so a lexer error comes before the first syntax error reported
+    /// once the parser had read its token_index, and one past the furthest
+    /// token the parse read is not reported.
+    ///
+    /// Where the tokens have errors, it may parse them again to find how far
+    /// ANTLR's parser reads.
+    pub fn merged_errors(&self) -> Vec<AnyError<'_>> {
+        let d = &self.data;
+        let lexed = &d.tokens.errors;
+        if lexed.is_empty() {
+            return d.errors.iter().map(AnyError::Syntax).collect();
+        }
+        let (reads, read) = imp::reads(d);
+        let mut out = Vec::with_capacity(lexed.len() + d.errors.len());
+        let mut i = 0;
+        for (e, &r) in d.errors.iter().zip(&reads) {
+            while i < lexed.len() && lexed[i].token_index <= r {
+                out.push(AnyError::Lex(&lexed[i]));
+                i += 1;
+            }
+            out.push(AnyError::Syntax(e));
+        }
+        while i < lexed.len() && lexed[i].token_index <= read {
+            out.push(AnyError::Lex(&lexed[i]));
+            i += 1;
+        }
+        out
     }
 
     /// node_count is the number of the tree's nodes.

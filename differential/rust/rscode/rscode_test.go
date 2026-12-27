@@ -7,8 +7,10 @@
 // actions must record what the Go ones do, in the same order, and the
 // parses must build ANTLR's trees and report ANTLR's syntax errors; a parse
 // that stops at its first error must report ANTLR's first, with the
-// actions before it run. Each ANTLR parser starts with empty DFAs, as
-// galop's parser of a grammar with code does.
+// actions before it run. The tree's merged_errors must list the lexer's
+// errors among the syntax errors as ANTLR's listeners get them. Each ANTLR
+// parser starts with empty DFAs, as galop's parser of a grammar with code
+// does.
 package rscode
 
 import (
@@ -42,6 +44,9 @@ type result struct {
 	trace  []string
 	tree   string
 	errors []string
+	// merged are the lexer's errors and the syntax errors, in the order
+	// ANTLR reports them.
+	merged []string
 	// first is how long the trace was at the first error.
 	first int
 	// firstTrace, firstErr and firstCount are what a parse that stops at
@@ -53,12 +58,13 @@ type result struct {
 }
 
 // listener records the syntax errors a parser reports, and how long the
-// trace was at the first.
+// trace was at the first, and adds them to merged.
 type listener struct {
 	antlr.DefaultErrorListener
-	trace func() int
-	msgs  []string
-	first int
+	trace  func() int
+	msgs   []string
+	first  int
+	merged *[]string
 }
 
 func (l *listener) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg string, _ antlr.RecognitionException) {
@@ -66,6 +72,25 @@ func (l *listener) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg 
 		l.first = l.trace()
 	}
 	l.msgs = append(l.msgs, fmt.Sprintf("line %d:%d %s", line, column, msg))
+	*l.merged = append(*l.merged, fmt.Sprintf("line %d:%d %s", line, column, msg))
+}
+
+// lexLog adds the errors a lexer reports to merged.
+type lexLog struct {
+	antlr.DefaultErrorListener
+	merged *[]string
+}
+
+func (l *lexLog) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg string, _ antlr.RecognitionException) {
+	*l.merged = append(*l.merged, fmt.Sprintf("line %d:%d %s", line, column, msg))
+}
+
+// stream is a token stream over lexer, which reports its errors to merged
+// as the parser reads.
+func stream(lexer antlr.Lexer, merged *[]string) antlr.TokenStream {
+	lexer.RemoveErrorListeners()
+	lexer.AddErrorListener(&lexLog{merged: merged})
+	return antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel)
 }
 
 // fresh gives p, a generated parser around base, empty DFAs, as in a fresh
@@ -83,13 +108,14 @@ func fresh(p antlr.Parser, base *antlr.BaseParser) {
 // error and the trace before it are what a parse that stops there gives.
 func antlrAttrs(src string) result {
 	aa.Trace = nil
-	p := aa.NewAttrsParser(antlr.NewCommonTokenStream(aa.NewAttrsLexer(antlr.NewInputStream(src)), antlr.TokenDefaultChannel))
+	merged := []string{}
+	p := aa.NewAttrsParser(stream(aa.NewAttrsLexer(antlr.NewInputStream(src)), &merged))
 	fresh(p, p.BaseParser)
 	p.RemoveErrorListeners()
-	l := &listener{trace: func() int { return len(aa.Trace) }}
+	l := &listener{trace: func() int { return len(aa.Trace) }, merged: &merged}
 	p.AddErrorListener(l)
 	ctx := p.Prog(5)
-	return withFirst(result{count: ctx.GetCount(), trace: aa.Trace, tree: ctx.ToStringTree(nil, p), errors: l.msgs, first: l.first})
+	return withFirst(result{count: ctx.GetCount(), trace: aa.Trace, tree: ctx.ToStringTree(nil, p), errors: l.msgs, merged: merged, first: l.first})
 }
 
 // antlrPreds is ANTLR's parse of src with Preds.g4, like antlrAttrs.
@@ -97,13 +123,14 @@ func antlrPreds(src string) result {
 	pa.Trace = nil
 	pa.Keywords = map[string]bool{}
 	pa.Plus = true
-	p := pa.NewPredsParser(antlr.NewCommonTokenStream(pa.NewPredsLexer(antlr.NewInputStream(src)), antlr.TokenDefaultChannel))
+	merged := []string{}
+	p := pa.NewPredsParser(stream(pa.NewPredsLexer(antlr.NewInputStream(src)), &merged))
 	fresh(p, p.BaseParser)
 	p.RemoveErrorListeners()
-	l := &listener{trace: func() int { return len(pa.Trace) }}
+	l := &listener{trace: func() int { return len(pa.Trace) }, merged: &merged}
 	p.AddErrorListener(l)
 	ctx := p.Prog()
-	return withFirst(result{count: -1, trace: pa.Trace, tree: ctx.ToStringTree(nil, p), errors: l.msgs, first: l.first})
+	return withFirst(result{count: -1, trace: pa.Trace, tree: ctx.ToStringTree(nil, p), errors: l.msgs, merged: merged, first: l.first})
 }
 
 // withFirst sets what a parse that stops at the first error gives.
@@ -158,7 +185,7 @@ func rustParses(t *testing.T, dump string, srcs []string) []result {
 	rs := make([]result, len(srcs))
 	for i := range rs {
 		r := &rs[i]
-		r.count, r.trace, r.tree, r.errors = number(), list(), next(), list()
+		r.count, r.trace, r.tree, r.errors, r.merged = number(), list(), next(), list(), list()
 		r.firstTrace, r.firstErr, r.firstCount = list(), next(), number()
 	}
 	if len(out) > 0 {
@@ -186,6 +213,10 @@ func normalize(r result) result {
 	for i, e := range r.errors {
 		r.errors[i] = predicateTexts.Replace(e)
 	}
+	r.merged = slices.Clone(r.merged)
+	for i, e := range r.merged {
+		r.merged[i] = predicateTexts.Replace(e)
+	}
 	r.firstErr = predicateTexts.Replace(r.firstErr)
 	return r
 }
@@ -207,6 +238,10 @@ func compare(t *testing.T, name, src string, got, want result) bool {
 		t.Errorf("%s: errors\n galop %q\n ANTLR %q\n%s", name, got.errors, want.errors, src)
 		ok = false
 	}
+	if !slices.Equal(got.merged, want.merged) {
+		t.Errorf("%s: merged errors\n galop %q\n ANTLR %q\n%s", name, got.merged, want.merged, src)
+		ok = false
+	}
 	if got.firstErr != want.firstErr || !slices.Equal(got.firstTrace, want.firstTrace) || got.firstCount != want.firstCount {
 		t.Errorf("%s: parse_prog\n galop %q %q %d\n ANTLR %q %q %d\n%s", name, got.firstErr, got.firstTrace, got.firstCount,
 			want.firstErr, want.firstTrace, want.firstCount, src)
@@ -223,7 +258,7 @@ func check(t *testing.T, dump string, antlrParse func(string) result, srcs []str
 		t.Skip("no dump program (run it with Bazel)")
 	}
 	got := rustParses(t, dump, srcs)
-	failed, withErrors := 0, 0
+	failed, withErrors, lexed := 0, 0, 0
 	for i, src := range srcs {
 		name := fmt.Sprintf("program %d", i)
 		if i >= fixed {
@@ -233,15 +268,44 @@ func check(t *testing.T, dump string, antlrParse func(string) result, srcs []str
 		if len(want.errors) > 0 && i >= fixed {
 			withErrors++
 		}
+		if len(want.merged) > len(want.errors) {
+			lexed++
+		}
 		if !compare(t, name, src, normalize(got[i]), want) {
 			if failed++; failed == 10 {
 				t.Fatal("10 programs differ")
 			}
 		}
 	}
+	t.Logf("%d programs, %d with lexer errors ANTLR reports", len(srcs), lexed)
 	if withErrors < minErrors {
 		t.Errorf("only %d mutants have a syntax error, want at least %d", withErrors, minErrors)
 	}
+}
+
+// unlexable are n programs, each with a character their lexer rejects
+// (U+0001) put before two of its tokens, for the lexer's errors among the
+// parser's (merged_errors).
+func unlexable(programs []string, lex func(string) antlr.Lexer, n int) []string {
+	r := rand.New(rand.NewSource(2))
+	var out []string
+	for range n {
+		src := programs[r.Intn(len(programs)-1)]
+		lexer := lex(src)
+		var starts []int
+		for t := lexer.NextToken(); ; t = lexer.NextToken() {
+			starts = append(starts, t.GetStart())
+			if t.GetTokenType() == antlr.TokenEOF {
+				break
+			}
+		}
+		a, b := starts[r.Intn(len(starts))], starts[r.Intn(len(starts))]
+		if a > b {
+			a, b = b, a
+		}
+		out = append(out, src[:a]+"\x01"+src[a:b]+"\x01"+src[b:])
+	}
+	return out
 }
 
 // mutants are n mutants of programs, each one to three random changes (see
@@ -298,6 +362,7 @@ var attrsInsertions = []string{
 func TestAttrs(t *testing.T) {
 	lex := func(src string) antlr.Lexer { return aa.NewAttrsLexer(antlr.NewInputStream(src)) }
 	srcs := append(slices.Clone(attrsPrograms), mutants(attrsPrograms, attrsInsertions, lex, 2000)...)
+	srcs = append(srcs, unlexable(attrsPrograms, lex, 200)...)
 	check(t, *attrsDump, antlrAttrs, srcs, len(attrsPrograms), 1000)
 }
 
@@ -337,5 +402,6 @@ func TestPreds(t *testing.T) {
 	lex := func(src string) antlr.Lexer { return pa.NewPredsLexer(antlr.NewInputStream(src)) }
 	fixed := append(slices.Clone(predsPrograms), predsCases...)
 	srcs := append(slices.Clone(fixed), mutants(predsPrograms, predsInsertions, lex, 3000)...)
+	srcs = append(srcs, unlexable(predsPrograms, lex, 200)...)
 	check(t, *predsDump, antlrPreds, srcs, len(fixed), 1000)
 }

@@ -18,8 +18,10 @@
 // strategy, with empty DFAs. Both must report the same syntax errors, all of
 // them in order, and give the same tree, compared as above, with the tokens
 // error recovery skipped or made up as error nodes (a made-up token is
-// compared by its type). Lexical errors are the lexer's (see rustlex) and
-// play no part: both parsers read the tokens the lexer gives.
+// compared by its type). Lexical errors are the lexer's (see rustlex), but
+// the recovered tree's merged_errors must list them among the syntax errors
+// as ANTLR's lexer and parser report them to their error listeners: ANTLR's
+// token stream lexes as the parser reads.
 //
 // The inputs are galop-sample's sentences, mutants of them (a token's text
 // removed, duplicated or swapped with the next one's), the sentences joined
@@ -97,6 +99,9 @@ type Parsed struct {
 	Panicked bool
 	// Errors are every syntax error a parse with error recovery reports.
 	Errors []Error
+	// Merged are the lexer's errors and the parser's, as "line:column
+	// message" in the order ANTLR reports them (Tree::merged_errors).
+	Merged []string
 	// Recovered is the parse with error recovery, in the Rust parser's
 	// dump.
 	Recovered *Parsed
@@ -116,7 +121,7 @@ func Check(t *testing.T, ref Reference) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad, valid, nodes, panicked, recovered, errors := 0, 0, 0, 0, 0, 0
+	bad, valid, nodes, panicked, recovered, errors, lexed := 0, 0, 0, 0, 0, 0, 0
 	for i, text := range texts {
 		want, rec := ANTLR(ref, text, false)
 		if want.Err != nil || want.Panicked {
@@ -139,6 +144,9 @@ func Check(t *testing.T, ref Reference) {
 		if msg == "" && !rec.Panicked {
 			recovered++
 			errors += len(rec.Errors)
+			if len(rec.Merged) > len(rec.Errors) {
+				lexed++
+			}
 			if m := compareRecovered(rec, *got[i].Recovered); m != "" {
 				msg = "with error recovery: " + m
 			}
@@ -150,7 +158,7 @@ func Check(t *testing.T, ref Reference) {
 			}
 		}
 	}
-	t.Logf("%d inputs, %d valid, the API compared on %d nodes; ANTLR's parser panicked on %d; %d parsed with error recovery, with %d errors", len(texts), valid, nodes, panicked, recovered, errors)
+	t.Logf("%d inputs, %d valid, the API compared on %d nodes; ANTLR's parser panicked on %d; %d parsed with error recovery, with %d errors; %d with lexer errors ANTLR reports", len(texts), valid, nodes, panicked, recovered, errors, lexed)
 	if bad > 0 {
 		t.Errorf("%d of %d inputs differ", bad, len(texts))
 	}
@@ -211,7 +219,10 @@ func compareRecovered(want, got Parsed) string {
 			return fmt.Sprintf("different error %d:\n  ANTLR %v\n  galop %v", i, want.Errors[i], got.Errors[i])
 		}
 	}
-	want.Errors, got.Errors = nil, nil
+	if !reflect.DeepEqual(want.Merged, got.Merged) {
+		return fmt.Sprintf("different merged errors:\n  ANTLR %q\n  galop %q", want.Merged, got.Merged)
+	}
+	want.Errors, got.Errors, want.Merged, got.Merged = nil, nil, nil, nil
 	return compare(want, got)
 }
 
@@ -293,11 +304,23 @@ func ordinals(stream *antlr.CommonTokenStream) map[int]int {
 	return m
 }
 
-// errorLog keeps the syntax errors a parser reports.
+// errorLog keeps the syntax errors a parser reports, and adds them to
+// merged.
 type errorLog struct {
 	antlr.DefaultErrorListener
-	all []Error
-	ord map[int]int
+	all    []Error
+	ord    map[int]int
+	merged *[]string
+}
+
+// lexLog adds the errors a lexer reports to merged.
+type lexLog struct {
+	antlr.DefaultErrorListener
+	merged *[]string
+}
+
+func (l *lexLog) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg string, _ antlr.RecognitionException) {
+	*l.merged = append(*l.merged, fmt.Sprintf("%d:%d %s", line, column, msg))
 }
 
 func (f *errorLog) SyntaxError(_ antlr.Recognizer, offending any, line, column int, msg string, e antlr.RecognitionException) {
@@ -326,6 +349,7 @@ func (f *errorLog) SyntaxError(_ antlr.Recognizer, offending any, line, column i
 		}
 	}
 	f.all = append(f.all, Error{Kind: kind, Line: line, Column: column, Msg: msg, Token: index})
+	*f.merged = append(*f.merged, fmt.Sprintf("%d:%d %s", line, column, msg))
 }
 
 // ANTLR is what ANTLR's parser, with its default error strategy, gives for
@@ -333,13 +357,17 @@ func (f *errorLog) SyntaxError(_ antlr.Recognizer, offending any, line, column i
 // two ways: as a parse that stops at the first syntax error, and as the
 // parse with error recovery, with every error and the recovered tree. A
 // panic is Panicked in both, but the first view keeps an error reported
-// before it.
+// before it. The parser reads a token stream that lexes as it reads, so
+// that the lexer's errors are reported where ANTLR reports them (Merged).
 func ANTLR(ref Reference, text string, fresh bool) (first, recovered Parsed) {
-	stream := tokens(ref, text)
-	ord := ordinals(stream)
-	p := ref.NewParser(stream, fresh)
+	ord := ordinals(tokens(ref, text))
+	merged := []string{}
+	lexer := ref.NewLexer(antlr.NewInputStream(text))
+	lexer.RemoveErrorListeners()
+	lexer.AddErrorListener(&lexLog{merged: &merged})
+	p := ref.NewParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel), fresh)
 	p.RemoveErrorListeners()
-	errs := &errorLog{ord: ord}
+	errs := &errorLog{ord: ord, merged: &merged}
 	p.AddErrorListener(errs)
 	tree, ok := run(p)
 	if !ok {
@@ -351,6 +379,7 @@ func ANTLR(ref Reference, text string, fresh bool) (first, recovered Parsed) {
 	}
 	recovered = describe(p, tree, ord)
 	recovered.Errors = errs.all
+	recovered.Merged = merged
 	if len(errs.all) > 0 {
 		return Parsed{Err: &errs.all[0]}, recovered
 	}
@@ -604,7 +633,9 @@ func inputs(ref Reference) ([]string, error) {
 
 // mutants are each sentence with one token's text removed, duplicated or
 // swapped with the next one's, so that many of them are not in the
-// language.
+// language; and every other sentence with a character few lexers accept
+// (U+0001) put before two of its tokens, for the lexer's errors among the
+// parser's (merged_errors).
 func mutants(ref Reference, sentences []string) []string {
 	rnd := rand.New(rand.NewSource(1))
 	var out []string
@@ -629,6 +660,26 @@ func mutants(ref Reference, sentences []string) []string {
 			c, d := spans[i+1][0], spans[i+1][1]
 			out = append(out, str(0, a)+str(c, d)+str(b, c)+str(a, b)+str(d, len(rs)))
 		}
+	}
+	for k, s := range sentences {
+		if k%2 == 1 {
+			continue
+		}
+		rs := []rune(s)
+		var starts []int
+		for _, tok := range tokens(ref, s).GetAllTokens() {
+			if tok.GetChannel() == antlr.TokenDefaultChannel {
+				starts = append(starts, tok.GetStart())
+			}
+		}
+		if len(starts) == 0 {
+			continue
+		}
+		a, b := starts[rnd.Intn(len(starts))], starts[rnd.Intn(len(starts))]
+		if a > b {
+			a, b = b, a
+		}
+		out = append(out, string(rs[:a])+"\x01"+string(rs[a:b])+"\x01"+string(rs[b:]))
 	}
 	return out
 }
@@ -716,6 +767,13 @@ func parseDump(out []byte, n int) ([]Parsed, error) {
 			e := Error{Kind: f[1], Line: atoi(f[2]), Column: atoi(f[3]), Token: atoi(f[4])}
 			e.Msg = text(atoi(f[5]))
 			p.Errors = append(p.Errors, e)
+		case "M":
+			p.Merged = []string{}
+		case "Y":
+			if len(f) != 4 {
+				return nil, fmt.Errorf("unexpected dump line %q", line)
+			}
+			p.Merged = append(p.Merged, f[1]+":"+f[2]+" "+text(atoi(f[3])))
 		case "P":
 			p.Tree = text(atoi(f[1]))
 		case "N":

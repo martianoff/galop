@@ -76,6 +76,26 @@ fn notify_error_listeners_reports_an_error() {
 }
 
 #[test]
+fn merged_errors_put_the_lexers_where_antlr_reports_them() {
+    // Matching the ';' before '#' reads the token after it, and lexes '#'
+    // on the way, before the action reports its error.
+    let mut p = Parser::new(lex("a; warn bad; # b;"));
+    let parsed = p.parse_prog_with_recovery();
+    let merged: Vec<String> = parsed.tree.merged_errors().iter().map(|e| e.to_string()).collect();
+    assert_eq!(
+        merged,
+        ["line 1:13 token recognition error at: '#'", "line 1:8 warned bad"]
+    );
+    let mut p = Parser::new(lex("a; warn bad; b; #"));
+    let parsed = p.parse_prog_with_recovery();
+    let merged: Vec<String> = parsed.tree.merged_errors().iter().map(|e| e.to_string()).collect();
+    assert_eq!(
+        merged,
+        ["line 1:8 warned bad", "line 1:16 token recognition error at: '#'"]
+    );
+}
+
+#[test]
 fn an_action_parses_with_a_new_parser() {
     let src = "nest \"where y; z;\"; where x;";
     let mut p = Parser::new(lex(src));
