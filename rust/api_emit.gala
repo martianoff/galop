@@ -56,10 +56,15 @@ val nodeMethods = ArrayOf(
     "deref", "into", "from", "to_string", "to_owned", "borrow", "type_id", "try_into", "try_from",
 )
 
+// constructorNames are the method names Rust keeps for constructors: a
+// getter named `new` would read as one (Clippy's new_ret_no_self), so it
+// gets a trailing underscore.
+val constructorNames = ArrayOf("new")
+
 // traitMethods are the method names Clippy's should_implement_trait lint
-// reserves for std's traits (Not::not, Ord::cmp, ...): a node type with a
-// getter of one of these names allows the lint, as the getter keeps the
-// rule's name.
+// reserves for std's traits (Not::not, Ord::cmp, ...): a getter of one of
+// these names allows the lint on itself, as it keeps the rule's name and
+// cannot be the trait's method (it takes no operand, returns a child).
 val traitMethods = ArrayOf(
     "add", "as_mut", "as_ref", "bitand", "bitor", "bitxor", "borrow", "borrow_mut", "clone", "cmp", "default",
     "deref", "deref_mut", "div", "drop", "eq", "from_iter", "from_str", "hash", "index", "index_mut", "into_iter",
@@ -67,12 +72,17 @@ val traitMethods = ArrayOf(
 )
 
 // GetterName is the getter of a rule or label: its name in snake case,
-// escaped with a trailing underscore when it is a Rust keyword or a node's
-// method.
+// escaped with a trailing underscore when it is a Rust keyword, a node's
+// method or a constructor's name.
 func GetterName(name string) string {
     val s = Snake(name)
-    if (lexgen.RustKeywords.Contains(s) || nodeMethods.Contains(s)) s + "_" else s
+    if (lexgen.RustKeywords.Contains(s) || nodeMethods.Contains(s) || constructorNames.Contains(s)) s + "_" else s
 }
+
+// traitAllow is the attribute a getter named g has: Clippy's
+// should_implement_trait allowed where g is a trait method's name
+// (traitMethods), none otherwise.
+func traitAllow(g string) string = if (traitMethods.Contains(g)) "    #[allow(clippy::should_implement_trait)]\n" else ""
 
 // TokenGetter is the getter of token type name: the name as it is, as
 // ANTLR names it (`ID()`), escaped as the token's constant is.
@@ -158,10 +168,9 @@ func emitNodeType(e penv, h codegen.Handle, hs Array[codegen.Handle]) string {
     val getters = h.Getters.Map((g) => if (g.Elem.IsRule) ruleGetter(e, g.Elem.Id, g.Many) else tokenGetter(e, g.Elem.Id, g.Many))
         .AppendAll(h.Labels.Map((l) => labelGetter(e, l))).MkString("")
     val nonSnake = if (h.Getters.Exists((g) => !g.Elem.IsRule)) "#[allow(non_snake_case)]\n" else ""
-    val traitNamed = if (traitMethods.Exists((m) => strings.Contains(getters, s"pub fn $m("))) "#[allow(clippy::should_implement_trait)]\n" else ""
     val root = if (h.Alt == 0) s"\nimpl Root for $t<'static> {\n    type At<'t> = $t<'t>;\n\n    fn at(node: Node<'_>) -> $t<'_> {\n        $t(node)\n    }\n}\n" else ""
     s"$doc\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub struct $t<'t>(Node<'t>);\n\n" +
-        nonSnake + traitNamed + s"impl<'t> $t<'t> {\n" + cast + asNode + typed + getters + "}\n\n" +
+        nonSnake + s"impl<'t> $t<'t> {\n" + cast + asNode + typed + getters + "}\n\n" +
         s"impl<'t> std::ops::Deref for $t<'t> {\n    type Target = Node<'t>;\n\n    fn deref(&self) -> &Node<'t> {\n        &self.0\n    }\n}\n\n" +
         s"impl<'t> From<$t<'t>> for Node<'t> {\n    fn from(n: $t<'t>) -> Node<'t> {\n        n.0\n    }\n}\n" + root +
         s"\nimpl fmt::Display for $t<'_> {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        fmt::Display::fmt(&self.0, f)\n    }\n}\n"
@@ -179,8 +188,8 @@ func ruleGetter(e penv, r int, many bool) string {
     val all = GetterName(Snake(name) + "_all")
     val t = NodeType(name) + "<'t>"
     if (many) s"\n    /// $all is the node's $name children.\n" + fnDecl("    ", s"pub fn $all", ArrayOf("self"), iterType(t), ArrayOf(s"        self.0.rule_kids($r)")) +
-        s"\n    /// $g is the node's i-th $name child, from 0.\n" + fnDecl("    ", s"pub fn $g", ArrayOf("self", "i: usize"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).nth(i)"))
-    else s"\n    /// $g is the node's $name child.\n" + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).next()"))
+        s"\n    /// $g is the node's i-th $name child, from 0.\n" + traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self", "i: usize"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).nth(i)"))
+    else s"\n    /// $g is the node's $name child.\n" + traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).next()"))
 }
 
 // tokenGetter renders ANTLR's getters of token type t, as ruleGetter does
@@ -202,13 +211,13 @@ func labelGetter(e penv, l codegen.LabelGroup) string {
     val label = l.Use.Name
     (l.Use.Rule, l.List) match {
         case (Some(r), true) => s"\n    /// $g is the nodes stored under label $label.\n" +
-            fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType(NodeType(e.rules.Get(r).Name) + "<'t>"), ArrayOf(s"        self.0.labeled($n)"))
+            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType(NodeType(e.rules.Get(r).Name) + "<'t>"), ArrayOf(s"        self.0.labeled($n)"))
         case (Some(r), false) => s"\n    /// $g is the node stored under label $label: its last match.\n" +
-            fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<${NodeType(e.rules.Get(r).Name)}<'t>>", ArrayOf(s"        self.0.labeled($n).next_back()"))
+            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<${NodeType(e.rules.Get(r).Name)}<'t>>", ArrayOf(s"        self.0.labeled($n).next_back()"))
         case (_, true) => s"\n    /// $g is the tokens stored under label $label.\n" +
-            fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType("Terminal<'t>"), ArrayOf(s"        self.0.labeled_tokens($n)"))
+            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType("Terminal<'t>"), ArrayOf(s"        self.0.labeled_tokens($n)"))
         case _ => s"\n    /// $g is the token stored under label $label: its last match.\n" +
-            fnDecl("    ", s"pub fn $g", ArrayOf("self"), "Option<Terminal<'t>>", ArrayOf(s"        self.0.labeled_tokens($n).next_back()"))
+            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), "Option<Terminal<'t>>", ArrayOf(s"        self.0.labeled_tokens($n).next_back()"))
     }
 }
 

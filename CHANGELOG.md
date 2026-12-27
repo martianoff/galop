@@ -3,6 +3,14 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** a Rust parser of a grammar with a rule or label named `new`
+  failed Clippy (`new_ret_no_self`): its getter is now `new_()`, as a
+  keyword's is. A getter named like a std trait's method (`not()`, `next()`)
+  allows `should_implement_trait` on itself rather than on its node's whole
+  `impl` (see [design](docs/DESIGN.md#the-rust-parser)).
+
 ## 0.19.0
 
 - **Added:** the Rust parser runs the code in parser rules: embedded
