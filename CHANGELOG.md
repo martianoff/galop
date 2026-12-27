@@ -5,6 +5,15 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** the Rust parser's prediction. Its SLL pass reads each
+  bracketed group as one symbol where the grammar has bracket families, as
+  the Go native parser's first pass does, so a fresh thread builds about a
+  third of the DFA states on the GALA corpus; its hash tables hash with
+  FxHash instead of SipHash, contexts are found without allocating, and the
+  conflict checks build no sets. A parse works in buffers its thread keeps
+  and copies its tree out at its size, which halves the bytes a parse
+  allocates. Trees and errors are unchanged
+  (see [design](docs/DESIGN.md#the-rust-parser)).
 - **Fixed:** a Rust parser of a grammar with a rule or label named `new`
   failed Clippy (`new_ret_no_self`): its getter is now `new_()`, as a
   keyword's is. A getter named like a std trait's method (`not()`, `next()`)

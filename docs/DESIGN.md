@@ -3976,7 +3976,8 @@ lexer (done), the native parser with its tree, typed API, listener and
 visitor (done; see [The Rust parser](#the-rust-parser)), error recovery
 (done, in the same section), code in grammars (done; see [Lexer code in the
 Rust target](#lexer-code-in-the-rust-target) and [Parser code in the Rust
-target](#parser-code-in-the-rust-target)), the prediction speedups of the Go target, each with a
+target](#parser-code-in-the-rust-target)) and the prediction speedups of
+the Go target (done; see [The Rust parser](#the-rust-parser)), each with a
 performance gate from the start.
 
 ```mermaid
@@ -4291,6 +4292,39 @@ the full-context automata) are per thread, a `thread_local!` with a
 `RefCell` that a parse borrows for its whole run, as the lexer's DFA is: no
 lock, any number of threads may parse at once, and a thread's DFAs grow
 with the input it meets.
+
+Three things make it faster without changing an answer:
+
+- **The SLL pass reads bracketed groups**, as the Go native parser's first
+  pass does (see [Bracket abstraction](#bracket-abstraction)): where the
+  analysis found bracket families (`gala.g4`'s `( … )`, `[ … ]` and
+  `{ … }`), the pass pairs the input's brackets, and prediction reads an
+  opener with its closer and everything between as one symbol, a DFA edge
+  of its own after the tokens' edges, which moves a configuration from the
+  opener's transition to the states after the closer (the tables `BRACKET`,
+  `BRACKET_CLOSER` and `AFTER`). Where the brackets do not all pair, the
+  pass reads tokens. Groups over-approximate the tokens, so a pass that
+  parses the whole input has built the LL tree, by the argument in [Why the
+  first pass is exact](#why-the-first-pass-is-exact); one that fails is
+  followed by an SLL pass over tokens alone, then the LL pass. On every
+  third file of the GALA corpus a fresh thread's SLL DFAs end with 3,090
+  states instead of 10,451; 15 of the 240 files fall back to tokens, and 9
+  of those to the LL pass.
+- **Its hash tables hash with FxHash** (`FastHash`), the hash rustc keeps
+  its own tables with, in place of std's SipHash: the keys are the
+  parser's own small integers, and SipHash took most of a prediction's
+  time. FxHash is not built to resist keys chosen to collide; the keys are
+  states, alternatives and context ids, which input chooses only through
+  the grammar's ATN. Contexts are found without allocating (a singleton by
+  its parent and return state), and the conflict checks sort a state's
+  configurations instead of building a set per group.
+- **A parse works in buffers the thread keeps** (`Pool`): the nodes of a
+  pass, the children and labels of the rules being parsed, the call stack
+  and the bracket pairs. A pass that succeeds copies its tree out at its
+  size, so a tree's vectors are allocated once each and a pass that fails
+  allocates none. The pool keeps a buffer only up to `POOL_MAX` (65,536)
+  entries, so a thread that once parsed a large input does not keep its
+  memory.
 
 **The tree** is flat: a `Tree<'src, R>` owns the tokens and, per node,
 its rule, labeled alternative, start and end tokens, and its children as
