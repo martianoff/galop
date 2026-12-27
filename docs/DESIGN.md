@@ -274,7 +274,8 @@ what that rewrite means:
   of a basic check (an undefined rule, a label on a block that is not a
   set) is reported in place of the rewrite's.
   One difference remains: an empty literal in a parser rule (error 174)
-  comes with error 169, where ANTLR reports it alone.
+  comes with error 169, where ANTLR reports it alone (see
+  [Known differences](#known-differences-from-antlrs-diagnostics)).
 - **Loops that can match nothing, or EOF.** Building a recognizer's
   network, after its checks, ANTLR reports error 153 for each `*` or `+`
   loop of a rule whose body can match the empty string (`(ID?)*`, `(a)+`
@@ -289,7 +290,8 @@ what that rewrite means:
   escape sequence in a literal or a range (error 156) stops it there: it is
   all ANTLR reports (`atn.LiteralEscapeProblems`; an escape in a set is found
   building the lexer's network and stops nothing). galop does not report a
-  range's bad escape as 156 yet, but as a range it cannot read (error 503);
+  range's bad escape as 156 yet, but as a range it cannot read (error 503;
+  see [Known differences](#known-differences-from-antlrs-diagnostics));
   such a range stops its loop checks too. It then processes a
   combined grammar's lexer, then its parser, each the same way: checks, then
   the network and its loops, then (in the parser) the analysis that finds
@@ -5202,7 +5204,8 @@ undefined or repeated rule (errors 56, 51), for example, it does not check the
 actions in the parser or the `tokens {}` names. galop runs every check and
 reports what it finds in source order. So, on a grammar with several errors,
 galop can report more than ANTLR, in a different order. On a grammar with no
-other error, the diagnostics are ANTLR's.
+other error, the diagnostics are ANTLR's, but for the
+[known differences](#known-differences-from-antlrs-diagnostics) below.
 
 **Positions.** The grammar model records where the grammar name, each option,
 each `tokens {}` name, each named action, each rule name and each element start (`Rule.Located`, in the pre-order of
@@ -5218,6 +5221,96 @@ registry. For each grammar file the front end (read, parse, check, compile,
 analyze) runs in its own `Future`; generation and writes then run in
 command-line order, so output and diagnostics are deterministic and an error
 in one grammar does not stop the others.
+
+### Known differences from ANTLR's diagnostics
+
+These are the places where what `galop -check` (and generation) reports for
+a grammar is not what the ANTLR 4.13.1 tool reports, accepted as known
+differences for 1.0. Each row is a case of `TestKnownDifferencesFromANTLR`
+(`targets/differences_test.gala`), which runs `-check` with the targets galop
+ships and checks both columns: galop's output, and that it still differs from
+ANTLR's, taken from the ANTLR jar run with `-Dlanguage=Go`. A change that
+makes galop report what ANTLR reports fails that test; the case then moves to
+the tests of the check, and its row leaves this table. galop's
+codes 500-509 are its own (see the table [above](#command-line-cmdgalop)).
+
+**Positions.**
+
+| Input | ANTLR 4.13.1 | galop |
+|---|---|---|
+| `e : e '+' a=e \| ID ; a : ID ;` | 69 placed in the text of the rule its rewrite makes (line 5, column 77 here), which depends on the target's templates | 69 at the label `a` |
+| `s : x=(ID ID) EOF ;` | 130 at the label `x` | 130 at the block |
+
+**Another code for the same problem.**
+
+| Input | ANTLR 4.13.1 | galop |
+|---|---|---|
+| `A : 'a'..'\q' ;` (a bad escape in a range bound) | 156 at the escape | 503 at the range |
+| `A : [z-a] ;` | 174 twice, for `'z'..'a'` and `[]` | 507 |
+| `A : 'b'..'a' ;` | 174 | 504 |
+| `A : ~[\u0000-\u{10FFFF}] ;` | nothing | 504: the set matches nothing |
+| `A : ~('ab' \| 'c') ;` | 144 at `'ab'` | 503 at the set |
+| `A : ~(B \| 'c') ;` with a rule `B` | 183 at `B` | 503 at the set |
+| `-> foo`, `-> pushMode`, `-> skip(X)`, `-> type(Q)`, `-> channel(Q)` | 149, 150, 151, 175, 177 at the command | 505 at the grammar's name, from the target |
+
+**Syntax.** galop stops at the first syntax error and words it as "expected
+..., found ...", where ANTLR goes on and words each error its own way
+(`tokens { A; B; }`: galop's one error 50 is at ANTLR's first error's
+position). galop reads two things ANTLR's grammar rejects:
+
+| Input | ANTLR 4.13.1 | galop |
+|---|---|---|
+| `A : ~('a' \| ~[ab]) ;` | 50 twice | accepted |
+| `A : x='a' ;` (a label in a lexer rule) | 50 | accepted |
+
+**Checks galop does not run.** ANTLR reports these and galop reports
+nothing:
+
+| Input | ANTLR 4.13.1 |
+|---|---|
+| `tokens { a }` | 60: token names must start with an uppercase letter |
+| `s : ID # a \| ID ;` | 122: rule s: must label all alternatives or none |
+| `s : ID # a \| ID # b ; t : ID # a \| ID # c ;` | 123: rule alt label a redefined |
+| `s : ID # t \| ID # b ; t : ID ;` | 124: rule alt label t conflicts with rule t |
+| `A : 'a' {$x} ;` | 128: attribute references not allowed in lexer actions |
+| `s : (.)* EOF ;` | warning 131: greedy block contains wildcard |
+| `A : 'a' -> skip \| 'b' ;` | 133: ->command must be last element of single outermost alt |
+| `A : 'a'* ;` | warning 146: non-fragment lexer rule A can match the empty string |
+| `fragment B : 'a' -> skip ;` | warning 158: fragment rule contains an action or command |
+| a rule `EOF : 'a' ;` | 159: cannot declare a rule with reserved name EOF (then ANTLR fails with an exception) |
+| `channels { A }` and a rule `A` | 161: channel A conflicts with token |
+| `channels { A }` in a parser grammar | 163 |
+| `channels { A }` in a combined grammar | 164 |
+| `channels { HIDDEN }` | 172: reserved channel name |
+| `-> skip, skip` | warning 178: duplicated command |
+| `-> skip, more` | warning 179: incompatible commands |
+| `[aa]` | warning 180: chars used multiple times in set |
+| `A : 'a' ; B : 'a' ;` | warning 184: token B unreachable |
+| `[A-z]` | warning 185: range probably contains not implied characters |
+
+**What an error stops.** ANTLR checks in stages, and an error stops later
+stages; galop's stages are not all ANTLR's:
+
+| Input | ANTLR 4.13.1 | galop |
+|---|---|---|
+| a lexer error (`X : s ;`, 160) in a combined grammar whose parser uses `A`, defined by a lexer rule, and `B` | 160, then 125 for `A` and `B`: with its lexer failed, every token the parser uses is implicit | 160, and 125 for `B` only |
+| an empty lexer literal (`Q : '' ;`, 174) in a grammar with mutually left-recursive rules | 174, 125 for each token the parser uses, then 119 | 174 alone |
+| `s : '' EOF ;` (an empty literal in a parser rule) | 174 twice, the first without a position (`Empty.g4:0::`) | 174 once |
+| the same in a grammar with a left-recursive rule its rewrite cannot take (`e : e \| t ; t : '' ;`) | 174 twice, as above | 174, then 169 |
+| `s : X.y EOF ;` | 56 alone: it stops there | 125 for `X`, then 56 (galop runs every check; see above) |
+
+Elsewhere, and covered by their own tests:
+
+- Imported grammars: which file a diagnostic names, when 111 is reported,
+  and `-depend` (see [Grammar imports](#grammar-imports),
+  `tool/imports_test.gala`).
+- Several errors in one grammar: galop runs every check where ANTLR stops
+  after a stage with an error, so it can report more, in another order (see
+  above; `g4/g4_test.gala`'s `TestCheck`).
+- Constructs galop does not support, which ANTLR accepts: error 500 (see
+  [Supported `.g4` syntax](../README.md#supported-g4-syntax) and
+  [Token vocabularies](#token-vocabularies); `g4/g4_test.gala`'s
+  `TestParseErrors`, `tool/vocab_test.gala`).
 
 ### Memory limit
 
