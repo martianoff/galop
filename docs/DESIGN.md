@@ -3292,9 +3292,22 @@ flowchart LR
   filled stream back to that token, and the lexer hands out the rest again
   as the stream reads on, reporting each later error as it hands out the
   token it was made at.
+- **`parse_<rule>()`**, the first-error entry, as the Go antlr flavor's
+  `Parse<Rule>()`: the lexer's errors go to its error listeners first, all
+  of them, as the stream fills; then the first pass. On a syntax error the
+  native parser's replay finds the first error ANTLR reports, raised as
+  `<base>GalopSyntaxError` with ANTLR's offending token and message, and no
+  context is built nor anything else reported, whatever the error strategy.
+  Otherwise the contexts are built as the rule method builds them. The
+  module's `__all__` lists the parser class and that error; the native
+  parser's classes and constants it holds for its own use are private there
+  (`_Node`, `_Tree`, `_ParseError`).
 - A grammar with code in its parser rules, which the antlr flavor does not
   run, gets a subclass that is ANTLR's parser, unchanged, with the reasons in
-  the module's docstring (the native flavor runs it).
+  the module's docstring (the native flavor runs it). Its `parse_<rule>()`
+  fills the stream (the lexer reports its errors), then runs ANTLR's rule
+  method with ANTLR's default error strategy and an error listener that
+  raises `<base>GalopSyntaxError` at the first error reported.
 - **State numbers** are ANTLR's (see [ANTLR's state
   numbers](#antlrs-state-numbers)). The antlr flavor's rule methods record
   each node a rule call makes with the call's state in ANTLR's numbers

@@ -450,7 +450,9 @@ galop options:
   its place. Its rule methods return ANTLR's own contexts, and parse
   listeners, visitors and error listeners see what they see with ANTLR's
   parser, error recovery and `BailErrorStrategy` included (see
-  [design](docs/DESIGN.md#the-python-parser-antlr-flavor) for what differs).
+  [design](docs/DESIGN.md#the-python-parser-antlr-flavor) for what differs);
+  `parser.parse_<rule>()`, as Go's `Parse<Rule>()`, returns the context or
+  raises `<grammar>GalopSyntaxError`, the first error ANTLR reports.
   `-Dflavor=native` writes `<grammar>_lexer.py`, a module with no dependency
   whose `lex(src)` returns the same tokens as arrays
   (`lex(src, stop_at_error=True)` stops at the first token recognition

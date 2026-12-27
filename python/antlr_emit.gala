@@ -1,6 +1,7 @@
 package python
 
 import (
+    "regexp"
     "strconv"
     "martianoff/gala/strings"
 
@@ -45,24 +46,56 @@ func antlrParserFile(in codegen.Input) Array[codegen.OutputFile] = (in.Compiled.
                 analysis = an,
                 antlr = true,
             ), in.Grammar)
-            case problems => antlrFallback(in.Grammar, problems)
+            case problems => antlrFallback(in.Grammar, in.Compiled.Rules, problems)
         }
         ArrayOf(codegen.OutputFile(antlrParserClass(in.Grammar) + ".py", code))
     }
     case _ => EmptyArray[codegen.OutputFile]()
 }
 
-// antlrParser renders the antlr flavor's parser module for grammar g.
+// antlrParser renders the antlr flavor's parser module for grammar g. The
+// names it shares with the native parser's module are private there
+// (privateNames): its API is the parser class and its syntax error alone.
 func antlrParser(e penv, g g4.Grammar) string {
     val consts = ArrayTabulate(e.vocab.MaxType(), (k) => k + 1).Map((t) => s"${e.tokenName(t)} = $t").MkString("\n")
     val methods = e.rules.Map((r) => {
         val params = if (e.recursive(r.Index)) ", _p:int=0" else ""
-        s"    def ${lexgen.PyName(r.Name)}(self$params):\n        return _galop_parse(self, ${r.Index})\n"
+        s"    def ${lexgen.PyName(r.Name)}(self$params):\n        return _galop_parse(self, ${r.Index})\n\n" +
+            firstErrorMethod(g, r.Name, s"_galop_parse(self, ${r.Index}, True)")
     }).MkString("\n")
-    antlrHeader(g, "") + "EOF = -1\n" + consts + "\n\n" + parserBody(e, plainNodes(e)) + antlrRuntimeTemplate + antlrTables(e) +
-        s"\n\nclass ${antlrParserClass(g)}(_ANTLRParser):\n" +
+    privateNames(antlrHeader(g, "") + "EOF = -1\n" + consts + "\n\n" + parserBody(e, plainNodes(e)) + antlrRuntimeTemplate + antlrTables(e)) +
+        syntaxErrorClass(g) + s"\n\nclass ${antlrParserClass(g)}(_ANTLRParser):\n" +
         s"    \"\"\"${antlrRecognizer(g)}, parsing with galop (see the module's docstring).\"\"\"\n\n" + methods
 }
+
+// firstErrorMethod is the antlr flavor's parser's parse_<rule> method for
+// rule, which returns call: as Go's Parse<Rule>, the rule's context, or the
+// first syntax error ANTLR reports and no context.
+func firstErrorMethod(g g4.Grammar, rule string, call string) string =
+    s"    def parse_$rule(self):\n" +
+        s"        \"\"\"Parses the token stream as $rule and returns its context, as\n" +
+        s"        ${lexgen.PyName(rule)}() does. On a syntax error it raises ${antlrSyntaxError(g)}, the\n" +
+        "        first error ANTLR reports, and builds no context. It reports the\n" +
+        "        lexer's errors, all of them, first, and nothing else to the error\n" +
+        "        listeners.\"\"\"\n" +
+        s"        return $call\n"
+
+// antlrSyntaxError is the class of the error the antlr flavor's parse_<rule>
+// methods raise: `ExprGalopSyntaxError`, as the Go target's.
+func antlrSyntaxError(g g4.Grammar) string = baseName(g) + "GalopSyntaxError"
+
+// syntaxErrorClass declares the antlr flavor's syntax error and the module's
+// __all__: the parser class and the error are its API.
+func syntaxErrorClass(g g4.Grammar) string = fill(syntaxErrorTemplate, "@ERROR@", antlrSyntaxError(g), "@CLASS@", antlrParserClass(g))
+
+// ownNames matches, where code uses them, the names the antlr flavor's
+// module shares with the native parser's and uses only itself (privateNames).
+val ownNames = regexp.MustCompile(`(^|[^\w.])(ParseError|Tree|Terminal|Node|NO_VIABLE_ALT|INPUT_MISMATCH|FAILED_PREDICATE)\b`)
+
+// privateNames makes private the classes and constants of the native
+// parser's code in the antlr flavor's module, which uses them only itself:
+// `Node` is `_Node` there. An attribute (`.Node`) keeps its name.
+func privateNames(code string) string = ownNames.ReplaceAllString(code, "${1}_$2")
 
 // antlrHeader starts the antlr flavor's parser module: its docstring, with
 // note, and its imports.
@@ -77,12 +110,15 @@ func antlrHeader(g g4.Grammar, note string) string = fill(
 
 // antlrFallback is the antlr flavor's module for a grammar the native parser
 // cannot parse: ANTLR's parser, unchanged, under the antlr flavor's name.
-func antlrFallback(g g4.Grammar, problems Array[string]) string {
+// Its parse_<rule> methods run ANTLR's rule methods, stopping at the first
+// error they report.
+func antlrFallback(g g4.Grammar, rules Array[atn.RuleIR], problems Array[string]) string {
     val note = s"galop cannot parse the ${g.Name} grammar itself, so ${antlrParserClass(g)} is\n" +
         s"${antlrRecognizer(g)}, unchanged:\n\n" + problems.Map((m) => m + "\n").MkString("")
+    val methods = rules.Map((r) => firstErrorMethod(g, r.Name, s"_antlr_parse_first(self, self.${lexgen.PyName(r.Name)})")).MkString("\n")
     fill(antlrFallbackTemplate, "@GRAMMARFILE@", g.Name + ".g4", "@NOTE@", note, "@ANTLR@", antlrRecognizer(g)) +
-        s"\n\nclass ${antlrParserClass(g)}(_ANTLRParser):\n" +
-        s"    \"\"\"${antlrRecognizer(g)}, unchanged (see the module's docstring).\"\"\"\n"
+        syntaxErrorClass(g) + s"\n\nclass ${antlrParserClass(g)}(_ANTLRParser):\n" +
+        s"    \"\"\"${antlrRecognizer(g)}, unchanged (see the module's docstring).\"\"\"\n\n" + methods
 }
 
 // antlrTables renders what the replay needs of each rule: the names of its
@@ -176,19 +212,69 @@ else:
     from @ANTLR@ import @ANTLR@ as _ANTLRParser
 
 
-def lex(text):
-    raise TypeError("this module parses ANTLR token streams, through its parser class")
-
-
 `
 
 // antlrFallbackTemplate starts the antlr flavor's module for a grammar the
-// native parser cannot parse.
+// native parser cannot parse: its imports and what its parse_<rule> methods
+// run.
 val antlrFallbackTemplate = `# Generated by galop from @GRAMMARFILE@. DO NOT EDIT.
 """@NOTE@"""
+
+from antlr4.error.ErrorListener import ErrorListener as _ErrorListener
+from antlr4.error.ErrorStrategy import DefaultErrorStrategy as _DefaultStrategy
 
 if "." in __name__:
     from .@ANTLR@ import @ANTLR@ as _ANTLRParser
 else:
     from @ANTLR@ import @ANTLR@ as _ANTLRParser
+
+
+class _FirstError(_ErrorListener):
+    """Ends the parse at the first syntax error reported to it."""
+
+    def syntaxError(self, recognizer, offendingSymbol, line, column, msg, e):
+        raise _SyntaxError(offendingSymbol, msg)
+
+
+def _antlr_parse_first(parser, method):
+    """A parse_<rule> method: runs method, ANTLR's rule method, with ANTLR's
+    default error strategy, ending at the first syntax error it reports with
+    _SyntaxError. The lexer reports its errors as the token stream fills,
+    all of them first."""
+    parser._input.fill()
+    listeners, strategy = parser._listeners, parser._errHandler
+    parser._listeners, parser._errHandler = [_FirstError()], _DefaultStrategy()
+    try:
+        return method()
+    finally:
+        parser._listeners, parser._errHandler = listeners, strategy
+`
+
+// syntaxErrorTemplate is the antlr flavor's syntax error and __all__.
+val syntaxErrorTemplate = `
+
+class @ERROR@(Exception):
+    """The first syntax error ANTLR reports, which @CLASS@'s parse_<rule>
+    methods raise: token is the offending token, msg ANTLR's message, and
+    str() ANTLR's "line L:C msg"."""
+
+    def __init__(self, token, msg):
+        super().__init__("line %d:%d %s" % (token.line, token.column, msg))
+        self.token = token
+        self.msg = msg
+
+    @property
+    def line(self):
+        """The offending token's line, from 1."""
+        return self.token.line
+
+    @property
+    def column(self):
+        """The offending token's column, in code points from 0."""
+        return self.token.column
+
+
+_SyntaxError = @ERROR@
+
+__all__ = ["@CLASS@", "@ERROR@"]
 `
