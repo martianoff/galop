@@ -5,6 +5,13 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **New:** `bazel run //differential/rust:vs_antlr4rust` times galop's Rust
+  parsers against antlr4rust's, the community's Rust target (0.3.0-beta, on
+  ANTLR 4.8), both release builds, antlr4rust's SLL first: 7.9× faster warm
+  and 14× in a fresh process on SigNoz's expressions, 28× and 19× on the GALA
+  corpus, 5.7× and 5.3× recovering from syntax errors, allocating 9 to 32
+  times fewer bytes. The two build the same trees on every input both parse
+  (see [design](docs/DESIGN.md#against-antlr4rust)).
 - **Faster:** the Rust parser's prediction. Its SLL pass reads each
   bracketed group as one symbol where the grammar has bracket families, as
   the Go native parser's first pass does, so a fresh thread builds about a

@@ -275,6 +275,32 @@ reports there:
 |---|---:|---:|---:|---:|
 | SigNoz filter expressions with errors (131 inputs, 5 KB) | 2.86 ms | 0.46 ms (6.2×) | 7.99 ms | 1.21 ms (6.6×) |
 
+**Against antlr4rust.** ANTLR has no Rust target of its own; the community's
+[antlr4rust](https://github.com/rrevenantt/antlr4rust) (0.3.0-beta, 2022, on
+ANTLR 4.8) is the one there is. Its parsers against galop's native ones, both
+release builds, on the inputs above, antlr4rust's at its fastest (SLL
+prediction first, LL again only where SLL reports an error, its DFAs shared by
+the process), from `bazel run //differential/rust:vs_antlr4rust` on one
+machine (an Intel Core i9-14900KF, Linux), not on CI; the cell in parentheses
+is how many times faster galop's is:
+
+| Lex + parse | antlr4rust, warm | galop, warm | antlr4rust, fresh process | galop, fresh process | Bytes per pass, antlr4rust / galop |
+|---|---:|---:|---:|---:|---:|
+| SigNoz filter expressions (845 inputs, 31 KB) | 2.87 ms | 0.365 ms (7.9×) | 5.86 ms | 0.414 ms (14×) | 14.3 MB / 0.60 MB |
+| SigNoz, 1 KB queries (100 inputs, 103 KB) | 12.1 ms | 0.754 ms (16×) | 15.0 ms | 0.820 ms (18×) | 44.9 MB / 2.33 MB |
+| GALA compiler corpus, every third file (239 inputs, 558 KB) | 229 ms | 8.08 ms (28×) | 708 ms | 37.3 ms (19×) | 497 MB / 15.4 MB |
+| SigNoz filter expressions with errors, recovering (131 inputs, 5 KB) | 1.78 ms | 0.314 ms (5.7×) | 4.09 ms | 0.775 ms (5.3×) | 4.78 MB / 0.54 MB |
+
+The two build the same tree for every input both parse: all 845 SigNoz
+expressions and 719 of the GALA corpus's 723 files (one has a syntax error in
+both). antlr4rust rejects the other three, and the GALA row leaves out the one
+of them it would time: each starts with a comment, a token off the parser's
+channel, which antlr4rust's token stream hands its parser as the first token.
+Recovering from syntax errors, they build the same tree for 120 of the 131
+inputs, and report the same errors for 57: antlr4rust's runtime is ANTLR 4.8's,
+whose recovery and messages differ from ANTLR 4.13's, which galop's follow
+(see [design](docs/DESIGN.md#against-antlr4rust)).
+
 **A lexer past the DFA's cap.** grammars-v4's `PlSqlLexer.g4` has more than
 2,000 keywords, and galop's static lexer DFA stops at 4,000 states; past them
 the lexer matches with the ATN, caching what it learns in a runtime DFA as
@@ -1132,6 +1158,7 @@ bazel run -c opt //differential/typescript:bench  # the TypeScript timing table
 bazel run //differential/typescript:perfgate     # the same gate on the TypeScript parsers
 bazel run //differential/java:perfgate           # the same gate on the Java lexers
 bazel run //differential/rust:perfgate           # the same gate on the Rust lexers and parsers
+bazel run //differential/rust:vs_antlr4rust      # the Rust parsers against antlr4rust's
 ```
 
 ## License

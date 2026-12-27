@@ -920,3 +920,29 @@ bazel run //differential/rust:perfgate -- -update=differential/perf/rust_baselin
 
 Both kinds of number are set from CI runs (ubuntu-latest), as the baseline's note
 says.
+
+### Against antlr4rust
+
+`bazel run //differential/rust:vs_antlr4rust` times galop's Rust parsers
+against antlr4rust's (the community's Rust target, on ANTLR 4.8; see
+[design](DESIGN.md#against-antlr4rust)) with the gate's code and inputs:
+parse-signoz, parse-signoz-1k, parse-gala and parse-signoz-errors. Both run in
+`bench` programs built from the same `bench.rs`, in release builds (Bazel's
+`opt` mode for antlr4rust's runtime and its crates, as for galop's code), the
+other parser through a shim with galop's entry points
+(`differential/antlr4rust/api.rs`). antlr4rust's parser runs at its fastest:
+SLL prediction first, LL again over the input where SLL reports an error (the
+default error strategy and SLL prediction when recovering), its DFAs shared by
+the process as ANTLR's are. The parse workloads leave out the inputs
+antlr4rust's parser rejects and the table says how many; then the two are
+timed as the gate times galop against ANTLR (warm, the medians of seven
+rounds; fresh, the medians of seven processes; the bytes a warm pass
+allocates). Each workload's dumps (`dump.rs`) count the inputs whose trees
+are the same, and recovering, whose errors are the same too.
+
+It is a manual report and judges nothing: the Rust gate already holds galop
+to a runtime ANTLR maintains (its Go parser), antlr4rust is a 2022 beta, and
+building it would spend the gate's time budget. CI builds it, and `agree_test` (in the
+differential tests) checks the two's trees on every SigNoz expression and
+GALA corpus file. On Windows, Bazel needs the privilege to create symbolic
+links (Developer Mode) to fetch antlr4rust's crates.
