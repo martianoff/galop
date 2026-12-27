@@ -13,7 +13,11 @@ lists every merged pull request.
   conflict checks build no sets. A parse works in buffers its thread keeps
   and copies its tree out at its size, which halves the bytes a parse
   allocates. Trees and errors are unchanged
-  (see [design](docs/DESIGN.md#the-rust-parser)).
+  (see [design](docs/DESIGN.md#the-rust-parser)). On the Rust performance
+  gate, against ANTLR's Go parser: the GALA corpus in a fresh process 21×
+  faster (was 3.5×) and 29× warm (was 26×), SigNoz's expressions 20× fresh
+  and 13× warm (were 12× and 8.9×), and recovering from their syntax errors
+  6.6× and 6.2× (were 4.4× and 4.2×).
 - **Fixed:** a Rust parser of a grammar with a rule or label named `new`
   failed Clippy (`new_ret_no_self`): its getter is now `new_()`, as a
   keyword's is. A getter named like a std trait's method (`not()`, `next()`)
