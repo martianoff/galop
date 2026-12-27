@@ -4704,6 +4704,54 @@ action runs, the members that read where the parse is, and `$stop` in a
 left-recursive rule's `@after`, set as ANTLR's Go code sets it once the
 rule's loop made a new context (`RsCodeApi.g4`).
 
+#### Where the Rust target differs from ANTLR
+
+Every difference between the Rust target and ANTLR, each documented where it
+arises and covered by a test there. The reference is ANTLR 4.13.1's Go
+runtime, as for the other native targets, since ANTLR has no Rust runtime:
+
+- **The target.** The native flavor only: there is no ANTLR runtime for an
+  `antlr` flavor (error 508 for `-Dflavor=antlr`). `-package` does not apply;
+  a crate places the modules ([The Rust target](#the-rust-target)).
+- **Names.** A token type, channel, mode, rule, label or getter named like a
+  Rust keyword gets a trailing `_` (`type_`); rules, labels and node methods
+  are snake case, token getters keep ANTLR's names (`ID()`), and names the
+  module would declare twice are error 505 ([The Rust
+  target](#the-rust-target), [The Rust parser](#the-rust-parser)).
+- **Tokens.** Spans are byte offsets into the `&str`, where ANTLR's start and
+  stop are code-point indexes; the input is valid UTF-8, where ANTLR's Go
+  input stream reads an invalid byte as U+FFFD; the vocabulary holds the
+  parser's `tokens {}` names too ([The Rust target](#the-rust-target)).
+- **Lexer errors.** `popMode` with no saved mode, where ANTLR's lexer
+  panics, and input too large for `u32` positions are located errors that
+  stop lexing ([The Rust target](#the-rust-target)).
+- **Lexer code.** The differences of every target's lexer code ([Actions and
+  predicates in lexer rules](#actions-and-predicates-in-lexer-rules)); a
+  superclass is a field the `Lexer` derefs to, with no `emit` or token loop
+  to override ([A lexer's superclass](#a-lexers-superclass), [Lexer code in
+  the Rust target](#lexer-code-in-the-rust-target)).
+- **Parsing.** An entry parses from the first token, and the root is the
+  entry rule's node; the first syntax error is the one ANTLR's Go runtime
+  reports in a fresh process, which follows the Go runtime where ANTLR's
+  runtimes differ; a `~` set keeps its correct complement where ANTLR
+  4.13.1's Go runtime computes it wrongly; a wildcard at EOF recovers where
+  ANTLR's Go parser panics ([The Rust parser](#the-rust-parser), [Reporting
+  syntax errors as ANTLR does](#reporting-syntax-errors-as-antlr-does)).
+- **Parser code.** Each piece of code is a block of its own, so a local
+  variable one action declares is not in scope in the next; return values
+  and locals start at their type's `Default`; a labeled alternative's
+  context is its rule's; a nil token is not appended to a list label; a
+  label that holds no context panics with galop's message; a `fail`
+  message has U+FFFD for the second half of a character outside the BMP;
+  and the `superClass`, `contextSuperClass` and `TokenLabelType` options
+  and untyped attributes are error 505 in a grammar with parser code ([Parser
+  code in the Rust target](#parser-code-in-the-rust-target)). In a grammar
+  without parser code, the parser's named actions are left out, as by the
+  other native parsers ([The Rust target](#the-rust-target)).
+
+antlr4rust, the community's Rust target, departs from ANTLR in other ways,
+which galop does not share ([Against antlr4rust](#against-antlr4rust)).
+
 ## Code generation (`codegen`, `golang`)
 
 `codegen.Target` (in `codegen/target.gala`) is the extension point for languages:
