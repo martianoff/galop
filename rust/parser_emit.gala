@@ -21,8 +21,9 @@ import (
 // runtime reports (errorsTemplate).
 
 // penv is what emitting one grammar's parser needs: the module of the lexer
-// whose tokens it reads, and whether to add the typed API's listener and
-// visitor (see typedAPI).
+// whose tokens it reads, whether to add the typed API's listener and
+// visitor (see typedAPI), and, for a code grammar (see code_emit.gala), the
+// grammar.
 struct penv(
     grammar string,
     lexerModule string,
@@ -33,6 +34,7 @@ struct penv(
     analysis analysis.Analysis,
     listener bool = false,
     visitor bool = false,
+    code Option[codeEnv] = None[codeEnv](),
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -95,7 +97,9 @@ func parserTables(e penv, setOf func(atn.IntervalSet) int, sets Array[atn.Interv
     atnTables(e, setOf),
     errorTables(e, errors, setOf),
     recoveryTables(e),
-    automatonTables(e.plans),
+    if (e.hasCode()) codeTables(e) else "",
+    // A code grammar is parsed by the walk alone, which reads no automaton.
+    if (e.hasCode()) "" else automatonTables(e.plans),
 ).Filter(_ != "").MkString("\n")
 
 // parserCode renders the parser: its tables, then the imp module with the
@@ -105,18 +109,20 @@ func parserCode(e penv) string {
     val sets = parserSets(e, errors)
     val index = sets.ZipWithIndex().FoldLeft(EmptyHashMap[string, int](), (m, si) => m.Put(setKey(si.V1), si.V2))
     val setOf = (s atn.IntervalSet) => index.Get(setKey(s)).GetOrElse(-1)
-    val rulesCode = e.rules.Map((r) => emitRule(e, r, setOf)).MkString("\n")
-    val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setOf)).MkString("\n")
     val automata = e.plans.Exists((p) => isAutomaton(p.Lookahead))
     val matchesSets = e.rules.Exists((r) => r.Alts.Exists((a) => !stepSets(a.Steps).IsEmpty()))
     val runRule = "\n    // run parses rule with p, from the rule's start, and returns its node.\n" +
         "    fn run(p: &mut Parser<'_, '_>, rule: usize) -> R {\n        match rule {\n" +
         e.rules.Map((r) => s"            ${r.Index} => p.r${r.Index}(${if (e.recursive(r.Index)) "0" else ""}),").MkString("\n") +
         "\n            _ => Err(Stop),\n        }\n    }\n"
-    parserTables(e, setOf, sets, errors) +
-        fill(impTemplate, "@MATCHSET@", if (matchesSets) matchSetMethod else "", "@AUTOMATON@", if (automata) automatonMethod else "") +
-        predictTemplate + errorsTemplate + recoveryTemplate +
-        "\n    impl Parser<'_, '_> {\n" + rulesCode + "\n" + decisionsCode + "    }\n" + runRule + "}\n"
+    val code = e.hasCode()
+    val imp = fill(impTemplate, "@MATCHSET@", if (matchesSets) matchSetMethod else "", "@AUTOMATON@", if (automata) automatonMethod else "")
+    val runtime = ArrayOf(imp, predictTemplate, errorsTemplate, recoveryTemplate).Map((t) => variant(t, code)).MkString("")
+    // A code grammar is parsed by the walk alone (see code_emit.gala).
+    val functions = if (code) codeImpTemplate
+        else "\n    impl Parser<'_, '_> {\n" + e.rules.Map((r) => emitRule(e, r, setOf)).MkString("\n") + "\n" +
+            e.plans.Map((p) => emitDecision(e, p, setOf)).MkString("\n") + "    }\n" + runRule
+    parserTables(e, setOf, sets, errors) + runtime + functions + "}\n"
 }
 
 // constants are the sizes the runtime reads, and which rules may start with
@@ -126,8 +132,9 @@ func constants(e penv) string =
         s"const NUM_EDGES: usize = ${e.vocab.MaxType() + 2};\n" +
         "// SET_WORDS is the number of words of a set in SETS.\n" +
         s"const SET_WORDS: usize = ${setWords(e)};\n" +
-        bools("SLL_FIRST", e.rules.Map((r) => e.analysis.Repair.SLLFirst(r.Index)),
-            "says whether a parse of each rule may run an SLL pass first (see\n// imp::parse).")
+        // A code grammar is parsed by the walk alone.
+        (if (e.hasCode()) "" else bools("SLL_FIRST", e.rules.Map((r) => e.analysis.Repair.SLLFirst(r.Index)),
+            "says whether a parse of each rule may run an SLL pass first (see\n// imp::parse)."))
 
 // setWords is the number of 64-bit words of a token set: a bit per type and
 // one for EOF.
@@ -354,6 +361,10 @@ func atnTables(e penv, setOf func(atn.IntervalSet) int) string {
     val a = e.parser
     val states = a.States
     val callers = ArrayTabulate(a.RuleNames.Size(), (r) => a.Callers(r))
+    // A code grammar's predicates and actions are transitions of their own
+    // (see code_emit.gala).
+    val preds = if (e.hasCode()) codegen.PredicateNumbers(a) else EmptyHashMap[int, int]()
+    val actions = actionIndex(a)
     val trans = states.Map((st) => st.Out.Map((t) => t match {
         case atn.Epsilon(target) => ArrayOf(0, target, 0)
         case atn.RuleCall(target, _, follow) => ArrayOf(1, target, follow)
@@ -361,6 +372,8 @@ func atnTables(e penv, setOf func(atn.IntervalSet) int) string {
         case atn.SetMatch(target, set) => ArrayOf(3, target, setOf(set))
         case atn.PrecedencePredicate(target, _, level) => ArrayOf(4, target, level)
         case atn.LexerActions(target, _) => ArrayOf(0, target, 0)
+        case atn.Predicate(target, _, _) if e.hasCode() => ArrayOf(5, target, preds.GetOrElse(st.Id, -1))
+        case atn.Action(target, _, _) if e.hasCode() => ArrayOf(6, target, actions.GetOrElse(st.Id, -1))
         case atn.Predicate(target, _, _) => ArrayOf(0, target, 0)
         case atn.Action(target, _, _) => ArrayOf(0, target, 0)
     }))
@@ -371,30 +384,34 @@ func atnTables(e penv, setOf func(atn.IntervalSet) int) string {
         ArrayOf(c.Follow, if (e.recursive(ci.V2) && a.CallPrecedence.Get(c.From) == 0) 1 else 0)))
     val loops = a.Decisions.Collect({ case d if d.Precedence => d.State })
     val loopSet = HashSetFromSlice(loops.ToGoSlice())
-    val closures = states.Map((st) => codegen.StaticClosure(a, loopSet, st.Id).FlatMap((c) => ArrayOf(c.Kind, c.State, c.Arg)))
+    val closures = states.Map((st) => codegen.StaticClosure(a, loopSet, st.Id, preds).FlatMap((c) => ArrayOf(c.Kind, c.State, c.Arg)))
     ArrayOf(
         "// The parser ATN, for runtime prediction (see atnTables in galop's\n// rust/parser_emit.gala).\n",
         ints("S_RULE", "u16", states.Map(_.Rule), "is each state's rule."),
         bools("S_STOP", states.Map((st) => st.IsRuleStop()), "says which states end a rule."),
         bools("S_EPS", epsOnly, "says which states have only epsilon transitions."),
-        offsets("TRANS", "i32", trans.Map((t) => t.FlatMap((x) => x)), "are the states' transitions: kind (0 epsilon, 1 rule call, 2 token,\n// 3 set, 4 precedence predicate), target and argument.", unit = 3),
+        offsets("TRANS", "i32", trans.Map((t) => t.FlatMap((x) => x)), "are the states' transitions: kind (0 epsilon, 1 rule call, 2 token,\n// 3 set, 4 precedence predicate" +
+            (if (e.hasCode()) ", 5 semantic predicate, 6 action" else "") + "), target and argument.", unit = 3),
         offsets("CLOS", "i32", closures, "are the states' static closures (see codegen.StaticClosure): kind,\n// state and argument.", unit = 3),
         offsets("FOLLOW", "i32", follows, "are, by rule, the states after its calls, and whether the call\n// suppresses the precedence filter.", unit = 2),
         ints("DEC_STATE", "u32", a.Decisions.Map(_.State), "is each decision's state."),
         bools("DEC_LOOP_ENTRY", a.Decisions.Map(_.Precedence), "says which decisions are a left-recursive rule's loop entry."),
         bools("S_PREC_LOOP", states.Map((st) => loops.Contains(st.Id)), "says which states are a left-recursive rule's loop entry."),
-        ints("LOOP_RETURN", "i32", states.Map((st) => loopReturn(a, loops, st.Id, states.Size())), "is the loop entry each state leads straight back to, or -1."),
+        ints("LOOP_RETURN", "i32", states.Map((st) => loopReturn(a, loops, st.Id, states.Size(), e.hasCode())), "is the loop entry each state leads straight back to, or -1."),
     ).MkString("")
 }
 
 // loopReturn is the loop entry of a left-recursive rule that state s leads
 // straight back to over single epsilon transitions, or -1 (the Go target's
-// PFXStateLoopReturn, for can_drop).
-func loopReturn(a atn.ATN, loops Array[int], s int, limit int) int = a.State(s).Out match {
+// PFXStateLoopReturn, for can_drop). In a code grammar an action or a
+// predicate on the way is not epsilon (code).
+func loopReturn(a atn.ATN, loops Array[int], s int, limit int, code bool) int = a.State(s).Out match {
     case Array(t) if limit > 0 => t match {
         case atn.RuleCall(_, _, _) => -1
+        case atn.Action(_, _, _) if code => -1
+        case atn.Predicate(_, _, _) if code => -1
         case _ if t.IsEpsilon() =>
-            if (loops.Contains(t.Target())) t.Target() else loopReturn(a, loops, t.Target(), limit - 1)
+            if (loops.Contains(t.Target())) t.Target() else loopReturn(a, loops, t.Target(), limit - 1, code)
         case _ => -1
     }
     case _ => -1

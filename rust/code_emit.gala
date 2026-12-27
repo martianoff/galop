@@ -1,0 +1,580 @@
+package rust
+
+import (
+    "regexp"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/g4"
+    "github.com/martianoff/galop/lexgen"
+)
+
+// Code grammars. A grammar with code in its parser rules (embedded actions,
+// semantic predicates, arguments, return values, locals, @init and @after)
+// is parsed by the recovering walk alone, in LL mode, which goes through
+// the grammar as ANTLR's generated code does and runs each piece of code
+// where that code runs it: once, in ANTLR's order, on valid input and on
+// input with syntax errors, as the Java and Go native parsers do (see
+// docs/DESIGN.md, "Code in parser rules" and "Parser code in the Rust
+// target"). ANTLR has no Rust target, so the code's API is galop's: a
+// Parser, whose fields are the @parser::structmembers and whose methods
+// the code calls through self; ANTLR's contexts as Ctx handles; each rule's
+// attributes and labels as the fields of a struct (`ExprAttrs`) the Parser
+// keeps; and `$x` as the place of that field.
+
+// HasCode says whether g, whose parser network is a, has code in its parser
+// rules.
+func HasCode(g g4.Grammar, a atn.ATN) bool = a.Codes.NonEmpty() || g.Rules.Exists((r) => !r.IsLexer() && r.HasCode())
+
+// hasCode says whether e's grammar is a code grammar.
+func (e penv) hasCode() bool = e.code.IsDefined()
+
+// codeEnv is what reading a code grammar's code needs: the grammar, its
+// parser network, its vocabulary and its rules, with the grammar's parser
+// rules by rule index and the states that store into a label (see
+// newCodeEnv).
+struct codeEnv(
+    g g4.Grammar,
+    parser atn.ATN,
+    vocab atn.Vocabulary,
+    rules Array[atn.RuleIR],
+    parserRules Array[g4.Rule],
+    setters Array[labelSetter] = EmptyArray[labelSetter](),
+)
+
+// newCodeEnv is the codeEnv of grammar g, its labelSetters worked out once.
+func newCodeEnv(g g4.Grammar, parser atn.ATN, vocab atn.Vocabulary, rules Array[atn.RuleIR]) codeEnv {
+    val base = codeEnv(g, parser, vocab, rules, g.Rules.Filter((r) => !r.IsLexer()))
+    base.Copy(setters = labelSetters(base))
+}
+
+// ce is e's codeEnv; only a code grammar's emitters call it (hasCode).
+func (e penv) ce() codeEnv = e.code.Get()
+
+// grammarRule is the grammar's parser rule of rule index i.
+func (c codeEnv) grammarRule(i int) g4.Rule = c.parserRules.Get(i)
+
+func (e penv) grammarRule(i int) g4.Rule = e.ce().grammarRule(i)
+
+// recursive says whether rule index is a rewritten left-recursive rule.
+func (c codeEnv) recursive(index int) bool = c.rules.Get(index).Rewrite.IsDefined()
+
+// codeScope is the scope code at a site of rule index rule, in outer
+// alternative alt, resolves against: a left-recursive rule's whole rewrite,
+// or the alternative's.
+func (c codeEnv) codeScope(rule int, alt int) g4.AltScope {
+    val r = c.grammarRule(rule)
+    if (c.recursive(rule)) g4.ScopeOfRecursive(r) else g4.ScopeOfAlt(r.Alts.Get(if (alt < 0) 0 else alt))
+}
+
+func (e penv) codeScope(rule int, alt int) g4.AltScope = e.ce().codeScope(rule, alt)
+
+// fieldName is the field of an attribute or label name: the name, with a
+// trailing underscore where Rust reserves it.
+func fieldName(name string) string = if (lexgen.RustKeywords.Contains(name)) name + "_" else name
+
+// attrsType is the struct of a rule's attributes and labels: `ExprAttrs`.
+func attrsType(rule string) string = TypeName(rule) + "Attrs"
+
+// attrsVec is the Galop's vector of the attributes of rule index rule.
+func (e penv) attrsVec(rule int) string = e.attrsVecOf(e.rules.Get(rule).Name)
+
+// attrsVecOf is that vector for the rule named name.
+func (e penv) attrsVecOf(name string) string = "self.galop.attrs." + fieldName(name)
+
+// own is field f of the context the code runs in, of rule index rule.
+func (e penv) own(rule int, f string) string = s"${e.attrsVec(rule)}[galop_ctx.slot()].$f"
+
+// labelField is the field of label or implicit label l (`_ID`) in scope:
+// an implicit label is named as its token or rule, as in ANTLR's targets.
+func labelField(scope g4.AltScope, l string) string =
+    if (scope.Labels.Exists(_.Name == l)) fieldName(l) else fieldName(strings.TrimPrefix(l, "_"))
+
+// labelRule is the rule a rule label or implicit rule label l (`_expr`)
+// holds the context of.
+func labelRule(scope g4.AltScope, l string) string = scope.Labels.Find(_.Name == l).Map(_.Kind) match {
+    case Some(g4.RuleLabel(r)) => r
+    case Some(g4.RuleListLabel(r)) => r
+    case _ => strings.TrimPrefix(l, "_")
+}
+
+// rustCode is code of rule index rule, in scope, with its attribute
+// references translated (see rustChunk).
+func (e penv) rustCode(rule int, scope g4.AltScope, text string) string =
+    g4.ResolveCode(e.ce().g, e.grammarRule(rule), scope, text).Map((k) => e.rustChunk(rule, scope, k)).MkString("")
+
+// rustChunk is chunk c of code in rule index rule, in Rust: an attribute or
+// label is the place of its field in the attributes of the code's context
+// (galop_ctx), which code reads, assigns and borrows; a property of a token
+// is Go's zero value where its label holds none, as in ANTLR's Go target.
+func (e penv) rustChunk(rule int, scope g4.AltScope, c g4.CodeChunk) string {
+    val field = (l string) => e.own(rule, labelField(scope, l))
+    c match {
+        case g4.CodeText(t) => t
+        case g4.ArgRef(n) => e.own(rule, fieldName(n))
+        case g4.LocalRef(n) => e.own(rule, fieldName(n))
+        case g4.RetRef(n) => e.own(rule, fieldName(n))
+        case g4.ThisRuleProp(prop) => prop match {
+            case "start" => "galop_ctx.start(self)"
+            case "stop" => "galop_ctx.stop(self)"
+            case "text" => "self.galop.rule_text(galop_ctx)"
+            case "ctx" => "galop_ctx"
+            case _ => "self"
+        }
+        case g4.TokenRefChunk(l) => field(l)
+        case g4.LabelRefChunk(l) => field(l)
+        case g4.ListLabelRefChunk(l) => field(l)
+        case g4.QRetRef(l, n) => s"${e.attrsVecOf(labelRule(scope, l))}[galop_slot(${field(l)})].${fieldName(n)}"
+        case g4.RuleProp(l, prop) => {
+            val r = field(l)
+            prop match {
+                case "start" => s"$r.map(|c| c.start(self))"
+                case "stop" => s"$r.and_then(|c| c.stop(self))"
+                case "text" => s"self.galop.label_text($r)"
+                case "ctx" => r
+                case _ => "self"
+            }
+        }
+        case g4.TokenProp(l, prop) => {
+            val t = field(l) + ".as_ref()"
+            prop match {
+                case "text" => s"$t.map_or(String::new(), |t| t.text.clone())"
+                case "type" => s"$t.map_or(0, |t| t.kind)"
+                case "line" => s"$t.map_or(0, |t| t.line)"
+                case "pos" => s"$t.map_or(0, |t| t.column)"
+                case "channel" => s"$t.map_or(0, |t| t.channel)"
+                case "index" => s"$t.map_or(0, |t| t.index)"
+                case _ => s"$t.map_or(0, |t| t.text.parse::<i32>().unwrap_or(0))"
+            }
+        }
+        case g4.SetAttrChunk(n, rhs) => s"${e.own(rule, fieldName(n))} = ${rhs.Map((x) => e.rustChunk(rule, scope, x)).MkString("")};"
+        case g4.NonLocalRef(r, idx, n) => s"${e.attrsVecOf(r)}[galop_slot(self.invoking_context($idx))].${fieldName(n)}"
+        case g4.SetNonLocalChunk(r, idx, n, rhs) =>
+            s"${e.attrsVecOf(r)}[galop_slot(self.invoking_context($idx))].${fieldName(n)} = ${rhs.Map((x) => e.rustChunk(rule, scope, x)).MkString("")};"
+    }
+}
+
+// siteCode is code at site c, translated in its alternative's scope.
+func (e penv) siteCode(c atn.CodeSite, text string) string = e.rustCode(c.Rule, e.codeScope(c.Rule, c.Alt), text)
+
+// predInfo is a semantic predicate and its fail option's value, if any.
+struct predInfo(Site atn.CodeSite, Fail Option[string])
+
+// predicateInfo pairs each semantic predicate with its fail option: the
+// predicates of an outer alternative, in source order, are its predicate
+// sites in the order the network was built (as in the Go target).
+func predicateInfo(g g4.Grammar, a atn.ATN) Array[predInfo] {
+    val rules = g.Rules.Filter((r) => !r.IsLexer())
+    val sites = a.Codes.Filter(_.Predicate)
+    sites.ZipWithIndex().Map((ci) => {
+        val c = ci.V1
+        val j = sites.Take(ci.V2).Filter((o) => o.Rule == c.Rule && o.Alt == c.Alt).Size()
+        val r = rules.Get(c.Rule)
+        val starts = g4.AltStarts(r.Alts, 0).Append(r.Nodes().Size())
+        val located = r.Located()
+        val nodes = ArrayTabulate(starts.Get(c.Alt + 1) - starts.Get(c.Alt), (k) => starts.Get(c.Alt) + k).Filter((n) => codegen.IsPredicate(located.Get(n).Element))
+        val fail = nodes.GetOption(j).FlatMap((n) => r.OptionsOf(n)).FlatMap((o) => o.Options.Find(_.Name == "fail")).Map(_.Value)
+        predInfo(c, fail)
+    })
+}
+
+// actionIndex maps the state each action leaves to its number, in the order
+// of the code sites.
+func actionIndex(a atn.ATN) HashMap[int, int] =
+    a.Codes.Filter((c) => !c.Predicate).ZipWithIndex().FoldLeft(EmptyHashMap[int, int](), (m, ci) => m.Put(ci.V1.State, ci.V2))
+
+// labelSetter is what ANTLR's generated code stores at a state's token match
+// or rule call: the fields (labels) of its rule's attributes it assigns,
+// and the list label it then appends the match or call to, if any.
+struct labelSetter(State int, Rule int, Fields Array[string], List Option[string], IsRule bool)
+
+// labelSetters lists the states whose token match or rule call ANTLR's code
+// stores, as the Java target's labelSetters does: in its label (`x=ID`,
+// `e=expr`); in an implicit label (`ID`, `expr`) for a list label, which it
+// then appends (`ids+=ID`), for an unlabeled token code of the alternative
+// refers to by name, and for any call of a rule code of the alternative
+// refers to by name, the arguments of its rule calls included.
+func labelSetters(e codeEnv) Array[labelSetter] {
+    val a = e.parser
+    val args = callSites(e)
+    a.States.FlatMap((st) => {
+        val rule = st.Rule
+        val alt = a.OuterAlts.Get(st.Id)
+        val rec = e.recursive(rule)
+        val scope = e.codeScope(rule, alt)
+        val texts = a.Codes.Collect({ case c if c.Rule == rule && (rec || c.Alt == alt) => c.Body })
+            .AppendAll(args.Collect({ case c if c.Rule == rule && (rec || c.Alt == alt) => c.Args.Text }))
+        val refs = (name string) => !(alt < 0 && !rec) && g4.ImplicitLabels(scope, texts).Contains(name)
+        val label = a.Labels.Get(st.Id)
+        val own = label.Filter((l) => !l.Append).Map((l) => fieldName(l.Name))
+        val list = label.Filter(_.Append).Map((l) => fieldName(l.Name))
+        st.Out.Collect({
+            case atn.RuleCall(_, callee, _) => {
+                val name = e.rules.Get(callee).Name
+                val implicit = When(list.IsDefined() || refs(name), fieldName(name))
+                labelSetter(st.Id, rule, ArrayOf(own, implicit).Collect((o) => o).Distinct(), list, true)
+            }
+            case atn.Atom(_, t) => {
+                val name = e.vocab.Name(t)
+                val implicit = When(list.IsDefined() || (label.IsEmpty() && refs(name)), fieldName(name))
+                labelSetter(st.Id, rule, ArrayOf(own, implicit).Collect((o) => o), list, false)
+            }
+            case atn.SetMatch(_, set) => {
+                val single = set.Values().Size() == 1 && !a.Wildcards.Get(st.Id)
+                val implicit = When(single && label.IsEmpty() && refs(e.vocab.Name(set.Values().Head())), fieldName(e.vocab.Name(set.Values().Head())))
+                labelSetter(st.Id, rule, ArrayOf(own, implicit).Collect((o) => o), list, false)
+            }
+        }).Filter((s) => s.Fields.NonEmpty() || s.List.IsDefined())
+    })
+}
+
+// fieldDecl is a field of a rule's attributes: its name and type.
+struct fieldDecl(Name string, Type string)
+
+// labelFields are the label fields of each rule's attributes (by rule
+// index): those the label setters store into, and a left-recursive rule's
+// left operand labels, each once.
+func labelFields(e codeEnv) Array[Array[fieldDecl]] {
+    val fromSetters = e.setters.FlatMap((s) => {
+        val elem = if (s.IsRule) "Ctx" else "CommonToken"
+        s.Fields.Map((f) => (s.Rule, fieldDecl(f, s"Option<$elem>")))
+            .AppendAll(s.List.Map((l) => ArrayOf((s.Rule, fieldDecl(l, s"Vec<$elem>")))).GetOrElse(EmptyArray[Tuple[int, fieldDecl]]()))
+    })
+    val left = e.parser.ContextSteps.ZipWithIndex().Collect({
+        case (Some(atn.RecursionStart(_, Some(l))), s) =>
+            (e.parser.State(s).Rule, fieldDecl(fieldName(l.Name), if (l.Append) "Vec<Ctx>" else "Option<Ctx>"))
+    })
+    val all = fromSetters.AppendAll(left)
+    e.rules.Map((r) => all.Collect({ case t if t.V1 == r.Index => t.V2 }).Distinct())
+}
+
+// attrType is a declared attribute's Rust type.
+func attrType(d g4.AttrDecl) string = strings.TrimSpace(d.Type)
+
+// ruleArgs are the arguments rule (its index) declares.
+func (e penv) ruleArgs(rule int) Array[g4.AttrDecl] =
+    e.grammarRule(rule).Args().Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]())
+
+// callSites are the calls written with arguments (see codegen.ArgCalls).
+func callSites(e codeEnv) Array[codegen.ArgCall] = codegen.ArgCalls(e.parser, e.rules, e.grammarRule)
+
+// calleeOf is the rule state s calls.
+func calleeOf(e penv, s int) int = e.parser.States.Get(s).Out.Collect({ case atn.RuleCall(_, r, _) => r }).HeadOption().GetOrElse(-1)
+
+// namedActions are the bodies of the grammar's parser actions called name
+// (`@members`, `@parser::members`), each on its own lines.
+func namedActions(g g4.Grammar, name string) string = g.Actions.Filter((a) => a.Name == name && a.Scope.GetOrElse("parser") == "parser")
+    .Map((a) => strings.Trim(strings.ReplaceAll(a.Body, "\r\n", "\n"), "\n") + "\n").MkString("")
+
+// dedented is the lines of code without the leading blank lines and the
+// trailing ones, and without the indentation they all share, as rustfmt
+// would place them.
+func dedented(code string) Array[string] {
+    val lines = ArrayFromSlice(strings.Split(strings.TrimRight(strings.ReplaceAll(code, "\r\n", "\n"), " \t\n"), "\n"))
+        .DropWhile((l) => strings.TrimSpace(l) == "")
+    val depth = (l string) => l.ByteSize() - strings.TrimLeft(l, " \t").ByteSize()
+    val cut = lines.Filter((l) => strings.TrimSpace(l) != "").Map(depth).FoldLeft(1 << 30, (a, b) => if (b < a) b else a)
+    lines.Map((l) => if (strings.TrimSpace(l) == "") "" else strings.Repeat(" ", depth(l) - cut) + strings.TrimLeft(l, " \t"))
+}
+
+// structLit is a struct literal of type t with fields inits, its lines
+// after the first at indentation ind, as rustfmt lays it out: on one line
+// when its fields fit in 18 characters (struct_lit_width).
+func structLit(t string, inits Array[string], ind string) string = inits.MkString(", ") match {
+    case "" => s"$t {}"
+    case one if one.ByteSize() <= 18 => s"$t { $one }"
+    case _ => s"$t {\n" + inits.Map((i) => s"$ind    $i,\n").MkString("") + s"$ind}"
+}
+
+// chain is a method chain of the parts, as rustfmt lays it out: on one line
+// when it fits in 60 characters (chain_width), else a part a line at
+// indentation ind and the parts after the first indented once more.
+func chain(parts Array[string], ind string) string = parts.MkString("") match {
+    case one if one.ByteSize() <= 60 => ind + one
+    case _ => ind + parts.Head() + parts.Drop(1).Map((p) => s"\n$ind    $p").MkString("")
+}
+
+// block is an arm `key => { code }` of a match at the galop_* methods'
+// indentation: code as it is written, each line after the first indented
+// to its place; `key => code,` for a one-line expression that fits, as
+// rustfmt writes it.
+func block(key string, code string) string = strings.TrimSpace(code) match {
+    case "" => s"            $key => {}\n"
+    case c if !strings.ContainsAny(c, ";\n") && !strings.Contains(c, "//") && 12 + key.Size() + c.Size() + 5 <= 100 =>
+        s"            $key => $c,\n"
+    case c => s"            $key => {\n                ${lexgen.Indented(c, "                ")}\n            }\n"
+}
+
+// codeMatch is a galop_* method: a match on subject with arms, and def for
+// the rest, or body alone where there are no arms.
+func codeMatch(head string, subject string, arms Array[string], def string) string =
+    "    #[allow(unused_variables, unused_braces, clippy::all)]\n" + head + " {\n" +
+        (if (arms.IsEmpty()) s"        $def\n"
+        else s"        match $subject {\n${arms.MkString("")}            _ => $def${if (def == "{}") "" else ","}\n        }\n") + "    }\n"
+
+// codeTables are the tables the walk and prediction read in a code grammar's
+// parser: ANTLR's number of each state, which rules are left-recursive, the
+// states whose match or call stores into a label (see labelSetters), and
+// each predicate's text and whether it reads attributes (ANTLR's
+// isCtxDependent: prediction evaluates it only in the decision's own rule
+// invocation).
+func codeTables(e penv) string {
+    val preds = e.parser.Codes.Filter(_.Predicate)
+    val setters = HashSetFromSlice(e.ce().setters.Map(_.State).ToGoSlice())
+    ArrayOf(
+        "// What the walk reads to run the grammar's code (see codeTables in galop's\n// rust/code_emit.gala).\n",
+        ints("ANTLR_STATE", "i32", e.parser.ANTLRStates, "is the number of each state in ANTLR's ATN."),
+        bools("RULE_REC", e.rules.Map((r) => e.recursive(r.Index)), "says which rules are left-recursive."),
+        bools("S_LABEL", e.parser.States.Map((s) => setters.Contains(s.Id)), "says which states' match or call stores into a label."),
+        bools("PRED_CTXDEP", preds.Map((c) => g4.UsesAttributes(c.Body)), "says which predicates read attributes."),
+        "// PRED_TEXT is each predicate's text, as ANTLR's messages quote it.\n" +
+            lexgen.RustArray(s"static PRED_TEXT: [&str; ${preds.Size()}]", preds.Map((c) => lexgen.RustQuote(c.Body))),
+    ).MkString("")
+}
+
+// failMessage is the Rust expression of a fail option's message: a string
+// literal as ANTLR's targets write it (codegen.FailLiteral), or the code's
+// value, translated by code.
+func failMessage(fail string, code func(string) string) string = codegen.FailCode(Some(fail)) match {
+    case Some(c) => s"String::from(${code(c)})"
+    case None() => s"String::from(${rustFailLiteral(strings.TrimSuffix(strings.TrimPrefix(fail, "'"), "'"))})"
+}
+
+// lowSurrogate is a surrogate pair in codegen.FailLiteral's literal: its
+// first half written as text, its second as an escape.
+val lowSurrogate = regexp.MustCompile(`(\\\\u[0-9A-F]{4})\\u[0-9A-F]{4}`)
+
+// rustFailLiteral is codegen.FailLiteral's literal in Rust, whose strings
+// hold no surrogate: the second half of a pair, which ANTLR's message holds
+// as a lone surrogate, becomes U+FFFD, as it does when such a string is
+// written as UTF-8.
+func rustFailLiteral(body string) string = lowSurrogate.ReplaceAllString(codegen.FailLiteral(body), `${1}\u{FFFD}`)
+
+// codeTop is a code grammar's Parser and what its code reads (see
+// codeTopTemplate), each rule's attributes, and the methods the walk runs
+// the grammar's code with.
+func codeTop(e penv) string {
+    val g = e.ce().g
+    val members = namedActions(g, "structmembers")
+    val structMembers = dedented(members).Map((l) => if (l == "") "\n" else s"    $l\n").MkString("")
+    fill(strings.TrimPrefix(codeTopTemplate, "\n"), "@GRAMMAR@", e.grammar, "@STRUCTMEMBERS@", structMembers,
+        "@DEFAULTS@", if (structMembers == "") "" else "            ..Default::default()\n") +
+        "\n" + attrsStructs(e) + "\n" + parserMethods(e) + "\n" + codeMethods(e)
+}
+
+// attrsStructs are each rule's attributes struct, with the fields of its
+// arguments, return values, locals and labels, and GalopAttrs, which holds
+// those of every context of a parse.
+func attrsStructs(e penv) string {
+    val labels = labelFields(e.ce())
+    val structs = e.rules.Map((ir) => {
+        val r = e.grammarRule(ir.Index)
+        val t = attrsType(r.Name)
+        val attrs = g4.RuleAttrs(r)
+        val args = e.ruleArgs(ir.Index)
+        val fields = attrs.Map((ka) => fieldDecl(fieldName(ka.V2.Name), attrType(ka.V2))).AppendAll(labels.Get(ir.Index))
+        val inits = attrs.Map((ka) => ka.V1 match {
+            case g4.ArgAttrKind() => fieldName(ka.V2.Name)
+            case _ => s"${fieldName(ka.V2.Name)}: ${ka.V2.Init.Map(strings.TrimSpace).GetOrElse("Default::default()")}"
+        }).AppendAll(labels.Get(ir.Index).Map((f) => s"${f.Name}: ${if (strings.HasPrefix(f.Type, "Vec")) "Vec::new()" else "None"}"))
+        val params = args.Map((d) => s"${fieldName(d.Name)}: ${attrType(d)}")
+        val many = if (params.Size() > 7) "    #[allow(clippy::too_many_arguments)]\n" else ""
+        s"/// $t are the attributes of an invocation of rule ${r.Name}: its arguments,\n/// return values and locals, and its labels (see Parser::${fieldName(Snake(r.Name))}_attrs).\n" +
+            "#[allow(non_snake_case)]\n" +
+            (if (fields.IsEmpty()) s"pub struct $t {}\n\n" else s"pub struct $t {\n" + fields.Map((f) => s"    pub ${f.Name}: ${f.Type},\n").MkString("") + "}\n\n") +
+            s"impl $t {\n$many" + fnDecl("    ", "fn new", params, "Self", ArrayOf("        " + structLit(t, inits, "        "))) + "}\n"
+    })
+    structs.MkString("\n") + "\n// GalopAttrs holds the attributes of the contexts of a parse, by rule.\n#[derive(Default)]\nstruct GalopAttrs {\n" +
+        e.rules.Map((r) => s"    ${fieldName(r.Name)}: Vec<${attrsType(r.Name)}>,\n").MkString("") + "}\n\n" +
+        "// galop_slot is where the attributes of the context a label holds are.\n#[allow(dead_code)]\n" +
+        "fn galop_slot(c: Option<Ctx>) -> usize {\n    c.expect(\"galop: the label holds no context\").slot()\n}\n"
+}
+
+// parserMethods are the Parser's methods of each rule: its parses, and its
+// attributes.
+func parserMethods(e penv) string = "impl<'src> Parser<'src> {\n" + e.rules.Map((ir) => {
+    val name = ir.Name
+    val entry = EntryName(name)
+    val node = NodeType(name) + "<'static>"
+    val t = attrsType(name)
+    val args = e.ruleArgs(ir.Index)
+    val params = ArrayOf("&mut self").AppendAll(args.Map((d) => s"${fieldName(d.Name)}: ${attrType(d)}"))
+    val many = if (params.Size() > 7) "    #[allow(clippy::too_many_arguments)]\n" else ""
+    val push = (stop bool) => ArrayOf(
+        s"        self.galop.reset($stop);",
+        s"        ${e.attrsVec(ir.Index)}.push($t::new(${args.Map((d) => fieldName(d.Name)).MkString(", ")}));",
+    )
+    val getter = Snake(name) + "_attrs"
+    s"    /// $entry parses the parser's tokens as rule $name, from the first token,\n" +
+        "    /// running the grammar's code as ANTLR's parser runs it, and returns the\n" +
+        "    /// tree and the rule's context.\n    ///\n    /// # Errors\n    ///\n" +
+        "    /// The first syntax error ANTLR's parser reports, or the grammar's code\n" +
+        "    /// reports, once the code ANTLR's parser runs before it ran; NoEof if the\n    /// tokens do not end with EOF.\n" +
+        many + fnDecl("    ", s"pub fn $entry", params, s"Result<Parsed<'src, $node>, ParseError>", push(true).Append(s"        self.galop_parse(${ir.Index})")) +
+        s"\n    /// ${entry}_with_recovery parses the parser's tokens as rule $name, as\n" +
+        s"    /// $entry does, but recovers from syntax errors as ANTLR's parser does,\n" +
+        "    /// running the grammar's code all the way (see Tree::syntax_errors).\n" +
+        many + fnDecl("    ", s"pub fn ${entry}_with_recovery", params, s"Parsed<'src, $node>", push(false).Append(s"        self.galop_recover(${ir.Index})")) +
+        s"\n    /// $getter are the attributes of context c of rule $name.\n" +
+        fnDecl("    ", s"pub fn $getter", ArrayOf("&self", "c: Ctx"), s"&$t", ArrayOf(s"        &${e.attrsVec(ir.Index)}[c.slot()]")) +
+        s"\n    /// ${getter}_mut are the attributes of context c of rule $name.\n" +
+        fnDecl("    ", s"pub fn ${getter}_mut", ArrayOf("&mut self", "c: Ctx"), s"&mut $t", ArrayOf(s"        &mut ${e.attrsVec(ir.Index)}[c.slot()]"))
+}).MkString("\n") + "}\n"
+
+// codeMethods are the Parser's methods the walk runs the grammar's code
+// with, each a match whose arms are the code: an action, a predicate, a
+// rule's @init or @after, a fail option, a call's arguments (making the
+// callee's attributes), and the label assignments.
+func codeMethods(e penv) string {
+    val g = e.ce().g
+    val a = e.parser
+    val actions = codegen.NumberedCodes(a, false).Map((ci) => block(s"${ci.V2}", e.siteCode(ci.V1, ci.V1.Body)))
+    val preds = predicateInfo(g, a)
+    val tests = preds.ZipWithIndex().Map((pi) => block(s"${pi.V2}", e.siteCode(pi.V1.Site, pi.V1.Site.Body)))
+    val fails = preds.ZipWithIndex().Collect({ case (pi, k) if pi.Fail.IsDefined() =>
+        block(s"$k", failMessage(pi.Fail.Get(), (c) => e.siteCode(pi.Site, c))) })
+    val ruleAction = (name string) => e.rules.FlatMap((ir) => {
+        val r = e.grammarRule(ir.Index)
+        r.Actions().Find(_.Name == name).Map((act) => ArrayOf(block(s"${ir.Index}", e.rustCode(ir.Index, g4.RuleScope(r), act.Body))))
+            .GetOrElse(EmptyArray[string]())
+    })
+    val calls = callSites(e.ce()).Map((c) => {
+        val callee = calleeOf(e, c.State)
+        val args = e.rustCode(c.Rule, e.codeScope(c.Rule, c.Alt), c.Args.Text)
+        block(s"${c.State}", s"let galop_v = ${attrsType(e.rules.Get(callee).Name)}::new($args);\n${e.attrsVec(callee)}.push(galop_v);\nreturn ${e.attrsVec(callee)}.len() - 1;")
+    })
+    // A call with arguments made the callee's attributes above; any other
+    // context but the entry's gets them here. A rule with arguments has no
+    // other: no left-recursive rule takes arguments (ANTLR's error 169).
+    val contexts = e.rules.Map((ir) => {
+        val vec = e.attrsVec(ir.Index)
+        val push = if (e.ruleArgs(ir.Index).NonEmpty()) "" else s"if galop_call != -1 {\n    $vec.push(${attrsType(ir.Name)}::new());\n}\n"
+        block(s"${ir.Index}", s"$push$vec.len() - 1")
+    })
+    val recursions = a.ContextSteps.ZipWithIndex().Collect({
+        case (Some(atn.RecursionStart(_, Some(l))), s) => {
+            val place = s"${e.attrsVec(a.State(s).Rule)}[galop_ctx.slot()].${fieldName(l.Name)}"
+            block(s"$s", if (l.Append) s"$place.push(galop_prev);" else s"$place = Some(galop_prev);")
+        }
+    })
+    val sets = e.ce().setters.Map((s) => {
+        val value = if (s.IsRule) "galop_child" else "galop_tok.clone()"
+        block(s"${s.State}", s"let galop_a = &mut ${e.attrsVec(s.Rule)}[galop_ctx.slot()];\n" +
+            s.Fields.Map((f) => s"galop_a.$f = $value;\n").MkString("") +
+            s.List.Map((l) => s"galop_a.$l.extend($value);").GetOrElse(""))
+    })
+    val callArms = if (calls.IsEmpty()) "" else s"        if let Some(galop_ctx) = galop_parent {\n            match galop_call {\n" +
+        calls.Map((c) => strings.ReplaceAll(c, "\n            ", "\n                ")).Map("    " + _).MkString("") + "                _ => {}\n            }\n        }\n"
+    "impl Parser<'_> {\n" + ArrayOf(
+        "    // The grammar's code, run by the walk (see the code_* hooks in imp): each\n    // piece of code is an arm, run with galop_ctx, the context of its rule.\n",
+        codeMatch("    fn galop_action(&mut self, galop_n: usize, galop_ctx: Ctx)", "galop_n", actions, "{}"),
+        codeMatch("    fn galop_sempred(&mut self, galop_n: usize, galop_ctx: Ctx) -> bool", "galop_n", tests, "true"),
+        codeMatch("    fn galop_fail(&mut self, galop_n: usize, galop_ctx: Ctx) -> String", "galop_n", fails, "String::new()"),
+        codeMatch("    fn galop_init(&mut self, galop_n: usize, galop_ctx: Ctx)", "galop_n", ruleAction("init"), "{}"),
+        codeMatch("    fn galop_after(&mut self, galop_n: usize, galop_ctx: Ctx)", "galop_n", ruleAction("after"), "{}"),
+        "    // galop_context makes the attributes of a context of rule galop_rule,\n    // called from state galop_call in context galop_parent (-1 for the entry\n" +
+            "    // rule, whose attributes the entry made, and -2 for a new recursion\n    // context), and returns where they are.\n" +
+            "    #[allow(unused_variables, unused_braces, clippy::all)]\n" +
+            "    fn galop_context(\n        &mut self,\n        galop_rule: usize,\n        galop_call: i32,\n        galop_parent: Option<Ctx>,\n    ) -> usize {\n" +
+            callArms + "        match galop_rule {\n" + contexts.MkString("") + "            _ => unreachable!(\"galop: no rule {galop_rule}\"),\n        }\n    }\n",
+        codeMatch("    fn galop_recursion(&mut self, galop_n: usize, galop_ctx: Ctx, galop_prev: Ctx)", "galop_n", recursions, "{}"),
+        codeMatch("    fn galop_set_label(\n        &mut self,\n        galop_n: usize,\n        galop_ctx: Ctx,\n        galop_tok: Option<CommonToken>,\n        galop_child: Option<Ctx>,\n    )", "galop_n", sets, "{}"),
+    ).MkString("\n") + "}\n"
+}
+
+// codeMembers are the grammar's @parser::members, which end the module.
+func codeMembers(e penv) string {
+    val m = namedActions(e.ce().g, "members")
+    if (strings.TrimSpace(m) == "") "" else "\n" + m
+}
+
+// codeHeader is the grammar's @parser::header, which follows the module's
+// imports.
+func codeHeader(e penv) string = if (!e.hasCode()) "" else {
+    val h = namedActions(e.ce().g, "header")
+    if (strings.TrimSpace(h) == "") "" else "\n" + h
+}
+
+// codeProblems lists what a code grammar has that the Rust parser cannot
+// run: the superClass, contextSuperClass and TokenLabelType options, which
+// name classes of ANTLR's runtime; attributes declared without a type; and
+// labels of one rule with two types.
+func codeProblems(e codeEnv) Array[string] {
+    val g = e.g
+    val options = ArrayOf("superClass", "contextSuperClass", "TokenLabelType").Filter((o) => g.Options.Exists(_.Name == o))
+    val untyped = e.rules.FlatMap((ir) => g4.RuleAttrs(e.grammarRule(ir.Index)).Collect({ case ka if attrType(ka.V2) == "" => s"${ir.Name}.${ka.V2.Name}" }))
+    val clashes = labelFields(e).ZipWithIndex().FlatMap((fi) =>
+        fi.V1.Map(_.Name).Distinct().Filter((n) => fi.V1.Count(_.Name == n) > 1).Map((n) => s"${e.rules.Get(fi.V2).Name}.$n"))
+    ArrayOf(
+        When(options.NonEmpty(), s"Rust target: the ${options.MkString(", ")} option${if (options.Size() > 1) "s are" else " is"} not supported in the parser of a grammar with code"),
+        When(untyped.NonEmpty(), s"Rust target: attributes declared without a type: ${untyped.MkString(", ")}"),
+        When(clashes.NonEmpty(), s"Rust target: labels of one rule with two types: ${clashes.MkString(", ")}"),
+    ).Collect((o) => o)
+}
+
+// variant keeps the lines of template for a code grammar's parser (code) or
+// another's: a line marked /*P*/ is only in the first, one marked /*p*/ only
+// in the second, without the mark; so are the lines between a line /*P{*/
+// (or /*p{*/) and a line /*}*/, without those two.
+func variant(template string, code bool) string {
+    val keep = if (code) "/*P*/" else "/*p*/"
+    val drop = if (code) "/*p*/" else "/*P*/"
+    val lines = ArrayFromSlice(strings.Split(template, "\n"))
+    // Each line with the block it is in: 0 none, 1 a kept block, 2 a dropped one.
+    val inBlock = lines.FoldLeft(Tuple(EmptyArray[int](), 0), (acc, l) => strings.TrimSpace(l) match {
+        case "/*P{*/" => Tuple(acc.V1.Append(-1), if (code) 1 else 2)
+        case "/*p{*/" => Tuple(acc.V1.Append(-1), if (code) 2 else 1)
+        case "/*}*/" => Tuple(acc.V1.Append(-1), 0)
+        case _ => Tuple(acc.V1.Append(acc.V2), acc.V2)
+    }).V1
+    val kept = lines.Zip(inBlock).Collect({
+        case (l, b) if b == 0 && strings.HasPrefix(l, keep) => strings.TrimPrefix(l, keep)
+        case (l, b) if b == 0 && !strings.HasPrefix(l, drop) => l
+        case (l, 1) => l
+    })
+    // The lines a code grammar drops can leave two blank lines, or one
+    // before a closing brace, which rustfmt removes.
+    if (!code) kept.MkString("\n") else kept.ZipWithIndex().Collect({
+        case (l, i) if l != "" || !(i > 0 && kept.Get(i - 1) == "" ||
+            kept.GetOption(i + 1).Exists((n) => strings.HasPrefix(strings.TrimSpace(n), "}"))) => l
+    }).MkString("\n")
+}
+
+// codeEntries renders a code grammar's entries of rule r, which parse with
+// a new Parser (see parserMethods) and take the rule's arguments.
+func codeEntries(e penv, r atn.RuleIR) string {
+    val entry = EntryName(r.Name)
+    val t = NodeType(r.Name)
+    val args = e.ruleArgs(r.Index)
+    val params = args.Map((d) => s"${fieldName(d.Name)}: ${attrType(d)}")
+    val names = args.Map((d) => ", " + fieldName(d.Name)).MkString("")
+    // The entries' own parameters give way to arguments of the same name.
+    val taken = (n string) => if (args.Exists((d) => fieldName(d.Name) == n)) "galop_" + n else n
+    val srcName = taken("src")
+    val tokensName = taken("tokens")
+    val lexer = if (taken("lex") == "lex") "lex" else "self::lex"
+    val many = if (params.Size() >= 7) "#[allow(clippy::too_many_arguments)]\n" else ""
+    // The lifetime is written only where an argument's type has another
+    // (Clippy's needless_lifetimes).
+    val named = params.Exists((p) => strings.Contains(p, "&"))
+    val gen = if (named) "<'src>" else ""
+    val l = if (named) "'src" else "'_"
+    val src = if (named) s"$srcName: &'src str" else s"$srcName: &str"
+    val tree = s"Tree<$l, $t<'static>>"
+    val ret = s"Result<$tree, ParseError>"
+    s"/// $entry lexes $srcName and parses it as rule ${r.Name} with a new Parser (see\n/// Parser::$entry).\n///\n/// # Errors\n///\n/// The first syntax error ANTLR's parser reports, or the grammar's code reports.\n" +
+        many + fnDecl("", s"pub fn $entry$gen", ArrayOf(src).AppendAll(params), ret, ArrayOf(s"    ${entry}_tokens($lexer($srcName)$names)")) +
+        s"\n/// ${entry}_tokens parses $tokensName as rule ${r.Name} with a new Parser (see\n/// Parser::$entry).\n///\n" +
+        "/// # Errors\n///\n/// The first syntax error ANTLR's parser reports, or the grammar's code reports;\n/// NoEof if the tokens do not end with EOF.\n" +
+        many + fnDecl("", s"pub fn ${entry}_tokens$gen", ArrayOf(s"$tokensName: Tokens<$l>").AppendAll(params), ret,
+            ArrayOf(chain(ArrayOf(s"Parser::new($tokensName)", s".$entry(${args.Map((d) => fieldName(d.Name)).MkString(", ")})", ".map(|p| p.tree)"), "    "))) +
+        s"\n/// ${entry}_with_recovery lexes $srcName and parses it as rule ${r.Name} with a new\n/// Parser, recovering from syntax errors (see Parser::${entry}_with_recovery).\n" +
+        many + fnDecl("", s"pub fn ${entry}_with_recovery$gen", ArrayOf(src).AppendAll(params), tree,
+            ArrayOf(s"    ${entry}_with_recovery_tokens($lexer($srcName)$names)")) +
+        s"\n/// ${entry}_with_recovery_tokens parses $tokensName as rule ${r.Name} with a new\n/// Parser, recovering from syntax errors (see Parser::${entry}_with_recovery).\n" +
+        many + fnDecl("", s"pub fn ${entry}_with_recovery_tokens$gen", ArrayOf(s"$tokensName: Tokens<$l>").AppendAll(params), tree,
+            ArrayOf(chain(ArrayOf(s"Parser::new($tokensName)", s".${entry}_with_recovery(${args.Map((d) => fieldName(d.Name)).MkString(", ")})", ".tree"), "    ")))
+}

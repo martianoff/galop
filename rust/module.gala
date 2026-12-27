@@ -11,7 +11,8 @@ import (
 )
 
 // nativeParser renders the parser module: the tree (treeTemplate), the
-// typed API, the tables and the imp module.
+// typed API, the tables and the imp module; for a code grammar, its Parser
+// and code after the typed API, and its @parser::members last.
 func nativeParser(e penv) string {
     val (api, helpers) = typedAPI(e)
     val vocab = e.vocab
@@ -20,8 +21,9 @@ func nativeParser(e penv) string {
         s"    pub const ${lexgen.RustName(vocab.Names.Get(t))}: i32 = $t;$lit\n"
     }).MkString("")
     val rules = e.rules.Map((r) => s"    pub const ${lexgen.RustName(r.Name)}: usize = ${r.Index};\n").MkString("")
+    val code = if (e.hasCode()) codeTop(e) + "\n" else ""
     fill(
-        treeTemplate,
+        variant(treeTemplate, e.hasCode()),
         "@GRAMMAR@", e.grammar,
         "@GRAMMARFILE@", e.grammar + ".g4",
         "@LEXER@", e.lexerModule,
@@ -29,7 +31,8 @@ func nativeParser(e penv) string {
         "@RULES@", rules,
         "@RULENAMES@", lexgen.RustArray(s"pub static RULE_NAMES: [&str; ${e.rules.Size()}]", e.rules.Map((r) => lexgen.RustQuote(r.Name))),
         "@HELPERS@", helpers,
-    ) + api + "\n" + parserCode(e)
+        "@HEADER@", codeHeader(e),
+    ) + api + "\n" + code + parserCode(e) + (if (e.hasCode()) codeMembers(e) else "")
 }
 
 // printable reports whether s is printable ASCII, which a comment can hold
@@ -37,11 +40,14 @@ func nativeParser(e penv) string {
 func printable(s string) bool = ArrayFromSlice(ToRunes(s)).ForAll((r) => r >= 0x20 && r < 0x7f)
 
 // moduleTypes are the types, traits and modules the parser module declares
-// or imports itself, which no rule's or label's type may be named.
+// or imports itself, which no rule's or label's type may be named;
+// codeTypes are a code grammar's parser module's own (see code_emit.gala).
 val moduleTypes = ArrayOf(
     "Node", "Terminal", "Child", "Children", "Tree", "Root", "ParseError", "ParseErrorKind", "Typed",
     "Token", "Tokens", "HiddenToken", "PhantomData", "OnceLock",
 )
+
+val codeTypes = ArrayOf("Parser", "Ctx", "CommonToken", "Parsed", "GalopAttrs")
 
 // listenerBase and visitorBase are the listener's and the visitor's methods
 // that are not a rule's or a labeled alternative's.
@@ -54,11 +60,12 @@ val visitorBase = ArrayOf("default_result", "aggregate_result", "should_visit_ne
 // listener and visitor traits, and the module's own), rule constants,
 // entries, the getters of one node type, the variants of one enum, and the
 // listener's and visitor's methods.
-func apiClashes(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
+func apiClashes(g g4.Grammar, c atn.Compiled, opts codegen.Options, code bool) Array[string] {
     val target = "Rust target"
     val rules = c.Rules
     val handles = rules.Map((r) => codegen.Handles(c.Vocab, r))
-    val own = moduleTypes.Map((n) => Tuple(n, s"the module's own $n"))
+    val own = moduleTypes.AppendAll(if (code) codeTypes else EmptyArray[string]()).Map((n) => Tuple(n, s"the module's own $n"))
+        .AppendAll(if (code) rules.Map((r) => Tuple(attrsType(r.Name), s"the attributes of rule ${r.Name}")) else EmptyArray[Tuple[string, string]]())
     val nodeTypes = handles.FlatMap((hs) => hs.Map((h) => Tuple(NodeType(h.Name),
         if (h.Alt > 0) s"labeled alternative ${h.Name} of rule ${rules.Get(h.Rule).Name}" else s"rule ${rules.Get(h.Rule).Name}")))
     val enums = handles.Collect({ case hs if hs.Size() > 1 => Tuple(TypeName(hs.Head().Name), s"the enum of rule ${hs.Head().Name}") })

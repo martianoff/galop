@@ -19,6 +19,13 @@ package rust
 // each other. ANTLR's are the process's; what a parse returns does not
 // depend on which DFA states are cached (see Predictor for the one answer
 // that could, and how the replay keeps it ANTLR's).
+//
+// In a code grammar's parser (see variant) configurations carry semantic
+// contexts and prediction evaluates the grammar's semantic predicates where
+// ANTLR 4.13.1's Go runtime evaluates them (see "Semantic predicates" in
+// docs/DESIGN.md); lines marked /*P*/ are only there, lines marked /*p*/
+// only in the parsers of other grammars, which get the predictor they got
+// before.
 val predictTemplate = `
     // EMPTY_RET is the return state of the empty context's one path.
     const EMPTY_RET: i32 = i32::MAX;
@@ -40,7 +47,11 @@ val predictTemplate = `
         full: HashMap<Vec<i32>, usize>,
         full_seen: HashSet<Vec<i32>>,
         full_states: Vec<FullState>,
-        fresh: HashMap<Vec<i32>, i32>,
+/*p*/        fresh: HashMap<Vec<i32>, i32>,
+/*P*/        // full_pred holds the keys whose start state collects a semantic
+/*P*/        // predicate: what it holds depends on what the predicate evaluates
+/*P*/        // to, so their prediction is never cached.
+/*P*/        full_pred: HashSet<Vec<i32>>,
     }
 
     // FULL_MAX bounds the full-context automata a thread keeps (see
@@ -55,7 +66,8 @@ val predictTemplate = `
                 full: HashMap::new(),
                 full_seen: HashSet::new(),
                 full_states: Vec::new(),
-                fresh: HashMap::new(),
+/*p*/                fresh: HashMap::new(),
+/*P*/                full_pred: HashSet::new(),
             }
         }
     }
@@ -65,12 +77,21 @@ val predictTemplate = `
     // context's return states, ascending, and their parents' ids. Context 0
     // is EMPTY, whose only pair is (EMPTY_RET, -1). merged_sll and merged_ll
     // cache merges, by the pair of contexts.
+/*P*/    //
+/*P*/    // It interns semantic contexts too: conjunctions of semantic predicates
+/*P*/    // (ANTLR's AND, which keeps each operand once), sem_and[id] holding a
+/*P*/    // context's predicate numbers, ascending, the order prediction
+/*P*/    // evaluates them in. Context 0 is ANTLR's NONE and context k + 1
+/*P*/    // predicate k alone. Prediction only conjoins them; where it decides,
+/*P*/    // it disjoins an alternative's contexts as a list (see pred_alts).
     struct Contexts {
         rets: Vec<Box<[i32]>>,
         pars: Vec<Box<[i32]>>,
         ids: HashMap<Box<[i32]>, i32>,
         merged_sll: HashMap<u64, i32>,
         merged_ll: HashMap<u64, i32>,
+/*P*/        sem_and: Vec<Box<[i32]>>,
+/*P*/        sem_ids: HashMap<Box<[i32]>, i32>,
     }
 
     impl Contexts {
@@ -81,10 +102,45 @@ val predictTemplate = `
                 ids: HashMap::new(),
                 merged_sll: HashMap::new(),
                 merged_ll: HashMap::new(),
+/*P*/                sem_and: vec![Box::new([])],
+/*P*/                sem_ids: HashMap::new(),
             };
             cx.intern(&[EMPTY_RET], &[-1]);
+/*P*/            for k in 0..PRED_TEXT.len() as i32 {
+/*P*/                cx.sem_id(&[k]);
+/*P*/            }
             cx
         }
+/*P*/
+/*P*/        // sem_id is the id of the conjunction of the predicates ks,
+/*P*/        // ascending.
+/*P*/        fn sem_id(&mut self, ks: &[i32]) -> i32 {
+/*P*/            if let Some(&id) = self.sem_ids.get(ks) {
+/*P*/                return id;
+/*P*/            }
+/*P*/            let id = self.sem_and.len() as i32;
+/*P*/            self.sem_and.push(ks.into());
+/*P*/            self.sem_ids.insert(ks.into(), id);
+/*P*/            id
+/*P*/        }
+/*P*/
+/*P*/        // and is ANTLR's SemanticContext.and of contexts a and b.
+/*P*/        fn and(&mut self, a: i32, b: i32) -> i32 {
+/*P*/            if a == 0 || a == b {
+/*P*/                return b;
+/*P*/            }
+/*P*/            if b == 0 {
+/*P*/                return a;
+/*P*/            }
+/*P*/            let mut ks: Vec<i32> = self.sem_and[a as usize]
+/*P*/                .iter()
+/*P*/                .chain(self.sem_and[b as usize].iter())
+/*P*/                .copied()
+/*P*/                .collect();
+/*P*/            ks.sort_unstable();
+/*P*/            ks.dedup();
+/*P*/            self.sem_id(&ks)
+/*P*/        }
 
         fn intern(&mut self, rets: &[i32], pars: &[i32]) -> i32 {
             let key: Box<[i32]> = rets.iter().chain(pars).copied().collect();
@@ -218,7 +274,9 @@ val predictTemplate = `
     }
 
     // Config is an ATN configuration: state, alternative, context,
-    // reachesIntoOuterContext (outer) and precedenceFilterSuppressed (sup).
+/*p*/    // reachesIntoOuterContext (outer) and precedenceFilterSuppressed (sup).
+/*P*/    // reachesIntoOuterContext (outer) and precedenceFilterSuppressed (sup),
+/*P*/    // and its semantic context (see Contexts).
     #[derive(Clone, Copy, Debug)]
     struct Config {
         state: i32,
@@ -226,13 +284,17 @@ val predictTemplate = `
         ctx: i32,
         outer: i32,
         sup: bool,
+/*P*/        sem: i32,
     }
 
     // Configs is an ATN configuration set (ANTLR's ATNConfigSet): one
-    // configuration per (state, alt), their contexts merged.
+/*p*/    // configuration per (state, alt), their contexts merged.
+/*P*/    // configuration per (state, alt, semantic context), their contexts
+/*P*/    // merged.
     struct Configs {
         items: Vec<Config>,
-        index: HashMap<u64, usize>,
+/*p*/        index: HashMap<u64, usize>,
+/*P*/        index: HashMap<(i32, i32, i32), usize>,
         full: bool,
     }
 
@@ -246,7 +308,8 @@ val predictTemplate = `
         }
 
         fn add(&mut self, cx: &mut Contexts, c: Config) {
-            let key = (u64::from(c.state as u32) << 32) | u64::from(c.alt as u32);
+/*p*/            let key = (u64::from(c.state as u32) << 32) | u64::from(c.alt as u32);
+/*P*/            let key = (c.state, c.alt, c.sem);
             match self.index.get(&key) {
                 None => {
                     self.index.insert(key, self.items.len());
@@ -287,12 +350,18 @@ val predictTemplate = `
     // configurations it went through rule ends with (busy), whether it
     // computes a start state (collect, which evaluates precedence
     // predicates) and whether it is full-context.
+/*P*/    // Semantic predicates are collected while a start state is computed,
+/*P*/    // up to an action (see pred); ev evaluates those full-context
+/*P*/    // prediction collects, and without it, met notes that one was.
     struct Walk<'c> {
         pr: &'c Pred,
         cx: &'c mut Contexts,
-        busy: HashSet<(i32, i32, i32, bool)>,
+/*p*/        busy: HashSet<(i32, i32, i32, bool)>,
+/*P*/        busy: HashSet<(i32, i32, i32, bool, i32)>,
         collect: bool,
         full: bool,
+/*P*/        ev: Option<&'c mut dyn FnMut(i32) -> bool>,
+/*P*/        met: bool,
     }
 
     impl Walk<'_> {
@@ -360,6 +429,8 @@ val predictTemplate = `
                             self.closure(next, out, depth, false);
                         }
                     }
+/*P*/                    5 => self.pred(next, out, depth, false, arg),
+/*P*/                    6 => self.action(next, out, depth, false),
                     // A loop entry, whose first transition can_drop may skip.
                     _ => self.walk(next, out, depth, false),
                 }
@@ -381,7 +452,8 @@ val predictTemplate = `
                     let follow = FOLLOW[2 * i];
                     let sup = c.sup
                         || (FOLLOW[2 * i + 1] != 0 && self.pr.loop_entry && rule == self.pr.rule);
-                    if !self.busy.insert((follow, c.alt, c.ctx, sup)) {
+/*p*/                    if !self.busy.insert((follow, c.alt, c.ctx, sup)) {
+/*P*/                    if !self.busy.insert((follow, c.alt, c.ctx, sup, c.sem)) {
                         continue;
                     }
                     let next = Config {
@@ -416,13 +488,19 @@ val predictTemplate = `
                             self.closure(next, out, depth, eof);
                         }
                     }
+/*P*/                    5 => self.pred(next, out, depth, eof, arg),
+/*P*/                    6 => self.action(next, out, depth, eof),
                     _ => {
                         let matches_eof = if kind == 2 {
                             arg == -1
                         } else {
                             has(arg as usize, -1)
                         };
-                        if eof && matches_eof && self.busy.insert((target, c.alt, c.ctx, c.sup)) {
+/*p*/                        if eof && matches_eof && self.busy.insert((target, c.alt, c.ctx, c.sup)) {
+/*P*/                        if eof
+/*P*/                            && matches_eof
+/*P*/                            && self.busy.insert((target, c.alt, c.ctx, c.sup, c.sem))
+/*P*/                        {
                             self.closure(next, out, depth, eof);
                         }
                     }
@@ -430,6 +508,38 @@ val predictTemplate = `
             }
         }
 
+/*P*/        // pred goes on with the closure past semantic predicate k, ANTLR's
+/*P*/        // predTransition. While a start state is computed (collect), a
+/*P*/        // predicate that reads no attribute, or one met in the decision's
+/*P*/        // own rule invocation (depth 0), whose context it would read, is
+/*P*/        // collected: full-context prediction evaluates it at once and stops
+/*P*/        // the path where it fails; SLL prediction conjoins it to the
+/*P*/        // configuration's semantic context, which is evaluated where the
+/*P*/        // prediction ends. Elsewhere it is epsilon.
+/*P*/        fn pred(&mut self, mut c: Config, out: &mut Configs, depth: i32, eof: bool, k: i32) {
+/*P*/            if self.collect && (!PRED_CTXDEP[k as usize] || depth == 0) {
+/*P*/                if !self.full {
+/*P*/                    c.sem = self.cx.and(c.sem, k + 1);
+/*P*/                } else if let Some(ev) = self.ev.as_mut() {
+/*P*/                    if !ev(k) {
+/*P*/                        return;
+/*P*/                    }
+/*P*/                } else {
+/*P*/                    self.met = true;
+/*P*/                }
+/*P*/            }
+/*P*/            self.closure(c, out, depth, eof);
+/*P*/        }
+/*P*/
+/*P*/        // action goes on with the closure past an action, after which ANTLR's
+/*P*/        // closure collects no predicate.
+/*P*/        fn action(&mut self, c: Config, out: &mut Configs, depth: i32, eof: bool) {
+/*P*/            let collect = self.collect;
+/*P*/            self.collect = false;
+/*P*/            self.closure(c, out, depth, eof);
+/*P*/            self.collect = collect;
+/*P*/        }
+/*P*/
         // can_drop is ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule: every
         // return state of ctx leads straight back to the loop entry st.
         fn can_drop(&self, st: i32, ctx: i32) -> bool {
@@ -443,29 +553,52 @@ val predictTemplate = `
 
     // start_state is ANTLR's computeStartState, with applyPrecedenceFilter
     // for an SLL start state of a precedence DFA.
-    fn start_state(cx: &mut Contexts, pr: &Pred, ctx: i32, full: bool) -> Configs {
+/*P*/    // Full-context prediction evaluates the semantic predicates it collects
+/*P*/    // with ev; without ev, the second result says whether it collected one.
+/*p*/    fn start_state(cx: &mut Contexts, pr: &Pred, ctx: i32, full: bool) -> Configs {
+/*P*/    fn start_state(
+/*P*/        cx: &mut Contexts,
+/*P*/        pr: &Pred,
+/*P*/        ctx: i32,
+/*P*/        full: bool,
+/*P*/        ev: Option<&mut dyn FnMut(i32) -> bool>,
+/*P*/    ) -> (Configs, bool) {
         let mut out = Configs::new(full);
         let st = DEC_STATE[pr.decision] as usize;
         let first = TRANS_START[st] as usize;
+/*P*/        let mut w = Walk {
+/*P*/            pr,
+/*P*/            cx: &mut *cx,
+/*P*/            busy: HashSet::new(),
+/*P*/            collect: true,
+/*P*/            full,
+/*P*/            // The Walk borrows cx shorter than ev lives.
+/*P*/            ev: ev.map(|f| f as &mut dyn FnMut(i32) -> bool),
+/*P*/            met: false,
+/*P*/        };
         for i in first..TRANS_START[st + 1] as usize {
-            let mut w = Walk {
-                pr,
-                cx: &mut *cx,
-                busy: HashSet::new(),
-                collect: true,
-                full,
-            };
+/*p*/            let mut w = Walk {
+/*p*/                pr,
+/*p*/                cx: &mut *cx,
+/*p*/                busy: HashSet::new(),
+/*p*/                collect: true,
+/*p*/                full,
+/*p*/            };
+/*P*/            w.busy.clear();
             let c = Config {
                 state: TRANS[3 * i + 1],
                 alt: (i - first + 1) as i32,
                 ctx,
                 outer: 0,
                 sup: false,
+/*P*/                sem: 0,
             };
             w.closure(c, &mut out, 0, false);
         }
+/*P*/        let met = w.met;
         if full || !pr.loop_entry {
-            return out;
+/*p*/            return out;
+/*P*/            return (out, met);
         }
         let mut alt1 = HashMap::new();
         let mut kept = Configs::new(false);
@@ -480,7 +613,8 @@ val predictTemplate = `
                 kept.add(cx, *c);
             }
         }
-        kept
+/*p*/        kept
+/*P*/        (kept, met)
     }
 
     // reach is ANTLR's computeReachSet: the configurations after token t, or
@@ -527,6 +661,8 @@ val predictTemplate = `
                 busy: HashSet::new(),
                 collect: false,
                 full,
+/*P*/                ev: None,
+/*P*/                met: false,
             };
             for c in &intermediate.items {
                 w.closure(*c, &mut reach, 0, t == token::EOF);
@@ -620,36 +756,100 @@ val predictTemplate = `
     // edges by token type + 1, and its answer: alt when one alternative is
     // left, or full on an SLL conflict, where min_alt is the smallest
     // alternative left (what an SLL pass takes, see Predictor).
+/*P*/    // preds are the semantic predicates that decide such a state (see
+/*P*/    // pred_alts), shared so that prediction reads them without a copy.
     struct DfaState {
         items: Vec<Config>,
         edges: Vec<u32>,
         alt: i32,
         full: bool,
-        min_alt: i32,
+/*p*/        min_alt: i32,
+/*P*/        preds: Option<Rc<[PredAlt]>>,
     }
 
     impl DfaState {
-        fn new(items: Vec<Config>, answers: bool) -> Self {
+/*p*/        fn new(items: Vec<Config>, answers: bool) -> Self {
+/*P*/        fn new(items: Vec<Config>, answers: bool, cx: &Contexts) -> Self {
             let unique = if answers && !items.is_empty() {
                 unique_alt(&items)
             } else {
                 0
             };
             let full = answers && unique == 0 && !items.is_empty() && sll_conflict(&items);
-            let min_alt = if full {
-                items.iter().map(|c| c.alt).min().unwrap_or(0)
-            } else {
-                0
-            };
+/*p*/            let min_alt = if full {
+/*p*/                items.iter().map(|c| c.alt).min().unwrap_or(0)
+/*p*/            } else {
+/*p*/                0
+/*p*/            };
+/*P*/            let preds = if unique != 0 || full {
+/*P*/                pred_alts(cx, &items).map(Rc::from)
+/*P*/            } else {
+/*P*/                None
+/*P*/            };
             DfaState {
                 items,
                 edges: vec![UNSET; NUM_EDGES],
                 alt: unique,
                 full,
-                min_alt,
+/*p*/                min_alt,
+/*P*/                preds,
             }
         }
     }
+/*P*/
+/*P*/    // PredAlt is an alternative of a DFA state that ends a prediction, and
+/*P*/    // the disjunction of its configurations' semantic contexts, each a
+/*P*/    // conjunction of predicate numbers, or None where one needs none.
+/*P*/    #[derive(Clone)]
+/*P*/    struct PredAlt {
+/*P*/        alt: i32,
+/*P*/        ors: Option<Vec<Box<[i32]>>>,
+/*P*/    }
+/*P*/
+/*P*/    // pred_alts is ANTLR's predicateDFAState for a DFA state with
+/*P*/    // configurations items that ends a prediction, all of whose
+/*P*/    // alternatives are in play: by alternative, ascending, the disjunction
+/*P*/    // of its configurations' semantic contexts, in their order
+/*P*/    // (getPredsForAmbigAlts, getPredicatePredictions). It is None where no
+/*P*/    // alternative needs one: the state then predicts as it would without
+/*P*/    // predicates.
+/*P*/    fn pred_alts(cx: &Contexts, items: &[Config]) -> Option<Vec<PredAlt>> {
+/*P*/        if items.iter().all(|c| c.sem == 0) {
+/*P*/            return None;
+/*P*/        }
+/*P*/        let alts: BTreeSet<i32> = items.iter().map(|c| c.alt).collect();
+/*P*/        let mut needs = false;
+/*P*/        let mut out = Vec::with_capacity(alts.len());
+/*P*/        for alt in alts {
+/*P*/            let mut sems: Vec<i32> = Vec::new();
+/*P*/            let mut none = false;
+/*P*/            for c in items.iter().filter(|c| c.alt == alt) {
+/*P*/                if c.sem == 0 {
+/*P*/                    none = true;
+/*P*/                    break;
+/*P*/                }
+/*P*/                if !sems.contains(&c.sem) {
+/*P*/                    sems.push(c.sem);
+/*P*/                }
+/*P*/            }
+/*P*/            let ors = if none {
+/*P*/                None
+/*P*/            } else {
+/*P*/                needs = true;
+/*P*/                Some(
+/*P*/                    sems.iter()
+/*P*/                        .map(|&s| cx.sem_and[s as usize].clone())
+/*P*/                        .collect(),
+/*P*/                )
+/*P*/            };
+/*P*/            out.push(PredAlt { alt, ors });
+/*P*/        }
+/*P*/        if needs {
+/*P*/            Some(out)
+/*P*/        } else {
+/*P*/            None
+/*P*/        }
+/*P*/    }
 
     // Dfa is a decision's SLL DFA, cached across parses as ANTLR caches it:
     // its start states (one per precedence for a left-recursive rule's
@@ -663,18 +863,22 @@ val predictTemplate = `
 
     impl Dfa {
         // state is the state with configs, added if new.
-        fn state(&mut self, configs: Configs) -> u32 {
+/*p*/        fn state(&mut self, configs: Configs) -> u32 {
+/*P*/        fn state(&mut self, configs: Configs, cx: &Contexts) -> u32 {
             let mut sorted = configs.items.clone();
-            sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup));
+/*p*/            sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup));
+/*P*/            sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup, c.sem));
             let key: Vec<i32> = sorted
                 .iter()
-                .flat_map(|c| [c.state, c.alt, c.ctx, i32::from(c.sup)])
+/*p*/                .flat_map(|c| [c.state, c.alt, c.ctx, i32::from(c.sup)])
+/*P*/                .flat_map(|c| [c.state, c.alt, c.ctx, i32::from(c.sup), c.sem])
                 .collect();
             if let Some(&id) = self.ids.get(&key) {
                 return id;
             }
             let id = self.states.len() as u32;
-            self.states.push(DfaState::new(configs.items, true));
+/*p*/            self.states.push(DfaState::new(configs.items, true));
+/*P*/            self.states.push(DfaState::new(configs.items, true, cx));
             self.ids.insert(key, id);
             id
         }
@@ -734,26 +938,88 @@ val predictTemplate = `
     // smallest alternative left instead of predicting with full context, as
     // ANTLR's SLL mode does; see the Python target's Predictor for why a pass
     // that parses the whole input that way has built the LL tree.
+/*P*/    //
+/*P*/    // host is the parser whose code the predicates are: prediction
+/*P*/    // evaluates them with the input at the decision's first token.
     struct Predictor<'a, 'src> {
         cache: &'a mut Cache,
         ts: &'a Tokens<'src>,
         pos: usize,
         stack: Vec<i32>,
-        sll: bool,
+/*p*/        sll: bool,
         fresh: Option<HashMap<(usize, u32), From>>,
+/*P*/        host: &'a mut super::Parser<'src>,
     }
 
     impl<'a, 'src> Predictor<'a, 'src> {
-        fn new(cache: &'a mut Cache, ts: &'a Tokens<'src>, sll: bool) -> Self {
+/*p*/        fn new(cache: &'a mut Cache, ts: &'a Tokens<'src>, sll: bool) -> Self {
+/*P*/        fn new(
+/*P*/            cache: &'a mut Cache,
+/*P*/            ts: &'a Tokens<'src>,
+/*P*/            host: &'a mut super::Parser<'src>,
+/*P*/        ) -> Self {
             Predictor {
                 cache,
                 ts,
                 pos: 0,
                 stack: Vec::with_capacity(32),
-                sll,
+/*p*/                sll,
                 fresh: None,
+/*P*/                host,
             }
         }
+/*P*/
+/*P*/        // eval_pred evaluates semantic predicate k for prediction, with the
+/*P*/        // input at the decision's first token.
+/*P*/        fn eval_pred(&mut self, k: i32) -> bool {
+/*P*/            self.host.galop_eval(k as usize, self.pos)
+/*P*/        }
+/*P*/
+/*P*/        // eval_preds is ANTLR's evalSemanticContext over every alternative
+/*P*/        // of preds (see pred_alts): how many alternatives the predicates
+/*P*/        // let through, and the lowest.
+/*P*/        fn eval_preds(&mut self, preds: &[PredAlt]) -> (usize, i32) {
+/*P*/            let mut n = 0;
+/*P*/            let mut lowest = 0;
+/*P*/            for p in preds {
+/*P*/                let holds = match &p.ors {
+/*P*/                    None => true,
+/*P*/                    Some(ors) => ors.iter().any(|and| self.eval_and(and)),
+/*P*/                };
+/*P*/                if holds {
+/*P*/                    n += 1;
+/*P*/                    if lowest == 0 {
+/*P*/                        lowest = p.alt;
+/*P*/                    }
+/*P*/                }
+/*P*/            }
+/*P*/            (n, lowest)
+/*P*/        }
+/*P*/
+/*P*/        // eval_and says whether every predicate of the conjunction and holds.
+/*P*/        fn eval_and(&mut self, and: &[i32]) -> bool {
+/*P*/            and.iter().all(|&k| self.eval_pred(k))
+/*P*/        }
+/*P*/
+/*P*/        // finished is getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule:
+/*P*/        // finished_entry_rule over the configurations whose semantic context
+/*P*/        // holds, then over the others.
+/*P*/        fn finished(&mut self, items: &[Config]) -> i32 {
+/*P*/            let mut valid = Vec::new();
+/*P*/            let mut invalid = Vec::new();
+/*P*/            for c in items {
+/*P*/                let and = self.cache.cx.sem_and[c.sem as usize].clone();
+/*P*/                if self.eval_and(&and) {
+/*P*/                    valid.push(*c);
+/*P*/                } else {
+/*P*/                    invalid.push(*c);
+/*P*/                }
+/*P*/            }
+/*P*/            match finished_entry_rule(&self.cache.cx, &valid) {
+/*P*/                0 if !invalid.is_empty() => finished_entry_rule(&self.cache.cx, &invalid),
+/*P*/                alt => alt,
+/*P*/            }
+/*P*/        }
 
         // adaptive is ANTLR's adaptivePredict in LL mode for decision d,
         // whose rule was called with precedence prec.
@@ -765,10 +1031,13 @@ val predictTemplate = `
                 None => {
                     // A start state only gives the configurations to move
                     // from: as in ANTLR, it is never an answer itself.
-                    let configs = start_state(&mut cache.cx, &pr, 0, false);
+/*p*/                    let configs = start_state(&mut cache.cx, &pr, 0, false);
+/*P*/                    let (configs, _) = start_state(&mut cache.cx, &pr, 0, false, None);
                     let dfa = &mut cache.dfas[d];
                     let s = dfa.states.len() as u32;
-                    dfa.states.push(DfaState::new(configs.items, false));
+/*p*/                    dfa.states.push(DfaState::new(configs.items, false));
+/*P*/                    dfa.states
+/*P*/                        .push(DfaState::new(configs.items, false, &cache.cx));
                     dfa.starts.insert(prec, s);
                     s
                 }
@@ -788,7 +1057,8 @@ val predictTemplate = `
                     let dfa = &mut cache.dfas[d];
                     next = match reach(&mut cache.cx, &pr, &dfa.states[s as usize].items, t, false)
                     {
-                        Some(r) => dfa.state(r),
+/*p*/                        Some(r) => dfa.state(r),
+/*P*/                        Some(r) => dfa.state(r, &cache.cx),
                         None => ERROR,
                     };
                     if e < NUM_EDGES {
@@ -799,10 +1069,12 @@ val predictTemplate = `
                     let alt = if self.fresh.is_some() {
                         self.fresh_alt(d, s)
                     } else {
-                        finished_entry_rule(
-                            &self.cache.cx,
-                            &self.cache.dfas[d].states[s as usize].items,
-                        )
+/*p*/                        finished_entry_rule(
+/*p*/                            &self.cache.cx,
+/*p*/                            &self.cache.dfas[d].states[s as usize].items,
+/*p*/                        )
+/*P*/                        let items = self.cache.dfas[d].states[s as usize].items.clone();
+/*P*/                        self.finished(&items)
                     };
                     return if alt != 0 {
                         Ok(alt)
@@ -818,14 +1090,36 @@ val predictTemplate = `
                     });
                 }
                 let state = &self.cache.dfas[d].states[next as usize];
+/*P*/                let preds = state.preds.clone();
                 if state.full {
-                    return if self.sll {
-                        Ok(state.min_alt)
-                    } else {
-                        self.full(&pr)
-                    };
+/*p*/                    return if self.sll {
+/*p*/                        Ok(state.min_alt)
+/*p*/                    } else {
+/*p*/                        self.full(&pr)
+/*p*/                    };
+/*P*/                    // Predicates that let one alternative through settle the
+/*P*/                    // conflict.
+/*P*/                    if let Some(preds) = preds {
+/*P*/                        let (n, alt) = self.eval_preds(&preds);
+/*P*/                        if n == 1 {
+/*P*/                            return Ok(alt);
+/*P*/                        }
+/*P*/                    }
+/*P*/                    return self.full(&pr);
                 }
                 if state.alt != 0 {
+/*P*/                    // An alternative needs one of its predicates to hold.
+/*P*/                    if let Some(preds) = preds {
+/*P*/                        let (n, alt) = self.eval_preds(&preds);
+/*P*/                        return if n != 0 {
+/*P*/                            Ok(alt)
+/*P*/                        } else {
+/*P*/                            Err(Dead {
+/*P*/                                at: self.pos,
+/*P*/                                full: false,
+/*P*/                            })
+/*P*/                        };
+/*P*/                    }
                     return Ok(state.alt);
                 }
                 s = next;
@@ -852,27 +1146,30 @@ val predictTemplate = `
                     at = from.state;
                 }
             }
-            let mut key = Vec::with_capacity(2 + 2 * path.len());
-            key.extend([d as i32, at as i32]);
-            for from in path.iter().rev() {
-                key.extend([from.token, from.prec]);
-            }
+/*p*/            let mut key = Vec::with_capacity(2 + 2 * path.len());
+/*p*/            key.extend([d as i32, at as i32]);
+/*p*/            for from in path.iter().rev() {
+/*p*/                key.extend([from.token, from.prec]);
+/*p*/            }
             let cache = &mut *self.cache;
-            if let Some(&alt) = cache.fresh.get(&key) {
-                return alt;
-            }
+/*p*/            if let Some(&alt) = cache.fresh.get(&key) {
+/*p*/                return alt;
+/*p*/            }
             let mut items = cache.dfas[d].states[at as usize].items.clone();
             for from in path.iter().rev() {
                 let pr = Pred::new(d, from.prec);
                 items = reach(&mut cache.cx, &pr, &items, from.token, false)
                     .map_or_else(Vec::new, |r| r.items);
             }
-            let alt = finished_entry_rule(&cache.cx, &items);
-            if cache.fresh.len() >= FULL_MAX {
-                cache.fresh.clear();
-            }
-            cache.fresh.insert(key, alt);
-            alt
+/*p*/            let alt = finished_entry_rule(&cache.cx, &items);
+/*p*/            if cache.fresh.len() >= FULL_MAX {
+/*p*/                cache.fresh.clear();
+/*p*/            }
+/*p*/            cache.fresh.insert(key, alt);
+/*p*/            alt
+/*P*/            // The fallback evaluates the configurations' predicates, so it is
+/*P*/            // not cached.
+/*P*/            self.finished(&items)
         }
 
         // full is ANTLR's execATNWithFullContext, from the parser's call
@@ -893,6 +1190,9 @@ val predictTemplate = `
             let mut st = match cache.full.get(&key) {
                 Some(&st) => st,
                 None => {
+/*P*/                    if cache.full_pred.contains(&key) {
+/*P*/                        return self.full_uncached(pr);
+/*P*/                    }
                     if !cache.full_seen.contains(&key) {
                         if cache.full_seen.len() >= FULL_MAX {
                             cache.full_seen.clear();
@@ -906,7 +1206,18 @@ val predictTemplate = `
                         cache.full_states.clear();
                     }
                     let ctx = outer_ctx(&mut cache.cx, &self.stack);
-                    let items = start_state(&mut cache.cx, pr, ctx, true).items;
+/*p*/                    let items = start_state(&mut cache.cx, pr, ctx, true).items;
+/*P*/                    // With no evaluator, the start state notes the predicates
+/*P*/                    // it collects.
+/*P*/                    let (start, met) = start_state(&mut cache.cx, pr, ctx, true, None);
+/*P*/                    if met {
+/*P*/                        if cache.full_pred.len() >= FULL_MAX {
+/*P*/                            cache.full_pred.clear();
+/*P*/                        }
+/*P*/                        cache.full_pred.insert(key);
+/*P*/                        return self.full_uncached(pr);
+/*P*/                    }
+/*P*/                    let items = start.items;
                     cache.full_states.push(FullState {
                         items,
                         edges: HashMap::new(),
@@ -962,7 +1273,13 @@ val predictTemplate = `
         fn full_uncached(&mut self, pr: &Pred) -> Result<i32, Dead> {
             let cache = &mut *self.cache;
             let ctx = outer_ctx(&mut cache.cx, &self.stack);
-            let mut prev = start_state(&mut cache.cx, pr, ctx, true).items;
+/*p*/            let mut prev = start_state(&mut cache.cx, pr, ctx, true).items;
+/*P*/            // Its start state evaluates the predicates it collects.
+/*P*/            let (pos, host) = (self.pos, &mut *self.host);
+/*P*/            let mut ev = |k: i32| host.galop_eval(k as usize, pos);
+/*P*/            let mut prev = start_state(&mut cache.cx, pr, ctx, true, Some(&mut ev))
+/*P*/                .0
+/*P*/                .items;
             let mut i = self.pos;
             loop {
                 let t = self.ts.tokens[i].kind;

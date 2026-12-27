@@ -7,7 +7,6 @@ import (
 
     "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/codegen"
-    "github.com/martianoff/galop/diag"
     "github.com/martianoff/galop/g4"
     "github.com/martianoff/galop/lexgen"
 )
@@ -95,23 +94,23 @@ func parserFile(in codegen.Input, opts codegen.Options) Array[codegen.OutputFile
             analysis = an,
             listener = opts.Listener,
             visitor = opts.Visitor,
+            // Not When: its argument would be worked out for every grammar.
+            code = if (HasCode(in.Grammar, p)) Some(newCodeEnv(in.Grammar, p, in.Compiled.Vocab, in.Compiled.Rules)) else None[codeEnv](),
         ))))
         case _ => EmptyArray[codegen.OutputFile]()
     }
 
-// Check lists what Generate rejects: code in parser rules (embedded
-// actions, semantic predicates, arguments, return values, locals, @init and
-// @after), which the Rust target cannot run yet; what the lexer uses that
-// galop's lexers do not support (lexgen.Problems); a parser grammar without
-// the tokenVocab option; and names the parser module would declare twice
-// (apiClashes). The lexer runs its code: embedded actions, semantic
-// predicates, its named actions and a lexer grammar's superClass.
+// Check lists what Generate rejects: what the lexer uses that galop's
+// lexers do not support (lexgen.Problems); a parser grammar without the
+// tokenVocab option; names the parser module would declare twice
+// (apiClashes); and what a code grammar's parser cannot run (codeProblems).
+// The lexer runs its code (embedded actions, semantic predicates, its named
+// actions and a lexer grammar's superClass), and the parser its own (see
+// code_emit.gala).
 func (t rustTarget) Check(g g4.Grammar, c atn.Compiled, opts codegen.Options) Array[string] {
-    val code = codeRules(g, c)
-    if (code.NonEmpty()) {
-        return ArrayOf(diag.Unsupported.New(s"code in the Rust target (${code.Map("rule " + _).MkString(", ")})").Message)
-    }
-    val clashes = if (c.Parser.IsDefined()) apiClashes(g, c, opts) else EmptyArray[string]()
+    val code = c.Parser.Exists((p) => HasCode(g, p))
+    val clashes = c.Parser.Map((p) => apiClashes(g, c, opts, code)
+        .AppendAll(if (code) codeProblems(newCodeEnv(g, p, c.Vocab, c.Rules)) else EmptyArray[string]())).GetOrElse(EmptyArray[string]())
     c.Lexer match {
         case Some(_) => lexgen.Problems(c, g.Channels, opts).AppendAll(clashes)
         case None() if vocabLexerModule(g).IsEmpty() => ArrayOf(noVocab)
@@ -125,14 +124,3 @@ func (t rustTarget) Shortfalls(g g4.Grammar, c atn.Compiled, opts codegen.Option
 // noVocab is Check's error for a parser grammar without the tokenVocab
 // option.
 val noVocab = "Rust target: a parser grammar needs the tokenVocab option, naming the lexer grammar whose native lexer it reads"
-
-// codeRules are the parser rules with embedded actions or semantic
-// predicates, or with arguments, return values, locals, @init or @after.
-func codeRules(g g4.Grammar, c atn.Compiled) Array[string] =
-    c.Rules.Collect({ case r if r.Alts.Exists((a) => atn.HasStep(a.Steps, isCode)) || g.Rules.Exists((q) => q.Name == r.Name && q.HasCode()) => r.Name })
-
-func isCode(s atn.Step) bool = s match {
-    case atn.RunAction(_, _) => true
-    case atn.CheckPredicate(_, _) => true
-    case _ => false
-}

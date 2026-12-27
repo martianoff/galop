@@ -1324,7 +1324,8 @@ rule arguments, return values and locals (fields of the rule's context),
 `@init` and `@after`, and attribute references (`$e.v`), which its
 `ActionTranslator` rewrites through the target's templates. galop reads and
 checks all of it, and the Go target's flavors and the native Python,
-TypeScript and Java parsers run it.
+TypeScript, Java and Rust parsers run it (Rust: see [Parser code in the
+Rust target](#parser-code-in-the-rust-target)).
 
 **Reading.** In a parser rule, `[...]` is an argument list, read with
 nested brackets and quotes as ANTLR's lexer reads `ARG_ACTION`; in a lexer
@@ -2134,6 +2135,7 @@ is the same from one run to the next:
 | TypeScript | the `antlr4` package's `misc/HashSet.js` (4.13.2): 16 buckets, doubled past three quarters, by `HashCode` of the predicate, iterated by bucket, then in the order added; `AND`'s hash code hashes the string `"AND"`, whose hash is seeded by `Math.random()` when the runtime loads | the set's order (`_inSetOrder`, `_predHash`), but for a disjunction that holds a conjunction: configuration order |
 | Python | a Python `set`; `Predicate.__hash__` hashes the tuple of its numbers, `AND.__hash__` its operands and the string `"AND"`, whose hash changes with `PYTHONHASHSEED` | the set's order, a disjunction that holds a conjunction included: galop builds a `set` of keys hashed as ANTLR's operands (`_SemKey`), so in the same interpreter it has the order ANTLR's parser would have there |
 | Go | a `JStore`, a Go map of hash codes, whose `Values()` come in map order, random on each call | ascending predicate number, one of the orders ANTLR's runtime can take (see below) |
+| Rust | (ANTLR has no Rust runtime) | as galop's Go parser: a conjunction in ascending predicate number, a disjunction in configuration order |
 
 The `antlr4` package before 4.13.2 kept a hash set's operands in the order
 they were added; galop follows 4.13.2, which `//differential/typescript`
@@ -3937,7 +3939,9 @@ an `antlr` flavor on. It comes in stages, each checked against ANTLR's Go
 runtime (the reference the other native targets share) before the next: the
 lexer (done), the native parser with its tree, typed API, listener and
 visitor (done; see [The Rust parser](#the-rust-parser)), error recovery
-(done, in the same section), code in grammars, the prediction speedups of the Go target, each with a
+(done, in the same section), code in grammars (done; see [Lexer code in the
+Rust target](#lexer-code-in-the-rust-target) and [Parser code in the Rust
+target](#parser-code-in-the-rust-target)), the prediction speedups of the Go target, each with a
 performance gate from the start.
 
 ```mermaid
@@ -4087,16 +4091,17 @@ lexing takes no lock and any number of threads may lex at once; a thread's
 DFA grows with the input it has met. The generated code has no `unsafe`
 block (a unit test checks it).
 
-**What the target rejects.** Code in parser rules is error 505, "galop
-does not support code in the Rust target (...) yet", naming each rule, from
-`-check` too, until the stage that runs it: embedded actions and semantic
-predicates, arguments, return values, locals, `@init` and `@after`. The
-lexer runs its code (below). The parser's named
-actions (`@members`, `@header`) are left out, as by the native Java and Go
-parsers: they hold code for ANTLR's parser class, which the native parser
-does not have. A parser grammar needs the `tokenVocab` option, naming the
-lexer grammar whose module its parser reads (error 505 otherwise), and
-names the parser module would declare twice are error 505 (below).
+**What the target rejects.** The lexer runs its code (below), and so does
+the parser (see [Parser code in the Rust
+target](#parser-code-in-the-rust-target)), but for what a grammar with code
+in its parser rules names of ANTLR's runtime or leaves untyped, which is
+error 505 from `-check` too. In a grammar without code in its parser
+rules, the parser's named actions (`@members`, `@header`) are left out, as
+by the native Java and Go parsers: they hold code for ANTLR's parser class,
+which that parser does not have. A parser grammar needs the `tokenVocab`
+option, naming the lexer grammar whose module its parser reads (error 505
+otherwise), and names the parser module would declare twice are error 505
+(below).
 
 **Differences** from ANTLR's Go lexer, each covered by a test:
 
@@ -4419,7 +4424,6 @@ EOF, so that `start()` has a token to give).
 
 **Differences** from ANTLR's Go parser, each covered by a test:
 
-- Code in parser rules is rejected (above) until the stage that runs it.
 - An entry parses from the first token, and a tree's root is always the
   entry rule's node: there is no parse from the middle of a token stream.
 - ANTLR 4.13.1's Go runtime computes the complement of a `~` set wrongly in
@@ -4452,6 +4456,121 @@ their type; `parser_api_test.rs` covers what that comparison cannot reach
 (tokens without EOF, the API of a made-up or skipped token, EOF in the
 tree twice). Each parser is
 also linted with Clippy, checked with rustfmt, and built with Rust 1.70.
+
+#### Parser code in the Rust target
+
+The Rust parser of a grammar with code in its parser rules (embedded
+actions, semantic predicates, arguments, return values, locals, `@init` and
+`@after`) runs it once, where ANTLR's generated code runs it, in ANTLR's
+order, on valid input and on input with syntax errors, as the Java and Go
+native parsers do (see [Code in parser rules](#code-in-parser-rules) and
+[Semantic predicates](#semantic-predicates)); a grammar without any is
+generated byte for byte as before. ANTLR has no Rust target, so the code's
+API is galop's, modelled on ANTLR's Go target:
+
+- **The `Parser`.** The module has `pub struct Parser<'src>`, which derives
+  `Default`: a private field with the parse's state, then the
+  `@parser::structmembers` as its fields. `Parser::new(tokens)` makes one
+  with every field's `Default`, and the code reaches the fields and the
+  `@parser::members` through `self` (`self.trace.push(...)`). A rule's
+  `parser.parse_<rule>(args)` and `parse_<rule>_with_recovery(args)` parse
+  the parser's tokens and return a `Parsed`, the tree and the entry rule's
+  context; a `Parser` parses its tokens as often as it is asked, its fields
+  as the code left them. The free entries (`parse_<rule>(src, args)`, ...)
+  take the rule's arguments and parse with a new `Parser` (where an
+  argument is named `src` or `tokens`, the entry's own parameter is
+  `galop_src` or `galop_tokens`; where one is named `lex`, the entry calls
+  the lexer as `self::lex`). The members of
+  ANTLR's parser the code calls are methods in Rust's style: `lt(i)` and
+  `la(i)` (`i: isize`, behind for `i < 0`), `current_token()`, `context()`,
+  `state()` (ANTLR's ATN state number), `number_of_syntax_errors()`,
+  `notify_error_listeners(msg, token)`, `invoking_context(rule)`,
+  `rule_invocation_stack()` and `in_context(name)`; a token is a
+  `CommonToken`, owned, with ANTLR's type, channel, text, line, column,
+  index and code-point start and stop, and Go's `String()` as its
+  `Display`. An error the code reports is a `ParseErrorKind::Notified`.
+- **Contexts and attributes.** A context is a `Ctx`, a `Copy` handle into
+  the parser that parsed it, valid until it parses again, with ANTLR's
+  `start`, `stop`, `parent`, `invoking_state`, `rule_index`,
+  `child_count` and `text` (`GetText`). A rule's arguments, return values,
+  locals and labels are the `pub` fields of a struct per rule
+  (`ExprAttrs`), declared `name: Type` as in ANTLR's TypeScript target; the
+  parser keeps one per context, which `parser.expr_attrs(ctx)` and
+  `expr_attrs_mut(ctx)` reach after the parse. A return value or local
+  without an initializer starts at its type's `Default`, where ANTLR's Go
+  context starts at the zero value; a label is an `Option<CommonToken>` or
+  `Option<Ctx>`, a list label a `Vec` of them.
+- **`$x` is a place.** An attribute reference is the place of its field,
+  `self.galop.attrs.expr[galop_ctx.slot()].v`, which code reads, assigns
+  (`$v = e;` and `$v += 1`) and borrows; `$e.v` is the field of the
+  context label `e` holds; `$x::y` that of the innermost context of rule `x`
+  being parsed; `$ID.text`, `.line`, `.pos`, `.type`, `.index`,
+  `.channel` and `.int` are Go's zero values where the label holds no
+  token, as ANTLR's Go code gives; `$e.start`, `.stop` and `.ctx` are
+  `Option`s; `$text`, `$e.text` are ANTLR's `GetTextFromTokens`; `$ctx` is
+  the code's `Ctx`, `$parser` is `self`. A label or rule reference that
+  holds no context where `$e.v` reads it panics ("galop: the label holds
+  no context"), where ANTLR's Go code panics on a nil context.
+- **Where the code runs.** Each action, predicate, fail option, `@init`,
+  `@after` and call's arguments is an arm of a method of the `Parser`
+  (`galop_action`, `galop_sempred`, ...), matched on its number, which the
+  walk calls where ANTLR's code runs it. So each piece of code is a block of
+  its own: a local variable one action declares is not in scope in the
+  next, where ANTLR's rule method keeps it, and code names an argument as
+  `$x`, not bare. The `@parser::header` follows the module's `use` lines,
+  and the `@parser::members` end the module, at its top level: free
+  functions, types and `impl<'a> Parser<'a>` blocks (two quotes, as in the
+  lexer's code). A combined grammar's unscoped `@members` reach both the
+  lexer and the parser module, so code for one type goes in a scoped
+  action (`@parser::members`).
+- **Fail messages.** A `fail` option's string is the message ANTLR's
+  targets write (`codegen.FailLiteral`), but for a character outside the
+  BMP: ANTLR writes its first UTF-16 half as text and its second as a
+  character, a lone surrogate no Rust string holds, so the message has
+  U+FFFD there.
+- **What differs from ANTLR's contexts.** A labeled alternative's context
+  is its rule's `Ctx`, its children kept, where ANTLR copies the rule's
+  context into a new object: `$ctx` in `@init` and in the alternative is
+  the same handle. Where ANTLR's Go code appends a nil token to a list
+  label, the `Vec<CommonToken>` gets nothing.
+
+**Rejected** (error 505): the `superClass`, `contextSuperClass` and
+`TokenLabelType` options in a grammar with parser code (they name classes
+of ANTLR's runtime), an argument, return value or local declared without a
+type, and a label of one rule with two types (a token in one alternative, a
+context in another, or `x=` and `x+=`).
+
+**Running it.** The walk is the recovering walk of grammars without code,
+from the same templates with lines marked for code grammars (`/*P*/`, and
+blocks between `/*P{*/` and `/*}*/`) or for the others (`/*p*/`), so the
+rule functions, the SLL pass and the error replay of a grammar without code
+are left out of a code grammar's module. The walk predicts in LL mode as
+ANTLR's parser does in a fresh process, every parse, evaluating predicates
+with the parser's code; `parse_<rule>` stops at the first syntax error,
+once the code ANTLR runs before reporting it has run, and no code runs
+after it. A parse takes its thread's prediction cache for as long as it
+runs, so code that parses with another `Parser` on the same thread does so
+with a cache of its own rather than a panic. The generated module passes
+Clippy with no warning (the methods with the grammar's code allow
+`unused_variables`, `unused_braces` and `clippy::all`, as the code is the
+grammar's); rustfmt leaves all but the grammar's code unchanged, which is
+pasted as written, its `$x` references expanded (an arm of one line that
+fits is written `n => code,`, as rustfmt writes it).
+
+`//differential/rust/rscode:rscode_test` checks the parsers of
+`differential/rust/RsAttrs.g4` and `RsPreds.g4`, the rules of
+`differential/attrs/Attrs.g4` and `differential/preds/Preds.g4` with their
+Go code written in Rust, against ANTLR's Go parsers of those, each with
+empty DFAs: on their programs and 2,000 and 3,000 mutants, the trace the
+actions write, the trees, prog's return value and every syntax error, and
+`parse_prog`'s first error with the trace up to it. The predicates' texts
+differ, so the test puts the Go texts in the Rust parser's failed-predicate
+messages before comparing. `parser_code_api_test.rs` checks what ANTLR's
+parser has no counterpart for there: a `Parser` that parses twice, the
+attributes and contexts after a parse, `notify_error_listeners`, a parse an
+action runs, the members that read where the parse is, and `$stop` in a
+left-recursive rule's `@after`, set as ANTLR's Go code sets it once the
+rule's loop made a new context (`RsCodeApi.g4`).
 
 ## Code generation (`codegen`, `golang`)
 

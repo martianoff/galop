@@ -25,6 +25,13 @@ package rust
 // of the rule whose match made it up, choosing a labeled alternative drops
 // the children the rule had (Go's CopyFrom keeps none), and labels hold
 // what ANTLR's label fields hold, the tokens recovery made up included.
+//
+// In a code grammar's parser (see variant) the walk is the only parse: it
+// keeps ANTLR's contexts of the rules being parsed in the Parser, and runs
+// the grammar's code with them where ANTLR's generated code runs it (the
+// code_* hooks). Lines marked /*P*/, and blocks between /*P{*/ and /*}*/,
+// are only there; lines marked /*p*/, and /*p{*/ blocks, only in the
+// parsers of other grammars.
 val recoveryTemplate = `
     // Frame is a rule being parsed, ANTLR's context for it: its rule, the
     // state that called it (-1 for the entry rule), its first token, where
@@ -95,7 +102,7 @@ val recoveryTemplate = `
         recovering: bool,
         last_index: Option<usize>,
         last_states: Vec<usize>,
-        errors: Vec<Report>,
+/*p*/        errors: Vec<Report>,
     }
 
     impl<'a, 'src> Recovery<'a, 'src> {
@@ -117,7 +124,7 @@ val recoveryTemplate = `
                 recovering: false,
                 last_index: None,
                 last_states: Vec::new(),
-                errors: Vec::new(),
+/*p*/                errors: Vec::new(),
             }
         }
 
@@ -130,6 +137,10 @@ val recoveryTemplate = `
             // a loop's next iteration does not sync at its start.
             let mut back = false;
             loop {
+/*P*/                // A parse that stops at the first syntax error ends there.
+/*P*/                if self.e.pr.host.galop.stopped {
+/*P*/                    return self.root;
+/*P*/                }
                 let from_back = back;
                 back = false;
                 s = match self.step(s, from_back, &mut back) {
@@ -193,7 +204,8 @@ val recoveryTemplate = `
             // An alternative of a left-recursive rule starts by changing the
             // rule's node.
             if let Ok(k) = CONTEXT_STATES.binary_search(&(s as u32)) {
-                self.context_step(CONTEXTS[k]);
+/*p*/                self.context_step(CONTEXTS[k]);
+/*P*/                self.context_step(CONTEXTS[k], s);
             }
             let i = TRANS_START[s] as usize;
             let (kind, target, arg) = (TRANS[3 * i], TRANS[3 * i + 1] as usize, TRANS[3 * i + 2]);
@@ -204,6 +216,18 @@ val recoveryTemplate = `
                     self.e.precs.push(S_CALL_PREC[s]);
                     self.enter(usize::from(S_RULE[target]), s as i32);
                 }
+/*P*/                // An action runs where ANTLR's generated code runs it.
+/*P*/                6 if arg >= 0 => self.code_action(arg as usize),
+/*P*/                // So is a semantic predicate checked, whose fail option, if
+/*P*/                // any, makes the error's message once it fails.
+/*P*/                5 => {
+/*P*/                    self.state = s;
+/*P*/                    if !self.code_pred(arg as usize) {
+/*P*/                        let err = self.code_failed(s, arg as usize);
+/*P*/                        self.e.pending = Some(err);
+/*P*/                        return None;
+/*P*/                    }
+/*P*/                }
                 // The generated code checks precpred and goes to its error
                 // exit.
                 4 if arg < self.e.prec() => {
@@ -263,6 +287,8 @@ val recoveryTemplate = `
                     return None;
                 }
             }
+/*P*/            // Prediction may evaluate predicates, at the decision's state.
+/*P*/            self.code_sync();
             if !ll1 {
                 return match self.e.predict(d) {
                     Ok(alt) => Some(alt),
@@ -399,6 +425,10 @@ val recoveryTemplate = `
         fn leave(&mut self) -> Option<usize> {
             if self.e.pending.is_some() {
                 self.error_exit();
+/*P*/            } else {
+/*P*/                // A rule's @after runs at its end, unless it goes to its
+/*P*/                // error exit.
+/*P*/                self.code_after();
             }
             self.exit()
         }
@@ -453,6 +483,7 @@ val recoveryTemplate = `
                 after: self.after,
                 alt: u16::from(RULE_ALT[rule]),
             });
+/*P*/            self.code_enter(rule, invoking);
         }
 
         // enter_outer_alt makes the rule being parsed the labeled alternative
@@ -465,6 +496,7 @@ val recoveryTemplate = `
             f.alt = u16::from(alt);
             self.kids.truncate(f.kids);
             self.after = f.after;
+/*P*/            self.code_alt();
         }
 
         // exit ends the rule being parsed: ANTLR's ExitRule. It adds the
@@ -473,6 +505,7 @@ val recoveryTemplate = `
         fn exit(&mut self) -> Option<usize> {
             let f = self.frames.pop()?;
             let id = self.finish(f);
+/*P*/            self.code_exit(f.rule, f.invoking);
             if self.frames.is_empty() {
                 self.root = id;
                 return None;
@@ -561,11 +594,13 @@ val recoveryTemplate = `
         // the rule's node at its start (CONTEXTS' encoding): an op
         // alternative's new recursion context, or a labeled primary one's new
         // context, which keeps none of the children the rule had.
-        fn context_step(&mut self, c: u32) {
+/*p*/        fn context_step(&mut self, c: u32) {
+/*P*/        fn context_step(&mut self, c: u32, s: usize) {
             let alt = (c & 0xff) as u8;
             if c & CONTEXT_PUSH == 0 {
                 self.enter_outer_alt(alt);
             } else {
+/*P*/                self.code_recursion(s);
                 self.recursion_start(u16::from(alt), ((c >> 8) & 0xffff) as u16);
             }
         }
@@ -581,6 +616,7 @@ val recoveryTemplate = `
                     token,
                 });
             }
+/*P*/            self.code_label(s, token);
         }
 
         // take adds the current token to the rule being parsed, as an error
@@ -588,6 +624,7 @@ val recoveryTemplate = `
         // EOF); it returns the terminal's index.
         fn take(&mut self, is_err: bool) -> u32 {
             let i = self.e.pr.pos;
+/*P*/            self.code_take(i);
             self.after = i + 1;
             let ts = self.e.pr.ts;
             let id = match ts.tokens[i].kind {
@@ -621,7 +658,9 @@ val recoveryTemplate = `
                 return;
             }
             self.recovering = true;
-            self.errors.push(err);
+/*p*/            self.errors.push(err);
+/*P*/            let err = to_error(self.e.pr.ts, err);
+/*P*/            self.e.pr.host.galop.report(err);
         }
 
         // make_up is the token ANTLR's GetMissingSymbol makes up at match
@@ -660,15 +699,260 @@ val recoveryTemplate = `
             });
             if add {
                 self.kids.push(-1 - i as i32);
+/*P*/                self.code_made(i);
             }
             i
         }
     }
+/*P{*/
+
+    // The walk's hooks in a code grammar's parser: they keep ANTLR's contexts
+    // of the rules being parsed in the parser's Galop, as ANTLR's runtime
+    // builds them, and run the grammar's code with them (the parser's galop_*
+    // methods) as ANTLR's generated code does. Once the parse stopped at its
+    // first error they do nothing.
+    impl Recovery<'_, '_> {
+        // code_sync gives the code the walk's position and state.
+        fn code_sync(&mut self) {
+            let g = &mut self.e.pr.host.galop;
+            g.pos = self.e.pr.pos;
+            g.state = self.state;
+        }
+
+        // code_top is the context of the rule being parsed, if the code may
+        // run: the parse has not stopped.
+        fn code_top(&self) -> Option<Ctx> {
+            let g = &self.e.pr.host.galop;
+            if g.stopped {
+                return None;
+            }
+            g.stack.last().copied()
+        }
+
+        // code_enter starts the context of rule, called from state invoking
+        // (-1 for the entry rule), as ANTLR's generated rule function does:
+        // the context is made with the call's arguments, evaluated in the
+        // caller, starts at the current token and joins its parent's
+        // children (a left-recursive rule's when it ends); then the rule's
+        // @init runs.
+        fn code_enter(&mut self, rule: usize, invoking: i32) {
+            if self.e.pr.host.galop.stopped {
+                return;
+            }
+            self.code_sync();
+            let host = &mut *self.e.pr.host;
+            let parent = host.galop.stack.last().copied();
+            let slot = host.galop_context(rule, invoking, parent);
+            let antlr = if invoking >= 0 {
+                ANTLR_STATE[invoking as usize]
+            } else {
+                -1
+            };
+            let c = host.galop.new_ctx(rule, parent, antlr, slot);
+            if let Some(p) = parent {
+                if !RULE_REC[rule] {
+                    host.galop.ctxs[p.id as usize].kids.push(Kid::Ctx(c.id));
+                }
+            }
+            host.galop.stack.push(c);
+            if !host.galop.stopped {
+                host.galop.state = RULE_START[rule] as usize;
+                host.galop_init(rule, c);
+            }
+        }
+
+        // code_alt makes the context of the rule being parsed its labeled
+        // alternative's: ANTLR's new context, which takes its place and copies
+        // its attributes but none of its children. galop keeps the context.
+        fn code_alt(&mut self) {
+            if let Some(c) = self.code_top() {
+                self.e.pr.host.galop.ctxs[c.id as usize].kids.clear();
+            }
+        }
+
+        // code_recursion starts an iteration of a left-recursive rule's loop
+        // at state s, as ANTLR's PushNewRecursionContext does: a new context,
+        // made with the rule's parent and invoking state, whose left operand
+        // label (if any) gets the rule's context so far, which ends at the
+        // last token and becomes the new one's first child.
+        fn code_recursion(&mut self, s: usize) {
+            let Some(prev) = self.code_top() else {
+                return;
+            };
+            let pos = self.e.pr.pos;
+            let host = &mut *self.e.pr.host;
+            let d = &host.galop.ctxs[prev.id as usize];
+            let (rule, parent, invoking, start) =
+                (usize::from(d.rule), d.parent, d.invoking, d.start);
+            let slot = host.galop_context(rule, -2, parent);
+            let c = host.galop.new_ctx(rule, parent, invoking, slot);
+            host.galop_recursion(s, c, prev);
+            let g = &mut host.galop;
+            g.ctxs[c.id as usize].start = start;
+            g.ctxs[c.id as usize].kids.push(Kid::Ctx(prev.id));
+            let p = &mut g.ctxs[prev.id as usize];
+            p.parent = Some(c);
+            p.invoking = ANTLR_STATE[RULE_START[rule] as usize];
+            p.stop = pos.checked_sub(1);
+            if let Some(top) = g.stack.last_mut() {
+                *top = c;
+            }
+        }
+
+        // code_exit ends the context of rule, called from state invoking:
+        // ANTLR's ExitRule sets its stop token, the token before the current
+        // one; then the caller stores it in its labels.
+        fn code_exit(&mut self, rule: usize, invoking: i32) {
+            if self.code_top().is_none() {
+                return;
+            }
+            let pos = self.e.pr.pos;
+            let host = &mut *self.e.pr.host;
+            let g = &mut host.galop;
+            let Some(c) = g.stack.pop() else {
+                return;
+            };
+            g.ctxs[c.id as usize].stop = pos.checked_sub(1);
+            let Some(&top) = g.stack.last() else {
+                g.root = Some(c);
+                return;
+            };
+            if RULE_REC[rule] {
+                g.ctxs[top.id as usize].kids.push(Kid::Ctx(c.id));
+            }
+            if S_LABEL[invoking as usize] {
+                host.galop_set_label(invoking as usize, top, None, Some(c));
+            }
+        }
+
+        // code_after runs the @after of the rule being parsed as it ends
+        // without an error, once its context's stop token is set: in a
+        // left-recursive rule too, whose context an iteration of its loop
+        // made, as ANTLR's Go code sets it before @after.
+        fn code_after(&mut self) {
+            let Some(c) = self.code_top() else {
+                return;
+            };
+            self.code_sync();
+            let host = &mut *self.e.pr.host;
+            host.galop.ctxs[c.id as usize].stop = self.e.pr.pos.checked_sub(1);
+            let rule = usize::from(host.galop.ctxs[c.id as usize].rule);
+            host.galop_after(rule, c);
+        }
+
+        // code_action runs action a.
+        fn code_action(&mut self, a: usize) {
+            if let Some(c) = self.code_top() {
+                self.code_sync();
+                self.e.pr.host.galop_action(a, c);
+            }
+        }
+
+        // code_pred checks semantic predicate k where the walk meets it.
+        fn code_pred(&mut self, k: usize) -> bool {
+            match self.code_top() {
+                Some(c) => {
+                    self.code_sync();
+                    self.e.pr.host.galop_sempred(k, c)
+                }
+                None => true,
+            }
+        }
+
+        // code_failed is the error of predicate k at state s, which failed:
+        // its fail option's message, or ANTLR's.
+        fn code_failed(&mut self, s: usize, k: usize) -> Report {
+            if let Some(err) = self.e.pending.take() {
+                return err;
+            }
+            let fail = match self.code_top() {
+                Some(c) => self.e.pr.host.galop_fail(k, c),
+                None => String::new(),
+            };
+            let msg = if fail.is_empty() {
+                format!("failed predicate: {{{}}}?", PRED_TEXT[k])
+            } else {
+                fail
+            };
+            Report {
+                kind: ParseErrorKind::FailedPredicate,
+                at: self.e.pr.pos,
+                msg: format!("rule {} {msg}", RULE_NAMES[S_RULE[s] as usize]),
+                start: None,
+            }
+        }
+
+        // code_label stores token t (see take and make_up), or none, in the
+        // labels of the match at state s, as ANTLR's generated code does.
+        fn code_label(&mut self, s: usize, t: Option<u32>) {
+            if !S_LABEL[s] {
+                return;
+            }
+            if let Some(c) = self.code_top() {
+                let tok = t.map(|t| self.code_token(t));
+                self.e.pr.host.galop_set_label(s, c, tok, None);
+            }
+        }
+
+        // code_token is the token t refers to: one of the parser's, or one
+        // made up (Extra).
+        fn code_token(&self, t: u32) -> CommonToken {
+            let g = &self.e.pr.host.galop;
+            let n = self.e.pr.ts.tokens.len();
+            let Some(x) = (t as usize).checked_sub(n).map(|k| &self.nodes.extra[k]) else {
+                return g.token(t as usize);
+            };
+            if !x.made_up {
+                return g.token(x.at as usize);
+            }
+            CommonToken {
+                kind: x.token.kind,
+                channel: 0,
+                text: x.text.clone(),
+                line: x.token.line,
+                column: x.token.column,
+                index: -1,
+                start: -1,
+                stop: -1,
+            }
+        }
+
+        // code_take adds token i to the context of the rule being parsed.
+        fn code_take(&mut self, i: usize) {
+            if let Some(c) = self.code_top() {
+                self.e.pr.host.galop.ctxs[c.id as usize]
+                    .kids
+                    .push(Kid::Token(i as u32));
+            }
+        }
+
+        // code_made adds the token made up as t to the context of the rule
+        // being parsed, as an error token.
+        fn code_made(&mut self, t: u32) {
+            if let Some(c) = self.code_top() {
+                let tok = self.code_token(t);
+                let g = &mut self.e.pr.host.galop;
+                g.made.push(tok);
+                let m = (g.made.len() - 1) as u32;
+                g.ctxs[c.id as usize].kids.push(Kid::Made(m));
+            }
+        }
+    }
+/*}*/
 
     // parse_with_recovery parses tokens as rule, recovering from syntax
     // errors as ANTLR's parser does (see Recovery). Input without errors
     // takes parse's path.
-    pub(super) fn parse_with_recovery(tokens: Tokens<'_>, rule: usize) -> Data<'_> {
+/*P*/    //
+/*P*/    // In a code grammar's parser it parses p's tokens with the walk alone,
+/*P*/    // which runs the grammar's code with p, and the errors are those p
+/*P*/    // recorded: the first alone when p stops at it.
+/*p*/    pub(super) fn parse_with_recovery(tokens: Tokens<'_>, rule: usize) -> Data<'_> {
+/*P*/    pub(super) fn parse_with_recovery<'src>(
+/*P*/        p: &mut super::Parser<'src>,
+/*P*/        rule: usize,
+/*P*/    ) -> Data<'src> {
+/*P*/        let tokens = (*p.galop.ts).clone();
         if tokens.tokens.last().map(|t| t.kind) != Some(token::EOF) {
             let mut nodes = Nodes::new(0);
             nodes.push(rule as u16, u16::from(RULE_ALT[rule]), 0, 0, &[]);
@@ -692,6 +976,22 @@ val recoveryTemplate = `
             data.errors.push(no_eof());
             return data;
         }
+/*P{*/
+        // The thread's cache is taken while the code runs, so that a parse the
+        // code starts does not borrow it again.
+        let mut cache = CACHE
+            .with(|c| c.borrow_mut().take())
+            .unwrap_or_else(Cache::new);
+        let ts = Rc::clone(&p.galop.ts);
+        let mut pr = Predictor::new(&mut cache, &ts, p);
+        pr.fresh = Some(HashMap::new());
+        let mut r = Recovery::new(pr);
+        let root = r.parse(rule);
+        let nodes = r.nodes;
+        CACHE.with(|c| *c.borrow_mut() = Some(cache));
+        let errors = p.galop.errors.clone();
+/*}*/
+/*p{*/
         let (nodes, root, errors) = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let cache = cache.get_or_insert_with(Cache::new);
@@ -705,6 +1005,7 @@ val recoveryTemplate = `
             let errors = r.errors.into_iter().map(|e| to_error(&tokens, e)).collect();
             (r.nodes, root, errors)
         });
+/*}*/
         let mut data = nodes.data(tokens, root);
         data.errors = errors;
         data

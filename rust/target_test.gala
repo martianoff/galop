@@ -162,18 +162,45 @@ func TestCheckListsGenerateErrors(t T) T = RunCases[string, Array[string]](t,
     ),
     Case[string, Array[string]](
         Name = "parser action and predicate",
-        Input = "grammar G;\ns : ID {x} EOF | {p}? INT EOF ;\nt : ID {q}? ;\nID : [a-z]+ ;\nINT : [0-9]+ ;\n",
-        Expected = ArrayOf("galop does not support code in the Rust target (rule s, rule t) yet"),
+        Input = "grammar G;\ns : ID {let x = 1;} EOF | {true}? INT EOF ;\nt : ID {false}? ;\nID : [a-z]+ ;\nINT : [0-9]+ ;\n",
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "arguments, return values, locals, @init and @after",
-        Input = "grammar G;\ns : a[1] b c d EOF ;\na[int x] : ID ;\nb returns [int v] : ID ;\nc locals [int n] : ID ;\nd @init {x} @after {y} : ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf("galop does not support code in the Rust target (rule s, rule a, rule b, rule c, rule d) yet"),
+        Input = "grammar G;\ns : a[1] b c d EOF ;\na[x: i32] : ID ;\nb returns [v: i32] : ID ;\nc locals [n: i32] : ID ;\nd @init {} @after {} : ID ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "parser and lexer code",
-        Input = "grammar G;\ns : ID {x} EOF ;\nID : [a-z]+ {y} ;\n",
-        Expected = ArrayOf("galop does not support code in the Rust target (rule s) yet"),
+        Input = "grammar G;\ns : ID {} EOF ;\nID : [a-z]+ {} ;\n",
+        Expected = EmptyArray[string](),
+    ),
+    // What the Rust parser of a grammar with code cannot run (see Parser code
+    // in the Rust target in docs/DESIGN.md).
+    Case[string, Array[string]](
+        Name = "superclass of a parser with code",
+        Input = "grammar G;\noptions { superClass = B; }\ns : ID {} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Rust target: the superClass option is not supported in the parser of a grammar with code"),
+    ),
+    Case[string, Array[string]](
+        Name = "runtime classes of a parser with code",
+        Input = "grammar G;\noptions { contextSuperClass = C; TokenLabelType = T; }\ns : ID {} EOF ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Rust target: the contextSuperClass, TokenLabelType options are not supported in the parser of a grammar with code"),
+    ),
+    Case[string, Array[string]](
+        Name = "attributes without a type",
+        Input = "grammar G;\ns : a[1] EOF ;\na[x] returns [y: i32] locals [z] : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Rust target: attributes declared without a type: a.x, a.z"),
+    ),
+    Case[string, Array[string]](
+        Name = "labels with two types",
+        Input = "grammar G;\ns : x=ID {} | x=t | y=ID | y+=ID ;\nt : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("Rust target: labels of one rule with two types: s.x, s.y"),
+    ),
+    Case[string, Array[string]](
+        Name = "superclass of a parser without code",
+        Input = "grammar G;\noptions { superClass = B; }\ns : ID EOF ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
     ),
     // The parser module leaves the parser's named actions out, as the native
     // Java and Go parsers do (see the Rust target in docs/DESIGN.md); a
@@ -236,6 +263,85 @@ func TestLexerCode(t T) T = RunCases[string, Array[string]](t,
         Expected = ArrayOf("pub struct Lexer<'src> {\n    // galop", "\nconst N: i32 = 1;\n"),
     ),
 )
+
+// TestParserCode checks the parser module of a grammar with code in its
+// parser rules: the header after the imports, the struct members as the
+// Parser's fields, a rule's attributes struct with its arguments, return
+// values, locals and labels, the Parser's methods of a rule, the code as
+// arms of the galop_* methods, the context of a call that makes its
+// callee's attributes, the tables the walk reads, the entries that take the
+// arguments, and the members at the end.
+func TestParserCode(t T) T {
+    val src = "grammar G;\n@parser::header {use std::fmt::Write;}\n@parser::structmembers {\n    n: i32,\n}\n" +
+        "@parser::members {fn twice(n: i32) -> i32 { 2 * n }}\n" +
+        "s[k: i32] returns [v: i32] locals [w: i32 = 2]\n@init {self.n += $k;}\n@after {$v = $w;}\n" +
+        "    : x=ID {self.n += 1;} {self.n > 0}?<fail={format!(\"n {}\", self.n)}> e EOF ;\n" +
+        "e : e ID | INT ;\nID : [a-z]+ ;\nINT : [0-9]+ ;\n"
+    val (g, c) = grammartest.Compile(src)
+    val code = parserOf(src, codegen.Options())
+    val want = ArrayOf(
+        "use super::g_lexer::{lex, HiddenToken, Token, Tokens};\n\nuse std::fmt::Write;\n",
+        "#[derive(Default)]\npub struct Parser<'src> {\n    galop: imp::Galop<'src>,\n    n: i32,\n}\n",
+        "            ..Default::default()\n",
+        "pub struct SAttrs {\n    pub k: i32,\n    pub v: i32,\n    pub w: i32,\n    pub x: Option<CommonToken>,\n}\n",
+        "        SAttrs {\n            k,\n            v: Default::default(),\n            w: 2,\n            x: None,\n        }\n",
+        "    pub fn parse_s(&mut self, k: i32) -> Result<Parsed<'src, SNode<'static>>, ParseError> {\n",
+        "    pub fn s_attrs_mut(&mut self, c: Ctx) -> &mut SAttrs {\n",
+        "            0 => {\n                self.n += 1;\n            }\n",
+        "            0 => self.n > 0,\n            _ => true,\n",
+        "            0 => String::from(format!(\"n {}\", self.n)),\n",
+        "                self.n += self.galop.attrs.s[galop_ctx.slot()].k;\n",
+        "                self.galop.attrs.s[galop_ctx.slot()].v =  self.galop.attrs.s[galop_ctx.slot()].w;\n",
+        "            0 => self.galop.attrs.s.len() - 1,\n",
+        "                if galop_call != -1 {\n                    self.galop.attrs.e.push(EAttrs::new());\n                }\n",
+        "                galop_a.x = galop_tok.clone();\n",
+        "static RULE_REC: [bool; 2] = [false, true];\n",
+        "static PRED_TEXT: [&str; 1] = [\"self.n > 0\"];\n",
+        "pub fn parse_s_tokens(tokens: Tokens<'_>, k: i32) -> Result<Tree<'_, SNode<'static>>, ParseError> {\n    Parser::new(tokens).parse_s(k).map(|p| p.tree)\n}\n",
+        "pub fn parse_s_with_recovery_tokens(tokens: Tokens<'_>, k: i32) -> Tree<'_, SNode<'static>> {\n    Parser::new(tokens).parse_s_with_recovery(k).tree\n}\n",
+        "\nfn twice(n: i32) -> i32 { 2 * n }\n",
+    )
+    val t1 = Eq(t, Target().Check(g, c, codegen.Options()), EmptyArray[string]())
+    // The walk runs the grammar: the rule functions of a grammar without
+    // code are left out.
+    val t2 = IsFalse(t1, strings.Contains(code, "static SLL_FIRST"))
+    want.FoldLeft(t2, (acc, w) => IsTrue(acc, strings.Contains(code, w)))
+}
+
+// TestParserWithoutCode checks that a grammar whose only code is named
+// actions gets the parser of a grammar without code: its @members and
+// @header are left out, as the native Java and Go parsers leave them.
+func TestParserWithoutCode(t T) T {
+    val code = parserOf("grammar G;\n@parser::members {fn m() {}}\n@parser::header {use x;}\ns : ID EOF ;\nID : [a-z]+ ;\n", codegen.Options())
+    val t1 = IsFalse(t, strings.Contains(code, "fn m()") || strings.Contains(code, "use x;"))
+    val t2 = IsFalse(t1, strings.Contains(code, "pub struct Parser<'src>"))
+    IsTrue(t2, strings.Contains(code, "static SLL_FIRST"))
+}
+
+// TestParserCodeEdges checks a code grammar's parser where its code meets
+// galop's names and Rust's strings: the entries' own parameters give way to
+// arguments named src, tokens and lex; a fail message with a character
+// outside the BMP is a valid Rust string, the second half of ANTLR's
+// surrogate pair U+FFFD; and a decision with a lookahead automaton, which
+// the walk does not read, leaves no automaton tables.
+func TestParserCodeEdges(t T) T {
+    val code = parserOf("grammar G;\ns[src: i32, tokens: i32, lex: i32] : ID EOF {true}?<fail='bad 😀'> ;\nID : [a-z]+ ;\n", codegen.Options())
+    val t1 = IsTrue(t, strings.Contains(code, "pub fn parse_s(\n    galop_src: &str,\n    src: i32,\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "parse_s_tokens(self::lex(galop_src), src, tokens, lex)"))
+    val t3 = IsTrue(t2, strings.Contains(code, "pub fn parse_s_tokens(\n    galop_tokens: Tokens<'_>,\n"))
+    val t4 = IsTrue(t3, strings.Contains(code, "0 => String::from(\"bad \\\\uD83D\\u{FFFD}\"),"))
+    val automaton = "grammar A;\ns : x+ EOF ;\nx : ID ID ID INT | ID ID ID ID ;\nID : [a-z]+ ;\nINT : [0-9]+ ;\n"
+    val t5 = IsTrue(t4, strings.Contains(parserOf(automaton, codegen.Options()), "_TOK_START"))
+    IsFalse(t5, strings.Contains(parserOf(strings.Replace(automaton, "EOF ;", "EOF {} ;", 1), codegen.Options()), "_TOK_START"))
+}
+
+// TestVariant checks the lines a template keeps for a code grammar's parser
+// and for another's: marked lines and marked blocks.
+func TestVariant(t T) T {
+    val template = "a\n/*P*/b\n/*p*/c\n/*P{*/\nd\n/*}*/\n/*p{*/\ne\n/*}*/\nf"
+    val t1 = Eq(t, variant(template, true), "a\nb\nd\nf")
+    Eq(t1, variant(template, false), "a\nc\ne\nf")
+}
 
 // TestLexerWithoutCode checks that a lexer without code is generated as
 // before the Rust lexer ran code: no Lexer type, and lex runs the scan.
