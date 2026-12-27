@@ -1,21 +1,28 @@
 // Rules and labels named like the methods Clippy's lints expect a certain
 // shape of (see "The Rust parser" in docs/DESIGN.md): new (new_ret_no_self),
 // std's trait methods (should_implement_trait) and the conversion prefixes
-// as_, into_, to_, is_ and from_ (wrong_self_convention). Each occurs once
-// and more than once in a node, and trait methods name labels of a token, a
-// rule and lists of both (a label cannot share a rule's name: ANTLR's error
-// 69); the generated crate must pass Clippy with no warning.
+// as_, into_, to_, to_..._mut, is_ and from_ (wrong_self_convention), on a
+// node's getters and, with a return value, on the Parser's attribute
+// getters (from_x_attrs). Each occurs once and more than once in a node, and
+// trait methods name labels of a token, a rule and lists of both (a label
+// cannot share a rule's name: ANTLR's error 69); call's alternatives are
+// labeled in upper case (upper_case_acronyms). The generated crate must pass
+// Clippy with no warning, as a library and as a binary.
 grammar RsNames;
 
 prog : one many EOF ;
 
 one : new | not | neg | default | add | sub | mul | div | rem | hash | cmp | from_str
     | as_mut | as_ref | borrow | borrow_mut | deref_mut | into_iter | bitand | bitor | bitxor
-    | shr | drop | as_x | into_x | to_x | is_x | from_x | labels ;
+    | shr | drop | as_x | into_x | to_x | to_x_mut | is_x | from_x | labels | call ;
 
-many : '[' (new | not | add | from_str | into_iter | as_x | from_x)* ']' ;
+many : '[' (new | not | add | from_str | into_iter | as_x | from_x | to_x_mut)* ']' ;
 
 labels : next=ID shl=one from_iter+=ID index_mut+=one ;
+
+call : '(' ID ')' # CALL
+     | '(' ')'    # NONE
+     ;
 
 new : 'a' ;
 not : 'b' ;
@@ -41,10 +48,11 @@ bitxor : 'x' ;
 shr : 'z' ;
 drop : 'A' ;
 as_x : 'B' ;
-into_x : 'C' ;
+into_x returns [v: i32] : 'C' { $v = 2; } ;
 to_x : 'D' ;
 is_x : 'E' ;
-from_x : 'F' ;
+from_x returns [v: i32] : 'F' { $v = 1; } ;
+to_x_mut : 'G' ;
 
 New : 'NEW' ;
 ID : [0-9]+ ;

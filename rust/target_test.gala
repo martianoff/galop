@@ -471,6 +471,35 @@ func TestTraitNamedGetters(t T) T {
     IsFalse(t3, strings.Contains(code, "#[allow(clippy::should_implement_trait)]\nimpl"))
 }
 
+// TestPrivateModuleLints checks the allows that keep a parser module
+// Clippy-clean where it is private, as in a binary: enum_variant_names on
+// each labeled rule's enum, whose last variant is the rule's name, with
+// upper_case_acronyms where a variant is in upper case; wrong_self_convention
+// on node getters named from_ or to_..._mut, with should_implement_trait
+// where the name is a trait method's too; and no other item.
+func TestPrivateModuleLints(t T) T {
+    val code = parserOf("grammar G;\ns : from_str fromX=ID toX=ID toXMut=ID from_str # A\n  | 'b' # B\n  ;\nu : 'c' # CALL\n  | 'd' # D\n  ;\nfrom_str : 'f' ;\nID : [a-z]+ ;\n", codegen.Options())
+    val t1 = IsTrue(t, strings.Contains(code, "#[allow(clippy::enum_variant_names)]\n#[non_exhaustive]\npub enum S<'t> {\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "#[allow(clippy::enum_variant_names, clippy::upper_case_acronyms)]\n#[non_exhaustive]\npub enum U<'t> {\n"))
+    val t3 = IsTrue(t2, strings.Contains(code, "    #[allow(clippy::should_implement_trait, clippy::wrong_self_convention)]\n    pub fn from_str(self, i: usize)") &&
+        strings.Contains(code, "    #[allow(clippy::wrong_self_convention)]\n    pub fn from_str_all(self)"))
+    val t4 = IsTrue(t3, strings.Contains(code, "    #[allow(clippy::wrong_self_convention)]\n    pub fn from_x(self)") &&
+        strings.Contains(code, "    #[allow(clippy::wrong_self_convention)]\n    pub fn to_x_mut(self)"))
+    val t5 = IsFalse(t4, strings.Contains(code, "    #[allow(clippy::wrong_self_convention)]\n    pub fn to_x(self)"))
+    Eq(t5, strings.Count(code, "clippy::enum_variant_names"), 2)
+}
+
+// TestPrivateModuleAttrLints checks wrong_self_convention on the Parser's
+// attribute getters, which take self by reference: allowed where the rule
+// is named from_ or into_, and on no other.
+func TestPrivateModuleAttrLints(t T) T {
+    val code = parserOf("grammar G;\ns : from_x into_x to_x EOF ;\nfrom_x returns [v: i32] : 'f' ;\ninto_x returns [v: i32] : 'i' ;\nto_x returns [v: i32] : 't' ;\n", codegen.Options())
+    val allow = "    #[allow(clippy::wrong_self_convention)]\n"
+    val t1 = IsTrue(t, strings.Contains(code, allow + "    pub fn from_x_attrs(&self") && strings.Contains(code, allow + "    pub fn from_x_attrs_mut(&mut self"))
+    val t2 = IsTrue(t1, strings.Contains(code, allow + "    pub fn into_x_attrs(&self") && strings.Contains(code, allow + "    pub fn into_x_attrs_mut(&mut self"))
+    IsFalse(t2, strings.Contains(code, allow + "    pub fn to_x_attrs"))
+}
+
 // TestAPIClashes checks the names the parser module would declare twice.
 func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {

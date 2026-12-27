@@ -79,10 +79,32 @@ func GetterName(name string) string {
     if (lexgen.RustKeywords.Contains(s) || nodeMethods.Contains(s) || constructorNames.Contains(s)) s + "_" else s
 }
 
-// traitAllow is the attribute a getter named g has: Clippy's
-// should_implement_trait allowed where g is a trait method's name
-// (traitMethods), none otherwise.
-func traitAllow(g string) string = if (traitMethods.Contains(g)) "    #[allow(clippy::should_implement_trait)]\n" else ""
+// allowAttr is the attribute allowing the lints of lints whose condition
+// holds, at indentation ind; none where none does.
+func allowAttr(ind string, lints Array[Tuple[string, bool]]) string = lints.Collect({ case (lint, true) => lint }) match {
+    case Array() => ""
+    case held => ind + "#[allow(" + held.MkString(", ") + ")]\n"
+}
+
+// breaksSelfConvention is whether a method named g, taking self by value
+// (byValue: a node's getter, a node being Copy) or by reference (the
+// Parser's), takes another self than Clippy's wrong_self_convention wants
+// for its name: none for `from_`, `&mut self` for `to_..._mut`, and self by
+// value for `into_`. The method keeps the rule's or label's name, so it
+// allows the lint on itself. The lint skips a crate's exported API, so it
+// fires only where the module is private, as in a binary.
+func breaksSelfConvention(g string, byValue bool) bool =
+    strings.HasPrefix(g, "from_") ||
+        (if (byValue) strings.HasPrefix(g, "to_") && strings.HasSuffix(g, "_mut") else strings.HasPrefix(g, "into_"))
+
+// getterAllow is the attribute a getter named g has, allowing the Clippy
+// lints its name meets, none otherwise: should_implement_trait where g is a
+// trait method's name (traitMethods), and wrong_self_convention where the
+// getter's self breaks it (breaksSelfConvention).
+func getterAllow(g string) string = allowAttr("    ", ArrayOf(
+    ("clippy::should_implement_trait", traitMethods.Contains(g)),
+    ("clippy::wrong_self_convention", breaksSelfConvention(g, true)),
+))
 
 // TokenGetter is the getter of token type name: the name as it is, as
 // ANTLR names it (`ID()`), escaped as the token's constant is.
@@ -187,9 +209,9 @@ func ruleGetter(e penv, r int, many bool) string {
     val g = GetterName(name)
     val all = GetterName(Snake(name) + "_all")
     val t = NodeType(name) + "<'t>"
-    if (many) s"\n    /// $all is the node's $name children.\n" + fnDecl("    ", s"pub fn $all", ArrayOf("self"), iterType(t), ArrayOf(s"        self.0.rule_kids($r)")) +
-        s"\n    /// $g is the node's i-th $name child, from 0.\n" + traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self", "i: usize"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).nth(i)"))
-    else s"\n    /// $g is the node's $name child.\n" + traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).next()"))
+    if (many) s"\n    /// $all is the node's $name children.\n" + getterAllow(all) + fnDecl("    ", s"pub fn $all", ArrayOf("self"), iterType(t), ArrayOf(s"        self.0.rule_kids($r)")) +
+        s"\n    /// $g is the node's i-th $name child, from 0.\n" + getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self", "i: usize"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).nth(i)"))
+    else s"\n    /// $g is the node's $name child.\n" + getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).next()"))
 }
 
 // tokenGetter renders ANTLR's getters of token type t, as ruleGetter does
@@ -211,26 +233,34 @@ func labelGetter(e penv, l codegen.LabelGroup) string {
     val label = l.Use.Name
     (l.Use.Rule, l.List) match {
         case (Some(r), true) => s"\n    /// $g is the nodes stored under label $label.\n" +
-            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType(NodeType(e.rules.Get(r).Name) + "<'t>"), ArrayOf(s"        self.0.labeled($n)"))
+            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType(NodeType(e.rules.Get(r).Name) + "<'t>"), ArrayOf(s"        self.0.labeled($n)"))
         case (Some(r), false) => s"\n    /// $g is the node stored under label $label: its last match.\n" +
-            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<${NodeType(e.rules.Get(r).Name)}<'t>>", ArrayOf(s"        self.0.labeled($n).next_back()"))
+            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<${NodeType(e.rules.Get(r).Name)}<'t>>", ArrayOf(s"        self.0.labeled($n).next_back()"))
         case (_, true) => s"\n    /// $g is the tokens stored under label $label.\n" +
-            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType("Terminal<'t>"), ArrayOf(s"        self.0.labeled_tokens($n)"))
+            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType("Terminal<'t>"), ArrayOf(s"        self.0.labeled_tokens($n)"))
         case _ => s"\n    /// $g is the token stored under label $label: its last match.\n" +
-            traitAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), "Option<Terminal<'t>>", ArrayOf(s"        self.0.labeled_tokens($n).next_back()"))
+            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), "Option<Terminal<'t>>", ArrayOf(s"        self.0.labeled_tokens($n).next_back()"))
     }
 }
 
 // emitEnum renders the enum of a labeled rule's alternatives, hs its
-// handles: the rule's, then its alternatives'.
+// handles: the rule's, then its alternatives'. The variants are named as
+// the grammar names the alternatives, and the last as the rule, which ends
+// with the enum's name (Stat::Stat), so the enum allows Clippy's
+// enum_variant_names, and upper_case_acronyms where a variant is an
+// acronym as the lint takes one, over 3 capital letters (a label `CALL`):
+// both fire only where the module is private.
 func emitEnum(e penv, hs Array[codegen.Handle]) string {
     val rule = hs.Head().Name
     val en = TypeName(rule)
+    val upper = hs.Map((h) => TypeName(h.Name)).Exists((n) => n.Size() > 3 && galastrings.S(n).ForAll((c) => c >= 'A' && c <= 'Z'))
     val variants = hs.Drop(1).Map((h) => s"    /// A node of labeled alternative ${h.Name}.\n    ${TypeName(h.Name)}(${NodeType(h.Name)}<'t>),\n").MkString("") +
         s"    /// A node of rule $rule with no labeled alternative, ANTLR's context of\n    /// the rule: one error recovery left before it chose one, in a tree\n" +
         s"    /// parse_<rule>_with_recovery gave.\n    $en(${NodeType(rule)}<'t>),\n"
     s"/// $en is a node of rule $rule as its labeled alternative's node (see\n/// ${NodeType(rule)}::typed).\n" +
-        s"#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n#[non_exhaustive]\npub enum $en<'t> {\n" + variants + "}\n"
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n" +
+        allowAttr("", ArrayOf(("clippy::enum_variant_names", true), ("clippy::upper_case_acronyms", upper))) +
+        s"#[non_exhaustive]\npub enum $en<'t> {\n" + variants + "}\n"
 }
 
 // emitEntries renders rule r's entries.

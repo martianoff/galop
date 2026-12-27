@@ -23,6 +23,46 @@ def rust_lexer_module(grammar_name, lexer_grammar):
         grammar_name = grammar_name[:-len("Lexer")]
     return grammar_name.lower() + "_lexer"
 
+def rust_private_clippy(name, rs, modules):
+    """Clippy's lints on generated modules declared privately in a binary.
+
+    A crate's exported API is exempt from some of Clippy's lints
+    (enum_variant_names, wrong_self_convention), so a library of the
+    modules (<name>_clippy) does not meet them; a binary that declares the
+    modules with `mod`, as the README's programs do, does. <name>_private is
+    that binary, its crate root <name>/private_main.rs declaring each module
+    with `#[allow(dead_code)]`, and <name>_private_clippy Clippy's lints on
+    it, every warning an error. The binary is manual: the lints need only
+    the check its Clippy target runs.
+
+    Args:
+      name: the prefix of the targets and of the output directory.
+      rs: the label of the rule that generates the modules, in <name>/.
+      modules: the modules, without .rs.
+    """
+    main = name + "/private_main.rs"
+    native.genrule(
+        name = name + "_private_main",
+        outs = [main],
+        cmd = "printf '%s\\n' {lines} > $@".format(lines = " ".join(["'" + line + "'" for line in [
+            "// The modules of the " + name + " test, declared privately in a binary.",
+        ] + [a for m in modules for a in ["#[allow(dead_code)]", "mod " + m + ";"]] + [
+            "",
+            "fn main() {}",
+        ]])),
+    )
+    rust_binary(
+        name = name + "_private",
+        srcs = [rs, ":" + name + "_private_main"],
+        crate_root = main,
+        edition = EDITION,
+        tags = ["manual"],
+    )
+    rust_clippy(
+        name = name + "_private_clippy",
+        deps = [":" + name + "_private"],
+    )
+
 def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = [], imports = [], reference = None, log = False):
     """Generates ANTLR's Go lexer of a grammar and galop's Rust lexer.
 
@@ -98,6 +138,7 @@ def rust_lexers(name, grammar, grammar_name, lexer_grammar = False, defines = []
         name = name + "_clippy",
         deps = [":" + name + "_lexer"],
     )
+    rust_private_clippy(name, ":" + name + "_rs", [module])
     rust_binary(
         name = name + "_dump",
         srcs = ["//differential/rust:dump.rs"],
@@ -319,6 +360,7 @@ def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = 
         name = name + "_clippy",
         deps = [":" + name + "_crate"],
     )
+    rust_private_clippy(name, ":" + name + "_rs", [lexer_module, parser_module])
     native.genrule(
         name = name + "_dump_rs",
         srcs = [name + "/" + parser_module + ".rs"],
