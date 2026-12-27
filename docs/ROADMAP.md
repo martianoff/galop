@@ -291,18 +291,21 @@ apart) is often fixed in the grammar itself, and that fixed ANTLR is the baselin
 galop is pre-1.0: a minor release may change the generated API or the CLI, and
 CHANGELOG.md says how. 1.0 is reached when all of these hold:
 
-- **Targets.** Go, Python, TypeScript and Java are complete in both flavors (Java's
-  remaining piece is code in parser rules in the native flavor; its `antlr`
-  flavor's
-  parser of a grammar with code in its parser rules is ANTLR's, as in Python
-  and TypeScript), and Rust is complete in the native
-  flavor (done). Each one has the differential tests against ANTLR and a performance gate.
+- **Targets.** Go, Python, TypeScript and Java are complete in both flavors (the
+  `antlr` flavor's parser of a grammar with code in its parser rules is ANTLR's), and
+  Rust is complete in the native flavor (done). Each one has the differential tests
+  against ANTLR and a performance gate.
 - **A stable generated API.** For each target, the generated API is written down and
   covered by tests: entry functions, tree types and their accessors, listeners and
-  visitors, tokens and error values. So are the CLI's flags and the Bazel rule's attributes.
+  visitors, tokens and error values. So are the CLI's flags and the Bazel rule's
+  attributes. The reference is [docs/api](api/README.md); `//targets:targets_test`
+  checks it against what galop generates and accepts, and an API test per target
+  calls it. Open: the differences between targets that
+  [STABILITY.md](STABILITY.md#open-questions) lists, to settle before 1.0.
 - **A stability policy.** From 1.0, those change incompatibly only in a major release.
   A difference from ANTLR's meaning of a grammar is a bug, unless it is documented
-  and tested, as it is today.
+  and tested, as it is today. The draft is [STABILITY.md](STABILITY.md), pending the
+  maintainer's approval.
 
 C++ and C# come after 1.0.
 
