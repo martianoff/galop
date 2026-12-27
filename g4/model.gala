@@ -350,6 +350,35 @@ func (r Rule) IsLexer() bool = IsTokenName(r.Name)
 // the Labeled, then the RuleRef).
 func (r Rule) Nodes() Array[Element] = r.Alts.FlatMap(altNodes)
 
+// AnyNode says whether p holds for one of r's Nodes, without listing them.
+func (r Rule) AnyNode(p func(Element) bool) bool = r.Alts.Exists((a) => a.Elements.Exists((e) => elementExists(e, p)))
+
+// elementExists says whether p holds for one of ElementNodes(e), without
+// listing them.
+func elementExists(e Element, p func(Element) bool) bool = p(e) || (e match {
+    case Not(inner) => elementExists(inner, p)
+    case Block(alts) => alts.Exists((a) => a.Elements.Exists((x) => elementExists(x, p)))
+    case Repeat(inner, _) => elementExists(inner, p)
+    case Labeled(_, _, inner) => elementExists(inner, p)
+    case _ => false
+})
+
+// FoldNodes folds f over r's Nodes, in their order, without listing them.
+func FoldNodes[T any](r Rule, z T, f func(T, Element) T) T = r.Alts.FoldLeft(z, (acc, a) => foldElements(a.Elements, acc, f))
+
+func foldElements[T any](es Array[Element], z T, f func(T, Element) T) T = es.FoldLeft(z, (acc, e) => foldElement(e, acc, f))
+
+func foldElement[T any](e Element, z T, f func(T, Element) T) T {
+    val acc = f(z, e)
+    e match {
+        case Not(inner) => foldElement(inner, acc, f)
+        case Block(alts) => alts.FoldLeft(acc, (a2, alt) => foldElements(alt.Elements, a2, f))
+        case Repeat(inner, _) => foldElement(inner, acc, f)
+        case Labeled(_, _, inner) => foldElement(inner, acc, f)
+        case _ => acc
+    }
+}
+
 // Located pairs every element of r (in Nodes order) with its source position,
 // or NoPos when r has no positions.
 func (r Rule) Located() Array[Located] {

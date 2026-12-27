@@ -22,14 +22,13 @@ func Check(g Grammar) Array[diag.Diagnostic] {
         case Array() => ArrayOf(At(diag.NoRules.New(g.Name), g.Pos))
         case _ => EmptyArray[diag.Diagnostic]()
     }
-    val redefinitions = g.Rules.ZipWithIndex().Collect((ri) => {
-        val (r, i) = ri
-        g.Rules.Take(i).Find(_.Name == r.Name).Map((prev) =>
-            At(diag.RuleRedefinition.New(r.Name, s"${prev.Pos.Line}"), r.Pos)
-        )
+    val names = g.Rules.Map(_.Name)
+    val redefinitions = g.Rules.ZipWithIndex().Collect({
+        case (r, i) if names.IndexOf(r.Name) < i =>
+            At(diag.RuleRedefinition.New(r.Name, s"${g.Rules.Get(names.IndexOf(r.Name)).Pos.Line}"), r.Pos)
     })
     val kindErrors = g.Rules.Collect((r) => ruleKindError(g.Kind, r).Map((d) => At(d, r.Pos)))
-    val refErrors = g.Rules.FlatMap((r) =>
+    val refErrors = g.Rules.Filter((r) => r.AnyNode((e) => refProblem(g, r, e).IsDefined())).FlatMap((r) =>
         r.Located().Collect((l) => refProblem(g, r, l.Element).Map((d) => At(d, l.Pos)))
     )
     val all = noRules.AppendAll(redefinitions).AppendAll(kindErrors).AppendAll(refErrors).AppendAll(assocProblems(g))
@@ -81,8 +80,19 @@ func SymbolProblems(g Grammar) Array[diag.Diagnostic] {
         return EmptyArray[diag.Diagnostic]()
     }
     val ruleNames = setOf(rules.Map(_.Name))
-    val tokens = setOf(g.Tokens.AppendAll(rules.FlatMap(_.Nodes()).Collect({ case TokenRef(n) => n })))
+    val tokens = rules.FoldLeft(setOf(g.Tokens), (acc, r) => FoldNodes(r, acc, (s HashSet[string], e Element) => e match {
+        case TokenRef(n) => s.Add(n)
+        case _ => s
+    }))
     rules.FlatMap((r) => attributeConflicts(r, ruleNames, tokens).AppendAll(labelConflicts(r, ruleNames, tokens)))
+}
+
+// declaresAttrs says whether r has arguments, return values or locals.
+func declaresAttrs(r Rule) bool = r.Args().IsDefined() || r.Returns().IsDefined() || r.Locals().IsDefined()
+
+func isLabeled(e Element) bool = e match {
+    case Labeled(_, _, _) => true
+    case _ => false
 }
 
 // declaredAttrs are the attributes of kind k that r declares, each with where
@@ -102,6 +112,9 @@ func declaredAttrs(r Rule, k AttrKind) Array[Tuple[string, Pos]] {
 // attributeConflicts are SymbolChecks.checkForAttributeConflicts' errors for
 // r, each at the attribute's name.
 func attributeConflicts(r Rule, ruleNames HashSet[string], tokens HashSet[string]) Array[diag.Diagnostic] {
+    if !declaresAttrs(r) {
+        return EmptyArray[diag.Diagnostic]()
+    }
     val args = declaredAttrs(r, ArgAttrKind())
     val rets = declaredAttrs(r, RetAttrKind())
     val locals = declaredAttrs(r, LocalAttrKind())
@@ -178,6 +191,9 @@ func isCode(e Element) bool = e match {
 // name for a left-recursive rule. Each group is checked a name at a time,
 // names in the order they first appear.
 func labelConflicts(r Rule, ruleNames HashSet[string], tokens HashSet[string]) Array[diag.Diagnostic] {
+    if !r.AnyNode(isLabeled) {
+        return EmptyArray[diag.Diagnostic]()
+    }
     val attrs = (k AttrKind) => setOf(declaredAttrs(r, k).Map(_.V1))
     val args = attrs(ArgAttrKind())
     val rets = attrs(RetAttrKind())
@@ -381,18 +397,21 @@ func ruleKindError(kind GrammarKind, r Rule) Option[diag.Diagnostic] = kind matc
     case _ => None()
 }
 
-// refProblem checks one element of rule r that names a rule or token.
+// refProblem checks one element of rule r that names a rule or token. It
+// builds a diagnostic only for a problem (When would format one for every
+// reference), as the checks call it for every element of the grammar.
 func refProblem(g Grammar, r Rule, e Element) Option[diag.Diagnostic] = e match {
     case TokenRef(name) => {
         val target = g.Rules.Find(_.Name == name)
         if (r.IsLexer())
-            When(target.IsEmpty() && name != "EOF", diag.UndefinedRuleRef.New(name))
-        else
-            When(target.Filter(_.Fragment).IsDefined(), diag.FragmentRefInParserRule.New(name, r.Name))
+            (if (target.IsEmpty() && name != "EOF") Some(diag.UndefinedRuleRef.New(name)) else None[diag.Diagnostic]())
+        else if (target.Exists(_.Fragment)) Some(diag.FragmentRefInParserRule.New(name, r.Name))
+        else None[diag.Diagnostic]()
     }
     case RuleRef(name) =>
         if (r.IsLexer()) Some(diag.ParserRuleRefInLexerRule.New(name, r.Name))
-        else When(!g.Rules.Exists(_.Name == name), diag.UndefinedRuleRef.New(name))
+        else if (!g.Rules.Exists(_.Name == name)) Some(diag.UndefinedRuleRef.New(name))
+        else None[diag.Diagnostic]()
     case _ => None()
 }
 
@@ -405,8 +424,14 @@ func implicitTokens(g Grammar) Array[diag.Diagnostic] {
     if TokenVocabOption(g).IsDefined() && g.Vocab.IsEmpty() {
         return EmptyArray[diag.Diagnostic]()
     }
-    val uses = g.Rules.Filter((r) => !r.IsLexer()).FlatMap(_.Located()).Collect({
-        case Located(TokenRef(name), pos) if !isDeclaredToken(g, name) => (name, pos)
+    val lexerNames = setOf(LexerTokenNames(g))
+    val undeclared = (e Element) => e match {
+        case TokenRef(name) => !isDeclaredToken(g, lexerNames, name)
+        case _ => false
+    }
+    val parserRules = g.Rules.Filter((r) => !r.IsLexer() && r.AnyNode(undeclared))
+    val uses = parserRules.FlatMap(_.Located()).Collect({
+        case Located(TokenRef(name), pos) if !isDeclaredToken(g, lexerNames, name) => (name, pos)
     })
     val firsts = uses.FoldLeft(EmptyArray[Tuple[string, Pos]](), (acc, first) =>
         if (acc.Exists(_.V1 == first.V1)) acc else acc.Append(first)
@@ -414,6 +439,6 @@ func implicitTokens(g Grammar) Array[diag.Diagnostic] {
     firsts.Map((first) => At(diag.ImplicitTokenDefinition.New(first.V1), first.V2))
 }
 
-func isDeclaredToken(g Grammar, name string) bool =
-    name == "EOF" || g.Tokens.Contains(name) || LexerTokenNames(g).Contains(name) || g.Rules.Exists((r) => r.Name == name && r.Fragment) ||
+func isDeclaredToken(g Grammar, lexerNames HashSet[string], name string) bool =
+    name == "EOF" || g.Tokens.Contains(name) || lexerNames.Contains(name) || g.Rules.Exists((r) => r.Name == name && r.Fragment) ||
         g.Vocab.Exists((v) => v.Names.Exists(_.V1 == name))

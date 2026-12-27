@@ -1,6 +1,8 @@
 package atn
 
 import (
+    "strings"
+
     . "martianoff/gala/collection_immutable"
 
     "github.com/martianoff/galop/diag"
@@ -158,18 +160,34 @@ func startsWithEOF(e g4.Element, empty HashSet[string], eof HashSet[string]) boo
 // LiteralEscapeProblems are ANTLR's errors 156 for the escape sequences in
 // the literals of g's rules that galop cannot decode, each at its backslash.
 // ANTLR finds them reading the grammar, and reports nothing else then.
-// Ranges' bounds are left out (see HasRangeEscapeProblem).
-func LiteralEscapeProblems(g g4.Grammar) Array[diag.Diagnostic] =
+// Ranges' bounds are left out (see HasRangeEscapeProblem). The rules are
+// walked once without allocating, and their elements are listed with their
+// positions only when there is one to report (badLiteral).
+func LiteralEscapeProblems(g g4.Grammar) Array[diag.Diagnostic] {
+    if !g.Rules.Exists((r) => r.AnyNode(badLiteral)) {
+        return EmptyArray[diag.Diagnostic]()
+    }
     g.Rules.FlatMap(_.Located()).FlatMap((l) => l.Element match {
         case g4.Literal(v) => LiteralEscapeErrors(v).Map((di) => g4.At(di.V1, l.Pos.Copy(Col = l.Pos.Col + 1 + di.V2)))
         case _ => EmptyArray[diag.Diagnostic]()
     })
+}
 
 // HasRangeEscapeProblem says whether a range of g's rules (`'a'..'z'`) has a
 // bound with an escape sequence galop cannot decode, which ANTLR, as for a
 // literal, finds reading the grammar.
-func HasRangeEscapeProblem(g g4.Grammar) bool =
-    g.Rules.FlatMap(_.Nodes()).Exists((e) => e match {
-        case g4.Range(from, to) => DecodeLiteral(from).IsLeft() || DecodeLiteral(to).IsLeft()
-        case _ => false
-    })
+func HasRangeEscapeProblem(g g4.Grammar) bool = g.Rules.Exists((r) => r.AnyNode(badRange))
+
+func badLiteral(e g4.Element) bool = e match {
+    case g4.Literal(v) => hasBadEscape(v)
+    case _ => false
+}
+
+func badRange(e g4.Element) bool = e match {
+    case g4.Range(from, to) => hasBadEscape(from) || hasBadEscape(to)
+    case _ => false
+}
+
+// hasBadEscape says whether the literal body v has an escape sequence galop
+// cannot decode; one without a backslash is not decoded.
+func hasBadEscape(v string) bool = strings.Contains(v, "\\") && LiteralEscapeErrors(v).NonEmpty()
