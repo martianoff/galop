@@ -29,8 +29,21 @@ type _Any = any;
 type _ContextClass = new (parser: _Any, parent: _Any, invokingState?: number) => ParserRuleContext;
 
 // _LexerCall is a lexer error filling the stream recorded: the arguments the
-// lexer gave its error listeners.
+// lexer gave its error listeners; or [_FAILURE, e], an exception e the token
+// source threw while the stream filled, which _reportCall throws where
+// ANTLR's stream would have asked the source for the token it failed to make.
 type _LexerCall = _Any[];
+
+const _FAILURE = {};
+
+// _reportCall reports a recorded lexer error to the lexer's error listeners,
+// or throws a recorded exception.
+function _reportCall(call: _LexerCall): void {
+  if (call[0] === _FAILURE) {
+    throw call[1];
+  }
+  call[0].getErrorListener().syntaxError(...call);
+}
 
 // _Hidden is an off-channel token between default-channel tokens: its text's
 // span in Tokens.src, and the index of the default-channel token after it.
@@ -57,6 +70,9 @@ class Tokens {
   readonly channel: number;
   readonly errors: _LexerCall[] = [];
   readonly errorAt: number[] = [];
+  // held is, for each error, how many tokens the stream held when the lexer
+  // made it: the error comes before the stream's token held.
+  readonly held: number[] = [];
   private _src = "";
   private _starts: number[] | null = null;
   private _ends: number[] = [];
@@ -189,18 +205,36 @@ function _streamTokens(stream: _Any): Tokens {
     source._listeners = [recorder];
   }
   try {
-    stream.fill();
+    try {
+      stream.fill();
+    } catch (e) {
+      // ANTLR's parse meets the exception where it asks for the token the
+      // source failed to make, if it reads that far: it is recorded as a
+      // lexer error is, and the parse reads the tokens before it, then an
+      // EOF of its own.
+      calls.push([stream.tokens.length, [_FAILURE, e]]);
+    }
   } finally {
     if (listeners !== undefined) {
       source._listeners = listeners;
     }
   }
   const channel: number = stream.channel === undefined ? Token.DEFAULT_CHANNEL : stream.channel;
-  // fill reads to EOF, the last token.
+  // fill reads to EOF, the last token, unless the source threw.
   const tokens: _Any[] = stream.tokens.slice(first);
   let antlr = tokens;
   if (!tokens.every((t) => t.channel === channel)) {
     antlr = tokens.filter((t) => t.channel === channel || t.type === EOF);
+  }
+  const last = tokens[tokens.length - 1];
+  if (last.type !== EOF) {
+    const eof = new CommonToken(last.source, EOF, channel, last.stop + 1, last.stop);
+    eof.tokenIndex = stream.tokens.length;
+    eof.text = "<EOF>";
+    eof.line = last.line;
+    eof.column = last.column;
+    tokens.push(eof);
+    antlr = antlr === tokens ? tokens : antlr.concat([eof]);
   }
   const ts = new Tokens(tokens, antlr, channel);
   // The lexer reported an error made while the stream held n tokens when the
@@ -212,8 +246,74 @@ function _streamTokens(stream: _Any): Tokens {
     }
     ts.errors.push(call);
     ts.errorAt.push(k);
+    ts.held.push(n);
   }
   return ts;
+}
+
+// _lexLater leaves stream as ANTLR's parse leaves it, which has read up to
+// token read of ts (see DESIGN.md, "The TypeScript antlr flavor"): holding
+// the tokens through that one. Filling the stream lexed the rest; the token
+// source now hands those tokens out again as the stream reads on, and reports
+// each of the lexer's errors not reported yet (or throws the exception the
+// source threw) as it hands out the token after it.
+function _lexLater(stream: _Any, ts: Tokens, read: number): void {
+  const tokens = stream.tokens;
+  if (!Array.isArray(tokens) || typeof stream.fetchedEOF !== "boolean") {
+    return;
+  }
+  const keep = Math.min(ts.antlr[read].tokenIndex + 1, tokens.length);
+  let pending = 0;
+  while (pending < ts.errors.length && ts.errorAt[pending] <= read) {
+    pending++;
+  }
+  if (keep === tokens.length && pending === ts.errors.length) {
+    return;
+  }
+  const rest: _Any[] = tokens.splice(keep);
+  const calls = ts.errors.slice(pending);
+  const held = ts.held.slice(pending);
+  stream.fetchedEOF = false;
+  const source = stream.tokenSource;
+  const own = Object.prototype.hasOwnProperty.call(source, "nextToken");
+  const saved = source.nextToken;
+  const restore = (): void => {
+    if (own) {
+      source.nextToken = saved;
+    } else {
+      delete source.nextToken;
+    }
+  };
+  let next = 0;
+  let call = 0;
+  source.nextToken = (): _Any => {
+    // The stream gives the token it asks for the index tokens.length.
+    while (call < calls.length && held[call] <= stream.tokens.length) {
+      const c = calls[call++];
+      if (c[0] === _FAILURE) {
+        restore();
+      }
+      _reportCall(c);
+    }
+    if (next < rest.length) {
+      const t = rest[next++];
+      if (next === rest.length && call === calls.length) {
+        restore();
+      }
+      return t;
+    }
+    restore();
+    return source.nextToken();
+  };
+}
+
+// _readTo is how far ANTLR's parse of ts as rule reads, which the recovering
+// walk finds: for a parse that stopped before EOF without errors, whose own
+// parse does not track it.
+function _readTo(ts: Tokens, rule: number): number {
+  const r = new _Walk(ts);
+  r.recover(rule);
+  return r.read();
 }
 
 // _TREE_METHODS are the Parser methods that build the tree; a parser class
@@ -424,7 +524,7 @@ class _Build {
     }
     if ("call" in ev) {
       const call = ev.call;
-      call[0].getErrorListener().syntaxError(...call);
+      _reportCall(call);
       return;
     }
     const err = ev.err;
@@ -760,9 +860,10 @@ function _bail(parser: _Any, ts: Tokens, rule: number): unknown {
   const read = kind !== INPUT_MISMATCH && err.fills ? ts.types.length - 1 : Math.min(Math.max(r.pos, r.peek), ts.types.length - 1);
   ts.errors.forEach((call, i) => {
     if (ts.errorAt[i] <= read) {
-      call[0].getErrorListener().syntaxError(...call);
+      _reportCall(call);
     }
   });
+  _lexLater(parser._input, ts, read);
   const tok = ts.antlr[err.at];
   // The contexts of the rules being parsed, as ANTLR's code has entered
   // them, for the exception and the listeners: their classes, parents and
@@ -873,10 +974,11 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
   const ts = _streamTokens(parser._input);
   if (first) {
     for (const call of ts.errors) {
-      call[0].getErrorListener().syntaxError(...call);
+      _reportCall(call);
     }
     ts.errors.length = 0;
     ts.errorAt.length = 0;
+    ts.held.length = 0;
   }
   const tables = _tables(parser);
   // Where nothing can observe how the contexts are made, the parse makes them
@@ -911,6 +1013,9 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
     parser.state = _RECURSIVE[rule] !== 0 ? _LOOP_STATES[rule]![np.chained ? 1 : 0] : ctx.invokingState;
     // The stream is past the tokens the parse consumed, as consume leaves it.
     parser._input.seek(ts.antlr[np.pos].tokenIndex);
+    if (ts.types[np.pos] !== EOF) {
+      _lexLater(parser._input, ts, _readTo(ts, rule));
+    }
     return ctx;
   }
   const events: [number, number, number, _Event][] = [];
@@ -918,16 +1023,22 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
   let root: number;
   let calls: readonly number[];
   let excStates: readonly number[] = [];
+  // read is how far ANTLR's parse reads, where it stops before EOF.
+  let read = -1;
   if (np !== null && ts.errors.length === 0) {
     tree = np._tree();
     root = np.root;
     calls = np.calls;
+    if (ts.types[np.pos] !== EOF) {
+      read = _readTo(ts, rule);
+    }
   } else {
     // The recovering walk, also for a valid parse with lexer errors: it finds
     // where ANTLR reads the token after each.
     const r = new _Walk(ts);
     root = r.recover(rule);
     tree = r.tree();
+    read = r.read();
     calls = r.calls;
     excStates = r.excStates;
     const points = tree.lexerPoints;
@@ -958,6 +1069,9 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
   b.flush(-1, 0, 0);
   const ctx = b.build(root);
   b.finish();
+  if (read >= 0) {
+    _lexLater(parser._input, ts, read);
+  }
   return ctx;
 }
 `

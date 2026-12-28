@@ -37,7 +37,7 @@ val antlrRuntimeTemplate = `
 
   // _LexerCall is a lexer error filling the stream recorded: the arguments
   // the lexer gave its error listeners.
-  private static final class _LexerCall {
+  private static class _LexerCall {
     final Recognizer<?, ?> recognizer;
     final Object offending;
     final int line;
@@ -59,6 +59,23 @@ val antlrRuntimeTemplate = `
     }
   }
 
+  // _Failure is an exception the token source threw while the stream
+  // filled, recorded as a lexer error is: report throws it, where ANTLR's
+  // stream would have asked the source for the token it failed to make.
+  private static final class _Failure extends _LexerCall {
+    final RuntimeException failure;
+
+    _Failure(RuntimeException failure) {
+      super(null, null, 0, 0, null, null);
+      this.failure = failure;
+    }
+
+    @Override
+    void report() {
+      throw failure;
+    }
+  }
+
   // Tokens is what the native parse reads of an ANTLR token stream, as the
   // native lexer's Tokens has it: the default-channel tokens from the
   // stream's position to EOF (antlr holds ANTLR's), their types, lines and
@@ -77,6 +94,9 @@ val antlrRuntimeTemplate = `
     final boolean all;
     final List<_LexerCall> errors = new ArrayList<>();
     int[] errorAt = new int[0];
+    // held is, for each error, how many tokens the stream held when the
+    // lexer made it: the error comes before the stream's token held.
+    int[] held = new int[0];
     String src = "";
     private List<HiddenToken> hidden;
 
@@ -178,8 +198,18 @@ val antlrRuntimeTemplate = `
     try {
       if (stream instanceof BufferedTokenStream) {
         BufferedTokenStream buffered = (BufferedTokenStream) stream;
-        buffered.fill();
+        try {
+          buffered.fill();
+        } catch (RuntimeException x) {
+          // ANTLR's parse meets the exception where it asks for the token
+          // the source failed to make, if it reads that far: it is
+          // recorded as a lexer error is, and the parse reads the tokens
+          // before it, then an EOF of its own.
+          calls.add(new _Failure(x));
+          held.add(buffered.size());
+        }
         tokens = buffered.getTokens().subList(first, buffered.size());
+        // The stream read its first token above, before the fill.
         Token at = stream.LT(1);
         all = !(stream instanceof CommonTokenStream);
         if (!all && at.getType() == EOF) {
@@ -207,6 +237,13 @@ val antlrRuntimeTemplate = `
           }
           all = n == tokens.size();
         }
+        if (antlr.length == 0 || antlr[antlr.length - 1].getType() != EOF) {
+          org.antlr.v4.runtime.CommonToken eof = new org.antlr.v4.runtime.CommonToken(EOF, "<EOF>");
+          eof.setTokenIndex(buffered.size());
+          antlr = java.util.Arrays.copyOf(antlr, antlr.length + 1);
+          antlr[antlr.length - 1] = eof;
+          all = false;
+        }
       } else {
         List<Token> on = new ArrayList<>();
         for (int k = 1;; k++) {
@@ -232,6 +269,7 @@ val antlrRuntimeTemplate = `
     // The lexer reported an error made while the stream held n tokens when
     // the stream read token n.
     int[] at = new int[calls.size()];
+    int[] heldAt = new int[calls.size()];
     int k = 0;
     for (int i = 0; i < calls.size(); i++) {
       int n = held.get(i);
@@ -240,9 +278,156 @@ val antlrRuntimeTemplate = `
       }
       ts.errors.add(calls.get(i));
       at[i] = k;
+      heldAt[i] = n;
     }
     ts.errorAt = at;
+    ts.held = heldAt;
     return ts;
+  }
+
+  // _FETCHED_EOF and _TOKEN_SOURCE are BufferedTokenStream's fields of
+  // those names, through which _lexLater gives a stream back the tokens
+  // past ANTLR's reach; null where the runtime does not let them be set.
+  private static final Field _FETCHED_EOF = _streamField("fetchedEOF");
+  private static final Field _TOKEN_SOURCE = _streamField("tokenSource");
+
+  private static Field _streamField(String name) {
+    try {
+      Field f = BufferedTokenStream.class.getDeclaredField(name);
+      f.setAccessible(true);
+      return f;
+    } catch (ReflectiveOperationException | RuntimeException e) {
+      return null;
+    }
+  }
+
+  // _lexLater leaves the parser's stream as ANTLR's parse leaves it, which
+  // has read up to token read of ts (see DESIGN.md, "The Java antlr
+  // flavor"): the stream holds the tokens through that one, and the tokens
+  // filling it lexed past it, with the lexer's errors not yet reported
+  // and an exception the token source threw, come back from the stream's
+  // token source as the stream reads on (_Rest).
+  private static void _lexLater(Parser parser, Tokens ts, int read) {
+    TokenStream stream = parser.getInputStream();
+    if (!(stream instanceof BufferedTokenStream) || _FETCHED_EOF == null || _TOKEN_SOURCE == null) {
+      return;
+    }
+    BufferedTokenStream buffered = (BufferedTokenStream) stream;
+    List<Token> all = buffered.getTokens();
+    int keep = Math.min(ts.antlr[read].getTokenIndex() + 1, all.size());
+    int pending = 0;
+    while (pending < ts.errors.size() && ts.errorAt[pending] <= read) {
+      pending++;
+    }
+    if (keep == all.size() && pending == ts.errors.size()) {
+      return;
+    }
+    List<Token> rest = new ArrayList<>(all.subList(keep, all.size()));
+    all.subList(keep, all.size()).clear();
+    List<_LexerCall> calls = new ArrayList<>(ts.errors.subList(pending, ts.errors.size()));
+    int[] held = java.util.Arrays.copyOfRange(ts.held, pending, ts.held.length);
+    try {
+      _FETCHED_EOF.setBoolean(buffered, false);
+      _TOKEN_SOURCE.set(buffered, new _Rest(buffered, buffered.getTokenSource(), rest, calls, held));
+    } catch (IllegalAccessException e) {
+      // Cannot happen: the fields were made accessible.
+      throw new IllegalStateException(e);
+    }
+  }
+
+  // _Rest is the token source of a stream _lexLater cut back, until the
+  // stream has read the tokens it took back: it hands them out again,
+  // reporting each of the lexer's errors (or throwing the source's
+  // exception) as the stream reads the token after it, and then gives the
+  // stream its own source back.
+  private static final class _Rest implements TokenSource {
+    private final BufferedTokenStream stream;
+    private final TokenSource source;
+    private final List<Token> rest;
+    private final List<_LexerCall> calls;
+    private final int[] held;
+    private int next;
+    private int call;
+
+    _Rest(BufferedTokenStream stream, TokenSource source, List<Token> rest, List<_LexerCall> calls, int[] held) {
+      this.stream = stream;
+      this.source = source;
+      this.rest = rest;
+      this.calls = calls;
+      this.held = held;
+    }
+
+    @Override
+    public Token nextToken() {
+      // The stream gives the token it asks for index size().
+      while (call < calls.size() && held[call] <= stream.size()) {
+        _LexerCall c = calls.get(call++);
+        if (c instanceof _Failure) {
+          _restore();
+        }
+        c.report();
+      }
+      if (next < rest.size()) {
+        Token t = rest.get(next++);
+        if (next == rest.size() && call == calls.size()) {
+          _restore();
+        }
+        return t;
+      }
+      _restore();
+      return source.nextToken();
+    }
+
+    private void _restore() {
+      try {
+        if (_TOKEN_SOURCE.get(stream) == this) {
+          _TOKEN_SOURCE.set(stream, source);
+        }
+      } catch (IllegalAccessException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    @Override
+    public int getLine() {
+      return source.getLine();
+    }
+
+    @Override
+    public int getCharPositionInLine() {
+      return source.getCharPositionInLine();
+    }
+
+    @Override
+    public CharStream getInputStream() {
+      return source.getInputStream();
+    }
+
+    @Override
+    public String getSourceName() {
+      return source.getSourceName();
+    }
+
+    @Override
+    public void setTokenFactory(org.antlr.v4.runtime.TokenFactory<?> factory) {
+      source.setTokenFactory(factory);
+    }
+
+    @Override
+    public org.antlr.v4.runtime.TokenFactory<?> getTokenFactory() {
+      return source.getTokenFactory();
+    }
+  }
+
+  // _readTo is how far ANTLR's parse of ts as rule reads, which the
+  // recovering walk finds: for a parse that stopped before EOF without
+  // errors, whose own parse does not track it.
+  private static int _readTo(Tokens ts, int rule) {
+    _Walk r = new _Walk(ts);
+    r.recover(rule);
+    int read = r.read();
+    r._release();
+    return read;
   }
 
   // _TREE_METHODS are the Parser methods that build the tree, with their
@@ -1132,8 +1317,10 @@ val antlrRuntimeTemplate = `
     parser.setContext(ctx);
     parser.setState(_antlrState(kind == FAILED_PREDICATE ? r.pred : r.state));
     // The stream is where ANTLR's parse left it: a failed prediction back at
-    // the decision's first token, otherwise at the token that failed.
+    // the decision's first token, otherwise at the token that failed; it has
+    // read up to read.
     parser.getInputStream().seek(ts.antlr[kind == NO_VIABLE_ALT && err.start >= 0 ? err.start : err.at].getTokenIndex());
+    _lexLater(parser, ts, read);
     RuntimeException cancel = null;
     try {
       if (kind == INPUT_MISMATCH) {
@@ -1195,7 +1382,11 @@ val antlrRuntimeTemplate = `
       // The stream is past the tokens the parse consumed, as consume leaves
       // it.
       parser.getInputStream().seek(ts.antlr[np.pos].getTokenIndex());
+      int pos = np.pos;
       np._release();
+      if (ts.types[pos] != EOF) {
+        _lexLater(parser, ts, _readTo(ts, rule));
+      }
       return ctx;
     }
     int[] starts = _RULE_STARTS;
@@ -1206,10 +1397,15 @@ val antlrRuntimeTemplate = `
     int[] excStates = new int[0];
     int[] excNotes = new int[0];
     BitSet inline = new BitSet();
+    // read is how far ANTLR's parse reads, where it stops before EOF.
+    int read = -1;
     if (np != null && ts.errors.isEmpty()) {
       tree = np._tree();
       root = np.root;
       calls = np.calls.toArray();
+      if (ts.types[np.pos] != EOF) {
+        read = _readTo(ts, rule);
+      }
       np._release();
     } else {
       // The recovering walk, also for a valid parse with lexer errors: it
@@ -1220,6 +1416,7 @@ val antlrRuntimeTemplate = `
       _Walk r = new _Walk(ts);
       root = r.recover(rule);
       tree = r.tree();
+      read = r.read();
       r._release();
       calls = r.nodeCalls.toArray();
       excStates = r.excStates.toArray();
@@ -1256,6 +1453,9 @@ val antlrRuntimeTemplate = `
     b.flush(-1, 0, 0);
     ParserRuleContext ctx = b.build(root);
     b.finish();
+    if (read >= 0) {
+      _lexLater(parser, ts, read);
+    }
     return ctx;
   }
 

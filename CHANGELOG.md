@@ -74,6 +74,18 @@ lists every merged pull request.
   states, the heap they leave is ANTLR's, and the two schemas that built
   most of them parse 15 to 25% faster (see
   [Full-context cache](docs/DESIGN.md#full-context-cache)).
+- **Fixed:** in the Java, TypeScript, Python and Go antlr flavors, a parse
+  that stops before EOF (an entry rule without EOF, such as graphql-java's
+  `document`, on input that goes on after it) left the token stream holding
+  every token through EOF, where ANTLR's holds the tokens through the last
+  one its parse read; and an exception the token source threw (a limit on
+  the number of tokens, say) came before the parse. The stream now holds
+  what ANTLR's holds, reading it on gives the rest and the lexer's errors
+  after them, and the exception comes where ANTLR's parse would meet it. A
+  parse that reaches EOF costs nothing more; one that stops before it runs
+  the recovering walk once to find how far ANTLR's parse reads. The token
+  source is still asked for every token
+  ([DESIGN.md](docs/DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)).
 
 ## 1.0.0
 

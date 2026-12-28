@@ -181,18 +181,19 @@ ANTLR's tool of the runtime's version). They run on `antlr4-python3-runtime`
 
 For a grammar with code in its parser rules, `CalcGalopParser` is ANTLR's
 parser, which runs the code itself; its `parse_prog()` runs `prog()` with
-ANTLR's default error strategy and stops at the first error it reports. What differs from ANTLR's parser is in
-[DESIGN.md](../DESIGN.md#the-python-parser-antlr-flavor). Two differences
-matter to code that reads the token stream or replaces the lexer's
-interpreter: a rule method reads the stream to EOF before it parses, so after
-a parse that stops before EOF the stream's `tokens` end at EOF (ANTLR's end
-at the last token its lookahead read), and an exception the token source
-raises comes before the parse; and the lexer counts lines itself, so a
-simulator put in its `_interp` is not called. A third matters to a program
-with an error strategy of its own: a rule method recovers as ANTLR's
-`DefaultErrorStrategy` does whatever the parser's `_errHandler` is, and calls
-none of its methods, a subclass of `DefaultErrorStrategy` that overrides them
-included; under a `BailErrorStrategy` (or a subclass) it raises ANTLR's
+ANTLR's default error strategy and stops at the first error it reports. What
+differs from ANTLR's parser is in
+[DESIGN.md](../DESIGN.md#the-python-parser-antlr-flavor). A rule method reads
+the token stream to EOF before it parses, then leaves it holding what ANTLR's
+parse read, and an exception the token source raises comes where ANTLR's parse
+would meet it; the token source is still asked for every token (see
+[DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)). The
+lexer counts lines itself, so a simulator put in its `_interp` is not called.
+Another difference matters to a program with an error strategy of its own: a
+rule method recovers as ANTLR's `DefaultErrorStrategy` does whatever the
+parser's `_errHandler` is, and calls none of its methods, a subclass of
+`DefaultErrorStrategy` that overrides them included; under a
+`BailErrorStrategy` (or a subclass) it raises ANTLR's
 `ParseCancellationException` itself, calling none of the strategy's methods
 either. A grammar with code in its parser rules gets ANTLR's parser, which
 calls the strategy as ANTLR's does.

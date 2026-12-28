@@ -234,10 +234,11 @@ def main(argv):
     method = start + "_" if hasattr(parser_cls, start + "_") else start
 
     def parse(cls, text, bail=False, listen=True):
-        """A parse of text with cls: its events, tree, stream position and
-        syntax error count; with bail, its events, the exception, the stream
-        position and the number of tokens the stream holds. Without
-        listen, no parse listener: the events are the errors alone."""
+        """A parse of text with cls: its events, tree, stream position,
+        syntax error count and how many tokens the stream read; with bail,
+        its events, the exception, the stream's position and size, and its
+        size and the events after filling it. Without listen, no parse
+        listener: the events are the errors alone."""
         out = []
         lexer = lexer_cls(InputStream(text))
         lexer.removeErrorListeners()
@@ -253,17 +254,19 @@ def main(argv):
                 cancelled = None
             except ParseCancellationException as e:
                 cancelled = exc(e.args[0] if e.args else None)
-            # Where the parse left the stream: the token that failed, or a
-            # failed prediction's first token.
-            index = stream.index
+            at = (stream.index, len(stream.tokens))
             # Reading the stream on lexes the rest of the input, reporting
             # the lexer's errors after where the parse stopped.
             stream.fill()
-            return [x for x in out if x[0] in ("lexer", "parser")], cancelled, index, len(stream.tokens)
+            return [x for x in out if x[0] in ("lexer", "parser")], cancelled, at, len(stream.tokens)
         if listen:
             parser.addParseListener(Trace(out))
         tree = getattr(parser, method)()
-        return out, dump(tree), stream.index, parser.getNumberOfSyntaxErrors()
+        read = len(stream.tokens)
+        # Reading the stream on lexes the rest of the input, reporting the
+        # lexer's errors after where the parse stopped.
+        stream.fill()
+        return out, dump(tree), stream.index, parser.getNumberOfSyntaxErrors(), read, len(stream.tokens)
 
     def clear_next_tokens():
         for st in parser_cls.atn.states:
@@ -321,9 +324,9 @@ def main(argv):
         want_plain = ([x for x in want[0] if x[0] in ("lexer", "parser")],) + want[1:]
         if plain != want_plain:
             problems.append("%s %r: without parse listeners, different %s" % (
-                name, text[:80], ", ".join(p for p, w, g in zip(["errors", "tree", "stream index", "syntax errors"], want_plain, plain) if w != g)))
+                name, text[:80], ", ".join(p for p, w, g in zip(["errors", "tree", "stream index", "syntax errors", "stream size", "filled size"], want_plain, plain) if w != g)))
         if want != got:
-            parts = ["events", "tree", "stream index", "syntax errors"]
+            parts = ["events", "tree", "stream index", "syntax errors", "stream size", "filled size"]
             for part, w, g in zip(parts, want, got):
                 if w != g:
                     if isinstance(w, list):

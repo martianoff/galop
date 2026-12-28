@@ -311,8 +311,10 @@ class Bail extends BailErrorStrategy {
 const method = (p) => typeof p[start] === "function" ? start : start + "_";
 
 // parse is a parse of text with galop's classes or ANTLR's: its events, tree,
-// toStringTree, walk, visits, stream position, parser state and syntax error
-// count; with bail, its errors, what it threw, and the strategy's exception.
+// toStringTree, walk, visits, stream position, parser state, syntax error
+// count, how many tokens the stream read and how many it holds once filled;
+// with bail, its errors, what it threw, the strategy's exception, and the
+// stream's position and size, before and after filling it.
 // Without listen, no parse listener: the events are the errors alone.
 function parse(galop, text, bail = false, listen = true) {
   const out = [];
@@ -333,14 +335,23 @@ function parse(galop, text, bail = false, listen = true) {
       thrown = e instanceof runtime.RecognitionException ? kindOf(e) : e.constructor.name === "ParseCancellationException" ||
         Object.getPrototypeOf(e) === cancellation ? "cancelled" : "other " + e;
     }
-    return show([out, thrown, strategy.seen, parser.state, stream.index]);
+    const at = [stream.index, stream.tokens.length];
+    // Reading the stream on lexes the rest of the input, reporting the
+    // lexer's errors after where the parse stopped.
+    stream.fill();
+    return show([out, thrown, strategy.seen, parser.state, at, stream.tokens.length]);
   }
   if (listen) {
     parser.addParseListener(new Trace(out));
   }
   const tree = parser[method(parser)](...args);
-  return [out, dump(tree), tree.toStringTree(parser.ruleNames, parser), walked(tree), visited(tree),
-    stream.index, parser.state, parser.syntaxErrorsCount];
+  const got = [out, dump(tree), tree.toStringTree(parser.ruleNames, parser), walked(tree), visited(tree),
+    stream.index, parser.state, parser.syntaxErrorsCount, stream.tokens.length];
+  // Reading the stream on lexes the rest of the input, reporting the lexer's
+  // errors after where the parse stopped (into out).
+  stream.fill();
+  got.push(stream.tokens.length);
+  return got;
 }
 
 // lexerErrors are the errors ANTLR's lexer reports lexing all of text.
@@ -476,7 +487,7 @@ for (const arg of files) {
   }
 }
 
-const PARTS = ["events", "tree", "toStringTree", "walk", "visits", "stream index", "state", "syntax errors"];
+const PARTS = ["events", "tree", "toStringTree", "walk", "visits", "stream index", "state", "syntax errors", "stream size", "filled size"];
 const times = [0, 0];
 let valid = 0;
 let errors = 0;
