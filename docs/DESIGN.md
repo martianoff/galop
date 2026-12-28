@@ -3169,12 +3169,16 @@ point:
   simulator's line and column to the token's start and calls its `consume`
   once for each code point of the token, as ANTLR's simulator does while it
   matches, so the token's line and column, and the next token's, are the
-  simulator's. The check is one type test per token, so a lexer whose
-  `_interp` is its own does not pay for it. In a lexer with code, whose
-  `_interp` is galop's `_GalopSimulator`, the lexer keeps that simulator
-  and wraps the replacement's `match`, so the runtime's `nextToken` (or a
-  superclass's) matches with the DFA and counts through the replacement's
-  `consume`. `lexer_test.py`, `actions_test.py` and `superclass_test.py`
+  simulator's. The check reads an attribute and calls nothing, so a lexer
+  whose `_interp` is its own does not pay for it. A lexer grammar with a
+  superclass, whose `_interp` is galop's `_GalopSimulator` (the runtime's
+  `nextToken`, or the superclass's, matches with it), keeps that simulator:
+  `_interp` is a property whose getter and setter are the runtime's own
+  functions (`operator.attrgetter` and a slot's setter), so setting and
+  reading it call no Python function; the simulator set is kept aside, and
+  galop's simulator counts through its `consume`. **Difference:** so in
+  such a lexer, reading `_interp` gives galop's simulator, not the one set.
+  `lexer_test.py`, `actions_test.py` and `superclass_test.py`
   compare every token's line and column with ANTLR's lexer's, both with
   such a simulator (`CrLines`), on every input and on the input with its
   line feeds turned into carriage returns.
