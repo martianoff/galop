@@ -22,6 +22,14 @@ lists every merged pull request.
   and two constants that escaping gives one name (`Node` and `Node_`), are
   now a generation error that names both (see
   [Name clashes](docs/api/python.md#name-clashes)).
+- **Documentation:** Bazel generates Rust with rules_gala 0.7.0's
+  `galop_parser`: `language = "Rust"` writes the lexer and parser modules,
+  and `token_vocab` puts a parser grammar's `tokenVocab` lexer grammar on the
+  same command line, so the target writes both. The README's Rust section
+  uses it in place of a hand-written rule, and
+  [docs/api/bazel.md](docs/api/bazel.md) lists the two attributes, with the
+  crate root that declares the modules. galop's own build uses rules_gala
+  0.7.0.
 - **Documentation:** every known difference between what `galop -check`
   reports and what the ANTLR 4.13.1 tool reports is listed in one place,
   [Known differences from ANTLR's diagnostics](docs/DESIGN.md#known-differences-from-antlrs-diagnostics),

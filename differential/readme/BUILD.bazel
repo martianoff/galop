@@ -1,19 +1,18 @@
 # BUILD.bazel
-load("@rules_rust//rust:defs.bzl", "rust_binary")
-load(":galop_rust.bzl", "galop_rust")
+load("@rules_gala//galop:defs.bzl", "galop_parser")
 load("@rules_gala//galop:toolchain.bzl", "galop_toolchain")
 load("@rules_go//go:def.bzl", "go_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
 load(":defs.bzl", "on_this_checkout")
 
 # The Rust snippets of the README, built and run. The targets calc_rs and
 # calc are the README's Bazel example; readme_test checks that each of the
 # README's rust and antlr blocks is one of the files here, byte for byte, and
-# that the lines of each starlark block are, in order, lines of
-# galop_rust.bzl or of this file; and it runs the programs, whose
-# assertions are the README's claims. Calc.g4 is
+# that the lines of each starlark block are, in order, lines of this file; and
+# it runs the programs, whose assertions are the README's claims. Calc.g4 is
 # differential/convert/grammars/Calc.g4, which the test checks too.
 #
-# galop_rust runs rules_gala's galop toolchain, and the snippets need this
+# galop_parser runs rules_gala's galop toolchain, and the snippets need this
 # checkout's galop: GALA's module registers a release without the Rust
 # target, for its own parser. So the targets that run galop are manual, and
 # the test builds them for :this_checkout_platform, the host with the
@@ -21,23 +20,49 @@ load(":defs.bzl", "on_this_checkout")
 # accepts. Registering it for every target would make GALA's compiler, which
 # galop is built with, need galop.
 
-galop_rust(
+galop_parser(
     name = "calc_rs",
     galop_opts = ["-visitor"],
     grammar = "Calc.g4",
+    language = "Rust",
     tags = ["manual"],
 )
 
 rust_binary(
     name = "calc",
     srcs = [
-        "main.rs",
+        "calc.rs",
         ":calc_rs",
     ],
+    crate_root = "calc.rs",
     tags = ["manual"],
 )
 
-# galop built from this checkout, as the toolchain galop_rust runs on
+# The getting-started main.rs, which declares the modules beside it, as a
+# crate does where galop writes them into its src directory: the same
+# modules, copied out of calc_rs's directory.
+genrule(
+    name = "calc_modules",
+    srcs = [":calc_rs"],
+    outs = [
+        "calc_lexer.rs",
+        "calc_parser.rs",
+    ],
+    cmd = "cp $(SRCS) $(RULEDIR)",
+    tags = ["manual"],
+)
+
+rust_binary(
+    name = "main",
+    srcs = [
+        "main.rs",
+        ":calc_modules",
+    ],
+    crate_root = "main.rs",
+    tags = ["manual"],
+)
+
+# galop built from this checkout, as the toolchain galop_parser runs on
 # :this_checkout_platform (registered in MODULE.bazel).
 constraint_setting(name = "galop_source")
 
@@ -64,14 +89,15 @@ toolchain(
     toolchain_type = "@rules_gala//galop:toolchain_type",
 )
 
-galop_rust(
+galop_parser(
     name = "sum_rs",
     grammar = "Sum.g4",
+    language = "Rust",
     tags = ["manual"],
 )
 
 # The API snippets, each with a crate root that declares the modules as
-# main.rs does.
+# calc.rs does.
 [rust_binary(
     name = name,
     srcs = [
@@ -100,7 +126,7 @@ _SNIPPETS = [
     "Calc.g4",
     "Sum.g4",
     "build.rs",
-    "galop_rust.bzl",
+    "calc.rs",
     "main.rs",
     "sum.rs",
     "tour.rs",
@@ -109,6 +135,7 @@ _SNIPPETS = [
 
 _PROGRAMS = [
     "calc",
+    "main",
     "sum",
     "tour",
     "walk",

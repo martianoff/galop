@@ -936,63 +936,56 @@ fn main() {
 }
 ```
 
-With Bazel, rules_gala's `galop_parser` generates Go. For Rust, a rule over
-its galop toolchain writes the modules, and `rust_library` or `rust_binary`
-takes them as sources. The toolchain is galop 0.19.0 or later, registered as
-[rules_gala's README](https://github.com/martianoff/rules-gala) describes;
-rules_gala's table of release checksums ends before 0.19.0, so
-`galop.toolchain(version = ...)` takes the release's in its `sha256`:
-
-```starlark
-# galop_rust.bzl
-"""galop_rust: galop's Rust lexer and parser modules of a combined grammar."""
-
-def _galop_rust_impl(ctx):
-    grammar = ctx.file.grammar
-    base = grammar.basename.removesuffix(".g4").lower()
-    outs = [ctx.actions.declare_file(base + "_lexer.rs"), ctx.actions.declare_file(base + "_parser.rs")]
-    args = ctx.actions.args()
-    args.add("-Dlanguage=Rust")
-    args.add_all(ctx.attr.galop_opts)
-    args.add_all(["-Xexact-output-dir", "-o", outs[0].dirname, grammar])
-    ctx.actions.run(
-        executable = ctx.toolchains["@rules_gala//galop:toolchain_type"].galopinfo.galop,
-        arguments = [args],
-        inputs = [grammar],
-        outputs = outs,
-        mnemonic = "GalopRust",
-    )
-    return [DefaultInfo(files = depset(outs))]
-
-galop_rust = rule(
-    implementation = _galop_rust_impl,
-    attrs = {
-        "grammar": attr.label(allow_single_file = [".g4"], mandatory = True),
-        "galop_opts": attr.string_list(doc = "More of galop's options, such as -visitor."),
-    },
-    toolchains = ["@rules_gala//galop:toolchain_type"],
-)
-```
+With Bazel, rules_gala's `galop_parser` (rules_gala 0.7.0 and later) writes
+the modules with `language = "Rust"`, and `rust_library` or `rust_binary`
+takes them as sources. It runs galop 0.19.0 or later, registered as
+[rules_gala's README](https://github.com/martianoff/rules-gala) describes:
 
 ```starlark
 # BUILD.bazel
+load("@rules_gala//galop:defs.bzl", "galop_parser")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
-load(":galop_rust.bzl", "galop_rust")
 
-galop_rust(
+galop_parser(
     name = "calc_rs",
     galop_opts = ["-visitor"],
     grammar = "Calc.g4",
+    language = "Rust",
 )
 
 rust_binary(
     name = "calc",
     srcs = [
-        "main.rs",
+        "calc.rs",
         ":calc_rs",
     ],
+    crate_root = "calc.rs",
 )
 ```
+
+The modules are in a directory named after the target, so the crate root
+declares them side by side in an inline module of that name:
+
+```rust
+// calc.rs
+#[allow(dead_code)]
+mod calc_rs {
+    pub mod calc_lexer;
+    pub mod calc_parser;
+}
+
+use calc_rs::calc_parser;
+
+fn main() {
+    match calc_parser::parse_prog("x = 1; print x * 2;") {
+        Ok(tree) => println!("{}", tree.to_string_tree()),
+        Err(e) => eprintln!("{e}"), // line 1:4 mismatched input ...
+    }
+}
+```
+
+For a parser grammar with `tokenVocab`, `token_vocab` names its lexer grammar,
+and the target writes both modules; see [docs/api/bazel.md](docs/api/bazel.md).
 
 **The API.** `lex` gives the tokens; `parse_<rule>` the tree or ANTLR's
 first syntax error; `parse_<rule>_with_recovery` the tree ANTLR's error
@@ -1000,7 +993,8 @@ recovery builds and every error it reports. A tree's nodes are `Copy`
 handles, with a type per rule and labeled alternative carrying ANTLR's
 getters (snake case, `stat_all()` for ANTLR's list `stat()`, token getters
 as ANTLR names them, `ID()`), and labels; `typed()` gives a labeled rule's
-alternative as an enum. With the modules declared as above:
+alternative as an enum. With the modules declared as above (under Bazel,
+brought into scope with `use calc_rs::{calc_lexer, calc_parser};`):
 
 ```rust
 use calc_lexer::{lex, token};
@@ -1141,7 +1135,9 @@ Rust tables at the top of this README.
 
 [rules_gala](https://github.com/martianoff/rules-gala) provides
 `galop_parser`, which runs galop on a `.g4` file and yields the generated Go
-sources for a `go_library`. For Rust, see [Rust](#rust).
+sources for a `go_library`, or with `language = "Rust"` the Rust modules for
+a `rust_library` or `rust_binary` (see [Rust](#rust)). Its attributes are in
+[docs/api/bazel.md](docs/api/bazel.md).
 
 ## Supported `.g4` syntax
 
