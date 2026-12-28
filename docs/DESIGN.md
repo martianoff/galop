@@ -3580,7 +3580,14 @@ flowchart LR
   return values, locals, `@init`, `@after`) gets a parser class that is
   ANTLR's, unchanged, with the rules in the module's comment: ANTLR's
   parser runs the code, on the `antlr4` runtime's contexts that the
-  flavor's callers and the code expect. The native flavor runs such a
+  flavor's callers and the code expect. Its `parse<Rule>(args)` methods,
+  as Java's and Python's fallbacks have them, fill the token stream (the
+  lexer reports its errors), then run ANTLR's rule method with ANTLR's
+  default error strategy and, in place of the parser's error listeners,
+  one that throws `<base>GalopSyntaxError` at the first error reported;
+  the listeners and the strategy are put back after. An argument's type is
+  that of ANTLR's rule method's parameter (`Parameters<...>`), so the
+  module needs none of the `@header`'s imports. The native flavor runs such a
   grammar's code itself (see [code in parser rules](#code-in-parser-rules)),
   on contexts of its own that mirror ANTLR's, which the flavor does not
   build its parse on: `-Dflavor=antlr` changes who runs the code, never
@@ -3597,7 +3604,10 @@ the events of `ParseTreeWalker` walking the grammar's listener, the visits
 of its visitor, the stream's position, the parser's state and its count of
 syntax errors; the same without a parse listener; and with
 `BailErrorStrategy`, the errors, what is thrown, the exception the strategy
-sets on the contexts, and the stream's position. `<name>_test` of the lexer
+sets on the contexts, and the stream's position; and `parse<Start>`'s
+first error or tree. `code_parser_antlr_test` and `tspreds_parser_antlr_test`
+do the same for `Code.g4` and `TsPreds.g4`, whose parser is ANTLR's with
+`parse<Rule>(args)`, in front of galop's lexer. `<name>_test` of the lexer
 tests compares the antlr flavor's lexer with ANTLR's too, read directly and
 through a `CaseChangingStream`.
 

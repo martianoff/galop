@@ -44,6 +44,10 @@
 // Where ANTLR reports an error, ANTLR parses again as in a fresh process
 // (see parser_test.mjs), which is what galop parses as.
 //
+// With --args=<JSON array>, the start rule is called with those arguments,
+// for a grammar with code in its parser rules, whose antlr flavor parser is
+// ANTLR's with galop's parse<Rule> methods.
+//
 // With --negated-sets, the runtime's IntervalSet.removeRange is corrected, as
 // in parser_test.mjs: galop's parse has the correct `~` sets (the known
 // difference in docs/DESIGN.md), and ANTLR's contexts both parsers build
@@ -74,6 +78,8 @@ const argv = process.argv.slice(2);
 // from seed r, where round 1 alone is the default (as in parser_test.mjs).
 const [firstRound, lastRound] = (argv.find((a) => a.startsWith("--mutant-rounds="))?.split("=")[1] ?? "1-1").split("-").map(Number);
 const [dir, grammar, base, start, samplePath, ...files] = argv.filter((a) => !a.startsWith("--"));
+// args are the start rule's arguments.
+const args = JSON.parse(argv.find((a) => a.startsWith("--args="))?.slice("--args=".length) ?? "[]");
 if (argv.includes("--negated-sets")) {
   // IntervalSet.removeRange corrected: it removes the interval v (its stop
   // exclusive) from each interval it overlaps.
@@ -322,7 +328,7 @@ function parse(galop, text, bail = false, listen = true) {
     parser._errHandler = strategy;
     let thrown = null;
     try {
-      parser[method(parser)]();
+      parser[method(parser)](...args);
     } catch (e) {
       thrown = e instanceof runtime.RecognitionException ? kindOf(e) : e.constructor.name === "ParseCancellationException" ||
         Object.getPrototypeOf(e) === cancellation ? "cancelled" : "other " + e;
@@ -332,7 +338,7 @@ function parse(galop, text, bail = false, listen = true) {
   if (listen) {
     parser.addParseListener(new Trace(out));
   }
-  const tree = parser[method(parser)]();
+  const tree = parser[method(parser)](...args);
   return [out, dump(tree), tree.toStringTree(parser.ruleNames, parser), walked(tree), visited(tree),
     stream.index, parser.state, parser.syntaxErrorsCount];
 }
@@ -361,7 +367,7 @@ function parseFirst(text) {
   parser.removeErrorListeners();
   parser.addErrorListener(new Errors(out, "parser"));
   try {
-    return [out, dump(parser[firstMethod]())];
+    return [out, dump(parser[firstMethod](...args))];
   } catch (e) {
     if (!(e instanceof GalopSyntaxError)) {
       throw e;

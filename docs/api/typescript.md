@@ -222,9 +222,10 @@ ANTLR's TypeScript target generates (generate them as before), on the
 | `CalcGalopSyntaxError` | An `Error`: `token` (ANTLR's offending `Token`) and `msg` (ANTLR's message); `message` is ANTLR's `line L:C msg`. |
 
 For a grammar with code in its parser rules, the parser subclass is ANTLR's
-parser, unchanged, without `parse<Rule>` methods. Otherwise rules `x` and
-`parseX` are an error: both would get a method `parseX`. What differs from ANTLR's parser is in
-[DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor).
+parser, unchanged but for the `parse<Rule>` methods and the syntax error
+class (see [Grammar code](#grammar-code)). Rules `x` and `parseX` are an
+error: both would get a method `parseX`. What differs from ANTLR's parser is
+in [DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor).
 
 <!-- api-check: -Dlanguage=TypeScript -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopLexer.ts -->
 ```ts
@@ -262,7 +263,15 @@ and [DESIGN.md](../DESIGN.md#code-in-parser-rules)).
   the code and returns the tree's root (`parser.result` is ANTLR's context);
   the module's `parseProg(tokens, args)` does the same with a new parser. The
   parser's `superClass`, `contextSuperClass` and `TokenLabelType` are
-  rejected. In the antlr flavor, ANTLR's parser runs the code.
+  rejected. In the antlr flavor, ANTLR's parser runs the code:
+  `CodeGalopParser` extends `CodeParser`, and its `parseProg(level)` takes
+  the rule's arguments, with the types `CodeParser.prog` declares, and
+  behaves as a code-free grammar's `parseProg()`: the lexer's errors all go
+  to the lexer's error listeners first, then ANTLR's rule method runs with
+  ANTLR's default error strategy and throws the first syntax error it
+  reports (the code's own `notifyErrorListeners` included) as a
+  `CodeGalopSyntaxError`; the parser's error listeners hear nothing, and
+  they and its error strategy are back after it.
 
 <!-- api-check: -Dlanguage=TypeScript differential/typescript/Code.g4 => code_parser.ts -->
 ```ts
@@ -272,6 +281,14 @@ parseProg(level: number): ProgNode {
 parseProgWithRecovery(level: number): [ProgNode, ParseError[]] {
 export function parseProg(tokens: Tokens | string, level: number): ProgNode {
 export function parseProgWithRecovery(tokens: Tokens | string, level: number): [ProgNode, ParseError[]] {
+```
+
+<!-- api-check: -Dlanguage=TypeScript -Dflavor=antlr differential/typescript/Code.g4 => CodeGalopParser.ts -->
+```ts
+export * from "./CodeParser.js";
+export class CodeGalopSyntaxError extends Error {
+export default class CodeGalopParser extends _ANTLRParser {
+parseProg(level: Parameters<_ANTLRParser["prog"]>[0]): _A.ProgContext {
 ```
 
 ## Options

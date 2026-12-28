@@ -502,7 +502,8 @@ galop options:
   and its `parse<Rule>()` methods throw the first syntax error ANTLR reports
   (a `<Grammar>GalopSyntaxError`), as Go's `Parse<Rule>()` returns it;
   for a grammar with code in its parser rules, the parser subclass is
-  ANTLR's parser, unchanged, which runs the code itself.
+  ANTLR's parser, unchanged but for `parse<Rule>(args)`, which runs the
+  code itself.
 - **Java.** `-Dlanguage=Java` writes the native flavor:
   `<Grammar>Lexer.java`, a class with no dependency (in the package
   `-package` names) whose `lex(src)` returns the tokens ANTLR's Java lexer
