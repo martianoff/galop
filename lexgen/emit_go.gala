@@ -26,8 +26,9 @@ val DepthOption = "lexerDepth"
 // `lexerDepth` define (default 12).
 func GoLexerFile(in codegen.Input, opts codegen.Options, name string, typeName string) Either[Array[string], codegen.OutputFile] =
     buildDFA(in, opts).Map((d) => codegen.OutputFile(name, LexerSuperClass(in.Grammar, opts) match {
-        case Some(base) => EmitGoSuper(d, PackageOf(opts), in.Grammar.Name, typeName, base, LexerNamedActions(in.Grammar))
-        case None() => EmitGo(d, PackageOf(opts), in.Grammar.Name, typeName, LexerNamedActions(in.Grammar))
+        case Some(base) => EmitGoSuper(d, PackageOf(opts), in.Grammar.Name, typeName, base, LexerNamedActions(in.Grammar),
+            isCombined(in.Grammar))
+        case None() => EmitGo(d, PackageOf(opts), in.Grammar.Name, typeName, LexerNamedActions(in.Grammar), isCombined(in.Grammar))
     }))
 
 // NativeGoLexerFile generates the `native` flavor's Go lexer of in's grammar
@@ -89,16 +90,14 @@ func lexerDepth(opts codegen.Options) Either[string, Options] = opts.Define(Dept
 }
 
 // EmitGo renders d as the `antlr` flavor's Go source file, declaring lexer
-// type typeName in package pkg.
-func EmitGo(d DFA, pkg string, grammar string, typeName string, named HashMap[string, string] = EmptyHashMap[string, string]()) string {
+// type typeName in package pkg. As in ANTLR, the lexer of a combined grammar
+// (combined) knows only the token types its lexer rules and implicit
+// literals define (see goLexerNames).
+func EmitGo(d DFA, pkg string, grammar string, typeName string, named HashMap[string, string] = EmptyHashMap[string, string](),
+    combined bool = false) string {
     val prefix = "galop" + strings.S(typeName).Capitalize().ToString()
     val m = d.Model
-    val vocab = m.ATN.Vocab
-    val names = ArrayOf(
-        GoStrings(s"${prefix}RuleNames", m.ATN.RuleNames, "are the lexer's rule names, as in ANTLR's lexer."),
-        GoStrings(s"${prefix}LiteralNames", literalNames(vocab), "are the token types' literal names, as in ANTLR's lexer."),
-        GoStrings(s"${prefix}SymbolicNames", symbolicNames(vocab), "are the token types' symbolic names, as in ANTLR's lexer."),
-    )
+    val names = goLexerNames(m, prefix, combined)
     val code = m.HasCode() || named.NonEmpty()
     val template = goLexerTemplate + (if (code) goCodeNextTokenTemplate else goNextTokenTemplate) + goLexerTailTemplate
     val header = fill(
@@ -184,6 +183,27 @@ func literalNamesUTF16(vocab atn.Vocabulary) Array[string] = ArrayTabulate(vocab
 func symbolicNames(vocab atn.Vocabulary) Array[string] = ArrayTabulate(vocab.Names.Size(), (t) =>
     if (t == 0 || vocab.Implicit.Get(t)) "" else vocab.Names.Get(t)
 )
+
+// goLexerNames are the rule names, literal names and symbolic names of the
+// antlr flavor's Go lexer of model m, every name starting with prefix, as
+// ANTLR's Go lexer lists them: the token names of a combined grammar's lexer
+// (combined) are those of combinedLexerVocab, and each list of names ends at
+// its last name (no literal names at all is a nil list).
+func goLexerNames(m Model, prefix string, combined bool) Array[string] {
+    val vocab = if (combined) combinedLexerVocab(m.ATN) else m.ATN.Vocab
+    ArrayOf(
+        GoStrings(s"${prefix}RuleNames", m.ATN.RuleNames, "are the lexer's rule names, as in ANTLR's lexer."),
+        goNameList(s"${prefix}LiteralNames", literalNames(vocab), "are the token types' literal names, as in ANTLR's lexer."),
+        goNameList(s"${prefix}SymbolicNames", symbolicNames(vocab), "are the token types' symbolic names, as in ANTLR's lexer."),
+    )
+}
+
+// goNameList is GoStrings of names without the empty names after the last
+// one, as ANTLR writes a name list; a nil list where none is left.
+func goNameList(name string, names Array[string], doc string) string {
+    val kept = names.Take(names.ZipWithIndex().FindLast(_.V1 != "").Map(_.V2 + 1).GetOrElse(0))
+    if (kept.IsEmpty()) s"// $name $doc\nvar $name []string\n" else GoStrings(name, kept, doc)
+}
 
 // combinedLexerVocab is the vocabulary of a combined grammar's lexer, whose
 // ATN is a: the grammar's, without the names of the token types only its

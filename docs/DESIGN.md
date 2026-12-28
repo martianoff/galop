@@ -2884,6 +2884,12 @@ failed-on character again (neilotoole/sq's does) works as with ANTLR's lexer.
 `//differential/listen` checks what listeners see and the tokens after their
 moves against ANTLR's lexer.
 
+Its `LiteralNames` and `SymbolicNames` are those of ANTLR's Go lexer: each
+list ends at its last name (with no literals at all, `LiteralNames` is nil),
+and a combined grammar's lexer has no names of tokens only the parser defines
+(a `tokens {}` name, a token nothing defines, a fragment rule a parser rule
+uses). `//differential/literals` checks both lists against ANTLR's lexer.
+
 The lexer matches the input as the stream's `LA` gives it, as ANTLR's lexer does,
 so a stream that overrides `LA` (ANTLR's documented `CaseChangingStream`, for
 case-insensitive grammars) is honored. It reads the stream once, when it is set:

@@ -29,6 +29,13 @@ lists every merged pull request.
   parser in Java, Python and TypeScript, which calls the strategy as ANTLR's
   does. Each [API page](docs/api/README.md) and DESIGN.md's differences say
   so, and each target's API test pins it against ANTLR's parser.
+- **Fixed:** the antlr flavor's Go lexer of a combined grammar listed, in
+  its `SymbolicNames`, the tokens only the parser defines (a `tokens {}`
+  name, a token nothing defines, a fragment rule a parser rule uses), and
+  its `LiteralNames` and `SymbolicNames` went on past their last name with
+  empty ones. They are now ANTLR's Go lexer's lists: the lexer's own token
+  types only, each list ending at its last name, as the Java, Python and
+  TypeScript lexers already had them.
 - **Documentation:** the [Bazel guide](docs/api/bazel.md) uses rules_gala 0.7.1
   and galop 1.0.0, which rules_gala 0.7.1 knows the checksums of; galop's own
   build moves to rules_gala 0.7.1.
