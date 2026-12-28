@@ -845,6 +845,40 @@ val predictTemplate = `
 /*P*/    return needs ? out : null;
 /*P*/  }
 
+  // _configsKey is the key of a set of configurations, items: theirs,
+  // sorted. With d a decision (not -1), it is the key of a state of d's
+  // full-context automata, and holds d and how far each configuration reached
+  // into the outer context too, which full-context prediction reads.
+  private static _Key _configsKey(List<_Config> items, int d) {
+    int n = items.size();
+    _Config[] sorted = items.toArray(new _Config[0]);
+    Arrays.sort(sorted, (x, y) -> x.state != y.state ? Integer.compare(x.state, y.state)
+        : x.alt != y.alt ? Integer.compare(x.alt, y.alt)
+/*p*/        : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : Boolean.compare(x.sup, y.sup));
+/*P*/        : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : x.sup != y.sup ? Boolean.compare(x.sup, y.sup)
+/*P*/        : Integer.compare(x.sem, y.sem));
+/*p*/    int w = d < 0 ? 4 : 5;
+/*P*/    int w = d < 0 ? 5 : 6;
+    int head = d < 0 ? 0 : 1;
+    int[] key = new int[head + n * w];
+    if (d >= 0) {
+      key[0] = d;
+    }
+    for (int i = 0; i < n; i++) {
+      _Config c = sorted[i];
+      int at = head + w * i;
+      key[at] = c.state;
+      key[at + 1] = c.alt;
+      key[at + 2] = c.ctx;
+      key[at + 3] = c.sup ? 1 : 0;
+/*P*/      key[at + 4] = c.sem;
+      if (d >= 0) {
+        key[at + w - 1] = c.outer;
+      }
+    }
+    return new _Key(key);
+  }
+
   // _DFAState is a state of a decision's SLL DFA: its configurations, its
   // edges by token type + 1, and its answer: alt when one alternative is
   // left, or full on an SLL conflict, where minAlt is the smallest
@@ -893,28 +927,7 @@ val predictTemplate = `
     final HashMap<_Key, _DFAState> states = new HashMap<>();
 
     _DFAState state(_Configs configs) {
-      int n = configs.items.size();
-      _Config[] sorted = configs.items.toArray(new _Config[0]);
-      Arrays.sort(sorted, (x, y) -> x.state != y.state ? Integer.compare(x.state, y.state)
-          : x.alt != y.alt ? Integer.compare(x.alt, y.alt)
-/*p*/          : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : Boolean.compare(x.sup, y.sup));
-/*P*/          : x.ctx != y.ctx ? Integer.compare(x.ctx, y.ctx) : x.sup != y.sup ? Boolean.compare(x.sup, y.sup)
-/*P*/          : Integer.compare(x.sem, y.sem));
-/*p*/      int[] key = new int[n * 4];
-/*P*/      int[] key = new int[n * 5];
-      for (int i = 0; i < n; i++) {
-        _Config c = sorted[i];
-/*p*/        key[4 * i] = c.state;
-/*p*/        key[4 * i + 1] = c.alt;
-/*p*/        key[4 * i + 2] = c.ctx;
-/*p*/        key[4 * i + 3] = c.sup ? 1 : 0;
-/*P*/        key[5 * i] = c.state;
-/*P*/        key[5 * i + 1] = c.alt;
-/*P*/        key[5 * i + 2] = c.ctx;
-/*P*/        key[5 * i + 3] = c.sup ? 1 : 0;
-/*P*/        key[5 * i + 4] = c.sem;
-      }
-      _Key k = new _Key(key);
+      _Key k = _configsKey(configs.items, -1);
       _DFAState st = states.get(k);
       if (st == null) {
         st = new _DFAState(configs, true);
@@ -953,11 +966,51 @@ val predictTemplate = `
   // (decision, precedence, call stack), so prediction that repeats an
   // earlier one reads its answer instead of computing closures. A key gets
   // its automaton the second time it is predicted (_FULL_SEEN holds the keys
-  // seen once). _FULL holds at most _FULL_MAX start states, and both are
-  // emptied when it is full. Both are under _LOCK.
+  // seen once). The automata are DFAs, as the SLL DFA is: _FULL_STATES
+  // interns their states by decision and configurations (see _fullState), so
+  // a prediction that reaches configurations an earlier one reached, along
+  // other tokens, goes on from that one's state, and the automata grow with
+  // the configurations prediction meets, not with the token sequences it
+  // reads. _FULL holds at most _FULL_MAX start states, and _FULL_STATES at
+  // most _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations; the
+  // cache is emptied when one is full (see _fullClear). All are under _LOCK.
   private static final HashMap<_Key, _FullState> _FULL = new HashMap<>();
   private static final HashSet<_Key> _FULL_SEEN = new HashSet<>();
+  private static final HashMap<_Key, _FullState> _FULL_STATES = new HashMap<>();
   private static final int _FULL_MAX = 4096;
+  private static final int _FULL_MAX_STATES = 1 << 15;
+  private static final int _FULL_MAX_CONFIGS = 1 << 19;
+  // _fullConfigs counts the configurations of _FULL_STATES.
+  private static int _fullConfigs;
+
+  // _fullState is the state of decision d's full-context automata with
+  // configurations configs: the one _FULL_STATES holds, or a new one, which
+  // it adds. Where adding it would pass _FULL_MAX_STATES or
+  // _FULL_MAX_CONFIGS, it empties the cache instead and returns null, and
+  // the prediction goes on uncached. It holds _LOCK.
+  private static _FullState _fullState(int d, _Configs configs) {
+    _Key k = _configsKey(configs.items, d);
+    _FullState st = _FULL_STATES.get(k);
+    if (st == null) {
+      if (_FULL_STATES.size() >= _FULL_MAX_STATES || _fullConfigs + configs.items.size() > _FULL_MAX_CONFIGS) {
+        _fullClear();
+        return null;
+      }
+      st = new _FullState(configs);
+      _FULL_STATES.put(k, st);
+      _fullConfigs += configs.items.size();
+    }
+    return st;
+  }
+
+  // _fullClear empties the full-context cache: the automata, their states
+  // and the keys seen once. It holds _LOCK.
+  private static void _fullClear() {
+    _FULL.clear();
+    _FULL_SEEN.clear();
+    _FULL_STATES.clear();
+    _fullConfigs = 0;
+  }
 /*P*/  // _FULL_PRED holds the keys whose start state collects a semantic
 /*P*/  // predicate: what it holds depends on what the predicate evaluates to, so
 /*P*/  // their prediction is never cached. It holds at most _FULL_MAX keys, is
@@ -1239,13 +1292,11 @@ val predictTemplate = `
           return _predictFullStack(pr);
         }
         if (_FULL.size() >= _FULL_MAX) {
-          _FULL.clear();
-          _FULL_SEEN.clear();
+          _fullClear();
         }
-/*p*/        cached = new _FullState(_start(pr, _outerCtx(), true));
 /*P*/        // With no evaluator, the start state notes the predicates it
 /*P*/        // collects.
-/*P*/        _Configs start = _start(pr, _outerCtx(), true);
+        _Configs start = _start(pr, _outerCtx(), true);
 /*P*/        if (pr.met) {
 /*P*/          if (_FULL_PRED.size() >= _FULL_MAX) {
 /*P*/            _FULL_PRED.clear();
@@ -1253,7 +1304,10 @@ val predictTemplate = `
 /*P*/          _FULL_PRED.add(key);
 /*P*/          return _predictFullStack(pr);
 /*P*/        }
-/*P*/        cached = new _FullState(start);
+        cached = _fullState(pr.decision, start);
+        if (cached == null) {
+          return _predictFullFrom(pr, start, pos);
+        }
         _FULL.put(key, cached);
       }
       _FullState st = cached;
@@ -1271,7 +1325,14 @@ val predictTemplate = `
             if (alt == 0) {
               alt = _singleViable(reach.items);
             }
-            nxt = alt != 0 ? (Object) alt : new _FullState(reach);
+            if (alt != 0) {
+              nxt = alt;
+            } else {
+              nxt = _fullState(pr.decision, reach);
+              if (nxt == null) {
+                return _predictFullFrom(pr, st.configs, i);
+              }
+            }
           }
           st.edges.put(t, nxt);
         }
@@ -1293,9 +1354,13 @@ val predictTemplate = `
     // uncached.
     private int _predictFullStack(_Prediction pr) {
 /*P*/      pr.ev = this;
-      _Configs prev = _start(pr, _outerCtx(), true);
+      return _predictFullFrom(pr, _start(pr, _outerCtx(), true), pos);
+    }
+
+    // _predictFullFrom is execATNWithFullContext, uncached, from
+    // configurations prev at token i.
+    private int _predictFullFrom(_Prediction pr, _Configs prev, int i) {
       int[] types = this.types;
-      int i = pos;
       for (;;) {
         int t = types[i];
         _Configs reach = _reach(pr, prev, t, true);

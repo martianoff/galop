@@ -48,6 +48,8 @@ val predictTemplate = `
         full: HashMap<Vec<i32>, usize>,
         full_seen: HashSet<Vec<i32>>,
         full_states: Vec<FullState>,
+        full_ids: HashMap<Vec<i32>, usize>,
+        full_configs: usize,
 /*p*/        fresh: HashMap<Vec<i32>, i32>,
 /*p*/        pool: Pool,
 /*P*/        // full_pred holds the keys whose start state collects a semantic
@@ -59,6 +61,11 @@ val predictTemplate = `
     // FULL_MAX bounds the full-context automata a thread keeps (see
     // Predictor::full), and the replay's fallbacks (see Predictor::fresh_alt).
     const FULL_MAX: usize = 4096;
+    // FULL_MAX_STATES and FULL_MAX_CONFIGS bound the states of a thread's
+    // full-context automata and the configurations they hold (see
+    // Cache::full_state).
+    const FULL_MAX_STATES: usize = 1 << 15;
+    const FULL_MAX_CONFIGS: usize = 1 << 19;
 
     impl Cache {
         fn new() -> Self {
@@ -68,10 +75,52 @@ val predictTemplate = `
                 full: HashMap::default(),
                 full_seen: HashSet::default(),
                 full_states: Vec::new(),
+                full_ids: HashMap::default(),
+                full_configs: 0,
 /*p*/                fresh: HashMap::default(),
 /*p*/                pool: Pool::default(),
 /*P*/                full_pred: HashSet::default(),
             }
+        }
+
+        // full_state is the state of decision d's full-context automata with
+        // configurations items: the one full_ids holds, or a new one, which
+        // it adds. The automata are DFAs, as the SLL DFA is, so a prediction
+        // that reaches configurations an earlier one reached, along other
+        // tokens, goes on from that one's state, and they grow with the
+        // configurations prediction meets, not with the token sequences it
+        // reads. Where adding the state would pass FULL_MAX_STATES or
+        // FULL_MAX_CONFIGS, it empties the full-context cache instead and
+        // gives items back, and the prediction goes on uncached.
+        fn full_state(&mut self, d: usize, items: Vec<Config>) -> Result<usize, Vec<Config>> {
+            let key = configs_key(&items, Some(d));
+            if let Some(&st) = self.full_ids.get(&key) {
+                return Ok(st);
+            }
+            if self.full_states.len() >= FULL_MAX_STATES
+                || self.full_configs + items.len() > FULL_MAX_CONFIGS
+            {
+                self.full_clear();
+                return Err(items);
+            }
+            self.full_configs += items.len();
+            self.full_states.push(FullState {
+                items,
+                edges: HashMap::default(),
+            });
+            let st = self.full_states.len() - 1;
+            self.full_ids.insert(key, st);
+            Ok(st)
+        }
+
+        // full_clear empties the full-context cache: the automata, their
+        // states and the keys seen once.
+        fn full_clear(&mut self) {
+            self.full.clear();
+            self.full_seen.clear();
+            self.full_states.clear();
+            self.full_ids.clear();
+            self.full_configs = 0;
         }
     }
 
@@ -906,6 +955,29 @@ val predictTemplate = `
 /*P*/        }
 /*P*/    }
 
+    // configs_key is the key of a set of configurations, items: theirs,
+    // sorted. With a decision d, it is the key of a state of d's
+    // full-context automata, and holds d and how far each configuration
+    // reached into the outer context too, which full-context prediction
+    // reads.
+    fn configs_key(items: &[Config], d: Option<usize>) -> Vec<i32> {
+        let mut sorted = items.to_vec();
+/*p*/        sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup));
+/*P*/        sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup, c.sem));
+        let mut key = Vec::with_capacity(1 + 6 * sorted.len());
+        if let Some(d) = d {
+            key.push(d as i32);
+        }
+        for c in &sorted {
+/*p*/            key.extend([c.state, c.alt, c.ctx, i32::from(c.sup)]);
+/*P*/            key.extend([c.state, c.alt, c.ctx, i32::from(c.sup), c.sem]);
+            if d.is_some() {
+                key.push(c.outer);
+            }
+        }
+        key
+    }
+
     // Dfa is a decision's SLL DFA, cached across parses as ANTLR caches it:
     // its start states (one per precedence for a left-recursive rule's
     // decision) and its states, by configurations.
@@ -920,14 +992,7 @@ val predictTemplate = `
         // state is the state with configs, added if new.
 /*p*/        fn state(&mut self, configs: Configs) -> u32 {
 /*P*/        fn state(&mut self, configs: Configs, cx: &Contexts) -> u32 {
-            let mut sorted = configs.items.clone();
-/*p*/            sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup));
-/*P*/            sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup, c.sem));
-            let key: Vec<i32> = sorted
-                .iter()
-/*p*/                .flat_map(|c| [c.state, c.alt, c.ctx, i32::from(c.sup)])
-/*P*/                .flat_map(|c| [c.state, c.alt, c.ctx, i32::from(c.sup), c.sem])
-                .collect();
+            let key = configs_key(&configs.items, None);
             if let Some(&id) = self.ids.get(&key) {
                 return id;
             }
@@ -1354,9 +1419,7 @@ val predictTemplate = `
                         return self.full_uncached(pr);
                     }
                     if cache.full.len() >= FULL_MAX {
-                        cache.full.clear();
-                        cache.full_seen.clear();
-                        cache.full_states.clear();
+                        cache.full_clear();
                     }
                     let ctx = outer_ctx(&mut cache.cx, &self.stack);
 /*p*/                    let items = start_state(&mut cache.cx, pr, ctx, true).items;
@@ -1371,13 +1434,13 @@ val predictTemplate = `
 /*P*/                        return self.full_uncached(pr);
 /*P*/                    }
 /*P*/                    let items = start.items;
-                    cache.full_states.push(FullState {
-                        items,
-                        edges: HashMap::default(),
-                    });
-                    let st = cache.full_states.len() - 1;
-                    cache.full.insert(key, st);
-                    st
+                    match cache.full_state(pr.decision, items) {
+                        Ok(st) => {
+                            cache.full.insert(key, st);
+                            st
+                        }
+                        Err(items) => return self.full_from(pr, items, self.pos),
+                    }
                 }
             };
             let mut i = self.pos;
@@ -1395,13 +1458,13 @@ val predictTemplate = `
                             None => FullEdge::Alt(finished_entry_rule(&cache.cx, items)),
                             Some(r) => match unique_alt(&r.items) {
                                 0 => match single_viable(&r.items) {
-                                    0 => {
-                                        cache.full_states.push(FullState {
-                                            items: r.items,
-                                            edges: HashMap::default(),
-                                        });
-                                        FullEdge::State(cache.full_states.len() - 1)
-                                    }
+                                    0 => match cache.full_state(pr.decision, r.items) {
+                                        Ok(next) => FullEdge::State(next),
+                                        Err(items) => {
+                                            let next = if t == token::EOF { i } else { i + 1 };
+                                            return self.full_from(pr, items, next);
+                                        }
+                                    },
                                     alt => FullEdge::Alt(alt),
                                 },
                                 alt => FullEdge::Alt(alt),
@@ -1427,14 +1490,25 @@ val predictTemplate = `
         fn full_uncached(&mut self, pr: &Pred) -> Result<i32, Dead> {
             let cache = &mut *self.cache;
             let ctx = outer_ctx(&mut cache.cx, &self.stack);
-/*p*/            let mut prev = start_state(&mut cache.cx, pr, ctx, true).items;
+/*p*/            let prev = start_state(&mut cache.cx, pr, ctx, true).items;
 /*P*/            // Its start state evaluates the predicates it collects.
 /*P*/            let (pos, host) = (self.pos, &mut *self.host);
 /*P*/            let mut ev = |k: i32| host.galop_eval(k as usize, pos);
-/*P*/            let mut prev = start_state(&mut cache.cx, pr, ctx, true, Some(&mut ev))
+/*P*/            let prev = start_state(&mut cache.cx, pr, ctx, true, Some(&mut ev))
 /*P*/                .0
 /*P*/                .items;
-            let mut i = self.pos;
+            self.full_from(pr, prev, self.pos)
+        }
+
+        // full_from is execATNWithFullContext, uncached, from configurations
+        // prev at token i.
+        fn full_from(
+            &mut self,
+            pr: &Pred,
+            mut prev: Vec<Config>,
+            mut i: usize,
+        ) -> Result<i32, Dead> {
+            let cache = &mut *self.cache;
             loop {
 /*p*/                if i > self.peek.get() {
 /*p*/                    self.peek.set(i);

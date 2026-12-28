@@ -62,6 +62,18 @@ lists every merged pull request.
   where ANTLR's parse leaves it: at the token that failed, or for a failed
   prediction at the decision's first token. The Java and TypeScript antlr
   flavors already did this.
+- **Fixed:** in the Python, TypeScript, Java and Rust parsers, both flavors,
+  the full-context prediction cache grew without bound: its automata got a
+  new state for every token sequence a prediction read, and only their start
+  states were bounded. A decision settled at the end of a long block kept
+  growing them with every new block; with graphql-java's `Graphql.g4` the
+  Java antlr flavor kept 942 MB, and graphql-java's test suite ran out of a
+  1 GB heap where ANTLR's parser fits. Their states are now interned by their
+  configurations, as the Go target's are, and the cache is bounded by states
+  and configurations too, starting over when full: the same parses keep 65
+  states, the heap they leave is ANTLR's, and the two schemas that built
+  most of them parse 15 to 25% faster (see
+  [Full-context cache](docs/DESIGN.md#full-context-cache)).
 
 ## 1.0.0
 

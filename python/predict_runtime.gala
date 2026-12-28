@@ -639,11 +639,57 @@ class _FullState:
 # precedence, call stack), so prediction that repeats an earlier one reads its
 # answer instead of computing closures. Keeping states costs memory and
 # collector time, so a key gets its automaton the second time it is predicted
-# (_FULL_SEEN holds the keys seen once). _FULL holds at most _FULL_MAX start
-# states, and both are emptied when it is full.
+# (_FULL_SEEN holds the keys seen once). The automata are DFAs, as the SLL DFA
+# is: _FULL_STATES interns their states by decision and configurations (see
+# _full_state), so a prediction that reaches configurations an earlier one
+# reached, along other tokens, goes on from that one's state, and the automata
+# grow with the configurations prediction meets, not with the token sequences
+# it reads. _FULL holds at most _FULL_MAX start states, and _FULL_STATES at
+# most _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations
+# (_full_configs counts them); the cache is emptied when one is full (see
+# _full_clear). Threads that race to add a state may count it twice, which
+# only empties the cache sooner.
 _FULL = {}
 _FULL_SEEN = set()
+_FULL_STATES = {}
 _FULL_MAX = 4096
+_FULL_MAX_STATES = 1 << 15
+_FULL_MAX_CONFIGS = 1 << 19
+_full_configs = 0
+
+
+def _full_state(d, configs):
+    """The state of decision d's full-context automata with configurations
+    configs: the one _FULL_STATES holds, or a new one, which it adds. Where
+    adding it would pass _FULL_MAX_STATES or _FULL_MAX_CONFIGS, it empties the
+    cache instead and returns None, and the prediction goes on uncached. The
+    key holds how far each configuration reached into the outer context,
+    which full-context prediction reads and the SLL DFA's key leaves out."""
+    global _full_configs
+    # A list comprehension, which runs in this frame, not a generator: this
+    # runs for every state a prediction reaches past the cached edges.
+/*p*/    key = (d, tuple(sorted([(c[0], c[1], c[2], c[4], c[3]) for c in configs.items])))
+/*P*/    key = (d, tuple(sorted([(c[0], c[1], c[2], c[4], c[5], c[3]) for c in configs.items])))
+    st = _FULL_STATES.get(key)
+    if st is None:
+        n = len(configs.items)
+        if len(_FULL_STATES) >= _FULL_MAX_STATES or _full_configs + n > _FULL_MAX_CONFIGS:
+            _full_clear()
+            return None
+        st = _FullState(configs)
+        _FULL_STATES[key] = st
+        _full_configs += n
+    return st
+
+
+def _full_clear():
+    """Empties the full-context cache: the automata, their states and the
+    keys seen once."""
+    global _full_configs
+    _FULL.clear()
+    _FULL_SEEN.clear()
+    _FULL_STATES.clear()
+    _full_configs = 0
 /*P*/# _FULL_PRED holds the keys whose start state collects a semantic predicate:
 /*P*/# what it holds depends on what the predicate evaluates to, so their
 /*P*/# prediction is never cached. It holds at most _FULL_MAX keys, and is
@@ -769,18 +815,18 @@ class _Predictor:
                 _FULL_SEEN.add(key)
                 return self._predict_full_stack(pr)
             if len(_FULL) >= _FULL_MAX:
-                _FULL.clear()
-                _FULL_SEEN.clear()
-/*p*/            st = _FullState(_start(pr, self._outer_ctx(), True))
+                _full_clear()
 /*P*/            # With no evaluator, the start state notes the predicates it
 /*P*/            # collects.
-/*P*/            start = _start(pr, self._outer_ctx(), True)
+            start = _start(pr, self._outer_ctx(), True)
 /*P*/            if pr.met:
 /*P*/                if len(_FULL_PRED) >= _FULL_MAX:
 /*P*/                    _FULL_PRED.clear()
 /*P*/                _FULL_PRED.add(key)
 /*P*/                return self._predict_full_stack(pr)
-/*P*/            st = _FullState(start)
+            st = _full_state(pr.decision, start)
+            if st is None:
+                return self._predict_full_from(pr, start, self.pos)
             _FULL[key] = st
         types = self.types
         i = self.pos
@@ -792,7 +838,9 @@ class _Predictor:
                 if reach is None:
                     nxt = _finished_entry_rule(st.configs.items)
                 else:
-                    nxt = _unique_alt(reach.items) or _single_viable(reach.items) or _FullState(reach)
+                    nxt = _unique_alt(reach.items) or _single_viable(reach.items) or _full_state(pr.decision, reach)
+                    if nxt is None:
+                        return self._predict_full_from(pr, st.configs, i)
                 st.edges[t] = nxt
             if i > self.peek:
                 self.peek = i
@@ -805,9 +853,12 @@ class _Predictor:
     def _predict_full_stack(self, pr):
         """execATNWithFullContext from the call stack, uncached."""
 /*P*/        pr.ev = self
-        prev = _start(pr, self._outer_ctx(), True)
+        return self._predict_full_from(pr, _start(pr, self._outer_ctx(), True), self.pos)
+
+    def _predict_full_from(self, pr, prev, i):
+        """execATNWithFullContext, uncached, from configurations prev at
+        token i."""
         types = self.types
-        i = self.pos
         while True:
             t = types[i]
             reach = _reach(pr, prev, t, True)

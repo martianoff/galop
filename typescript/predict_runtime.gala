@@ -818,10 +818,7 @@ class _DFA {
   readonly states = new Map<string, _DFAState>();
 
   state(configs: _Configs): _DFAState {
-/*p*/    const keys = configs.items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0));
-/*P*/    const keys = configs.items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem);
-    keys.sort();
-    const key = keys.join(";");
+    const key = _configsKey(configs.items, -1);
     let st = this.states.get(key);
     if (st === undefined) {
       st = new _DFAState(configs);
@@ -844,6 +841,17 @@ class _DFA {
 
 const _DFAS: _DFA[] = Array.from(_DEC_STATE, () => new _DFA());
 
+// _configsKey is the key of a set of configurations, items: theirs, sorted.
+// With d a decision (not -1), it is the key of a state of d's full-context
+// automata, and holds d and how far each configuration reached into the
+// outer context too, which full-context prediction reads.
+function _configsKey(items: _Config[], d: number): string {
+/*p*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + (d < 0 ? "" : "," + c.outer));
+/*P*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem + (d < 0 ? "" : "," + c.outer));
+  keys.sort();
+  return d < 0 ? keys.join(";") : d + ":" + keys.join(";");
+}
+
 // _FullState is a state of full-context prediction: its configurations, and
 // by token type the next state, or the answer (an alternative; 0 where
 // prediction fails with no alternative to fall back on).
@@ -862,11 +870,51 @@ class _FullState {
 // (decision, precedence, call stack), so prediction that repeats an earlier
 // one reads its answer instead of computing closures. A key gets its
 // automaton the second time it is predicted (_FULL_SEEN holds the keys seen
-// once). _FULL holds at most _FULL_MAX start states, and both are emptied
-// when it is full.
+// once). The automata are DFAs, as the SLL DFA is: _FULL_STATES interns
+// their states by decision and configurations (see _fullState), so a
+// prediction that reaches configurations an earlier one reached, along other
+// tokens, goes on from that one's state, and the automata grow with the
+// configurations prediction meets, not with the token sequences it reads.
+// _FULL holds at most _FULL_MAX start states, and _FULL_STATES at most
+// _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations; the cache is
+// emptied when one is full (see _fullClear).
 const _FULL = new Map<string, _FullState>();
 const _FULL_SEEN = new Set<string>();
+const _FULL_STATES = new Map<string, _FullState>();
 const _FULL_MAX = 4096;
+const _FULL_MAX_STATES = 1 << 15;
+const _FULL_MAX_CONFIGS = 1 << 19;
+// _fullConfigs counts the configurations of _FULL_STATES.
+let _fullConfigs = 0;
+
+// _fullState is the state of decision d's full-context automata with
+// configurations configs: the one _FULL_STATES holds, or a new one, which it
+// adds. Where adding it would pass _FULL_MAX_STATES or _FULL_MAX_CONFIGS, it
+// empties the cache instead and returns null, and the prediction goes on
+// uncached.
+function _fullState(d: number, configs: _Configs): _FullState | null {
+  const k = _configsKey(configs.items, d);
+  let st = _FULL_STATES.get(k);
+  if (st === undefined) {
+    if (_FULL_STATES.size >= _FULL_MAX_STATES || _fullConfigs + configs.items.length > _FULL_MAX_CONFIGS) {
+      _fullClear();
+      return null;
+    }
+    st = new _FullState(configs);
+    _FULL_STATES.set(k, st);
+    _fullConfigs += configs.items.length;
+  }
+  return st;
+}
+
+// _fullClear empties the full-context cache: the automata, their states and
+// the keys seen once.
+function _fullClear(): void {
+  _FULL.clear();
+  _FULL_SEEN.clear();
+  _FULL_STATES.clear();
+  _fullConfigs = 0;
+}
 /*P*/// _FULL_PRED holds the keys whose start state collects a semantic predicate:
 /*P*/// what it holds depends on what the predicate evaluates to, so their
 /*P*/// prediction is never cached. It holds at most _FULL_MAX keys, and is
@@ -1071,12 +1119,10 @@ abstract class _Predictor {
         return this._predictFullStack(pr);
       }
       if (_FULL.size >= _FULL_MAX) {
-        _FULL.clear();
-        _FULL_SEEN.clear();
+        _fullClear();
       }
-/*p*/      cached = new _FullState(_start(pr, this._outerCtx(), true));
 /*P*/      // With no evaluator, the start state notes the predicates it collects.
-/*P*/      const start = _start(pr, this._outerCtx(), true);
+      const start = _start(pr, this._outerCtx(), true);
 /*P*/      if (pr.met) {
 /*P*/        if (_FULL_PRED.size >= _FULL_MAX) {
 /*P*/          _FULL_PRED.clear();
@@ -1084,7 +1130,11 @@ abstract class _Predictor {
 /*P*/        _FULL_PRED.add(key);
 /*P*/        return this._predictFullStack(pr);
 /*P*/      }
-/*P*/      cached = new _FullState(start);
+      const st0 = _fullState(pr.decision, start);
+      if (st0 === null) {
+        return this._predictFullFrom(pr, start, this.pos);
+      }
+      cached = st0;
       _FULL.set(key, cached);
     }
     let st: _FullState = cached;
@@ -1092,14 +1142,17 @@ abstract class _Predictor {
     let i = this.pos;
     for (;;) {
       const t = types[i];
-      let nxt: _FullState | number | undefined = st.edges.get(t);
+      let nxt: _FullState | number | null | undefined = st.edges.get(t);
       if (nxt === undefined) {
         const reach = _reach(pr, st.configs, t, true);
         if (reach === null) {
           nxt = _finishedEntryRule(st.configs.items);
         } else {
           const alt = _uniqueAlt(reach.items) || _singleViable(reach.items);
-          nxt = alt !== 0 ? alt : new _FullState(reach);
+          nxt = alt !== 0 ? alt : _fullState(pr.decision, reach);
+          if (nxt === null) {
+            return this._predictFullFrom(pr, st.configs, i);
+          }
         }
         st.edges.set(t, nxt);
       }
@@ -1120,9 +1173,13 @@ abstract class _Predictor {
   // uncached.
   _predictFullStack(pr: _Prediction): number {
 /*P*/    pr.ev = this;
-    let prev = _start(pr, this._outerCtx(), true);
+    return this._predictFullFrom(pr, _start(pr, this._outerCtx(), true), this.pos);
+  }
+
+  // _predictFullFrom is execATNWithFullContext, uncached, from configurations
+  // prev at token i.
+  _predictFullFrom(pr: _Prediction, prev: _Configs, i: number): number {
     const types = this.types;
-    let i = this.pos;
     for (;;) {
       const t = types[i];
       const reach = _reach(pr, prev, t, true);
