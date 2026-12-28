@@ -71,8 +71,9 @@ lists every merged pull request.
   1 GB heap where ANTLR's parser fits. Their states are now interned by their
   configurations, as the Go target's are, and the cache is bounded by states
   and configurations too, starting over when full: the same parses keep 65
-  states, and the heap they leave is ANTLR's. First parses got faster too
-  (see [Full-context cache](docs/DESIGN.md#full-context-cache)).
+  states, the heap they leave is ANTLR's, and the two schemas that built
+  most of them parse 15 to 25% faster (see
+  [Full-context cache](docs/DESIGN.md#full-context-cache)).
 
 ## 1.0.0
 
