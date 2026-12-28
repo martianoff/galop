@@ -1,9 +1,8 @@
 # Stability policy
 
-> **Applies from 1.0.0.** Until 1.0.0 is released, galop is pre-1.0: a minor
-> release may change the generated API or the command line, and
-> [CHANGELOG.md](../CHANGELOG.md) says how. The questions settled before 1.0 are
-> listed [at the end](#settled-before-10).
+> **In effect since 1.0.0** (2026-12-27). Changes before 1.0.0 are listed in
+> [CHANGELOG.md](../CHANGELOG.md); the questions settled before 1.0 are listed
+> [at the end](#settled-before-10).
 
 What changes with this policy: before 1.0 any release may change what galop
 promises; from 1.0, the parts listed under [Stable](#stable) change incompatibly only in a

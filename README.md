@@ -21,15 +21,25 @@ needs no grammar file at runtime and no deserialization.
 ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
 report a syntax error.**
 
-> **Status: early development.** galop generates Go, Python and TypeScript
-> lexers and parsers, Java and Rust lexers and parsers, that produce exactly ANTLR's tokens and
-> trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
-> the whole GALA source
-> corpus (722 of 722 files ANTLR accepts), on code it was not tuned on and on
-> the test grammars, in two flavors:
-> its own compact tree (the default in Go, 11× to 290× faster than ANTLR) or
-> ANTLR's tree types (3× to 54× in Go). Other grammars work as far as their features
-> are supported (see below); see the [roadmap](docs/ROADMAP.md).
+> **Status: 1.0.** The generated API, the command line and the Bazel rule follow the
+> [stability policy](docs/STABILITY.md): from 1.0.0 they change incompatibly only in a
+> major release. galop generates lexers and parsers for Go, Python, TypeScript and Java
+> in both flavors, and for Rust in the native flavor. They produce exactly ANTLR's
+> tokens and trees, checked against ANTLR's Go, Python, JavaScript and Java runtimes on
+> the whole GALA source corpus (722 of 722 files ANTLR accepts), on code galop was not
+> tuned on, and on the test grammars. The two flavors are galop's own compact tree (the
+> default; 11× to 290× faster than ANTLR in Go) and ANTLR's tree types (3× to 54× in Go).
+> Other grammars work as far as their features are supported (see below); C++ and C#
+> come after 1.0 (see the [roadmap](docs/ROADMAP.md)).
+
+**Independent benchmark.** [antlr/grammars-v4](https://github.com/antlr/grammars-v4)
+runs galop in its performance tests
+([#5289](https://github.com/antlr/grammars-v4/pull/5289), by
+[@kaby76](https://github.com/kaby76)). In its first run over the repository's
+grammars, galop's Go parser was never slower than ANTLR's Go target on the 327
+grammars galop could run, and a median 9.8× faster where both times were above the
+timer's 1 ms resolution. Grammars that need target-language actions or a custom
+superclass were not part of that run.
 
 In Go, the time to lex and parse a whole corpus, against ANTLR driven the way the GALA
 compiler drives it (SLL, with an LL retry on a syntax error). "Warm" is a repeat

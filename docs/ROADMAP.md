@@ -288,8 +288,9 @@ apart) is often fixed in the grammar itself, and that fixed ANTLR is the baselin
 
 ## 1.0
 
-galop is pre-1.0: a minor release may change the generated API or the CLI, and
-CHANGELOG.md says how. 1.0 is reached when all of these hold:
+**Done: galop 1.0.0, 2026-12-27.** From 1.0, the generated API, the CLI and the Bazel
+rule change incompatibly only in a major release ([STABILITY.md](STABILITY.md)). 1.0 was
+reached when all of these held:
 
 - **Targets.** Go, Python, TypeScript and Java are complete in both flavors (the
   `antlr` flavor's parser of a grammar with code in its parser rules is ANTLR's), and
