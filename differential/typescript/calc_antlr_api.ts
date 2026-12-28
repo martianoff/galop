@@ -6,8 +6,10 @@
 // or a changed type, fails the build; run under Node.js, it fails when a name
 // stops doing what the reference says.
 
-import { CharStreams, CommonTokenStream, ErrorListener, Lexer, Parser, Recognizer, Token } from "antlr4";
+import { CharStream, CharStreams, CommonTokenStream, ErrorListener, Lexer, LexerATNSimulator, Parser, Recognizer, Token } from "antlr4";
 import CalcGalopLexer from "./CalcGalopLexer.js";
+import CalcLexer from "./CalcLexer.js";
+import CalcParser from "./CalcParser.js";
 import CalcGalopParser, { CalcGalopSyntaxError, ProgContext, StatContext } from "./CalcGalopParser.js";
 
 function check(ok: boolean, what: string): void {
@@ -87,6 +89,74 @@ function errors(): void {
   same(out, ["lexer 1:14 token recognition error at: '#'"], "parseProg's errors");
 }
 
+// differences pins two documented differences from ANTLR's runtime
+// (DESIGN.md, the TypeScript antlr flavor): the parser reads the token stream
+// to EOF before it parses, where ANTLR's parser reads only as far as it looks
+// ahead; and the lexer counts lines itself, so an interpreter put in its
+// _interp is not called.
+function differences(): void {
+  // stat() stops after "x = 1;". ANTLR's stream then holds the tokens through
+  // the one after the statement, y; galop's every token.
+  const src = "x = 1; y = 2;";
+  const antlrStream = new CommonTokenStream(new CalcLexer(CharStreams.fromString(src)));
+  const antlrStat: StatContext = new CalcParser(antlrStream).stat();
+  const galopStream = new CommonTokenStream(new CalcGalopLexer(CharStreams.fromString(src)));
+  const galopStat: StatContext = new CalcGalopParser(galopStream).stat();
+  same(galopStat.getText(), antlrStat.getText(), "stat()");
+  const last = (s: CommonTokenStream): Token => s.tokens[s.tokens.length - 1];
+  same([antlrStream.index, antlrStream.tokens.length, last(antlrStream).text], [4, 5, "y"], "ANTLR's stream after stat()");
+  same([galopStream.index, galopStream.tokens.length, last(galopStream).type], [4, 9, Token.EOF], "galop's stream after stat()");
+
+  // A lexer that throws at its sixth token: ANTLR's stat() never asks for
+  // it; galop's parser does before it parses.
+  let n = 0;
+  const limited = <L extends Lexer>(lexer: L): L => {
+    const next = lexer.nextToken.bind(lexer);
+    lexer.nextToken = (): Token => {
+      if (++n > 5) {
+        throw new Error("token limit 5");
+      }
+      return next();
+    };
+    return lexer;
+  };
+  new CalcParser(new CommonTokenStream(limited(new CalcLexer(CharStreams.fromString(src))))).stat();
+  n = 0;
+  let thrown = "";
+  try {
+    new CalcGalopParser(new CommonTokenStream(limited(new CalcGalopLexer(CharStreams.fromString(src))))).stat();
+  } catch (e) {
+    thrown = (e as Error).message;
+  }
+  same(thrown, "token limit 5", "galop's parser reads past the token limit");
+
+  // An interpreter that counts a lone CR as a line break: ANTLR's lexer
+  // calls its consume, galop's does not.
+  class CrLines extends LexerATNSimulator {
+    consume(input: CharStream): void {
+      const self = this as unknown as { line: number; column: number };
+      const c = input.LA(1);
+      if (c === 10 || (c === 13 && input.LA(2) !== 10)) {
+        self.line++;
+        self.column = 0;
+      } else {
+        self.column++;
+      }
+      input.consume();
+    }
+  }
+  type Sim = ConstructorParameters<typeof LexerATNSimulator>;
+  const secondLine = (lexer: Lexer): number => {
+    // The runtime's declarations leave out the simulator's other fields.
+    const old = lexer._interp as unknown as { atn: Sim[1]; sharedContextCache: Sim[3] };
+    lexer._interp = new CrLines(lexer, old.atn, lexer._interp.decisionToDFA, old.sharedContextCache);
+    return lexer.getAllTokens()[1].line;
+  };
+  same(secondLine(new CalcLexer(CharStreams.fromString("x\ry"))), 2, "ANTLR's lexer with CrLines");
+  same(secondLine(new CalcGalopLexer(CharStreams.fromString("x\ry"))), 1, "galop's lexer with CrLines");
+}
+
 valid();
 errors();
+differences();
 console.log("calc_antlr_api: ok");

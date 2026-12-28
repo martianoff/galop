@@ -2930,7 +2930,13 @@ the parser reads the tokens.
 whole input, also past where ANTLR's parse stops (an entry rule without EOF
 that stops early, or a syntax error), so on such input it creates tokens ANTLR's
 never does. The errors it holds back there cost only their runs, and none are
-reported.
+reported. After such a parse the stream's `GetAllTokens()` and `Size()` end at
+EOF, where ANTLR's end at the last token ANTLR's lookahead read (for
+`s : 'a'+ ;` on `a a b`, at `b`; the stream's `Index()` is ANTLR's). And
+`New<Grammar>GalopParser` reads the tokens, so a token source that panics (at
+a limit on the number of tokens, say) panics there, before the parse, also
+where ANTLR's parse never reads that far. `calc_api_test.go` in
+`//differential/convert` pins both.
 
 **Difference:** for the same reason, under the antlr flavor's parser an error
 listener on the lexer cannot change the tokens. When the listener runs, the
@@ -3059,6 +3065,10 @@ point:
   (`_EDGES[s][classes[i]]`, then the accept table).
 - Lines and columns are not counted per code point: each token's line and
   column come from `str.count` and `str.rfind` over its text, which run in C.
+  **Difference:** so lines are counted at `\n`, as ANTLR's simulator counts
+  them, and never through the simulator in `_interp`: a `LexerATNSimulator`
+  subclass put there whose `consume` counts otherwise (a lone `\r` as a
+  line break, say) is not called (`api_test.py` pins it).
 - The position lives in locals and reaches the input stream and the simulator
   only before a token is emitted or an error reported.
 
@@ -3466,6 +3476,17 @@ the error, and one that moves the input changes no token; with ANTLR's
 parser, the lexer goes on from where the listener left it. Lexing alone
 (`nextToken`) follows ANTLR's lexer here.
 
+**Difference:** for the same reason, after a parse that stops before EOF (an
+entry rule without EOF, on input that goes on after it) the stream's `tokens`
+end at EOF, where ANTLR's end at the last token ANTLR's lookahead read (for
+`s : 'a'+ ;` on `a a b`, at `b`; the stream's `index` is ANTLR's), except
+after a parse `BailErrorStrategy` cancels, whose stream the bail cuts back
+(above). And an
+exception the token source raises (a limit on the number of tokens, say) is
+raised before the parse: ahead of the syntax errors, parse listener calls and
+exceptions ANTLR's parse raises before it reads that far, and also where
+ANTLR's parse never reads that far. `api_test.py` pins both.
+
 ### The TypeScript target
 
 `-Dlanguage=TypeScript` (`typescript/`, and `lexgen/native_typescript.gala`
@@ -3589,8 +3610,11 @@ flowchart LR
   directly when the stream is the runtime's own `CharStream`, and through
   `LA` otherwise, so a stream that overrides `LA` (ANTLR's documented
   `CaseChangingStream`) works unchanged. Lines and columns live in
-  `_interp`, a `LexerATNSimulator` with no ATN that only counts; a token
-  recognition error is the runtime's `LexerNoViableAltException`, which the
+  `_interp`, a `LexerATNSimulator` with no ATN that only counts
+  (**difference:** the lexer counts lines at `\n` itself, as ANTLR's
+  simulator does, so a simulator put in `_interp` whose `consume` counts
+  otherwise, a lone `\r` say, is not called; `calc_antlr_api.ts` pins it);
+  a token recognition error is the runtime's `LexerNoViableAltException`, which the
   package exports only in its default export's `error` namespace. A grammar
   with lexer code gets ANTLR's `action` and `sempred` methods, its members
   and its header, and a lexer grammar with a superclass extends it and
@@ -3687,6 +3711,12 @@ errors recorded while the stream fills, the precedence argument ignored):
   the parser's state.
 - Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
   fails.
+- **The token stream is read to EOF before the parse**, as in the Java
+  flavor (see [its differences](#the-java-antlr-flavor)): after a parse that
+  stops before EOF, the stream's `tokens` end at EOF, where ANTLR's end at
+  the last token ANTLR's lookahead read; and an exception the lexer's
+  `nextToken` throws is thrown before the parse, also where ANTLR's parse
+  never reads that far. `calc_antlr_api.ts` pins both.
 
 ### The typed API of the TypeScript and native Python trees
 
@@ -3988,6 +4018,14 @@ flowchart LR
   and the class declares none of ANTLR's ATN fields (`_serializedATN`,
   `_ATN`, `_decisionToDFA`, `_sharedContextCache`): code that reads them
   from the lexer class reads them from ANTLR's parser class instead.
+- **Difference:** the lexer counts lines at `\n` itself, as ANTLR's
+  simulator does, and does not match or consume through `_interp`. So an
+  interpreter set with `setInterpreter`, such as a `LexerATNSimulator`
+  subclass whose `consume` also counts a lone `\r` as a line break
+  (graphql-java's does), is not called: a lexer without code ignores it,
+  and in a lexer with code, whose `_interp` matches, the replacement
+  throws at the first token (its ATN and DFAs are null).
+  `ApiTest.java` pins the first.
 - A token recognition error is the runtime's `LexerNoViableAltException`,
   reported to the lexer's error listeners with ANTLR's message and position,
   and the lexer skips what ANTLR's skips (`Lexer.recover`); a `popMode` with
@@ -4091,6 +4129,25 @@ static fields, with the same values, and its public methods. One of them,
 - The parser's interpreter (`getInterpreter()`) has DFAs of its own, which
   only the error strategy reads; galop's prediction fills neither them nor
   `CalcParser`'s.
+- **The token stream is read to EOF before the parse.** A rule method fills
+  the stream (`BufferedTokenStream.fill`) and parses what it holds, where
+  ANTLR's parser reads tokens only as far as its parse and its prediction
+  look ahead. Two things show it:
+  - After a parse that stops before EOF (an entry rule without EOF, such as
+    graphql-java's `document : definition+ ;`, on input that goes on after
+    it), the stream's `getTokens()` and `size()` end at EOF, where ANTLR's
+    end at the last token ANTLR's lookahead read: for `s : 'a'+ ;` on
+    `a a b`, at `b`. Code that compares the stream's last token with the
+    context's stop token to find input after the parse (graphql-java's
+    does) finds none. The stream's `index()` is ANTLR's.
+  - The whole input is lexed, also past a syntax error and past where
+    ANTLR's parse stops. An exception the token source throws (a limit on
+    the number of tokens, say) is thrown before the parse: ahead of the
+    syntax errors, parse listener calls and exceptions ANTLR's parse raises
+    before it reads that far, and also where ANTLR's parse never reads that
+    far.
+
+  `ApiTest.java` pins both.
 
 ### The Rust target
 

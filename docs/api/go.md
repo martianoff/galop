@@ -248,7 +248,10 @@ The contexts, listener and visitor are ANTLR's own. What differs from
 ANTLR's parser (an error strategy, parse listeners or a prediction mode set on
 the embedded parser are not used) is in
 [DESIGN.md](../DESIGN.md#the-go-lexer-antlr-flavor) and the README's
-[Flavors](../../README.md#flavors) section.
+[Flavors](../../README.md#flavors) section. `NewCalcGalopParser` reads the
+stream to EOF, so after a parse that stops before EOF `GetAllTokens()` ends
+at EOF (ANTLR's ends at the last token its lookahead read), and a token
+source that panics panics there, before the parse.
 
 <!-- api-check: -Dflavor=antlr -package calc differential/convert/grammars/Calc.g4 => calc_galop_lexer.go -->
 ```go
