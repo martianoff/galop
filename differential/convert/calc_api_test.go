@@ -264,6 +264,57 @@ func TestListenerAndVisitor(t *testing.T) {
 }
 
 // errorListener records the syntax errors ANTLR's parser API reports.
+// TestANTLRFlavorDifferences pins a documented difference from ANTLR's
+// runtime (DESIGN.md, the Go lexer, antlr flavor): the parser reads the token
+// stream to EOF when it is made, where ANTLR's parser reads only as far as it
+// looks ahead.
+func TestANTLRFlavorDifferences(t *testing.T) {
+	const src = "x = 1; y = 2;"
+	// Stat stops after "x = 1;". ANTLR's stream then holds the tokens through
+	// the one after the statement, y; galop's every token.
+	antlrStream := antlr.NewCommonTokenStream(ca.NewCalcLexer(antlr.NewInputStream(src)), 0)
+	antlrStat := ca.NewCalcParser(antlrStream).Stat()
+	galopStream := antlr.NewCommonTokenStream(ca.NewCalcGalopLexer(antlr.NewInputStream(src)), 0)
+	galopStat := ca.NewCalcGalopParser(galopStream).Stat()
+	if galopStat.GetText() != antlrStat.GetText() {
+		t.Fatalf("Stat: %s, want %s", galopStat.GetText(), antlrStat.GetText())
+	}
+	all := antlrStream.GetAllTokens()
+	if antlrStream.Index() != 4 || len(all) != 5 || all[4].GetText() != "y" {
+		t.Fatalf("ANTLR's stream after Stat: index %d, %d tokens", antlrStream.Index(), len(all))
+	}
+	all = galopStream.GetAllTokens()
+	if galopStream.Index() != 4 || len(all) != 9 || all[8].GetTokenType() != antlr.TokenEOF {
+		t.Fatalf("galop's stream after Stat: index %d, %d tokens", galopStream.Index(), len(all))
+	}
+
+	// A lexer that panics at its sixth token: ANTLR's Stat never asks for it;
+	// galop's parser does when it is made.
+	ca.NewCalcParser(antlr.NewCommonTokenStream(&limitedLexer{Lexer: ca.NewCalcLexer(antlr.NewInputStream(src)), max: 5}, 0)).Stat()
+	func() {
+		defer func() {
+			if r := recover(); r != "token limit" {
+				t.Fatalf("NewCalcGalopParser: recovered %v, want the token limit", r)
+			}
+		}()
+		ca.NewCalcGalopParser(antlr.NewCommonTokenStream(&limitedLexer{Lexer: ca.NewCalcGalopLexer(antlr.NewInputStream(src)), max: 5}, 0))
+	}()
+}
+
+// limitedLexer hands out its lexer's tokens and panics at the one past max.
+type limitedLexer struct {
+	antlr.Lexer
+	n, max int
+}
+
+func (l *limitedLexer) NextToken() antlr.Token {
+	l.n++
+	if l.n > l.max {
+		panic("token limit")
+	}
+	return l.Lexer.NextToken()
+}
+
 type errorListener struct {
 	*antlr.DefaultErrorListener
 	msgs []string

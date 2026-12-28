@@ -6,12 +6,17 @@ import java.util.List;
 import java.util.Objects;
 
 import org.antlr.v4.runtime.BaseErrorListener;
+import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.Lexer;
 import org.antlr.v4.runtime.Parser;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
+import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.TokenFactory;
+import org.antlr.v4.runtime.TokenSource;
+import org.antlr.v4.runtime.atn.LexerATNSimulator;
 
 import galopgen.CalcLexer;
 import galopgen.CalcParser;
@@ -43,6 +48,7 @@ public final class ApiTest {
         errors();
         listenerAndVisitor();
         antlrFlavor();
+        antlrFlavorDifferences();
         System.out.println("ApiTest: ok");
     }
 
@@ -287,5 +293,114 @@ public final class ApiTest {
         antlrflavor.CalcParser.StatContext parsed = new antlrflavor.CalcGalopParser(
                 new CommonTokenStream(new antlrflavor.CalcGalopLexer(CharStreams.fromString("y = 2;")))).parseStat();
         same(parsed.getText(), "y=2;", "parseStat");
+    }
+
+    // antlrFlavorDifferences pins two documented differences from ANTLR's
+    // runtime (DESIGN.md, the Java antlr flavor): the parser reads the token
+    // stream to EOF before it parses, where ANTLR's parser reads only as far
+    // as it looks ahead; and the lexer counts lines itself, so an interpreter
+    // set with setInterpreter is not called.
+    private static void antlrFlavorDifferences() {
+        // stat() stops after "x = 1;". ANTLR's stream then holds the tokens
+        // through the one after the statement, y; galop's every token.
+        String src = "x = 1; y = 2;";
+        CommonTokenStream antlrStream = new CommonTokenStream(new antlrflavor.CalcLexer(CharStreams.fromString(src)));
+        antlrflavor.CalcParser.StatContext antlrStat = new antlrflavor.CalcParser(antlrStream).stat();
+        CommonTokenStream galopStream = new CommonTokenStream(new antlrflavor.CalcGalopLexer(CharStreams.fromString(src)));
+        antlrflavor.CalcParser.StatContext galopStat = new antlrflavor.CalcGalopParser(galopStream).stat();
+        same(galopStat.getText(), antlrStat.getText(), "stat()");
+        same(Arrays.asList(antlrStream.index(), antlrStream.size(), antlrStream.get(antlrStream.size() - 1).getText()),
+                Arrays.asList(4, 5, "y"), "ANTLR's stream after stat()");
+        same(Arrays.asList(galopStream.index(), galopStream.size(), galopStream.get(galopStream.size() - 1).getType()),
+                Arrays.asList(4, 9, Token.EOF), "galop's stream after stat()");
+
+        // A token source that throws at its sixth token: ANTLR's stat() never
+        // asks for it; galop's parser does before it parses.
+        new antlrflavor.CalcParser(new CommonTokenStream(new Limited(new antlrflavor.CalcLexer(CharStreams.fromString(src)), 5))).stat();
+        String thrown = null;
+        try {
+            new antlrflavor.CalcGalopParser(new CommonTokenStream(new Limited(new antlrflavor.CalcGalopLexer(CharStreams.fromString(src)), 5))).stat();
+        } catch (IllegalStateException e) {
+            thrown = e.getMessage();
+        }
+        same(thrown, "token limit 5", "galop's parser reads past the token limit");
+
+        // An interpreter that counts a lone CR as a line break: ANTLR's lexer
+        // calls its consume, galop's does not.
+        Lexer antlrLexer = new antlrflavor.CalcLexer(CharStreams.fromString("x\ry"));
+        antlrLexer.setInterpreter(new CrLines(antlrLexer));
+        same(antlrLexer.getAllTokens().get(1).getLine(), 2, "ANTLR's lexer with CrLines");
+        Lexer galopLexer = new antlrflavor.CalcGalopLexer(CharStreams.fromString("x\ry"));
+        galopLexer.setInterpreter(new CrLines(galopLexer));
+        same(galopLexer.getAllTokens().get(1).getLine(), 1, "galop's lexer with CrLines");
+    }
+
+    // Limited hands out its source's tokens and throws at the one past max.
+    private static final class Limited implements TokenSource {
+        private final TokenSource source;
+        private final int max;
+        private int n;
+
+        Limited(TokenSource source, int max) {
+            this.source = source;
+            this.max = max;
+        }
+
+        @Override
+        public Token nextToken() {
+            if (++n > max) {
+                throw new IllegalStateException("token limit " + max);
+            }
+            return source.nextToken();
+        }
+
+        @Override
+        public int getLine() {
+            return source.getLine();
+        }
+
+        @Override
+        public int getCharPositionInLine() {
+            return source.getCharPositionInLine();
+        }
+
+        @Override
+        public CharStream getInputStream() {
+            return source.getInputStream();
+        }
+
+        @Override
+        public String getSourceName() {
+            return source.getSourceName();
+        }
+
+        @Override
+        public void setTokenFactory(TokenFactory<?> factory) {
+            source.setTokenFactory(factory);
+        }
+
+        @Override
+        public TokenFactory<?> getTokenFactory() {
+            return source.getTokenFactory();
+        }
+    }
+
+    // CrLines counts a CR not followed by LF as a line break too.
+    private static final class CrLines extends LexerATNSimulator {
+        CrLines(Lexer lexer) {
+            super(lexer, lexer.getATN(), lexer.getInterpreter().decisionToDFA, lexer.getInterpreter().getSharedContextCache());
+        }
+
+        @Override
+        public void consume(CharStream input) {
+            int c = input.LA(1);
+            if (c == '\n' || (c == '\r' && input.LA(2) != '\n')) {
+                setLine(getLine() + 1);
+                setCharPositionInLine(0);
+            } else {
+                setCharPositionInLine(getCharPositionInLine() + 1);
+            }
+            input.consume();
+        }
     }
 }

@@ -182,7 +182,13 @@ ANTLR's tool of the runtime's version). They run on `antlr4-python3-runtime`
 For a grammar with code in its parser rules, `CalcGalopParser` is ANTLR's
 parser, which runs the code itself; its `parse_prog()` runs `prog()` with
 ANTLR's default error strategy and stops at the first error it reports. What differs from ANTLR's parser is in
-[DESIGN.md](../DESIGN.md#the-python-parser-antlr-flavor).
+[DESIGN.md](../DESIGN.md#the-python-parser-antlr-flavor). Two differences
+matter to code that reads the token stream or replaces the lexer's
+interpreter: a rule method reads the stream to EOF before it parses, so after
+a parse that stops before EOF the stream's `tokens` end at EOF (ANTLR's end
+at the last token its lookahead read), and an exception the token source
+raises comes before the parse; and the lexer counts lines itself, so a
+simulator put in its `_interp` is not called.
 
 <!-- api-check: -Dlanguage=Python3 -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopLexer.py -->
 ```python

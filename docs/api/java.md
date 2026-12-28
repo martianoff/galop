@@ -231,7 +231,13 @@ the same name, so the antlr flavor rejects them.
 For a grammar with code in its parser rules, the parser class is ANTLR's
 parser, unchanged but for the `parse<Rule>` methods and `SyntaxError` (see
 [Grammar code](#grammar-code)). What differs from ANTLR's parser is in
-[DESIGN.md](../DESIGN.md#the-java-antlr-flavor).
+[DESIGN.md](../DESIGN.md#the-java-antlr-flavor). Two differences matter to
+code that reads the token stream or replaces the lexer's interpreter: a rule
+method reads the stream to EOF before it parses, so after a parse that stops
+before EOF `getTokens()` ends at EOF (ANTLR's ends at the last token its
+lookahead read), and an exception the token source throws comes before the
+parse; and the lexer counts lines itself, so an interpreter set with
+`setInterpreter` is not called.
 
 <!-- api-check: -Dlanguage=Java -Dflavor=antlr -package calc differential/convert/grammars/Calc.g4 => CalcGalopLexer.java -->
 ```java

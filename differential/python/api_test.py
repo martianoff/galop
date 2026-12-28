@@ -9,11 +9,13 @@ the reference says.
 import unittest
 
 import antlr4
+from antlr4.atn.LexerATNSimulator import LexerATNSimulator
 from antlr4.error.ErrorListener import ErrorListener
 
 import calc_lexer
 import calc_parser
 import CalcGalopParser as galop_module
+from CalcGalopLexer import CalcGalopLexer
 from CalcGalopParser import CalcGalopParser, CalcGalopSyntaxError
 from CalcLexer import CalcLexer
 from CalcParser import CalcParser
@@ -246,6 +248,62 @@ class ANTLRFlavorTest(unittest.TestCase):
         # What the module uses only itself is private.
         for name in ("lex", "ParseError", "Tree", "Terminal", "Node", "merge_errors", "parse_prog"):
             self.assertFalse(hasattr(galop_module, name), name)
+
+
+class ANTLRFlavorDifferencesTest(unittest.TestCase):
+    """Two documented differences from ANTLR's runtime (DESIGN.md, the Python
+    parser, antlr flavor, and the Python lexer): the parser reads the token
+    stream to EOF before it parses, where ANTLR's parser reads only as far as
+    it looks ahead; and the lexer counts lines itself, so an interpreter put in
+    its _interp is not called."""
+
+    SRC = "x = 1; y = 2;"
+
+    def test_stream_filled(self):
+        # stat() stops after "x = 1;". ANTLR's stream then holds the tokens
+        # through the one after the statement, y; galop's every token.
+        antlr_stream = antlr4.CommonTokenStream(CalcLexer(antlr4.InputStream(self.SRC)))
+        antlr_stat = CalcParser(antlr_stream).stat()
+        galop_stream = antlr4.CommonTokenStream(CalcLexer(antlr4.InputStream(self.SRC)))
+        galop_stat = CalcGalopParser(galop_stream).stat()
+        self.assertEqual(galop_stat.getText(), antlr_stat.getText())
+        self.assertEqual((antlr_stream.index, len(antlr_stream.tokens), antlr_stream.tokens[-1].text), (4, 5, "y"))
+        self.assertEqual((galop_stream.index, len(galop_stream.tokens), galop_stream.tokens[-1].type), (4, 9, antlr4.Token.EOF))
+
+    def test_token_source_read_first(self):
+        # A lexer that raises at its sixth token: ANTLR's stat() never asks
+        # for it; galop's parser does before it parses.
+        class Limited(CalcLexer):
+            n = 0
+
+            def nextToken(self):
+                self.n += 1
+                if self.n > 5:
+                    raise RuntimeError("token limit 5")
+                return super().nextToken()
+
+        CalcParser(antlr4.CommonTokenStream(Limited(antlr4.InputStream(self.SRC)))).stat()
+        with self.assertRaisesRegex(RuntimeError, "token limit 5"):
+            CalcGalopParser(antlr4.CommonTokenStream(Limited(antlr4.InputStream(self.SRC)))).stat()
+
+    def test_interpreter_not_called(self):
+        # An interpreter that counts a lone CR as a line break: ANTLR's lexer
+        # calls its consume, galop's does not.
+        class CrLines(LexerATNSimulator):
+            def consume(self, input):
+                c = input.LA(1)
+                if c == 10 or (c == 13 and input.LA(2) != 10):
+                    self.line += 1
+                    self.column = 0
+                else:
+                    self.column += 1
+                input.consume()
+
+        for cls, line in ((CalcLexer, 2), (CalcGalopLexer, 1)):
+            lexer = cls(antlr4.InputStream("x\ry"))
+            old = lexer._interp
+            lexer._interp = CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache)
+            self.assertEqual(lexer.getAllTokens()[1].line, line, cls.__name__)
 
 
 if __name__ == "__main__":

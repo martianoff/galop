@@ -225,7 +225,13 @@ For a grammar with code in its parser rules, the parser subclass is ANTLR's
 parser, unchanged but for the `parse<Rule>` methods and the syntax error
 class (see [Grammar code](#grammar-code)). Rules `x` and `parseX` are an
 error: both would get a method `parseX`. What differs from ANTLR's parser is
-in [DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor).
+in [DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor). Two differences
+matter to code that reads the token stream or replaces the lexer's
+interpreter: a rule method reads the stream to EOF before it parses, so after
+a parse that stops before EOF the stream's `tokens` end at EOF (ANTLR's end
+at the last token its lookahead read), and an exception the lexer throws
+comes before the parse; and the lexer counts lines itself, so a simulator put
+in its `_interp` is not called.
 
 <!-- api-check: -Dlanguage=TypeScript -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopLexer.ts -->
 ```ts
