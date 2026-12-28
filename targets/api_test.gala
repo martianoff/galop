@@ -212,17 +212,30 @@ val bazelGrammars = grammarFiles(HashMapOf(
 ))
 
 // BazelCase is a run of galop as rules_gala's galop_parser makes it: the
-// grammar, the rule's flavor and its defines.
-struct BazelCase(File string, Flavor string, Defines Array[string] = EmptyArray[string]())
+// grammar, the rule's flavor, defines and language, and the lexer grammar its
+// token_vocab names, if any.
+struct BazelCase(
+    File string,
+    Flavor string,
+    Defines Array[string] = EmptyArray[string](),
+    Language string = "Go",
+    TokenVocab Option[string] = None(),
+)
 
 // TestBazelRuleCommandLines runs galop with the command lines rules_gala's
 // galop_parser builds (docs/api/bazel.md) and checks that galop accepts them
 // and writes exactly the files the rule declares as its outputs (rules_gala's
-// galop_go_outputs).
+// galop_outputs). The rule passes -package for Go only, and a token_vocab
+// lexer grammar before the grammar.
 func TestBazelRuleCommandLines(t T) T = RunCases[BazelCase, string](t,
     (sub, in, want) => {
-        val args = ArrayOf("-o", "out", "-Xexact-output-dir", "-Dlanguage=Go", "-Dflavor=" + in.Flavor, "-package", "calc")
-            .AppendAll(in.Defines).Append(in.File)
+        val pkg = if (in.Language == "Go") ArrayOf("-package", "calc") else EmptyArray[string]()
+        val grammars = in.TokenVocab match {
+            case Some(vocab) => ArrayOf(vocab, in.File)
+            case None() => ArrayOf(in.File)
+        }
+        val args = ArrayOf("-o", "out", "-Xexact-output-dir", "-Dlanguage=" + in.Language, "-Dflavor=" + in.Flavor)
+            .AppendAll(pkg).AppendAll(in.Defines).AppendAll(grammars)
         val (outcome, files) = generate(bazelGrammars, args)
         Eq(sub, outcome.Stderr + files.Keys().Sorted().MkString(" "), want)
     },
@@ -236,5 +249,18 @@ func TestBazelRuleCommandLines(t T) T = RunCases[BazelCase, string](t,
     Case[BazelCase, string](Name = "lexer grammar, antlr", Input = BazelCase("CalcLexer.g4", "antlr"), Expected = "calc_galop_lexer.go"),
     Case[BazelCase, string](Name = "parser grammar", Input = BazelCase("CalcParser.g4", "native"), Expected = "calc_parser.go"),
     Case[BazelCase, string](Name = "parser grammar, antlr", Input = BazelCase("CalcParser.g4", "antlr"), Expected = "calc_galop_parser.go"),
+    Case[BazelCase, string](
+        Name = "parser grammar with its token_vocab",
+        Input = BazelCase("CalcParser.g4", "native", TokenVocab = Some("CalcLexer.g4")),
+        Expected = "calc_lexer.go calc_parser.go",
+    ),
+    Case[BazelCase, string](Name = "Rust, combined", Input = BazelCase("Calc.g4", "native", Language = "Rust"), Expected = "calc_lexer.rs calc_parser.rs"),
+    Case[BazelCase, string](Name = "Rust, lexer grammar", Input = BazelCase("CalcLexer.g4", "native", Language = "Rust"), Expected = "calc_lexer.rs"),
+    Case[BazelCase, string](Name = "Rust, parser grammar", Input = BazelCase("CalcParser.g4", "native", Language = "Rust"), Expected = "calc_parser.rs"),
+    Case[BazelCase, string](
+        Name = "Rust, parser grammar with its token_vocab",
+        Input = BazelCase("CalcParser.g4", "native", Language = "Rust", TokenVocab = Some("CalcLexer.g4")),
+        Expected = "calc_lexer.rs calc_parser.rs",
+    ),
 )
 
