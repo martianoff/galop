@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 1.0.0
 
 - **Documentation:** the [stability policy](docs/STABILITY.md) is no longer a
   draft: it is what galop promises from 1.0.0. Its open questions are settled,
