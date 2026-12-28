@@ -69,6 +69,14 @@ fn distinct_inputs_keep_no_more_memory() {
         parse(i);
     }
     let grown = LIVE.load(Ordering::Relaxed) - before;
-    println!("{MORE} more programs grew the memory kept by {} KB", grown >> 10);
-    assert!(grown <= LIMIT, "the memory kept grew by {} KB, want at most {} KB", grown >> 10, LIMIT >> 10);
+    println!(
+        "{MORE} more programs grew the memory kept by {} KB",
+        grown >> 10
+    );
+    assert!(
+        grown <= LIMIT,
+        "the memory kept grew by {} KB, want at most {} KB",
+        grown >> 10,
+        LIMIT >> 10
+    );
 }
