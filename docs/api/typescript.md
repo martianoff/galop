@@ -229,11 +229,12 @@ would get a method `parseX`. What differs from ANTLR's parser is in
 token stream to EOF before it parses, then leaves it holding what ANTLR's
 parse read, and an exception the lexer throws comes where ANTLR's parse would
 meet it; the lexer is still asked for every token (see
-[DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)). The
-lexer counts lines itself, so a simulator put in its `_interp` is not called.
-Another difference matters to a program with an error strategy of its own: a
-rule method recovers as ANTLR's `DefaultErrorStrategy` does whatever the
-parser's `_errHandler` is, and calls none of its methods, a subclass of
+[DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)). A
+simulator put in the lexer's `_interp`, such as one whose `consume` counts a
+lone `\r` as a line break, counts the lines as in ANTLR's lexer. A
+difference matters to a program with an error strategy of its own: a rule
+method recovers as ANTLR's `DefaultErrorStrategy` does whatever the parser's
+`_errHandler` is, and calls none of its methods, a subclass of
 `DefaultErrorStrategy` that overrides them included; under a
 `BailErrorStrategy` (or a subclass) it calls only the method that throws, its
 `recover` (after a failed prediction or predicate, which it reports itself,

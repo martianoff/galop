@@ -9,11 +9,13 @@ import java.util.Arrays;
 import java.util.EmptyStackException;
 import java.util.List;
 import org.antlr.v4.runtime.BaseErrorListener;
+import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.Lexer;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.atn.LexerATNSimulator;
 
 /**
  * TokensTest checks galop's native Java lexer and its antlr flavor's lexer
@@ -38,7 +40,9 @@ import org.antlr.v4.runtime.Token;
  * index, and must declare ANTLR's constants under ANTLR's names, and the same
  * vocabulary, token, rule, channel and mode names and grammar file name. One
  * instance of it lexes every input, reset with setInputStream, as one of
- * ANTLR's lexer does.
+ * ANTLR's lexer does. With its interpreter replaced by CrLines, it must give
+ * ANTLR's tokens, lines and columns too, on each input and on the input with
+ * its line feeds turned into carriage returns.
  *
  * <p>It exits 1 on any mismatch.
  */
@@ -90,6 +94,37 @@ public final class TokensTest {
     } catch (EmptyStackException e) {
       return "popMode with no saved mode";
     }
+  }
+
+  /**
+   * CrLines is an interpreter that also counts a carriage return not
+   * followed by a line feed as a line break, as some projects put in their
+   * lexers with setInterpreter: ANTLR's lexer counts lines through its
+   * consume.
+   */
+  static final class CrLines extends LexerATNSimulator {
+    CrLines(Lexer lexer) {
+      super(lexer, lexer.getATN(), lexer.getInterpreter().decisionToDFA, lexer.getInterpreter().getSharedContextCache());
+    }
+
+    @Override
+    public void consume(CharStream input) {
+      int c = input.LA(1);
+      if (c == '\n' || (c == '\r' && input.LA(2) != '\n')) {
+        setLine(getLine() + 1);
+        setCharPositionInLine(0);
+      } else {
+        setCharPositionInLine(getCharPositionInLine() + 1);
+      }
+      input.consume();
+    }
+  }
+
+  /** crLexer is a lexer of class lexerClass with a CrLines interpreter. */
+  static Lexer crLexer(Class<?> lexerClass) throws ReflectiveOperationException {
+    Lexer lexer = newLexer(lexerClass, "");
+    lexer.setInterpreter(new CrLines(lexer));
+    return lexer;
   }
 
   static void token(StringBuilder b, int type, int channel, String text, int line, int column) {
@@ -262,6 +297,9 @@ public final class TokensTest {
     int flavorMismatches = 0;
     Lexer antlrLexer = newLexer(antlr, "");
     Lexer flavorLexer = newLexer(galopAntlr, "");
+    Lexer antlrCr = crLexer(antlr);
+    Lexer flavorCr = crLexer(galopAntlr);
+    int crMismatches = 0;
     for (String[] in : inputs) {
       String want = antlrTokens(antlr, in[1]);
       String got = galopTokens(lex, in[1]);
@@ -280,9 +318,23 @@ public final class TokensTest {
               + Debug.diff(wantIndexed, gotIndexed));
         }
       }
+      for (String text : new String[] {in[1], in[1].replace('\n', '\r')}) {
+        String wantCr = lexerTokens(antlrCr, text, true);
+        String gotCr = lexerTokens(flavorCr, text, true);
+        if (!wantCr.equals(gotCr)) {
+          crMismatches++;
+          if (crMismatches <= 5) {
+            problems.add("antlr flavor with CrLines: " + in[0] + " " + Debug.quote(Debug.cut(text, 80)) + ":\n"
+                + Debug.diff(wantCr, gotCr));
+          }
+        }
+      }
     }
     System.out.println(inputs.size() + " inputs, " + mismatches + " mismatches, " + flavorMismatches
-        + " in the antlr flavor");
+        + " in the antlr flavor, " + crMismatches + " with CrLines");
+    if (crMismatches > 5) {
+      problems.add("... " + crMismatches + " inputs differ in all in the antlr flavor with CrLines");
+    }
     if (mismatches > 5) {
       problems.add("... " + mismatches + " inputs differ in all");
     }

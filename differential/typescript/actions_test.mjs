@@ -14,14 +14,15 @@
 // where ANTLR's lexer throws (popMode with no saved mode), galop's must throw
 // a LexerModeError after the same log. With an antlr-flavor module, its
 // lexer must give ANTLR's tokens, errors and log too, and throw where ANTLR's
-// throws.
+// throws, also with its _interp replaced by a CrLines simulator, on the
+// input and on the input with its line feeds turned into carriage returns.
 //
 // It exits 1 on any mismatch.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CharStreams, ErrorListener } from "antlr4";
+import { CharStreams, ErrorListener, LexerATNSimulator } from "antlr4";
 
 const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, flavorModule] = process.argv.slice(2);
 
@@ -30,11 +31,32 @@ const native = await import(pathToFileURL(join(galopDir, galopModule + ".js")).h
 const FlavorLexer = flavorModule === undefined ? null :
   (await import(pathToFileURL(join(galopDir, flavorModule + ".js")).href)).default;
 
+// CrLines is a simulator that also counts a carriage return not followed by
+// a line feed as a line break, as some projects put in their lexers' _interp:
+// ANTLR's lexer counts lines through its consume.
+class CrLines extends LexerATNSimulator {
+  consume(input) {
+    const c = input.LA(1);
+    if (c === 10 || (c === 13 && input.LA(2) !== 10)) {
+      this.line++;
+      this.column = 0;
+    } else {
+      this.column++;
+    }
+    input.consume();
+  }
+}
+
 // antlrTokens are the tokens of text of ANTLR's lexer, or another class like
 // it, through EOF, as [type, channel, text, line, column], its errors and its
-// actions' log; thrown is set when it throws.
-function antlrTokens(text, cls = Lexer) {
+// actions' log; thrown is set when it throws. With cr, the lexer's _interp is
+// a CrLines simulator.
+function antlrTokens(text, cls = Lexer, cr = false) {
   const lexer = new cls(CharStreams.fromString(text));
+  if (cr) {
+    const old = lexer._interp;
+    lexer._interp = new CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache);
+  }
   lexer.removeErrorListeners();
   const tokens = [];
   const errors = [];
@@ -156,6 +178,14 @@ for (const text of inputs) {
     if (show(flavor) !== show(want)) {
       failures++;
       console.log("%s, antlr flavor:\n galop %s\n ANTLR %s", show(text), show(flavor), show(want));
+    }
+    for (const t of [text, text.replaceAll("\n", "\r")]) {
+      const wantCr = antlrTokens(t, Lexer, true);
+      const gotCr = antlrTokens(t, FlavorLexer, true);
+      if (show(gotCr) !== show(wantCr)) {
+        failures++;
+        console.log("%s, antlr flavor with CrLines:\n galop %s\n ANTLR %s", show(t), show(gotCr), show(wantCr));
+      }
     }
   }
   if (want.errors && want.errors.length > 0) {

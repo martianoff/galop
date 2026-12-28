@@ -9,12 +9,16 @@ token recognition errors, and its actions must log what ANTLR's log; the
 native lexer must give the same tokens, errors and log, with the texts the
 actions set. Where ANTLR's lexer raises (popMode with no saved mode), the
 antlr flavor must raise the same, and the native lexer a LexerModeError.
+With its _interp replaced by CrLines, the antlr flavor lexer must give
+ANTLR's too, for each input and the input with its line feeds turned into
+carriage returns.
 """
 
 import random
 import sys
 
 from antlr4 import InputStream
+from antlr4.atn.LexerATNSimulator import LexerATNSimulator
 from antlr4.error.ErrorListener import ErrorListener
 from python.runfiles import runfiles
 
@@ -31,10 +35,28 @@ class Recorder(ErrorListener):
         self.errors.append("%d:%d %s" % (line, column, msg))
 
 
-def lex(cls, text):
+class CrLines(LexerATNSimulator):
+    """A simulator that also counts a carriage return not followed by a line
+    feed as a line break, as some projects put in their lexers' _interp:
+    ANTLR's lexer counts lines through its consume."""
+
+    def consume(self, input):
+        c = input.LA(1)
+        if c == 10 or (c == 13 and input.LA(2) != 10):
+            self.line += 1
+            self.column = 0
+        else:
+            self.column += 1
+        input.consume()
+
+
+def lex(cls, text, cr=False):
     """Lexes text with an ANTLR-style lexer class: the tokens in full, the
     errors, what the actions logged, and what it raised."""
     lexer = cls(InputStream(text))
+    if cr:
+        old = lexer._interp
+        lexer._interp = CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache)
     lexer.removeErrorListeners()
     recorder = Recorder()
     lexer.addErrorListener(recorder)
@@ -106,6 +128,12 @@ def main():
         if got != want:
             failures += 1
             print("antlr flavor, %r:\n galop %r\n ANTLR %r" % (text, got, want))
+        for t in (text, text.replace("\n", "\r")):
+            want_cr = lex(PyActions.PyActions, t, cr=True)
+            got_cr = lex(PyActionsGalopLexer.PyActionsGalopLexer, t, cr=True)
+            if got_cr != want_cr:
+                failures += 1
+                print("antlr flavor with CrLines, %r:\n galop %r\n ANTLR %r" % (t, got_cr, want_cr))
         if want[1]:
             with_errors += 1
         if want[2]:

@@ -3161,10 +3161,23 @@ point:
   (`_EDGES[s][classes[i]]`, then the accept table).
 - Lines and columns are not counted per code point: each token's line and
   column come from `str.count` and `str.rfind` over its text, which run in C.
-  **Difference:** so lines are counted at `\n`, as ANTLR's simulator counts
-  them, and never through the simulator in `_interp`: a `LexerATNSimulator`
-  subclass put there whose `consume` counts otherwise (a lone `\r` as a
-  line break, say) is not called (`api_test.py` pins it).
+  That is what ANTLR's simulator counts: a line at each `\n`.
+- A simulator put in `_interp` in place of the lexer's own (any object that
+  is not exactly a `LexerATNSimulator`), such as a subclass whose `consume`
+  also counts a lone `\r` as a line break, counts the lines, as in ANTLR's
+  lexer: the lexer still matches with its DFA, and then sets the
+  simulator's line and column to the token's start and calls its `consume`
+  once for each code point of the token, as ANTLR's simulator does while it
+  matches, so the token's line and column, and the next token's, are the
+  simulator's. The check is one type test per token, so a lexer whose
+  `_interp` is its own does not pay for it. In a lexer with code, whose
+  `_interp` is galop's `_GalopSimulator`, the lexer keeps that simulator
+  and wraps the replacement's `match`, so the runtime's `nextToken` (or a
+  superclass's) matches with the DFA and counts through the replacement's
+  `consume`. `lexer_test.py`, `actions_test.py` and `superclass_test.py`
+  compare every token's line and column with ANTLR's lexer's, both with
+  such a simulator (`CrLines`), on every input and on the input with its
+  line feeds turned into carriage returns.
 - The position lives in locals and reaches the input stream and the simulator
   only before a token is emitted or an error reported.
 
@@ -3723,11 +3736,20 @@ flowchart LR
   directly when the stream is the runtime's own `CharStream`, and through
   `LA` otherwise, so a stream that overrides `LA` (ANTLR's documented
   `CaseChangingStream`) works unchanged. Lines and columns live in
-  `_interp`, a `LexerATNSimulator` with no ATN that only counts
-  (**difference:** the lexer counts lines at `\n` itself, as ANTLR's
-  simulator does, so a simulator put in `_interp` whose `consume` counts
-  otherwise, a lone `\r` say, is not called; `calc_antlr_api.ts` pins it);
-  a token recognition error is the runtime's `LexerNoViableAltException`, which the
+  `_interp`, a `LexerATNSimulator` with no ATN that only counts, at `\n` as
+  ANTLR's simulator does. A simulator put in `_interp` in place of it (one
+  whose constructor is not `LexerATNSimulator`), such as a subclass whose
+  `consume` also counts a lone `\r` as a line break, counts the lines, as
+  in ANTLR's lexer: the lexer matches with its DFA, then calls the
+  simulator's `consume` once for each code point of the token from the
+  token's start, so the token's line and column, and the next token's, are
+  the simulator's; a lexer whose `_interp` is its own pays one constructor
+  check per token. In a lexer with code the lexer keeps its own simulator
+  and wraps the replacement's `match` (`_interp` is an accessor on the
+  class). `lexer_test.mjs` and `actions_test.mjs` compare every token's
+  line and column with ANTLR's lexer's with such a simulator (`CrLines`),
+  on every input and on the input with its line feeds turned into
+  carriage returns. A token recognition error is the runtime's `LexerNoViableAltException`, which the
   package exports only in its default export's `error` namespace. A grammar
   with lexer code gets ANTLR's `action` and `sempred` methods, its members
   and its header, and a lexer grammar with a superclass extends it and
@@ -4143,14 +4165,26 @@ flowchart LR
   and the class declares none of ANTLR's ATN fields (`_serializedATN`,
   `_ATN`, `_decisionToDFA`, `_sharedContextCache`): code that reads them
   from the lexer class reads them from ANTLR's parser class instead.
-- **Difference:** the lexer counts lines at `\n` itself, as ANTLR's
-  simulator does, and does not match or consume through `_interp`. So an
-  interpreter set with `setInterpreter`, such as a `LexerATNSimulator`
-  subclass whose `consume` also counts a lone `\r` as a line break
-  (graphql-java's does), is not called: a lexer without code ignores it,
-  and in a lexer with code, whose `_interp` matches, the replacement
-  throws at the first token (its ATN and DFAs are null).
-  `ApiTest.java` pins the first.
+- The lexer counts lines at `\n` itself, as ANTLR's simulator does. An
+  interpreter set with `setInterpreter` in place of the lexer's own (one
+  whose class is not exactly `LexerATNSimulator`), such as a subclass whose
+  `consume` also counts a lone `\r` as a line break, as some projects'
+  lexers set, counts the lines, as in ANTLR's lexer: the lexer still
+  matches with its DFA, then sets the interpreter's line and column to the
+  token's start and calls its `consume` once for each code point of the
+  token, as ANTLR's simulator does while it matches, so the token's line
+  and column, and the next token's, are the interpreter's. A lexer whose
+  interpreter is its own pays one class comparison per token. A lexer with
+  code keeps its `_GalopSimulator`: `getInterpreter()`, which the runtime's
+  `nextToken`, `getLine` and `recover` call, returns it after copying in
+  the replacement's line and column, and it counts through the
+  replacement's `consume`. **Difference:** so in a lexer with code
+  `getInterpreter()` returns galop's simulator, not the one set, though
+  `_interp` holds the one set. `TokensTest.java` and `ActionsTest.java`
+  compare every token's line and column with ANTLR's lexer's with such an
+  interpreter (`CrLines`), on every input and on the input with its line
+  feeds turned into carriage returns, for lexers with and without code and
+  with a superclass.
 - A token recognition error is the runtime's `LexerNoViableAltException`,
   reported to the lexer's error listeners with ANTLR's message and position,
   and the lexer skips what ANTLR's skips (`Lexer.recover`); a `popMode` with

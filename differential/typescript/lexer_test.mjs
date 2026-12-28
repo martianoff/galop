@@ -18,15 +18,17 @@
 // the runtime's Lexer as ANTLR's does, must give what ANTLR's lexer gives
 // too: the same tokens (start and stop too) and errors, read directly and
 // through a CaseChangingStream (which upper- or lower-cases what LA returns,
-// ANTLR's documented way to lex case insensitively); and the same constants
-// and static name lists.
+// ANTLR's documented way to lex case insensitively), and with its _interp
+// replaced by CrLines, on the input and on the input with its line feeds
+// turned into carriage returns; and the same constants and static name
+// lists.
 //
 // It exits 1 on any mismatch.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CharStreams, ErrorListener } from "antlr4";
+import { CharStreams, ErrorListener, LexerATNSimulator } from "antlr4";
 
 const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, flavorModule] = process.argv.slice(2);
 
@@ -166,13 +168,33 @@ function caseChanging(stream, upper) {
   });
 }
 
+// CrLines is a simulator that also counts a carriage return not followed by
+// a line feed as a line break, as some projects put in their lexers' _interp:
+// ANTLR's lexer counts lines through its consume.
+class CrLines extends LexerATNSimulator {
+  consume(input) {
+    const c = input.LA(1);
+    if (c === 10 || (c === 13 && input.LA(2) !== 10)) {
+      this.line++;
+      this.column = 0;
+    } else {
+      this.column++;
+    }
+    input.consume();
+  }
+}
+
 // lexWith is the tokens of cls's lexer for text, read through a
-// CaseChangingStream when upper is true or false: [type, channel, start,
-// stop, text, line, column], with the errors among them; or the error it
-// throws.
-function lexWith(cls, text, upper) {
+// CaseChangingStream when upper is true or false, with a CrLines simulator
+// when cr is set: [type, channel, start, stop, text, line, column], with the
+// errors among them; or the error it throws.
+function lexWith(cls, text, upper, cr = false) {
   const input = CharStreams.fromString(text);
   const lexer = new cls(upper === undefined ? input : caseChanging(input, upper));
+  if (cr) {
+    const old = lexer._interp;
+    lexer._interp = new CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache);
+  }
   lexer.removeErrorListeners();
   const out = [];
   const listener = new ErrorListener();
@@ -259,6 +281,18 @@ for (const [name, text] of inputs) {
       if (mismatches <= 5) {
         problems.push(name + " " + show(text.slice(0, 80)) + ": antlr flavor" + (upper === undefined ? "" : upper ? ", upper case" : ", lower case") +
           ":\n  ANTLR " + show(w).slice(0, 600) + "\n  galop " + show(g).slice(0, 600));
+      }
+      break;
+    }
+  }
+  for (const t of [text, text.replaceAll("\n", "\r")]) {
+    const w = lexWith(Lexer, t, undefined, true);
+    const g = lexWith(FlavorLexer, t, undefined, true);
+    if (show(w) !== show(g)) {
+      mismatches++;
+      if (mismatches <= 5) {
+        problems.push(name + " " + show(t.slice(0, 80)) + ": antlr flavor with CrLines:\n  ANTLR " + show(w).slice(0, 600) +
+          "\n  galop " + show(g).slice(0, 600));
       }
       break;
     }

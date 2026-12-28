@@ -48,9 +48,25 @@ class @CLASS@(@BASE@):
 @NAMES@
     def __init__(self, input=None, output=sys.stdout):
         super().__init__(input, output)
-        self._interp = _GalopSimulator(self)
+        self._galop_sim = _GalopSimulator(self)
+        self._interp = self._galop_sim
         self._actions = None
         self._predicates = None
+
+    @property
+    def _interp(self):
+        """The lexer's simulator: its own _GalopSimulator, or one put in its
+        place, which still matches with galop's DFA (see _galop_count)."""
+        return self._galop_interp
+
+    @_interp.setter
+    def _interp(self, interp):
+        sim = getattr(self, "_galop_sim", None)
+        if interp is not None and interp is not sim and sim is not None:
+            # Lexer calls the simulator's match: galop's DFA matches, and the
+            # simulator's consume counts the lines and columns.
+            interp.match = lambda input, mode: sim._galop_count(interp, input, mode)
+        self._galop_interp = interp
 
 `
 
@@ -78,6 +94,21 @@ class _GalopSimulator(LexerATNSimulator):
         self._galop_direct = False
         # Where the current match started: index, line and column.
         self._galop_from = 0, 1, 0
+        # The simulator put in the lexer's _interp in place of this one, if
+        # any, whose consume counts the lines and columns.
+        self._galop_counter = None
+
+    def _galop_count(self, counter, input, mode):
+        """match with counter, a simulator put in the lexer's _interp in
+        place of this one, counting the lines and columns through its
+        consume, as ANTLR's lexer counts them, and keeping them in it."""
+        self.line, self.column = counter.line, counter.column
+        self._galop_counter = counter
+        try:
+            return self.match(input, mode)
+        finally:
+            self._galop_counter = None
+            counter.line, counter.column, counter.startIndex = self.line, self.column, self.startIndex
 
     def match(self, input, mode):
         """Matches a token from the input's position in lexer mode mode, as
@@ -99,6 +130,10 @@ class _GalopSimulator(LexerATNSimulator):
         at = input.index
         line, column = self.line, self.column
         self.startIndex = at
+        if self._galop_counter is not None:
+            # The grammar's code reads the token's text through the lexer's
+            # _interp, the simulator that counts.
+            self._galop_counter.startIndex = at
         self._galop_from = at, line, column
         end, ttype, ch, stop, ops, acts = _match(classes, at, n, mode, self)
         failed = end < 0
@@ -106,13 +141,17 @@ class _GalopSimulator(LexerATNSimulator):
             if stop >= n and stop == at:
                 return Token.EOF
             end = stop
-        # Count lines as ANTLR's lexer does: one after each "\n".
-        lines = text.count("\n", at, end)
-        if lines:
-            self.line = line + lines
-            self.column = end - text.rfind("\n", at, end) - 1
+        # Count lines as ANTLR's lexer does: one after each "\n", or through
+        # the consume of the simulator that counts (see _galop_count).
+        if self._galop_counter is not None:
+            self.line, self.column = _replay(self._galop_counter, input, at, line, column, end)
         else:
-            self.column = column + end - at
+            lines = text.count("\n", at, end)
+            if lines:
+                self.line = line + lines
+                self.column = end - text.rfind("\n", at, end) - 1
+            else:
+                self.column = column + end - at
         input.seek(end)
         lexer = self.recog
         if failed:
@@ -157,11 +196,14 @@ class _GalopSimulator(LexerATNSimulator):
         evaluates it."""
         start, line, column = self._galop_from
         text = self._galop_text
-        lines = text.count("\n", start, at)
-        if lines:
-            self.line, self.column = line + lines, at - text.rfind("\n", start, at) - 1
+        if self._galop_counter is not None:
+            self.line, self.column = _replay(self._galop_counter, self._galop_input, start, line, column, at)
         else:
-            self.line, self.column = line, column + at - start
+            lines = text.count("\n", start, at)
+            if lines:
+                self.line, self.column = line + lines, at - text.rfind("\n", start, at) - 1
+            else:
+                self.line, self.column = line, column + at - start
         self._galop_input.seek(at)
         return self.recog.sempred(None, _PRED_RULE[p], _PRED_INDEX[p])
 `

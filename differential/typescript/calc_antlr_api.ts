@@ -89,12 +89,12 @@ function errors(): void {
   same(out, ["lexer 1:14 token recognition error at: '#'"], "parseProg's errors");
 }
 
-// differences pins how the antlr flavor matches ANTLR's runtime, and a
-// documented difference (DESIGN.md, the TypeScript antlr flavor): the parser
-// reads the token stream to EOF before it parses, then leaves it holding
-// what ANTLR's parse reads, and an exception of the token source comes where
-// ANTLR's parse would meet it; the lexer counts lines itself, so an
-// interpreter put in its _interp is not called.
+// differences pins how the antlr flavor matches ANTLR's runtime (DESIGN.md,
+// the TypeScript antlr flavor): the parser reads the token stream to EOF
+// before it parses, then leaves it holding what ANTLR's parse reads, and an
+// exception of the token source comes where ANTLR's parse would meet it;
+// the lexer counts lines through a simulator put in its _interp, as ANTLR's
+// does.
 function differences(): void {
   // stat() stops after "x = 1;". Both streams then hold the tokens through
   // the one after the statement, y.
@@ -160,8 +160,8 @@ function differences(): void {
     same([thrown(() => parser.prog()), errors.length], ["token limit 3", 0], name + " prog()");
   }
 
-  // An interpreter that counts a lone CR as a line break: ANTLR's lexer
-  // calls its consume, galop's does not.
+  // An interpreter that counts a lone CR as a line break: both lexers count
+  // lines through its consume.
   class CrLines extends LexerATNSimulator {
     consume(input: CharStream): void {
       const self = this as unknown as { line: number; column: number };
@@ -183,7 +183,7 @@ function differences(): void {
     return lexer.getAllTokens()[1].line;
   };
   same(secondLine(new CalcLexer(CharStreams.fromString("x\ry"))), 2, "ANTLR's lexer with CrLines");
-  same(secondLine(new CalcGalopLexer(CharStreams.fromString("x\ry"))), 1, "galop's lexer with CrLines");
+  same(secondLine(new CalcGalopLexer(CharStreams.fromString("x\ry"))), 2, "galop's lexer with CrLines");
 }
 
 // Recording is a DefaultErrorStrategy subclass that records which of its
