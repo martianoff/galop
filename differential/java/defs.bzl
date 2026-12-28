@@ -495,7 +495,7 @@ def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
 # antlr-flavor classes, which name ANTLR's contexts, are compiled in.
 FLAVOR_PACKAGE = "antlrflavor"
 
-def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], api = None, deps = []):
+def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], api = None, deps = [], package = FLAVOR_PACKAGE):
     """Generates and compiles ANTLR's Java classes and galop's antlr flavor.
 
     <name>_flavor_antlr_lib: ANTLR 4.13.1's lexer, parser, listener and
@@ -516,9 +516,12 @@ def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], a
         grammar's name, grammar_name, or with lexer, grammar_name + "Parser".
       deps: what the classes need besides ANTLR's runtime: a lexer's
         superclass.
+      package: the classes' package; empty for a grammar whose @header
+        declares it.
     """
     grammars = [grammar] + ([lexer] if lexer else [])
     locations = " ".join(["$(location " + g + ")" for g in grammars])
+    pkg_flag = "-package " + package if package else ""
     if not api:
         api = grammar_name + "Parser" if lexer else grammar_name
     classes = [grammar_name + "Lexer.java", grammar_name + "Parser.java"] + [
@@ -532,13 +535,13 @@ def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], a
         cmd = """
             set -e
             out=$(RULEDIR)/{name}_flavor_antlr_out
-            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java -package {pkg} -visitor \
+            "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java {pkg} -visitor \
                 -Xexact-output-dir -o "$$out" {grammars}
             cp {files} $(RULEDIR)/{name}/flavor_antlr/
             rm -rf "$$out"
         """.format(
             name = name,
-            pkg = FLAVOR_PACKAGE,
+            pkg = pkg_flag,
             grammars = locations,
             files = " ".join(['"$$out"/' + c for c in classes]),
         ),
@@ -550,8 +553,8 @@ def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], a
         name = name + "_flavor_galop_java",
         srcs = ["//cmd/galop"] + grammars + imports,
         outs = [name + "/flavor_galop/" + c for c in galop_classes],
-        cmd = "$(location //cmd/galop) -Dlanguage=Java -Dflavor=antlr -package {pkg} -Xexact-output-dir -o $(RULEDIR)/{name}/flavor_galop {grammars}".format(
-            pkg = FLAVOR_PACKAGE,
+        cmd = "$(location //cmd/galop) -Dlanguage=Java -Dflavor=antlr {pkg} -Xexact-output-dir -o $(RULEDIR)/{name}/flavor_galop {grammars}".format(
+            pkg = pkg_flag,
             name = name,
             grammars = locations,
         ),

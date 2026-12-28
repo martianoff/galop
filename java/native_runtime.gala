@@ -582,7 +582,10 @@ val buffersTemplate = `
   // one set between parses (_BUFFERS), which a parse takes and gives back
   // once it has copied or read the nodes, so that a short parse allocates
   // none; a parse that finds them taken, or that grew them past
-  // _KEPT_NODES, uses its own.
+  // _KEPT_NODES, uses its own. Buffers that replace ones grown past
+  // _KEPT_NODES keep their sizes (nodes, kidCount), and the next parse of the
+  // thread makes its arrays that large at once instead of doubling them
+  // there again (see _takeBuffers).
   private static final class _Buffers {
     int[] kids = new int[64];
     final _Ints labs = new _Ints(16);
@@ -596,6 +599,15 @@ val buffersTemplate = `
     final _Ints tokenLabels = new _Ints(16);
     final _Ints calls = new _Ints(64);
     boolean taken;
+    int nodes;
+    int kidCount;
+  }
+
+  // _reserve makes a's array hold n numbers, keeping none of them.
+  private static void _reserve(_Ints a, int n) {
+    if (a.a.length < n) {
+      a.a = new int[n];
+    }
   }
 
   private static final int _KEPT_NODES = 1 << 16;
@@ -606,7 +618,10 @@ val buffersTemplate = `
   private static void _giveBack(_Buffers b) {
     if (b == _BUFFERS.get()) {
       if (b.kidList.a.length > _KEPT_NODES || b.rule.a.length > _KEPT_NODES) {
-        _BUFFERS.remove();
+        _Buffers fresh = new _Buffers();
+        fresh.nodes = Math.max(b.rule.n, b.calls.n);
+        fresh.kidCount = b.kidList.n;
+        _BUFFERS.set(fresh);
       } else {
         b.taken = false;
       }
@@ -621,6 +636,18 @@ val buffersTemplate = `
       return new _Buffers();
     }
     b.taken = true;
+    if (b.nodes > 0) {
+      int n = b.nodes + b.nodes / 8;
+      _reserve(b.rule, n);
+      _reserve(b.alt, n);
+      _reserve(b.start, n);
+      _reserve(b.stop, n);
+      _reserve(b.kidStart, n + 1);
+      _reserve(b.nodeLabel, n);
+      _reserve(b.calls, n);
+      _reserve(b.kidList, b.kidCount + b.kidCount / 8);
+      b.nodes = 0;
+    }
     b.labs.n = 0;
     b.rule.n = 0;
     b.alt.n = 0;

@@ -653,14 +653,16 @@ val antlrRuntimeTemplate = `
     // before is the token before the parse's first, the stop token of a
     // node that ends before it.
     final Token before;
-    ParserRuleContext[] contexts = new ParserRuleContext[64];
+    ParserRuleContext[] contexts;
     // matchedEOF is the parser's matchedEOF as the parse goes: once a rule
     // has matched EOF, exitRule makes EOF the stop token of each context it
     // ends.
     boolean matchedEOF;
 
-    _Fuse(@CLASS@ parser, Token[] antlr) {
+    // nodes is how many nodes the parse's buffers have room for.
+    _Fuse(@CLASS@ parser, Token[] antlr, int nodes) {
       p = parser;
+      contexts = new ParserRuleContext[Math.max(64, nodes)];
       this.antlr = antlr;
       before = parser.getInputStream().LT(-1);
       matchedEOF = parser.matchedEOF;
@@ -808,6 +810,13 @@ val antlrRuntimeTemplate = `
     // iteration that an error ended, its number of children then; -1 for
     // other nodes. It is null for a tree without such nodes.
     final int[] iterating;
+    // direct says the build moves the token stream and sets the start and
+    // stop tokens itself, where nothing can tell (see _galopParse): at is
+    // the index in ts.antlr of the current token, and before the token
+    // before the parse's first.
+    boolean direct;
+    int at;
+    Token before;
 
     _Build(@CLASS@ parser, int[] starts, Tree tree, List<_Event> events, int[] calls, int[] excStates, int[] excNotes,
         BitSet inline) {
@@ -843,6 +852,11 @@ val antlrRuntimeTemplate = `
       for (int i = 0; i < open.length; i += 4) {
         iterating[open[i]] = open[i + 1];
       }
+    }
+
+    // back is LT(-1): the last token consumed, or the one before the parse.
+    Token back() {
+      return at > 0 ? ts.antlr[at - 1] : before;
     }
 
     int call(int node) {
@@ -946,7 +960,7 @@ val antlrRuntimeTemplate = `
       TokenStream input = p.getInputStream();
       for (int j = first; j < count; j++) {
         if (j == loop) {
-          p.getContext().stop = input.LT(-1);
+          p.getContext().stop = direct ? back() : input.LT(-1);
         }
         flush(node, j, 0);
         int k = tree.kidList[base + j];
@@ -963,9 +977,16 @@ val antlrRuntimeTemplate = `
         if (i < n) {
           // Parser.consume: the stream moves on, reading the next token,
           // before the node is added and the listeners hear of it.
-          Token o = p.getCurrentToken();
+          Token o = direct ? ts.antlr[at] : p.getCurrentToken();
           if (o.getType() != EOF) {
-            input.consume();
+            if (direct) {
+              // consume moves the stream to the next token of its channel:
+              // the next in ts.antlr.
+              at++;
+              input.seek(ts.antlr[at].getTokenIndex());
+            } else {
+              input.consume();
+            }
             flush(node, j, 1);
           } else if (!tree.errorKids.get(base + j) && !inline.get(i)) {
             // Parser.match, or the generated code of a set match, has
@@ -1002,7 +1023,7 @@ val antlrRuntimeTemplate = `
         }
       }
       if (loop == count) {
-        p.getContext().stop = input.LT(-1);
+        p.getContext().stop = direct ? back() : input.LT(-1);
       }
       if (labs != null) {
         // Labels of tokens that are not children: the token a set match
@@ -1032,7 +1053,20 @@ val antlrRuntimeTemplate = `
         return buildRecursive(node, rule);
       }
       ParserRuleContext ctx = _newContext(rule, p.getContext(), p.getState());
-      p.enterRule(ctx, starts[rule], rule);
+      if (direct) {
+        // Parser.enterRule, with LT(1) the current token.
+        p.setState(starts[rule]);
+        p._ctx = ctx;
+        ctx.start = ts.antlr[at];
+        if (p._buildParseTrees && ctx.parent != null) {
+          ((ParserRuleContext) ctx.parent).addChild(ctx);
+        }
+        if (p._parseListeners != null) {
+          p.triggerEnterRuleEvent();
+        }
+      } else {
+        p.enterRule(ctx, starts[rule], rule);
+      }
       int alt = tree.alt[node];
       if (alt != 0) {
         ctx = _newAltContext(rule, alt, ctx);
@@ -1049,7 +1083,19 @@ val antlrRuntimeTemplate = `
       kids(node, 0, -1);
       end(node);
       setException(node, ctx);
-      p.exitRule();
+      if (direct) {
+        // Parser.exitRule, with LT(1) the current token and LT(-1) the last
+        // consumed.
+        ParserRuleContext c = p._ctx;
+        c.stop = p.matchedEOF ? ts.antlr[at] : back();
+        if (p._parseListeners != null) {
+          p.triggerExitRuleEvent();
+        }
+        p.setState(c.invokingState);
+        p._ctx = (ParserRuleContext) c.parent;
+      } else {
+        p.exitRule();
+      }
       return ctx;
     }
 
@@ -1450,6 +1496,16 @@ val antlrRuntimeTemplate = `
       }
     }
     _Build b = new _Build(parser, starts, tree, events, calls, excStates, excNotes, inline);
+    // A valid parse with a parser that builds the tree with the runtime's
+    // own methods, on one of the runtime's own streams, filled: the build
+    // knows the tokens consume, LT(1) and LT(-1) give, and moves the stream
+    // with seek, which does not walk the off-channel tokens.
+    Class<?> streamClass = parser.getInputStream().getClass();
+    if (events.isEmpty() && _DIRECT.get(parser.getClass())
+        && (streamClass == CommonTokenStream.class || streamClass == BufferedTokenStream.class)) {
+      b.direct = true;
+      b.before = parser.getInputStream().LT(-1);
+    }
     b.flush(-1, 0, 0);
     ParserRuleContext ctx = b.build(root);
     b.finish();

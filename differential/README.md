@@ -49,6 +49,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `antlr4rust/` | antlr4rust's parsers of `FilterQuery.g4` and `gala.g4` (its fork of ANTLR 4.8's tool, fetched from its GitHub release, and the `antlr-rust` crates, pinned by `Cargo.lock`): `agree_test`, their trees against galop's Rust parsers' on SigNoz's expressions and the GALA corpus; the `bench` and `dump` programs `vs_antlr4rust` runs; `rename`, which renames rules named like Rust keywords in the copy of a grammar the tool is given (see [DESIGN.md](../docs/DESIGN.md#against-antlr4rust)) |
 | `signoz/` | SigNoz's filter expressions (`exprs.json`, below), the TypeScript benchmark's input for `FilterQuery.g4` |
 | `quint/` | Quint's grammar and every Quint specification in its repository (below), `plain/Quint.g4`, the grammar with its code stripped out at build time, and `quintError.js`, a stand-in for the module the grammar's `@header` imports: the TypeScript differential tests' and performance gate's `quint` inputs |
+| `graphql/` | graphql-java's grammar and four of its test documents (below), and a stand-in for the exception its lexer code throws: the Java performance gate's `graphql` inputs |
 | `cmd/treedump` | Print each file's tree (ANTLR's `ToStringTree`) |
 | `cmd/difftest` | Compare two parsers over a corpus; exit 1 on any mismatch |
 | `cmd/bench` | Lexer and parser timings, warm and in a fresh process |
@@ -276,6 +277,23 @@ with code to ANTLR's parser, so for the tests of both flavors
 `//differential/quint:quint_plain` strips the code out at build time
 (`strip_code.mjs`), keeping Quint's rules and alternatives. To refresh the
 files, copy them again from a newer Quint.
+
+## graphql-java's grammar and documents
+
+[`graphql/Graphql.g4`](graphql/Graphql.g4) and the three grammars it imports,
+and four documents under [`graphql/docs/`](graphql/docs), are verbatim
+copies from [graphql-java/graphql-java](https://github.com/graphql-java/graphql-java)
+(`src/main/antlr/*.g4` and four files of `src/test/resources`, `master` at
+`be9c6b5a`, MIT; see [`graphql/NOTICE.md`](graphql/NOTICE.md)). The grammar's
+`@header` declares the package `graphql.parser.antlr`, and its lexer's
+predicates run Java code that throws graphql-java's
+`NumericLiteralTooLongException`, for which
+[`graphql/NumericLiteralTooLongException.java`](graphql/NumericLiteralTooLongException.java)
+stands in, written for these tests, not copied. The Java perf gate times the
+antlr flavor's lexer and parser of it on the documents (`graphql`,
+`antlrflavor-graphql`), and the parser with a parse listener on it, as
+graphql-java always parses (`antlrflavor-graphql-listener`). To refresh the
+files, copy them again from a newer graphql-java.
 
 ## Plugging in a parser
 
