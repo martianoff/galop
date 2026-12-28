@@ -3379,7 +3379,9 @@ flowchart LR
   the stream is read on (`fill()` after the exception). So the bail cuts the
   filled stream back to that token, and the lexer hands out the rest again
   as the stream reads on, reporting each later error as it hands out the
-  token it was made at.
+  token it was made at. The stream's position is where ANTLR's parse left
+  it: a failed prediction back at the decision's first token, otherwise at
+  the token that failed.
 - **`parse_<rule>()`**, the first-error entry, as the Go antlr flavor's
   `Parse<Rule>()`: the lexer's errors go to its error listeners first, all
   of them, as the stream fills; then the first pass. On a syntax error the
@@ -3429,8 +3431,8 @@ exception with its offending state and expected tokens, offending token, and
 the parser's state and expected tokens), every context (class, start and stop
 tokens, invoking state, exception, labels, children, error nodes and made-up
 tokens), the stream's position and the number of syntax errors; and with
-`BailErrorStrategy`, the errors and the exception, then the lexer's errors
-and the stream's size after filling the stream. It first checks every
+`BailErrorStrategy`, the errors and the exception, the stream's position,
+then the lexer's errors and the stream's size after filling the stream. It first checks every
 state the walk can be at against ANTLR's ATN.
 
 The parser module names no ANTLR version: it subclasses the parser of
