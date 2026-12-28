@@ -452,3 +452,106 @@ java_test(
         "@antlr4_runtime//jar",
     ],
 )
+
+# Header.g4's classes, whose package is the one its @header declares, with no
+# -package option: galop's native classes, with the typed API's listener and
+# visitor; galop's antlr flavor, with ANTLR's lexer, parser, listener and
+# visitor, whose contexts it returns. header_galop_java checks that each of
+# galop's classes starts in that package, and the tests compile and parse
+# with them.
+genrule(
+    name = "header_galop_java",
+    srcs = [
+        "//cmd/galop",
+        "Header.g4",
+    ],
+    outs = [
+        "header/galop/HeaderLexer.java",
+        "header/galop/HeaderParser.java",
+        "header/galop_antlr/HeaderGalopLexer.java",
+        "header/galop_antlr/HeaderGalopParser.java",
+    ],
+    cmd = """
+        set -e
+        $(location //cmd/galop) -Dlanguage=Java -listener -visitor -Xexact-output-dir -o $(RULEDIR)/header/galop $(location Header.g4)
+        $(location //cmd/galop) -Dlanguage=Java -Dflavor=antlr -Xexact-output-dir -o $(RULEDIR)/header/galop_antlr $(location Header.g4)
+        for f in $(OUTS); do
+            sed -n 2p "$$f" | grep -qx ' package galopheader; ' || { echo "$$f: no @header on line 2" >&2; exit 1; }
+        done
+    """,
+)
+
+genrule(
+    name = "header_antlr_java",
+    srcs = ["Header.g4"],
+    outs = ["header/antlr/" + c + ".java" for c in [
+        "HeaderLexer",
+        "HeaderParser",
+        "HeaderListener",
+        "HeaderBaseListener",
+        "HeaderVisitor",
+        "HeaderBaseVisitor",
+    ]],
+    cmd = """
+        set -e
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Java -visitor -Xexact-output-dir -o $(RULEDIR)/header/antlr $(location Header.g4)
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+java_library(
+    name = "header_galop_lib",
+    srcs = [
+        "header/galop/HeaderLexer.java",
+        "header/galop/HeaderParser.java",
+    ],
+    javacopts = [
+        "-Xlint:all",
+        "-Werror",
+    ],
+)
+
+java_library(
+    name = "header_antlr_lib",
+    srcs = [":header_antlr_java"],
+    deps = ["@antlr4_runtime//jar"],
+)
+
+java_library(
+    name = "header_galop_antlr_lib",
+    srcs = [
+        "header/galop_antlr/HeaderGalopLexer.java",
+        "header/galop_antlr/HeaderGalopParser.java",
+    ],
+    javacopts = [
+        "-Xlint:all",
+        "-Werror",
+    ],
+    deps = [
+        ":header_antlr_lib",
+        "@antlr4_runtime//jar",
+    ],
+)
+
+java_test(
+    name = "header_test",
+    size = "small",
+    srcs = ["HeaderNativeTest.java"],
+    main_class = "galopdiff.HeaderNativeTest",
+    use_testrunner = False,
+    deps = [":header_galop_lib"],
+)
+
+java_test(
+    name = "header_antlr_test",
+    size = "small",
+    srcs = ["HeaderAntlrTest.java"],
+    main_class = "galopdiff.HeaderAntlrTest",
+    use_testrunner = False,
+    deps = [
+        ":header_antlr_lib",
+        ":header_galop_antlr_lib",
+        "@antlr4_runtime//jar",
+    ],
+)

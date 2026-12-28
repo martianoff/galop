@@ -2024,8 +2024,10 @@ types, `final` and annotations checked galop against ANTLR and javac on
 1,480 rules, each with a callee that names its arguments bare. **Differences from ANTLR:**
 
 - The parser class names the lexer class (`ExprLexer.Tokens`), so the two
-  must be in one package: `-package` puts both there, where a `package` in
-  the `@header` alone, which ANTLR's parser compiles with, does not.
+  must be in one package: `-package` puts both there, and so does a
+  `package` in a combined grammar's unscoped `@header`, but not one in
+  `@parser::header` alone, nor different packages in the `@header`s of a
+  parser grammar and its lexer grammar, which ANTLR's parser compiles with.
 - `RuleContext.toString()` is ANTLR's (`[12 4]`), but the contexts have no
   `toStringTree`.
 - A set or wildcard with a list label is appended directly, so its
@@ -2050,6 +2052,66 @@ types, `final` and annotations checked galop against ANTLR and javac on
 code in Java: the trace, every context with its class, tokens, invoking
 state, exception, attributes and labels, and every error, on its programs
 and 3,000 mutants, and `parse<Rule>`'s first error with the trace up to it.
+
+### Named actions in parsers
+
+Where ANTLR 4.13.1 puts a grammar's named actions, run with
+`-listener -visitor` for its Java, Go, Python3 and TypeScript targets:
+
+| Grammar | Action | Lexer file | Parser file | Listener and visitor files |
+|---------|--------|------------|-------------|----------------------------|
+| combined | `@header`, `@members` | header and members | header and members | the `@header` |
+| combined | `@parser::header`, `@parser::members` | neither | header and members | neither |
+| combined | `@lexer::header`, `@lexer::members` | header and members | neither | neither |
+| lexer | `@header`, `@members` or `@lexer::...` | header and members | (no file) | (no file) |
+| parser | `@header`, `@members` or `@parser::...` | (no file) | header and members | the unscoped `@header` |
+
+A combined grammar's lexer gets its unscoped and `@lexer::` actions alike,
+so an unscoped action and its `@lexer::` form in one combined grammar are
+error 94 (redefinition of the lexer's action). The `@header` goes after the
+package line and before the imports in Java, after the imports in Go,
+Python and TypeScript; the `@members` go into the class (Java, Python,
+TypeScript) or at the top level of the file (Go). Only an unscoped
+`@header` reaches the listener and visitor files, never `@parser::header`:
+Java's `Listener`, `BaseListener`, `Visitor` and `BaseVisitor`, Python's
+and TypeScript's `Listener` and `Visitor`, and Go's `visitor` file alone.
+
+galop's lexers place them as ANTLR's do, in every target and flavor (see
+[Actions and predicates in lexer rules](#actions-and-predicates-in-lexer-rules)).
+Its parsers differ where they do not stand for ANTLR's parser file, or have
+no class the code could live in:
+
+- **Java, both flavors.** The parser class has the `@header` (unscoped or
+  `@parser::`) after its package line, as ANTLR's: a `package` declared
+  there, with no `-package` option, is the parser's package, as it is the
+  lexer's (graphql-java's grammars are written so). The native flavor's
+  typed API, its listener and visitor included, is nested in that class.
+- **Native flavors, a grammar with code in its parser rules.** The parser
+  has the `@header` and the `@members`, where ANTLR's parser has them (see
+  [Code in parser rules](#code-in-parser-rules)); its listener and visitor
+  are in the same file.
+- **Native flavors, a grammar without code in its parser rules.** The
+  `@members` are left out, in every target, and the `@header` too, but in
+  Java: they are code for ANTLR's parser class, which these parsers do not
+  have (Java's is a class of static methods), and no code of the grammar
+  calls them. A Go `@header` holds the imports the `@members` use, which
+  Go rejects once the members are gone, and a Python or TypeScript one may
+  name the `antlr4` runtime, which those modules do not load.
+- **antlr flavors.** Go's, Python's and TypeScript's parser files are
+  written next to ANTLR's own parser file, in its package or importing it,
+  and that file has the parser's named actions; galop's file has none.
+  Java's has the `@header` (above); its `@members` are left out of a
+  grammar without code in its parser rules, as the class extends the
+  runtime's `Parser`, not ANTLR's parser, which keeps them, and are
+  inherited from ANTLR's parser in a grammar with code, which the class
+  then extends.
+- **Listener and visitor files.** The native flavors have none (the typed
+  API is in the parser file), and the antlr flavors use ANTLR's.
+
+`targets`' `TestNamedActionPlacement` pins the files each named action goes
+to in every target and flavor, and `differential/java`'s `header_test` and
+`header_antlr_test` compile both Java flavors of a grammar whose `@header`
+declares the package, with no `-package` option, and parse with them.
 
 ### Semantic predicates
 
@@ -4202,8 +4264,9 @@ target](#parser-code-in-the-rust-target)), but for what a grammar with code
 in its parser rules names of ANTLR's runtime or leaves untyped, which is
 error 505 from `-check` too. In a grammar without code in its parser
 rules, the parser's named actions (`@members`, `@header`) are left out, as
-by the native Java and Go parsers: they hold code for ANTLR's parser class,
-which that parser does not have. A parser grammar needs the `tokenVocab`
+by the native Go, Python and TypeScript parsers: they hold code for ANTLR's
+parser class, which that parser does not have (see [Named actions in
+parsers](#named-actions-in-parsers)). A parser grammar needs the `tokenVocab`
 option, naming the lexer grammar whose module its parser reads (error 505
 otherwise), and names the parser module would declare twice are error 505
 (below).
@@ -4827,7 +4890,8 @@ runtime, as for the other native targets, since ANTLR has no Rust runtime:
   and untyped attributes are error 505 in a grammar with parser code ([Parser
   code in the Rust target](#parser-code-in-the-rust-target)). In a grammar
   without parser code, the parser's named actions are left out, as by the
-  other native parsers ([The Rust target](#the-rust-target)).
+  native Go, Python and TypeScript parsers ([Named actions in
+  parsers](#named-actions-in-parsers)).
 
 antlr4rust, the community's Rust target, departs from ANTLR in other ways,
 which galop does not share ([Against antlr4rust](#against-antlr4rust)).

@@ -16,6 +16,16 @@ lists every merged pull request.
   accepts this way, such as PMD's Swift grammar, now generate. The antlr
   flavor's Java, Python and TypeScript lexers of a combined grammar leave
   such a token out of their constants and names, as ANTLR's do.
+- **Fixed:** in both Java flavors, the parser class of a grammar without code
+  in its parser rules left out the grammar's `@header` (or
+  `@parser::header`), which the lexer class kept: a `package` declared
+  there, with no `-package` option, put the lexer in that package and the
+  parser in the default one, so javac rejected the classes (graphql-java's
+  grammars declare their package so). The parser class now has the
+  `@header` after its package line, as ANTLR's Java parser has it. Where
+  each target and flavor puts each named action, and where that differs
+  from ANTLR, is in
+  [Named actions in parsers](docs/DESIGN.md#named-actions-in-parsers).
 
 ## 1.0.0
 

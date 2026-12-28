@@ -1,0 +1,94 @@
+package targets
+
+import (
+    "errors"
+    "regexp"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+)
+
+// actionGrammars are combined grammars with each kind of named action, its
+// body a comment that names it (`/*PH*/` for @parser::header): U and S have
+// no code in their parser rules, V and W have an (empty) action.
+val actionGrammars = HashMapOf(
+    ("U.g4", "grammar U;\n@header {/*H*/}\n@members {/*M*/}\ns : ID EOF ;\nID : [a-z]+ ;\n"),
+    ("S.g4", "grammar S;\n@parser::header {/*PH*/}\n@lexer::header {/*LH*/}\n@parser::members {/*PM*/}\n@lexer::members {/*LM*/}\ns : ID EOF ;\nID : [a-z]+ ;\n"),
+    ("V.g4", "grammar V;\n@header {/*H*/}\n@members {/*M*/}\ns : ID {} EOF ;\nID : [a-z]+ ;\n"),
+    ("W.g4", "grammar W;\n@parser::header {/*PH*/}\n@lexer::header {/*LH*/}\n@parser::members {/*PM*/}\n@lexer::members {/*LM*/}\ns : ID {} EOF ;\nID : [a-z]+ ;\n"),
+)
+
+// actionMarker matches the comment of a named action.
+val actionMarker = regexp.MustCompile(`/\*[A-Z]+\*/`)
+
+// actionPlacement is, for each file galop writes for actionGrammars with
+// the -D options args, the file's name and the named actions in it, in
+// order, a line per file in the order of the names.
+func actionPlacement(args Array[string]) string {
+    val read = (p string) => actionGrammars.Get(p) match {
+        case Some(text) => Success(text)
+        case None() => Failure[string](errors.New("no such file"))
+    }
+    val (_, files) = generate(read, args.AppendAll(ArrayOf("-o", "out", "U.g4", "S.g4", "V.g4", "W.g4")))
+    files.Keys().Sorted().Map((name) =>
+        name + ":" + ArrayFromSlice(actionMarker.FindAllString(files.Get(name).GetOrElse(""), -1)).Map((m) => " " + m).MkString("")
+    ).MkString("\n")
+}
+
+// placementCases are the files of actionPlacement for each target and
+// flavor galop ships, by configurationOf's name. ANTLR 4.13.1 gives the
+// lexer @lexer::header and @lexer::members and the unscoped @header and
+// @members, and the parser @parser::header and @parser::members and the
+// unscoped ones too, in its Java, Go, Python3 and TypeScript targets; so do
+// galop's lexers of both flavors. The parsers differ from ANTLR's as
+// docs/DESIGN.md says ("Named actions in parsers"): a parser of a grammar
+// with code in its parser rules has both (but Java's antlr flavor, whose
+// class then extends ANTLR's parser, which has the members), a Java parser
+// has the @header in either case (it may hold the class's package), and
+// the antlr flavors' Go, Python and TypeScript parsers have neither: they
+// are written alongside ANTLR's parser, which has them.
+val placementCases = HashMapOf(
+    ("Java native", ArrayOf(
+        "SLexer.java: /*LH*/ /*LM*/", "SParser.java: /*PH*/", "ULexer.java: /*H*/ /*M*/", "UParser.java: /*H*/",
+        "VLexer.java: /*H*/ /*M*/", "VParser.java: /*H*/ /*M*/", "WLexer.java: /*LH*/ /*LM*/", "WParser.java: /*PH*/ /*PM*/",
+    )),
+    ("Java antlr", ArrayOf(
+        "SGalopLexer.java: /*LH*/ /*LM*/", "SGalopParser.java: /*PH*/", "UGalopLexer.java: /*H*/ /*M*/", "UGalopParser.java: /*H*/",
+        "VGalopLexer.java: /*H*/ /*M*/", "VGalopParser.java: /*H*/", "WGalopLexer.java: /*LH*/ /*LM*/", "WGalopParser.java: /*PH*/",
+    )),
+    ("Go native", ArrayOf(
+        "s_lexer.go: /*LH*/ /*LM*/", "s_parser.go:", "u_lexer.go: /*H*/ /*M*/", "u_parser.go:",
+        "v_lexer.go: /*H*/ /*M*/", "v_parser.go: /*H*/ /*M*/", "w_lexer.go: /*LH*/ /*LM*/", "w_parser.go: /*PH*/ /*PM*/",
+    )),
+    ("Go antlr", ArrayOf(
+        "s_galop_lexer.go: /*LH*/ /*LM*/", "s_galop_parser.go:", "u_galop_lexer.go: /*H*/ /*M*/", "u_galop_parser.go:",
+        "v_galop_lexer.go: /*H*/ /*M*/", "v_galop_parser.go:", "w_galop_lexer.go: /*LH*/ /*LM*/", "w_galop_parser.go:",
+    )),
+    ("Python3 native", ArrayOf(
+        "s_lexer.py: /*LH*/ /*LM*/", "s_parser.py:", "u_lexer.py: /*H*/ /*M*/", "u_parser.py:",
+        "v_lexer.py: /*H*/ /*M*/", "v_parser.py: /*H*/ /*M*/", "w_lexer.py: /*LH*/ /*LM*/", "w_parser.py: /*PH*/ /*PM*/",
+    )),
+    ("Python3 antlr", ArrayOf(
+        "SGalopLexer.py: /*LH*/ /*LM*/", "SGalopParser.py:", "UGalopLexer.py: /*H*/ /*M*/", "UGalopParser.py:",
+        "VGalopLexer.py: /*H*/ /*M*/", "VGalopParser.py:", "WGalopLexer.py: /*LH*/ /*LM*/", "WGalopParser.py:",
+    )),
+    ("TypeScript native", ArrayOf(
+        "s_lexer.ts: /*LH*/ /*LM*/", "s_parser.ts:", "u_lexer.ts: /*H*/ /*M*/", "u_parser.ts:",
+        "v_lexer.ts: /*H*/ /*M*/", "v_parser.ts: /*H*/ /*M*/", "w_lexer.ts: /*LH*/ /*LM*/", "w_parser.ts: /*PH*/ /*PM*/",
+    )),
+    ("TypeScript antlr", ArrayOf(
+        "SGalopLexer.ts: /*LH*/ /*LM*/", "SGalopParser.ts:", "UGalopLexer.ts: /*H*/ /*M*/", "UGalopParser.ts:",
+        "VGalopLexer.ts: /*H*/ /*M*/", "VGalopParser.ts:", "WGalopLexer.ts: /*LH*/ /*LM*/", "WGalopParser.ts:",
+    )),
+    ("Rust native", ArrayOf(
+        "s_lexer.rs: /*LH*/ /*LM*/", "s_parser.rs:", "u_lexer.rs: /*H*/ /*M*/", "u_parser.rs:",
+        "v_lexer.rs: /*H*/ /*M*/", "v_parser.rs: /*H*/ /*M*/", "w_lexer.rs: /*LH*/ /*LM*/", "w_parser.rs: /*PH*/ /*PM*/",
+    )),
+)
+
+// TestNamedActionPlacement pins the files each named action of a combined
+// grammar goes to, in every target and flavor (see placementCases).
+func TestNamedActionPlacement(t T) T = configurations().FoldLeft(t, (acc, args) => {
+    val name = configurationOf(args)
+    Eq(acc, name + "\n" + actionPlacement(args), name + "\n" + placementCases.Get(name).Map(_.MkString("\n")).GetOrElse("no case"))
+})
