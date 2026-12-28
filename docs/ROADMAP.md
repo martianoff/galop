@@ -300,12 +300,11 @@ CHANGELOG.md says how. 1.0 is reached when all of these hold:
   visitors, tokens and error values. So are the CLI's flags and the Bazel rule's
   attributes. The reference is [docs/api](api/README.md); `//targets:targets_test`
   checks it against what galop generates and accepts, and an API test per target
-  calls it. Open: the differences between targets that
-  [STABILITY.md](STABILITY.md#open-questions) lists, to settle before 1.0.
+  calls it. The differences between targets were settled before 1.0, as
+  [STABILITY.md](STABILITY.md#settled-before-10) records.
 - **A stability policy.** From 1.0, those change incompatibly only in a major release.
   A difference from ANTLR's meaning of a grammar is a bug, unless it is documented
-  and tested, as it is today. The draft is [STABILITY.md](STABILITY.md), pending the
-  maintainer's approval.
+  and tested, as it is today. The policy is [STABILITY.md](STABILITY.md).
 
 C++ and C# come after 1.0.
 

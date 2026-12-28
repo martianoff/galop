@@ -1,13 +1,12 @@
 # Stability policy
 
-> **Draft — pending maintainer approval.** This is the policy galop proposes to
-> follow from 1.0, the last item of the [roadmap's 1.0 list](ROADMAP.md#10). Until it
-> is approved and 1.0 is released, galop stays pre-1.0: a minor release may change
-> the generated API or the command line, and [CHANGELOG.md](../CHANGELOG.md) says
-> how. The [open questions](#open-questions) at the end are to be settled first.
+> **Applies from 1.0.0.** Until 1.0.0 is released, galop is pre-1.0: a minor
+> release may change the generated API or the command line, and
+> [CHANGELOG.md](../CHANGELOG.md) says how. The questions settled before 1.0 are
+> listed [at the end](#settled-before-10).
 
-What changes with this policy: today any release may change what galop promises;
-from 1.0, the parts listed under [Stable](#stable) change incompatibly only in a
+What changes with this policy: before 1.0 any release may change what galop
+promises; from 1.0, the parts listed under [Stable](#stable) change incompatibly only in a
 major release, after a deprecation. Nothing changes in how galop reads a grammar:
 ANTLR's meaning stays the specification.
 
@@ -51,8 +50,8 @@ reported as other clashes are, with the name galop picks instead.
 ## Not stable
 
 - **The generated code's internals**: what each page of docs/api lists under "Not
-  part of the API" (in Go, the `<Grammar>Galop...` tables and helpers; in Python and
-  TypeScript, names starting with `_`; in Rust, private items and names starting
+  part of the API" (in Go, unexported names such as the `<grammar>Galop...` tables and
+  helpers; in Python and TypeScript, names starting with `_`; in Rust, private items and names starting
   with `galop`), the layout of the tree's storage, the parse tables, and the
   text of the generated files beyond the documented declarations.
 - **Performance**: the speed, memory and generation time the README and the
@@ -88,13 +87,15 @@ Raising a floor is a breaking change, made in a major release, except when the
 floor's own maintainers have stopped supporting it (then a minor release, announced
 under **Changed**).
 
-| Target | Floor | Where it comes from |
+| Target | Floor | Checked in CI |
 |---|---|---|
-| Rust | 1.70, edition 2021 | the README; CI builds the generated crates with Rust 1.70 (`rust-msrv.sh`) |
-| Python | 3.10 | the README; the antlr flavor needs `antlr4-python3-runtime` 4.7.2 or later, which CI tests |
-| Java | 11 | the README (`javac -Xlint:all -Werror` for Java 11 and later); the antlr flavor needs ANTLR's 4.13 Java runtime |
-| Go | not stated yet | the antlr flavor needs `antlr4-go/antlr/v4` 4.13 |
-| TypeScript | not stated yet | `tsc --strict`; the antlr flavor needs the `antlr4` npm package 4.13 |
+| Go | 1.21; the antlr flavor needs `antlr4-go/antlr/v4` 4.13.0 or later (4.13.1 itself needs Go 1.22) | yes (`go-floor.sh`) |
+| TypeScript | Node.js 22 and TypeScript 5.0, `--strict`, `--target ES2022`; the antlr flavor needs the `antlr4` npm package 4.13 | yes, the native flavor (`typescript-floor.sh`) |
+| Java | 11; the antlr flavor needs ANTLR's 4.13 Java runtime | yes, `javac --release 11` and the API test on Java 11 (`java-floor.sh`) |
+| Rust | 1.70, edition 2021 | yes (`rust-msrv.sh`) |
+| Python | 3.10; the antlr flavor needs `antlr4-python3-runtime` 4.7.2 or later | the runtime floor only; the tests run on Python 3.12 |
+
+[api/README.md](api/README.md#toolchain-floors) says what each check builds and runs.
 
 The floor of galop itself, the tool, is whatever its release binaries need: it
 is a program, not a library, so building it from source is not covered.
@@ -113,54 +114,46 @@ A difference from ANTLR is one of:
 - **A documented difference**, described in [DESIGN.md](DESIGN.md) where the
   feature is (for the Rust target, in
   [one list](DESIGN.md#where-the-rust-target-differs-from-antlr)) and covered by a
-  test. It is part of the stable API: changing it is a breaking change, unless
+  test. The differences in `-check`'s diagnostics are in
+  [one list](DESIGN.md#known-differences-from-antlrs-diagnostics). It is part of
+  the stable API: changing it is a breaking change, unless
   the change makes galop do what ANTLR does.
 
 When a newer ANTLR release changes what a grammar means, galop moves the
 specification to that release in a minor release, announced in CHANGELOG.md, with
 the differential tests run against it.
 
-## Open questions
+## Settled before 1.0
 
-To settle before this policy is approved and 1.0 is released:
-
-- **The Go and TypeScript floors.** Neither is stated. The Go native flavor's code
-  uses the `min`/`max` builtins, so it needs Go 1.21 today (it builds with
-  `go 1.21` in `go.mod`, not with `go 1.20`), but CI does not check that. The
-  TypeScript tests use Node.js 22 and TypeScript 5.9 with `--target ES2022`; no
-  older version is tested. Each needs a floor and a CI job that holds it, as Rust
-  has.
-- **Java 11 is not checked in CI.** The tests compile with JDK 17 and do not pass
-  `--release 11`.
-- **Differences between targets.** The targets mirror each other, but differ in
-  ways 1.0 would freeze. Each is a choice to confirm or change before 1.0:
-  - *A recovering parse's result*: a pair in Go (`(node, errors)`) and Python, a
-    tuple type in TypeScript (`[node, errors]`), a `Recovered<T>` in Java (`root`,
-    `errors`), a `Tree` with `syntax_errors()` in Rust.
-  - *Merging the lexer's errors with the parser's*: `merge_errors(tokens, root,
-    errors)` in Python and TypeScript, `mergeErrors(recovered)` in Java, none in
-    Go or Rust (Go programs read `ErrorAt`, Rust ones `LexError.token_index`).
-  - *Error fields*: `msg` in Go, Python, TypeScript and Java against `message` in
-    Rust; the recovery details (`node`, `kids`, `read`, `expected`, `start`,
-    `lexed`) are public in Python and TypeScript, partly in Go (no `start`,
-    `lexed`, kind) and Java (no `node`, `kids`, `expected`, `lexed`), and absent in
-    Rust, whose `kind` is an enum where the others have a number or nothing.
-  - *Entry inputs*: Python and TypeScript take tokens or a string, Java has an
-    overload for each, Rust takes a string with `_tokens` variants, Go takes only
-    tokens.
-  - *Lexer modes*: Python, TypeScript and Java take a starting mode and have a
-    constant per mode but none for the default mode; Rust has `mode::DEFAULT_MODE`;
-    Go has neither.
-  - *Token positions*: byte offsets in Go and Rust, code points in Python,
-    TypeScript and Java.
-  - *First-error entry points in the antlr flavor*: Go's parser has
-    `Parse<Rule>()` methods; Python's antlr-flavor module defines module-level
-    `parse_<rule>` functions and other unprefixed names (`lex`, `ParseError`,
-    `Tree`, `Node`) for its own use; TypeScript and Java have neither.
-  - *Go names*: the native flavor exports its internals under the `<Grammar>Galop`
-    prefix, which is also the antlr flavor's public parser type
-    (`<Grammar>GalopParser`); moving the internals out of the exported namespace
-    would leave the prefix to the antlr flavor.
-- **rules_gala.** The `galop_parser` rule lives in rules_gala, which versions on
-  its own. Its attributes are listed here as galop's promise, but a change to them
-  is a rules_gala release; the two need a shared policy.
+- **Toolchain floors.** Every target states one, and CI holds the Go, TypeScript,
+  Java and Rust floors (see [Toolchain floors](#toolchain-floors)).
+- **Differences between targets.** Where the targets differed, each was either
+  made the same or kept as the target's idiom:
+  - *Made the same:*
+    - *Merging the lexer's errors with the parser's* in ANTLR's order:
+      `<Grammar>MergeErrors` in Go, `merge_errors` in Python and TypeScript,
+      `mergeErrors` in Java, `Tree::merged_errors` in Rust.
+    - *Parsing a string*: every target has a string entry point (in Go,
+      `Parse<Rule>String` and `Parse<Rule>StringWithRecovery`).
+    - *Lexer modes*: every target takes a starting mode and has a constant for
+      each mode, the default mode included.
+    - *First-error entry points in the antlr flavor*: one per rule in every
+      target (`Parse<Rule>()` in Go, `parse_<rule>()` in Python,
+      `parse<Rule>()` in TypeScript and Java), also for grammars with code in
+      their parser rules. Python's antlr-flavor module exports only its parser
+      and its syntax error.
+    - *Go names*: the native flavor's internals are unexported, so the
+      `<Grammar>Galop` prefix belongs to the antlr flavor.
+  - *Kept as the target's idiom:*
+    - *A recovering parse's result*: a pair in Go and Python, a tuple type in
+      TypeScript, a `Recovered<T>` in Java, a `Tree` with `syntax_errors()` in Rust.
+    - *Error fields*: `message` in Rust, `msg` in the others; which recovery
+      details are public differs by target, as docs/api says.
+    - *Token positions*: byte offsets in Go and Rust, code points in Python,
+      TypeScript and Java, as each target's page says.
+- **rules_gala.** `galop_parser` generates Go and Rust (`language`), as of
+  rules_gala 0.7.0, which [api/bazel.md](api/bazel.md) documents. rules_gala
+  versions on its own: it changes a documented attribute incompatibly only in a
+  release whose version says so (a minor release while it is 0.x, a major one
+  after), and galop's docs move to such a release in a galop minor release.
+  Generating Python, TypeScript and Java with `galop_parser` would be an addition.

@@ -2,8 +2,7 @@
 
 What galop 1.0 promises to keep: the command line, the Bazel rules, and the
 API of the code it generates, per target and flavor.
-[STABILITY.md](../STABILITY.md) says what a promise means (a draft until the
-maintainer approves it); [DESIGN.md](../DESIGN.md) says what the generated
+[STABILITY.md](../STABILITY.md) says what a promise means; [DESIGN.md](../DESIGN.md) says what the generated
 code does. This reference names things and links to the design for their
 meaning, which is ANTLR 4's.
 

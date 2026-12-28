@@ -400,8 +400,8 @@ layout, the same message format.
 
 The [API reference](docs/api/README.md) lists the command line, the Bazel
 rules and the generated API of each target and flavor, as tests check them;
-[STABILITY.md](docs/STABILITY.md) is the draft of what 1.0 will promise about
-them.
+[STABILITY.md](docs/STABILITY.md) says what galop promises about them from
+1.0.
 
 ```sh
 galop -o gen -package parser Expr.g4      # generate Go code into gen/

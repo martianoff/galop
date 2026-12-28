@@ -5,6 +5,11 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Documentation:** the [stability policy](docs/STABILITY.md) is no longer a
+  draft: it is what galop promises from 1.0.0. Its open questions are settled,
+  and it records how: which differences between targets were made the same and
+  which stay each target's idiom, every target's toolchain floor, and how
+  rules_gala's `galop_parser` is versioned.
 - **Fixed:** in both Python flavors, a token named like a class or
   constant of the generated modules replaced it, or was replaced by it: a
   token `Node`, `Tree`, `Terminal` or `ParseError` broke the native parser,
