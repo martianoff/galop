@@ -63,6 +63,20 @@ lists every merged pull request.
   starting in any mode with a constant per mode, `CalcDefaultMode` for the
   default one and `CalcMode<NAME>` for the others. Generated doc comments
   cover every exported declaration.
+- **Added:** the Java `antlr` flavor's parser has a `parse<Rule>()` method
+  per rule, as the Go `antlr` flavor's `Parse<Rule>()`: it throws
+  `<base>GalopParser.SyntaxError`, ANTLR's first syntax error, instead of
+  reporting it and recovering, and tells the parser's error listeners
+  nothing. A grammar with code in its parser rules gets it too, taking the
+  rule's arguments. Rules `x` and `parseX` in one grammar are now rejected
+  in that flavor, as their methods would clash.
+- **Added:** the Java native lexer declares `DEFAULT_MODE` (0) next to its
+  other mode constants, for `lex(src, line, column, mode, stopAtError)`. A
+  token or channel named `DEFAULT_MODE` gets a trailing underscore.
+- **Docs:** the Java API reference says which positions are `String`
+  (UTF-16) indexes and which count code points, and that Java 11, the
+  floor, is not yet checked in CI.
+
 - **Added:** an API reference, [docs/api](docs/api/README.md): the command
   line (options, grammar options, languages and flavors, output, exit
   codes), rules_gala's Bazel rules, and the generated API of each target and

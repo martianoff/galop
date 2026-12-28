@@ -37,8 +37,8 @@ func antlrRecognizer(g g4.Grammar) string = g.Kind match {
 
 // antlrParserFile is the antlr flavor's parser class for a grammar with
 // parser rules; none otherwise. A grammar with code in its parser rules
-// (see parserCodeRules) gets a subclass of ANTLR's parser that adds
-// nothing, with the rules in its comment (see antlrFallback).
+// (see parserCodeRules) gets a subclass of ANTLR's parser that adds only
+// the parse<Rule> methods, with the rules in its comment (see antlrFallback).
 func antlrParserFile(in codegen.Input, opts codegen.Options) Array[codegen.OutputFile] = (in.Compiled.Parser, in.Analysis) match {
     case (Some(parser), Some(an)) => {
         val code = parserCodeRules(in.Grammar, in.Compiled) match {
@@ -54,7 +54,7 @@ func antlrParserFile(in codegen.Input, opts codegen.Options) Array[codegen.Outpu
                 analysis = an,
                 antlr = true,
             ), in.Grammar)
-            case rules => antlrFallback(in.Grammar, opts.Package, rules)
+            case rules => antlrFallback(in.Grammar, opts.Package, rules, in.Compiled.Rules.Map(_.Name))
         }
         ArrayOf(codegen.OutputFile(AntlrParserClass(in.Grammar) + ".java", code))
     }
@@ -74,7 +74,8 @@ func antlrParser(e penv, g g4.Grammar) string {
     val antlr = antlrRecognizer(g)
     val methods = e.rules.Map((r) => {
         val ctx = s"$antlr.${contextName(r.Name)}"
-        s"  public final $ctx ${lexgen.JavaAntlrName(r.Name)}() throws RecognitionException {\n    return ($ctx) _galopParse(this, ${r.Index});\n  }\n"
+        s"  public final $ctx ${lexgen.JavaAntlrName(r.Name)}() throws RecognitionException {\n    return ($ctx) _galopParse(this, ${r.Index});\n  }\n\n" +
+            firstErrorEntry(r.Name, ctx, "", "")
     }).MkString("\n")
     val tokens = ArrayTabulate(e.vocab.MaxType(), (k) => k + 1).Collect({
         case t if e.vocab.Names.Get(t) != "" => s"  public static final int ${lexgen.JavaAntlrName(e.vocab.Names.Get(t))} = $t;"
@@ -91,24 +92,102 @@ func antlrParser(e penv, g g4.Grammar) string {
         "@TOKENS@", tokens,
         "@RULES@", ruleConsts,
         "@METHODS@", methods,
-    ) + body + strings.ReplaceAll(antlrRuntimeTemplate, "@CLASS@", cls) + antlrTables(e, antlr) + "}\n")
+    ) + firstErrorTemplate + body + strings.ReplaceAll(antlrRuntimeTemplate, "@CLASS@", cls) + antlrTables(e, antlr) + "}\n")
 }
+
+// firstErrorEntry is rule's first-error entry method, parse<Rule>, which
+// returns ctx, its context class: the rule method run by _galopFirst (see
+// firstErrorTemplate). params are the rule's parameters, as the method
+// declares them, and args the names it passes them on with.
+func firstErrorEntry(rule string, ctx string, params string, args string) string =
+    s"  /**\n   * ${EntryName(rule)} parses the input as ${lexgen.JavaAntlrName(rule)}() does, but throws SyntaxError at\n" +
+        "   * the first syntax error ANTLR reports (see SyntaxError).\n   */\n" +
+        s"  public final $ctx ${EntryName(rule)}($params) {\n    return _galopFirst(() -> ${lexgen.JavaAntlrName(rule)}($args));\n  }\n"
+
+// firstErrorTemplate is SyntaxError, which the antlr flavor's parse<Rule>
+// methods throw, and _galopFirst, which runs them: both the class of a
+// grammar without code in its parser rules and antlrFallback's have them.
+val firstErrorTemplate = `
+  /**
+   * SyntaxError is the first syntax error ANTLR reports, which a
+   * parse&lt;Rule&gt; method throws in place of reporting it: the offending
+   * token, the line (from 1) and column (in code points, from 0) the error
+   * listeners get, and ANTLR's message, msg. getMessage() is ANTLR's
+   * "line L:C msg", and getCause() the RecognitionException ANTLR reports
+   * the error with, or null for none (extraneous and missing tokens).
+   */
+  public static final class SyntaxError extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    public final transient Token token;
+    public final int line;
+    public final int column;
+    public final String msg;
+
+    SyntaxError(Token token, int line, int column, String msg, RecognitionException cause) {
+      super("line " + line + ":" + column + " " + msg, cause);
+      this.token = token;
+      this.line = line;
+      this.column = column;
+      this.msg = msg;
+    }
+  }
+
+  // _galopFirst runs a rule method with an error listener in place of the
+  // parser's that throws SyntaxError at the first syntax error the parse
+  // reports; the parser's listeners are back after it. The lexer's errors go
+  // to the lexer's listeners as the parse reads the tokens.
+  private <T> T _galopFirst(java.util.function.Supplier<T> rule) {
+    List<? extends ANTLRErrorListener> listeners = new ArrayList<>(getErrorListeners());
+    ParserRuleContext outer = getContext();
+    removeErrorListeners();
+    addErrorListener(new BaseErrorListener() {
+      @Override
+      public void syntaxError(Recognizer<?, ?> r, Object offending, int line, int column, String msg, RecognitionException e) {
+        throw new SyntaxError((Token) offending, line, column, msg, e);
+      }
+    });
+    try {
+      return rule.get();
+    } catch (SyntaxError e) {
+      setContext(outer);
+      throw e;
+    } finally {
+      removeErrorListeners();
+      for (ANTLRErrorListener l : listeners) {
+        addErrorListener(l);
+      }
+    }
+  }
+`
 
 // contextName is the context class ANTLR names for a rule or labeled
 // alternative: `ExprContext` for `expr`.
 func contextName(name string) string = galastrings.S(name).Capitalize().ToString() + "Context"
 
-// antlrFallback is the antlr flavor's class for a grammar with code in its
-// parser rules: ANTLR's parser, unchanged, under the antlr flavor's name.
-// ANTLR's parser runs the code itself, on the runtime's contexts the code
-// and the flavor's callers expect.
-func antlrFallback(g g4.Grammar, pkg string, rules Array[string]) string =
-    s"// Generated by galop from ${g.Name}.g4. DO NOT EDIT.\n" + lexgen.JavaPackage(pkg) +
-        "import org.antlr.v4.runtime.TokenStream;\n\n" +
-        s"/**\n * ${AntlrParserClass(g)} is ${antlrRecognizer(g)}, unchanged: ANTLR's parser runs the code\n" +
+// antlrFallback is the antlr flavor's class for a grammar with code in the
+// parser rules named rules: ANTLR's parser, unchanged, under the antlr
+// flavor's name, with a parse<Rule> method for each of all, the parser's
+// rules, which takes the rule's arguments. ANTLR's parser runs the code
+// itself, on the runtime's contexts the code and the flavor's callers expect.
+func antlrFallback(g g4.Grammar, pkg string, rules Array[string], all Array[string]) string {
+    val antlr = antlrRecognizer(g)
+    val entries = all.Map((name) => {
+        val args = g.Rules.Find(_.Name == name).FlatMap(_.Args()).Map((a) => g4.ParseAttrDecls(a.Text)).GetOrElse(EmptyArray[g4.AttrDecl]())
+        firstErrorEntry(name, s"$antlr.${contextName(name)}",
+            args.Map((d) => s"${attrType(d)} ${d.Name}").MkString(", "), args.Map(_.Name).MkString(", "))
+    })
+    // The header and imports of ANTLR's parser, for the types of the rules'
+    // arguments.
+    s"// Generated by galop from ${g.Name}.g4. DO NOT EDIT.\n" + lexgen.JavaPackage(pkg) + namedActions(g, "header") +
+        "import org.antlr.v4.runtime.atn.*;\nimport org.antlr.v4.runtime.dfa.DFA;\nimport org.antlr.v4.runtime.*;\n" +
+        "import org.antlr.v4.runtime.misc.*;\nimport org.antlr.v4.runtime.tree.*;\nimport java.util.List;\nimport java.util.Iterator;\nimport java.util.ArrayList;\n\n" +
+        s"/**\n * ${AntlrParserClass(g)} is $antlr, unchanged but for its parse&lt;Rule&gt; methods: ANTLR's parser runs the code\n" +
         s" * (embedded actions, semantic predicates, rule arguments, return values,\n * locals, @init or @after) in the rules ${rules.MkString(", ")} of the ${g.Name} grammar.\n */\n" +
-        s"public class ${AntlrParserClass(g)} extends ${antlrRecognizer(g)} {\n" +
-        s"  public ${AntlrParserClass(g)}(TokenStream input) {\n    super(input);\n  }\n}\n"
+        s"public class ${AntlrParserClass(g)} extends $antlr {\n" +
+        s"  public ${AntlrParserClass(g)}(TokenStream input) {\n    super(input);\n  }\n\n" +
+        entries.MkString("\n") + firstErrorTemplate + "}\n"
+}
 
 // antlrTables renders what the build needs of each rule: its contexts, made
 // with the constructors of ANTLR's context classes (the rule's, then its

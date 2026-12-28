@@ -32,7 +32,7 @@ val javaNativeNames = ArrayOf(
     "EOF", "Token", "Tokens", "HiddenToken", "LexError", "LexerModeError", "lex", "tokenName",
     "LITERAL_NAMES", "SYMBOLIC_NAMES", "DEFAULT_CHANNEL", "HIDDEN_CHANNEL",
     "Node", "Tree", "Terminal", "ParseError", "NO_VIABLE_ALT", "INPUT_MISMATCH", "FAILED_PREDICATE",
-    "RULE_NAMES", "Recovered", "mergeErrors",
+    "RULE_NAMES", "Recovered", "mergeErrors", "DEFAULT_MODE",
 )
 
 // JavaReserved are Java's keywords and literals, and the contextual keywords
@@ -92,17 +92,19 @@ func EmitNativeJava(
         s"  public static final int ${tokenNames.Get(t - 1)} = $t;$lit"
     })
     val channelNames = channels.Map(NativeJavaName)
-    // The lexer modes but the first, numbered as ANTLR's lexer class declares them.
+    // The lexer modes but the first, numbered as ANTLR's lexer class declares them;
+    // the first is DEFAULT_MODE, as in ANTLR's Lexer.
     val modes = modeNames(d.Model).ZipWithIndex().Drop(1).Map((mi) => (NativeJavaName(mi.V1), mi.V2))
     val chans = ArrayOf("  public static final int DEFAULT_CHANNEL = 0;", "  public static final int HIDDEN_CHANNEL = 1;")
         .AppendAll(channelNames.ZipWithIndex().Map((ci) => s"  public static final int ${ci.V1} = ${ci.V2 + 2};"))
+    val modeConsts = ArrayOf("  public static final int DEFAULT_MODE = 0;")
         .AppendAll(modes.Map((mi) => s"  public static final int ${mi.V1} = ${mi.V2};"))
     val names = ArrayOf(
         JavaStrings("LITERAL_NAMES", literalNamesUTF16(vocab), "are the token types' literal names, by type, as ANTLR lists them."),
         JavaStrings("SYMBOLIC_NAMES", symbolicNames(vocab), "are the token types' symbolic names, by type, as ANTLR lists them."),
     ).MkString("\n")
     val code = d.Model.HasCode() || named.NonEmpty() || superClass.IsDefined()
-    val constants = tokenNames.AppendAll(channelNames).AppendAll(modes.Map(_.V1))
+    val constants = tokenNames.AppendAll(channelNames).Append("DEFAULT_MODE").AppendAll(modes.Map(_.V1))
     val codeFill = if (code) javaNativeCodeFill(d, grammar, className, combined, constants, named, superClass) else EmptyArray[string]()
     val pairs = ArrayOf(
         "@PACKAGE@", JavaPackage(pkg),
@@ -112,6 +114,7 @@ func EmitNativeJava(
         "@STATS@", dfaStats(d),
         "@TYPES@", types.MkString("\n"),
         "@CHANNELS@", chans.MkString("\n"),
+        "@MODES@", modeConsts.MkString("\n"),
         "@NAMES@", names,
         "@MAXTYPE@", strconv.Itoa(vocab.MaxType()),
         "@TABLES@", javaTables(d, code),
@@ -325,6 +328,10 @@ public final class @CLASS@ {
   // others hold off-channel tokens such as comments.
 @CHANNELS@
 
+  // Lexer modes, numbered as ANTLR numbers them: lex starts in DEFAULT_MODE,
+  // or in the mode it is given.
+@MODES@
+
 @NAMES@
   /**
    * tokenName is how ANTLR names token type t in messages: its literal, its
@@ -519,7 +526,7 @@ public final class @CLASS@ {
     }
   }
 
-  /** lex lexes src from line 1, column 0, in the first lexer mode. */
+  /** lex lexes src from line 1, column 0, in DEFAULT_MODE. */
   public static Tokens lex(String src) {
     return lex(src, 1, 0, 0, false);
   }
