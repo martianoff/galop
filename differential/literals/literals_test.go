@@ -33,6 +33,28 @@ func TestLiteralNamesMatchANTLR(t *testing.T) {
 	}
 }
 
+// TestLexerNamesMatchANTLR checks the antlr flavor's lexers' name lists
+// against those of ANTLR's Go lexers, as they are: a combined grammar's
+// lexer leaves out the token types only its parser defines (Only.g4), and
+// each list ends at its last name.
+func TestLexerNamesMatchANTLR(t *testing.T) {
+	lit, litWant := la.NewLitGalopLexer(nil), la.NewLitLexer(nil)
+	only, onlyWant := la.NewOnlyGalopLexer(nil), la.NewOnlyLexer(nil)
+	for _, c := range []struct {
+		what      string
+		got, want []string
+	}{
+		{"Lit literal names", lit.LiteralNames, litWant.LiteralNames},
+		{"Lit symbolic names", lit.SymbolicNames, litWant.SymbolicNames},
+		{"Only literal names", only.LiteralNames, onlyWant.LiteralNames},
+		{"Only symbolic names", only.SymbolicNames, onlyWant.SymbolicNames},
+	} {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s: galop %q, ANTLR %q", c.what, c.got, c.want)
+		}
+	}
+}
+
 // TestSyntaxErrorsMatchANTLR parses every sequence of up to three tokens:
 // the errors' "expecting" shows the literal names.
 func TestSyntaxErrorsMatchANTLR(t *testing.T) {
