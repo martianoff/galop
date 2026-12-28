@@ -15,7 +15,8 @@ that replaying cannot settle and to report a syntax error; grammars with
 embedded actions do not guess and predict as before, and so does the `antlr`
 flavor wherever more than one alternative is left, since a replay there would
 build ANTLR's tree objects again. It
-needs no grammar file at runtime and no deserialization.
+needs no grammar file at runtime and no deserialization, and galop itself is a
+single native binary: generating a parser needs no Java.
 
 **Every decision of the native flavor's first pass is made at generation time: no warm-up.
 ANTLR's prediction runs only when replaying cannot settle a wrong guess, and to
@@ -393,15 +394,28 @@ See the [roadmap](docs/ROADMAP.md#m4-in-gala) for how GALA moved over.
 
 ## Install
 
-Build from source with the [GALA CLI](https://github.com/martianoff/gala/releases):
+galop is one native executable: no Java, no JVM and no ANTLR tool jar are needed to
+generate a parser. Download it for Linux, macOS or Windows (amd64 or arm64; Windows
+amd64 only) from the [latest release](https://github.com/martianoff/galop/releases/latest),
+and check it against `checksums-sha256.txt`:
+
+```sh
+curl -LO https://github.com/martianoff/galop/releases/latest/download/galop-linux-amd64
+chmod +x galop-linux-amd64 && mv galop-linux-amd64 /usr/local/bin/galop
+```
+
+In Bazel, rules_gala's `galop_parser` downloads it for you (see
+[docs/api/bazel.md](docs/api/bazel.md)). The parsers the default `native` flavor
+generates need no runtime library either: no ANTLR runtime, in any target. Only the
+`antlr` flavor uses ANTLR's runtime for the target language.
+
+To build galop from source, use the [GALA CLI](https://github.com/martianoff/gala/releases):
 
 ```sh
 git clone https://github.com/martianoff/galop
 cd galop
 gala build -o galop ./cmd/galop
 ```
-
-Tagged releases publish binaries for Linux, macOS and Windows.
 
 ## Usage
 
