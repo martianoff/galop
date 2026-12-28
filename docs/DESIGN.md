@@ -947,6 +947,27 @@ down from 0.72.
 The cache speeds up the
 conflicts the repair checks, and the whole-input rerun where that still runs.
 
+The Python, TypeScript, Java and Rust targets cache full-context prediction
+the same way, as a DFA per (decision, precedence, call stack) whose states are
+interned by the decision and their configurations (with how far each reached
+into the outer context, which their prediction reads), and bound it by
+states and configurations as well as start states: 32,768 states and 2^19
+configurations (fewer than Go's 2^21, since their configurations are objects
+in a set with an index of its own), past which the cache is emptied and the
+prediction goes on uncached. Through 1.0.0 they built a new state for every
+token a prediction read past the cached edges, so the automata were tries of
+the token sequences read, and only their start states were bounded (4,096).
+A decision that full-context prediction settles at the end of a long block
+grew them with every block it had not seen: graphql-java's `Graphql.g4` reads
+a type's whole field list after `type T {`, since a query's selection set
+could follow the type, and in the Java antlr flavor six start states held
+219,000 states and 8.6 million configurations, 942 MB, in graphql-java's
+test suite, which ran out of a 1 GB heap where ANTLR's parser fits. Interned,
+the same parses keep 65 states and 2,458 configurations, as the Go target
+does. `differential/fullcache/FullCache.g4` reproduces it, and each of the
+four targets' harnesses checks with it that thousands of distinct inputs do
+not grow the memory a process keeps (`fullcache_memory_*` tests).
+
 ### Why the first pass is exact
 
 Reading groups rests on the property the repair uses: on input it parses,
@@ -3235,8 +3256,14 @@ when imported, so that its lexer module is still written; generation and
   call stack and the tokens it reads, so it is cached as an automaton per
   (decision, precedence, call stack), as the Go target caches it. A key gets
   its automaton the second time it is predicted: building states for
-  predictions that never repeat costs memory and collector time. The cache
-  holds at most 4,096 start states and is emptied when full.
+  predictions that never repeat costs memory and collector time. The
+  automata are DFAs, as the Go target's are: their states are interned by
+  decision and configurations, so a prediction that reaches configurations
+  another reached along other tokens goes on from that one's state. The
+  cache holds at most 4,096 start states, 32,768 states and 2^19
+  configurations, and is emptied when one is full; a prediction that would
+  pass a bound goes on uncached. The Java, TypeScript and Rust targets cache
+  it the same way (see [Full-context cache](#full-context-cache)).
 - **Not ported: guessing and bracket abstraction.** In the Go target they
   make the first pass predict less: a decision the guess plan lets guess
   takes its smallest alternative, and a wrong guess is searched for; a
