@@ -362,3 +362,95 @@ func TestANTLRFlavor(t *testing.T) {
 		t.Fatal("CalcToNativeContexts")
 	}
 }
+
+// recordingStrategy is a DefaultErrorStrategy that records which of its
+// methods the parser calls, each once, in the order first called.
+type recordingStrategy struct {
+	*antlr.DefaultErrorStrategy
+	calls []string
+}
+
+func (s *recordingStrategy) note(name string) {
+	for _, c := range s.calls {
+		if c == name {
+			return
+		}
+	}
+	s.calls = append(s.calls, name)
+}
+
+func (s *recordingStrategy) Sync(p antlr.Parser) {
+	s.note("Sync")
+	s.DefaultErrorStrategy.Sync(p)
+}
+
+func (s *recordingStrategy) ReportError(p antlr.Parser, e antlr.RecognitionException) {
+	s.note("ReportError")
+	s.DefaultErrorStrategy.ReportError(p, e)
+}
+
+func (s *recordingStrategy) Recover(p antlr.Parser, e antlr.RecognitionException) {
+	s.note("Recover")
+	s.DefaultErrorStrategy.Recover(p, e)
+}
+
+func (s *recordingStrategy) RecoverInline(p antlr.Parser) antlr.Token {
+	s.note("RecoverInline")
+	return s.DefaultErrorStrategy.RecoverInline(p)
+}
+
+// TestANTLRFlavorStrategies pins a documented difference from ANTLR's
+// runtime (docs/api/go.md, the antlr flavor): the rule methods recover as
+// ANTLR's default error strategy does, and an error strategy set on the
+// embedded parser is not used, BailErrorStrategy included.
+func TestANTLRFlavorStrategies(t *testing.T) {
+	const src = "x = ; print 1;"
+	const want = "mismatched input ';' expecting {'-', '(', ID, INT}"
+	stream := func() *antlr.CommonTokenStream {
+		lexer := ca.NewCalcLexer(antlr.NewInputStream(src))
+		lexer.RemoveErrorListeners()
+		return antlr.NewCommonTokenStream(lexer, 0)
+	}
+	strategy := &recordingStrategy{DefaultErrorStrategy: antlr.NewDefaultErrorStrategy()}
+	l := &errorListener{DefaultErrorListener: antlr.NewDefaultErrorListener()}
+	antlrParser := ca.NewCalcParser(stream())
+	antlrParser.RemoveErrorListeners()
+	antlrParser.AddErrorListener(l)
+	antlrParser.SetErrorHandler(strategy)
+	antlrParser.Prog()
+	if strings.Join(l.msgs, "|") != want || strings.Join(strategy.calls, ",") != "Sync,ReportError,Recover" {
+		t.Fatalf("ANTLR's parser with its own strategy: %v, calls %v", l.msgs, strategy.calls)
+	}
+
+	strategy = &recordingStrategy{DefaultErrorStrategy: antlr.NewDefaultErrorStrategy()}
+	l = &errorListener{DefaultErrorListener: antlr.NewDefaultErrorListener()}
+	p := ca.NewCalcGalopParser(stream())
+	p.RemoveErrorListeners()
+	p.AddErrorListener(l)
+	p.SetErrorHandler(strategy)
+	if prog := p.Prog(); strings.Join(l.msgs, "|") != want || len(strategy.calls) != 0 || len(prog.AllStat()) != 2 {
+		t.Fatalf("galop's parser with its own strategy: %v, calls %v", l.msgs, strategy.calls)
+	}
+
+	// Under BailErrorStrategy, ANTLR's Go parse does not stop: the generated
+	// rule clears the strategy's ParseCancellationException after Recover, so
+	// the parse goes on and GetError() is nil. With the strategy's no-op Sync
+	// the error is a failed prediction. galop's reports the mismatch that
+	// ANTLR's default strategy reports.
+	l = &errorListener{DefaultErrorListener: antlr.NewDefaultErrorListener()}
+	bail := ca.NewCalcParser(stream())
+	bail.RemoveErrorListeners()
+	bail.AddErrorListener(l)
+	bail.SetErrorHandler(antlr.NewBailErrorStrategy())
+	if prog := bail.Prog(); strings.Join(l.msgs, "|") != "no viable alternative at input ';'" || len(prog.AllStat()) != 2 || bail.GetError() != nil {
+		t.Fatalf("ANTLR's parser under BailErrorStrategy: %v, error %v", l.msgs, bail.GetError())
+	}
+	l = &errorListener{DefaultErrorListener: antlr.NewDefaultErrorListener()}
+	p = ca.NewCalcGalopParser(stream())
+	p.RemoveErrorListeners()
+	p.AddErrorListener(l)
+	p.SetErrorHandler(antlr.NewBailErrorStrategy())
+	if prog := p.Prog(); strings.Join(l.msgs, "|") != want || len(prog.AllStat()) != 2 || p.GetError() != nil {
+		t.Fatalf("galop's parser under BailErrorStrategy: %v, error %v", l.msgs, p.GetError())
+	}
+}

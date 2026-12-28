@@ -6,7 +6,7 @@
 // or a changed type, fails the build; run under Node.js, it fails when a name
 // stops doing what the reference says.
 
-import { CharStream, CharStreams, CommonTokenStream, ErrorListener, Lexer, LexerATNSimulator, Parser, Recognizer, Token } from "antlr4";
+import { BailErrorStrategy, CharStream, CharStreams, CommonTokenStream, DefaultErrorStrategy, ErrorListener, ErrorStrategy, Lexer, LexerATNSimulator, Parser, RecognitionException, Recognizer, Token } from "antlr4";
 import CalcGalopLexer from "./CalcGalopLexer.js";
 import CalcLexer from "./CalcLexer.js";
 import CalcParser from "./CalcParser.js";
@@ -156,7 +156,128 @@ function differences(): void {
   same(secondLine(new CalcGalopLexer(CharStreams.fromString("x\ry"))), 1, "galop's lexer with CrLines");
 }
 
+// Recording is a DefaultErrorStrategy subclass that records which of its
+// methods the parser calls, each once, in the order first called.
+class Recording extends DefaultErrorStrategy {
+  constructor(readonly calls: string[]) {
+    super();
+  }
+
+  note(name: string): void {
+    if (!this.calls.includes(name)) {
+      this.calls.push(name);
+    }
+  }
+
+  sync(r: Parser): void {
+    this.note("sync");
+    super.sync(r);
+  }
+
+  reportMatch(r: Parser): void {
+    this.note("reportMatch");
+    super.reportMatch(r);
+  }
+
+  reportError(r: Parser, e: RecognitionException): void {
+    this.note("reportError");
+    super.reportError(r, e);
+  }
+
+  recover(r: Parser, e: RecognitionException): void {
+    this.note("recover");
+    super.recover(r, e);
+  }
+
+  recoverInline(r: Parser): Token {
+    this.note("recoverInline");
+    return super.recoverInline(r);
+  }
+}
+
+// RecordingBail is a BailErrorStrategy subclass that records its calls as
+// Recording does.
+class RecordingBail extends BailErrorStrategy {
+  constructor(readonly calls: string[]) {
+    super();
+  }
+
+  note(name: string): void {
+    if (!this.calls.includes(name)) {
+      this.calls.push(name);
+    }
+  }
+
+  sync(r: Parser): void {
+    this.note("sync");
+    super.sync(r);
+  }
+
+  reportError(r: Parser, e: RecognitionException): void {
+    this.note("reportError");
+    super.reportError(r, e);
+  }
+
+  recover(r: Parser, e: RecognitionException): void {
+    this.note("recover");
+    super.recover(r, e);
+  }
+
+  recoverInline(r: Parser): Token {
+    this.note("recoverInline");
+    return super.recoverInline(r);
+  }
+}
+
+// strategies pins a documented difference from ANTLR's runtime (DESIGN.md,
+// the TypeScript antlr flavor): the rule methods recover as ANTLR's default
+// error strategy does whatever strategy the parser has, so a strategy of the
+// program's own is not called, a subclass of DefaultErrorStrategy included;
+// and a BailErrorStrategy, or a subclass, gets the calls that throw (its
+// recover, or its recoverInline for a failed match), not the others.
+function strategies(): void {
+  // run parses src with ANTLR's parser or galop's under the strategy
+  // strategy(calls) makes: the errors heard, what was thrown, and the calls.
+  const run = (galop: boolean, src: string, strategy: (calls: string[]) => ErrorStrategy): [string[], string, string[]] => {
+    const out: string[] = [];
+    const calls: string[] = [];
+    const lexer = new CalcLexer(CharStreams.fromString(src));
+    lexer.removeErrorListeners();
+    const tokens = new CommonTokenStream(lexer);
+    const p: Parser & { prog(): ProgContext } = galop ? new CalcGalopParser(tokens) : new CalcParser(tokens);
+    p.removeErrorListeners();
+    p.addErrorListener(new Errors<Token>(out, "parser"));
+    p._errHandler = strategy(calls);
+    let thrown = "";
+    try {
+      p.prog();
+    } catch (e) {
+      thrown = e instanceof RecognitionException ? "RecognitionException" : "cancelled";
+    }
+    return [out, thrown, calls];
+  };
+  const mine = (calls: string[]): ErrorStrategy => new Recording(calls);
+  const bail = (calls: string[]): ErrorStrategy => new RecordingBail(calls);
+
+  // A DefaultErrorStrategy subclass: ANTLR calls it, galop's parse does not,
+  // and reports and recovers as the default strategy does.
+  const src = "x = ; print 1;";
+  const errs = ["parser 1:4 mismatched input ';' expecting {'-', '(', ID, INT}"];
+  same(run(false, src, mine), [errs, "", ["sync", "reportMatch", "reportError", "recover"]], "ANTLR's parser with its own strategy");
+  same(run(true, src, mine), [errs, "", []], "galop's parser with its own strategy");
+  same(run(true, "x = 1; print 1;", mine), [[], "", []], "galop's parser with its own strategy, valid input");
+
+  // A BailErrorStrategy subclass: a failed prediction is reported and the
+  // strategy's recover cancels; a failed match cancels in its recoverInline.
+  const noViable = ["parser 1:4 no viable alternative at input ';'"];
+  same(run(false, src, bail), [noViable, "cancelled", ["sync", "reportError", "recover"]], "ANTLR's parser, failed prediction under bail");
+  same(run(true, src, bail), [noViable, "cancelled", ["recover"]], "galop's parser, failed prediction under bail");
+  same(run(false, "x = 1 print 1;", bail), [[], "cancelled", ["sync", "recoverInline", "recover"]], "ANTLR's parser, failed match under bail");
+  same(run(true, "x = 1 print 1;", bail), [[], "cancelled", ["recoverInline", "recover"]], "galop's parser, failed match under bail");
+}
+
 valid();
 errors();
 differences();
+strategies();
 console.log("calc_antlr_api: ok");

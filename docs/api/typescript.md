@@ -231,7 +231,15 @@ interpreter: a rule method reads the stream to EOF before it parses, so after
 a parse that stops before EOF the stream's `tokens` end at EOF (ANTLR's end
 at the last token its lookahead read), and an exception the lexer throws
 comes before the parse; and the lexer counts lines itself, so a simulator put
-in its `_interp` is not called.
+in its `_interp` is not called. A third matters to a program with an error
+strategy of its own: a rule method recovers as ANTLR's `DefaultErrorStrategy`
+does whatever the parser's `_errHandler` is, and calls none of its methods, a
+subclass of `DefaultErrorStrategy` that overrides them included; under a
+`BailErrorStrategy` (or a subclass) it calls only the method that throws, its
+`recover` (after a failed prediction or predicate, which it reports itself, not
+through `reportError`) or its `recoverInline` (after a failed match). A
+grammar with code in its parser rules gets ANTLR's parser, which calls the
+strategy as ANTLR's does.
 
 <!-- api-check: -Dlanguage=TypeScript -Dflavor=antlr differential/convert/grammars/Calc.g4 => CalcGalopLexer.ts -->
 ```ts

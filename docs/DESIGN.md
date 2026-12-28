@@ -2938,6 +2938,19 @@ a limit on the number of tokens, say) panics there, before the parse, also
 where ANTLR's parse never reads that far. `calc_api_test.go` in
 `//differential/convert` pins both.
 
+**Difference:** the parser never calls the embedded parser's error strategy
+(`SetErrorHandler`). A rule method recovers as ANTLR's `DefaultErrorStrategy`
+does whatever strategy is set, so a strategy of the program's own is not
+called, one that embeds `*antlr.DefaultErrorStrategy` and overrides its
+methods included; and under `BailErrorStrategy` too. ANTLR's Go parse does not
+stop under that strategy either: the generated rule clears the strategy's
+`ParseCancellationException` after `Recover`, so the parse goes on and
+`GetError()` is nil after it. With the strategy's no-op `Sync`, though, ANTLR's
+parser reports a failed prediction (`no viable alternative at input ';'`)
+where galop's reports the mismatch ANTLR's default strategy reports
+(`mismatched input ';' expecting ...`).
+`TestANTLRFlavorStrategies` in `calc_api_test.go` pins both.
+
 **Difference:** for the same reason, under the antlr flavor's parser an error
 listener on the lexer cannot change the tokens. When the listener runs, the
 tokens after the error are lexed already: the lexer reports the run again, as
@@ -3465,6 +3478,15 @@ sees in a valid parse:
 - Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
   fails, and the contexts the strategy marks with the exception are not
   built.
+- **The error strategy is not called.** A rule method recovers as ANTLR's
+  `DefaultErrorStrategy` does whatever the parser's `_errHandler` is, so a
+  strategy of the program's own, a subclass of `DefaultErrorStrategy` that
+  overrides its methods (`sync`, `reportError`, `recover`, ...) included, is
+  never called; and under `BailErrorStrategy`, or a subclass, the parse
+  raises ANTLR's `ParseCancellationException` itself, without the
+  strategy's `recover` or `recoverInline`. A grammar with code in its parser
+  rules gets ANTLR's parser, which calls the strategy as ANTLR's does.
+  `api_test.py` pins both (`ANTLRFlavorStrategyTest`).
 - A rule method's precedence argument (`expr(_p)`) is ignored: a parse from
   outside starts at precedence 0.
 - As with the native parser, errors are those ANTLR reports in a fresh
@@ -3715,6 +3737,16 @@ errors recorded while the stream fills, the precedence argument ignored):
   the parser's state.
 - Under `BailErrorStrategy`, parse listeners hear nothing of a parse that
   fails.
+- **The error strategy is called only to throw.** As in the Python flavor, a
+  rule method recovers as ANTLR's `DefaultErrorStrategy` does whatever the
+  parser's `_errHandler` is, and never calls a strategy of the program's
+  own, a subclass of `DefaultErrorStrategy` that overrides its methods
+  included. Under `BailErrorStrategy`, or a subclass, it calls the
+  strategy's `recover` after a failed prediction or predicate (reported to
+  the error listeners first, through `notifyErrorListeners`, not the
+  strategy's `reportError`) and its `recoverInline` after a failed match
+  (see `BailErrorStrategy` above), and none of its other methods (`sync`,
+  `reportMatch`, `reportError`). `calc_antlr_api.ts` pins both.
 - **The token stream is read to EOF before the parse**, as in the Java
   flavor (see [its differences](#the-java-antlr-flavor)): after a parse that
   stops before EOF, the stream's `tokens` end at EOF, where ANTLR's end at
@@ -4130,6 +4162,14 @@ static fields, with the same values, and its public methods. One of them,
   ANTLR's stream would read the token after them), the temporary field of a
   list label's set match (`_tset<n>`) left unset, and nothing for parse
   listeners under `BailErrorStrategy` when a parse fails.
+- The error strategy is the TypeScript flavor's: a rule method recovers as
+  ANTLR's `DefaultErrorStrategy` does whatever `getErrorHandler()` is, so a
+  strategy of the program's own, a subclass of `DefaultErrorStrategy`
+  included, is never called; under `BailErrorStrategy`, or a subclass, only
+  its `recover` (after a failed prediction or predicate, which the parse
+  reports itself) or its `recoverInline` (after a failed match) is. A
+  grammar with code in its parser rules gets ANTLR's parser, which calls the
+  strategy as ANTLR's does. `ApiTest.java` pins both.
 - The parser's interpreter (`getInterpreter()`) has DFAs of its own, which
   only the error strategy reads; galop's prediction fills neither them nor
   `CalcParser`'s.
