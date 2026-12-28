@@ -205,6 +205,47 @@ def stat(self):
 def parse_stat(self):
 ```
 
+## Name clashes
+
+Token, channel and mode constants are module-level names in the native
+lexer and parser modules and in the antlr flavor's `CalcGalopParser.py` (the
+antlr flavor's lexer keeps them in its class, as ANTLR's does). The native
+parser module imports the lexer's names and declares its own after them.
+So a constant gets a trailing underscore (`Node_` for a token `Node`), as a
+Python keyword's does in ANTLR's target (`None_`), when its name is:
+
+- a name the modules declare or import for every grammar: the lexer's
+  (`Tokens`, `Token`, `HiddenToken`, `LexError`, `LexerModeError`, `lex`,
+  `token_name`, `LITERAL_NAMES`, `SYMBOLIC_NAMES`, `DEFAULT_CHANNEL`,
+  `HIDDEN_CHANNEL`, `DEFAULT_MODE`, `bisect_left`, `bisect_right`,
+  `namedtuple`), the parser's (`Node`, `Tree`, `Terminal`, `ParseError`,
+  `NO_VIABLE_ALT`, `INPUT_MISMATCH`, `FAILED_PREDICATE`, `RULE_NAMES`,
+  `ALT_NAMES`, `merge_errors`, `walk`), and the ANTLR runtime classes the
+  parser module of a grammar with code declares (`ParserRuleContext`,
+  `RuleContext`, `CommonToken`, `CommonTokenStream`, `BufferedTokenStream`,
+  `TokenStream`, `ParseTree`, `RuleNode`, `TerminalNode`,
+  `TerminalNodeImpl`, `ErrorNode`, `ErrorNodeImpl`, `RecognitionException`,
+  `NoViableAltException`, `InputMismatchException`,
+  `FailedPredicateException`);
+- a built-in the modules use: `Exception`, `AttributeError`, `IndexError`,
+  `NotImplementedError`, `RuntimeError`;
+- in `CalcGalopParser.py`, its API: `CalcGalopParser`,
+  `CalcGalopSyntaxError`.
+
+The token keeps its name everywhere else: in `SYMBOLIC_NAMES`,
+`token_name(t)`, error messages and getters (`Node()`).
+
+A token, channel or mode named like a name the modules declare for the
+grammar is an error, and galop writes no code: in the native flavor, a
+rule's or labeled alternative's class or number (`ProgNode`, `RULE_prog`,
+`AssignNode`, `ALT_Assign`), a label's number (`LABEL_stat_target`),
+`CalcListener`, `CalcVisitor`, the parser class of a grammar with code
+(`CalcParser`) and the lexer class of a lexer with code (`CalcLexer`, or a
+lexer grammar's own name); in the antlr flavor, a rule's number. So are two
+constants that escaping gives one name (tokens `Node` and `Node_`). The
+error names both, as `Python3 target: rule prog and token ProgNode both get
+the name ProgNode; rename one of them`.
+
 ## Grammar code
 
 Code in the grammar is Python, run as ANTLR's Python3 target runs it (see the

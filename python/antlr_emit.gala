@@ -45,6 +45,7 @@ func antlrParserFile(in codegen.Input) Array[codegen.OutputFile] = (in.Compiled.
                 plans = an.Plans,
                 analysis = an,
                 antlr = true,
+                reserved = antlrReserved(in.Grammar),
             ), in.Grammar)
             case problems => antlrFallback(in.Grammar, in.Compiled.Rules, problems)
         }
@@ -80,6 +81,11 @@ func firstErrorMethod(g g4.Grammar, rule string, call string) string =
         "        listeners.\"\"\"\n" +
         s"        return $call\n"
 
+// antlrReserved are the names the antlr flavor's parser module declares for
+// g that a token constant may not take: its API, the parser class and the
+// syntax error.
+func antlrReserved(g g4.Grammar) Array[string] = ArrayOf(antlrParserClass(g), antlrSyntaxError(g))
+
 // antlrSyntaxError is the class of the error the antlr flavor's parse_<rule>
 // methods raise: `ExprGalopSyntaxError`, as the Go target's.
 func antlrSyntaxError(g g4.Grammar) string = baseName(g) + "GalopSyntaxError"
@@ -92,10 +98,16 @@ func syntaxErrorClass(g g4.Grammar) string = fill(syntaxErrorTemplate, "@ERROR@"
 // module shares with the native parser's and uses only itself (privateNames).
 val ownNames = regexp.MustCompile(`(^|[^\w.])(ParseError|Tree|Terminal|Node|NO_VIABLE_ALT|INPUT_MISMATCH|FAILED_PREDICATE)\b`)
 
+// stringOrOwnName matches a string literal on one line, or what ownNames
+// matches: privateNames leaves the literals as they are.
+val stringOrOwnName = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|` + ownNames.String())
+
 // privateNames makes private the classes and constants of the native
 // parser's code in the antlr flavor's module, which uses them only itself:
-// `Node` is `_Node` there. An attribute (`.Node`) keeps its name.
-func privateNames(code string) string = ownNames.ReplaceAllString(code, "${1}_$2")
+// `Node` is `_Node` there. An attribute (`.Node`) keeps its name, and so
+// does a string literal (a token's display name, `'Node'`).
+func privateNames(code string) string = stringOrOwnName.ReplaceAllStringFunc(code, (m string) =>
+    if (strings.S(m).StartsWith("\"") || strings.S(m).StartsWith("'")) m else ownNames.ReplaceAllString(m, "${1}_$2"))
 
 // antlrHeader starts the antlr flavor's parser module: its docstring, with
 // note, and its imports.
