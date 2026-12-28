@@ -290,6 +290,26 @@ func TestEmitPythonReadsOtherStreamsThroughLA(t T) T {
     IsTrue(t1, strings.Contains(src, "def _la_text(input):"))
 }
 
+// TestCombinedLexerKnowsOnlyItsOwnTokens checks the antlr flavor's lexers of
+// a combined grammar against ANTLR 4.13.1's: they know the token types the
+// lexer rules and implicit literals define, not those only the parser does:
+// a `tokens {}` name (A), a token nothing defines (G) and a fragment rule a
+// parser rule uses (F).
+func TestCombinedLexerKnowsOnlyItsOwnTokens(t T) T {
+    val d = dfaOf("grammar U;\ntokens { A }\ns : 'q' G ID A F ;\nID : [a-z]+ ;\nfragment F : 'f' ;\n")
+    val java = EmitJavaAntlr(d, "U", "ULexer", EmptyArray[string](), true, "")
+    val python = EmitPython(d, "U", "ULexer", EmptyArray[string](), true)
+    val ts = EmitTypeScript(d, "U", "ULexer", EmptyArray[string](), true)
+    RunCases(t, (sub, found, want) => Eq(sub, found, want),
+        Case[bool, bool](Name = "Java symbolic names", Input = strings.Contains(java, "_SYMBOLIC_NAMES = {\n    null, null, \"ID\",\n  };"), Expected = true),
+        Case[bool, bool](Name = "Java constants", Input = strings.Contains(java, "int F ="), Expected = false),
+        Case[bool, bool](Name = "Python symbolic names", Input = strings.Contains(python, "symbolicNames = [\n        \"<INVALID>\", \"ID\",\n    ]"), Expected = true),
+        Case[bool, bool](Name = "Python constants", Input = strings.Contains(python, "    F = "), Expected = false),
+        Case[bool, bool](Name = "TypeScript symbolic names", Input = strings.Contains(ts, "symbolicNames: (string | null)[] = [\n    null, null, \"ID\",\n  ];"), Expected = true),
+        Case[bool, bool](Name = "TypeScript constants", Input = strings.Contains(ts, "readonly F ="), Expected = false),
+    )
+}
+
 func TestEmitTypeScriptKeepsClassesInTheNarrowestTypedArray(t T) T {
     val src = EmitTypeScript(dfaOf("lexer grammar K;\nID : [a-z]+ ;\n"), "K", "KLexer", EmptyArray[string](), false)
     val t1 = IsTrue(t, strings.Contains(src, "  readonly classes: Uint8Array;\n"))

@@ -8,6 +8,14 @@ lists every merged pull request.
 - **Documentation:** the [Bazel guide](docs/api/bazel.md) uses rules_gala 0.7.1
   and galop 1.0.0, which rules_gala 0.7.1 knows the checksums of; galop's own
   build moves to rules_gala 0.7.1.
+- **Fixed:** a parser rule that uses a fragment rule is no longer error 501.
+  As in ANTLR 4.13.1, a fragment defines no token, so the parser's use
+  defines one: warning 125 ("implicit definition of token F in parser") at
+  its first use, and a token type numbered after the lexer's that no lexer
+  rule makes, which the parser expects and never matches. Grammars ANTLR
+  accepts this way, such as PMD's Swift grammar, now generate. The antlr
+  flavor's Java, Python and TypeScript lexers of a combined grammar leave
+  such a token out of their constants and names, as ANTLR's do.
 
 ## 1.0.0
 

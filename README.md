@@ -610,8 +610,8 @@ galop options:
   reported; `-Werror` makes warnings errors.
 - **`-check`** parses, checks and compiles each grammar: syntax errors,
   undefined or redefined rules, lexer rules that reference parser rules,
-  parser rules that reference fragments, undecodable literals and sets, and
-  (a warning, as in ANTLR) tokens used but never defined. It also reports
+  undecodable literals and sets, and (a warning, as in ANTLR) tokens used but
+  never defined, a fragment rule a parser rule uses among them. It also reports
   everything code generation for the chosen target (`-Dlanguage`, Go by
   default) and flavor would reject, as error 505 with generation's message
   and position: code in parser rules (predicates included) a target or

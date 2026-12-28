@@ -2982,7 +2982,8 @@ type (names Python's target reserves get a trailing `_`, `None_`), the
 `channelNames`, `modeNames` and `grammarFileName`. Two of ANTLR's Python
 quirks are kept: `literalNames` and `symbolicNames` list only the names a type
 has, so they are not indexed by type, and a combined grammar's lexer has no
-names that only the parser's `tokens {}` declares.
+names of tokens only the parser defines (a `tokens {}` name, a token nothing
+defines, a fragment rule a parser rule uses).
 
 Matching runs the DFA the Go lexers run, from tables written as Python tuples
 (the ATN simulator for edges past the DFA's rule-call depth too). Python
@@ -5211,7 +5212,7 @@ problems only galop has use codes from 500 up:
 | Code | Problem |
 |---|---|
 | 500 | a construct galop does not support yet (rule arguments, ...) |
-| 501 | a parser rule references a fragment rule |
+| 501 | no longer reported: it was a parser rule's reference to a fragment rule, which is now warning 125, as in ANTLR (below) |
 | 502 | `-check -roundtrip`: the formatter does not preserve the grammar |
 | 503 | an element that cannot appear in this kind of rule (a `[set]` in a parser rule) |
 | 504 | a set that matches nothing |
@@ -5221,9 +5222,13 @@ problems only galop has use codes from 500 up:
 | 508 | a `flavor` option the target does not have |
 | 509 | a warning: the target generated the grammar but left part of the output out (a parser module that raises an error when loaded); `-check` reports it too |
 
-Two places follow ANTLR where galop used to be stricter: a token a parser rule
+Three places follow ANTLR where galop used to be stricter: a token a parser rule
 uses but nothing defines is warning 125 (ANTLR then defines it, and so does
-`atn.BuildVocabulary`), and an unknown `-D` or grammar option is warning 83. The
+`atn.BuildVocabulary`); a fragment rule a parser rule uses is such a token too,
+since a fragment defines none (warning 125 at its first use, then a token type
+numbered after the lexer's that no lexer rule makes, so the parser expects it
+and never matches it; the lexer of a combined grammar does not know it), where
+galop reported error 501; and an unknown `-D` or grammar option is warning 83. The
 exit code is 1 when any error was reported; `-Werror` adds ANTLR's one-time
 error 10 after the first warning and stops that grammar before code generation.
 
