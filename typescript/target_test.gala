@@ -67,7 +67,8 @@ func TestParserGrammarImportsItsLexer(t T) T {
 func TestLexerModule(t T) T {
     val code = fileOf("grammar Expr;\ntokens { EXTRA }\ns : a=ID '=' ID # set | ID EXTRA? # get ;\nID : [a-z]+ ;\nWS : ' '+ -> skip ;\n", "expr_lexer.ts")
     val t1 = IsTrue(t, strings.Contains(code, "export const EOF = -1;\nexport const T__0 = 1; // '='\nexport const ID = 2;\nexport const WS = 3;\nexport const EXTRA = 4;\n"))
-    val t2 = IsTrue(t1, strings.Contains(code, "export function lex(src: string, line: number = 1, column: number = 0, mode: number = 0, stopAtError: boolean = false): Tokens {"))
+    val t2 = IsTrue(t1, strings.Contains(code, "export function lex(src: string, line: number = 1, column: number = 0, mode: number = 0, stopAtError: boolean = false): Tokens {") &&
+        strings.Contains(code, "export const HIDDEN_CHANNEL = 1;\nexport const DEFAULT_MODE = 0;\n"))
     IsTrue(t2, strings.Contains(code, "export class Tokens {"))
 }
 
@@ -357,7 +358,8 @@ func antlrFile(src string, name string) string = filesOf(src, antlrOptions).Find
 // ANTLR's parser module and default-exports a subclass of ANTLR's parser
 // with a method per rule (a left-recursive rule's takes the precedence, a
 // rule named like a reserved word is escaped as ANTLR's TypeScript target
-// escapes it), and has the tables the build reads: each rule's context
+// escapes it) and a parse<Rule> method per rule, which throws the module's
+// syntax error class, and has the tables the build reads: each rule's context
 // classes, its labels (ANTLR's field names), and whether it is
 // left-recursive.
 func TestAntlrParser(t T) T {
@@ -366,11 +368,34 @@ func TestAntlrParser(t T) T {
     val t1 = IsTrue(t, strings.Contains(code, "import _ANTLRParser, * as _A from \"./EParser.js\";\nexport * from \"./EParser.js\";\n"))
     val t2 = IsTrue(t1, strings.Contains(code, "export default class EGalopParser extends _ANTLRParser {\n"))
     val t3 = IsTrue(t2, strings.Contains(code, "  delete_(): _A.DeleteContext {\n    return _galopParse(this, 0) as _A.DeleteContext;\n  }\n"))
-    val t4 = IsTrue(t3, strings.Contains(code, "  e(_p?: number): _A.EContext {\n    return _galopParse(this, 1) as _A.EContext;\n  }\n"))
+    val t4 = IsTrue(t3, strings.Contains(code, "  e(_p?: number): _A.EContext {\n    return _galopParse(this, 1) as _A.EContext;\n  }\n\n" +
+        "  parseE(): _A.EContext {\n    return _galopParse(this, 1, true) as _A.EContext;\n  }\n"))
     val t5 = IsTrue(t4, strings.Contains(code, "const _CONTEXTS: readonly (readonly _ContextClass[])[] = [\n  [_A.DeleteContext],\n  [_A.EContext, _A.MulContext, _A.IdContext],\n];\n"))
     val t6 = IsTrue(t5, strings.Contains(code, "const _LABELS: readonly (readonly [string, boolean, boolean][])[] = [\n  [[\"_xs\", true, true]],\n  [[\"_op\", false, false]],\n];\n"))
-    IsTrue(t6, strings.Contains(code, "const _RECURSIVE = new Int32Array([\n  0, 1,\n]);\n"))
+    val t7 = IsTrue(t6, strings.Contains(code, "  parseDelete(): _A.DeleteContext {\n    return _galopParse(this, 0, true) as _A.DeleteContext;\n  }\n"))
+    val t8 = IsTrue(t7, strings.Contains(code, "    throw new EGalopSyntaxError(ts.antlr[Math.max(pe.token, 0)], pe.msg);\n"))
+    IsTrue(t8, strings.Contains(code, "const _RECURSIVE = new Int32Array([\n  0, 1,\n]);\n"))
 }
+
+// TestAntlrEntryNameClash checks that, in the antlr flavor, rules x and
+// parseX are an error, whose methods would both be parseX; and that they are
+// not for a grammar with code in its parser rules, whose parser is ANTLR's.
+func TestAntlrEntryNameClash(t T) T = RunCases[string, Array[string]](t,
+    (sub, src, want) => {
+        val (g, c) = grammartest.Compile(src)
+        Eq(sub, Target().Check(g, c, antlrOptions), want)
+    },
+    Case[string, Array[string]](
+        Name = "clash",
+        Input = "grammar C;\ns : x parseX EOF ;\nx : ID ;\nparseX : ID ;\nID : [a-z]+ ;\n",
+        Expected = ArrayOf("TypeScript target: rules x and parseX both get the name parseX; rename one of them"),
+    ),
+    Case[string, Array[string]](
+        Name = "code",
+        Input = "grammar C;\ns : x parseX EOF {n++;} ;\nx : ID ;\nparseX : ID ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
+    ),
+)
 
 // TestAntlrContextFinishers checks how the antlr flavor makes contexts as
 // it parses: the rule code finishes a node with its rule's _fin<rule>, which
@@ -390,12 +415,13 @@ func TestAntlrContextFinishers(t T) T {
 }
 
 // TestAntlrFlavorExportsOnlyItsClass checks that the antlr flavor's parser
-// module exports ANTLR's parser module's names and its class, not the native
-// parser's.
+// module exports ANTLR's parser module's names, its syntax error class and
+// its parser class, not the native parser's.
 func TestAntlrFlavorExportsOnlyItsClass(t T) T {
     val code = antlrFile(labeled, "CalcGalopParser.ts")
     val exports = ArrayFromSlice(regexp.MustCompile(`(?m)^export .*$`).FindAllString(code, -1))
-    Eq(t, exports, ArrayOf("export * from \"./CalcParser.js\";", "export default class CalcGalopParser extends _ANTLRParser {"))
+    Eq(t, exports, ArrayOf("export * from \"./CalcParser.js\";", "export class CalcGalopSyntaxError extends Error {",
+        "export default class CalcGalopParser extends _ANTLRParser {"))
 }
 
 // TestAntlrParserNotSupported checks that the antlr flavor's parser for a

@@ -59,7 +59,7 @@ says fails there:
 |---|---|---|
 | Go | `//differential/convert:calc_api_test` | `native`, and the `antlr` flavor's parser and converter |
 | Python | `//differential/python:api_test` | `native`, and the `antlr` flavor's parser |
-| TypeScript | `//differential/typescript:calc_api_test` (compiled with `tsc --strict`) | `native` |
+| TypeScript | `//differential/typescript:calc_api_test` and `:calc_antlr_api_test` (compiled with `tsc --strict`) | `native` and `antlr` |
 | Java | `//differential/java:api_test` | `native` and `antlr` |
 | Rust | `//differential/rust:calc_api_test` | `native` |
 

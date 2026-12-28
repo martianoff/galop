@@ -5,7 +5,7 @@
 // fails when a name stops doing what the reference says.
 
 import {
-  ALT_Assign, ALT_NAMES, AssignNode, CalcListener, CalcVisitor, DEFAULT_CHANNEL, EOF, ExprNode, FAILED_PREDICATE,
+  ALT_Assign, ALT_NAMES, AssignNode, CalcListener, CalcVisitor, DEFAULT_CHANNEL, DEFAULT_MODE, EOF, ExprNode, FAILED_PREDICATE,
   HIDDEN_CHANNEL, HiddenToken, ID, INPUT_MISMATCH, LABEL_stat_target, LITERAL_NAMES, LexError, LexerModeError,
   NO_VIABLE_ALT, Node, ParseError, PrintNode, ProgNode, RULE_NAMES, RULE_prog, RULE_stat, SYMBOLIC_NAMES, StatNode,
   T__0, T__1, Terminal, Token, Tokens, lex, mergeErrors, parseProg, parseProgWithRecovery, parseStat, tokenName, walk,
@@ -41,7 +41,8 @@ function lexer(): void {
   same([tokenName(ID), tokenName(T__0)], ["ID", "'='"], "tokenName");
   same([LITERAL_NAMES[T__0], SYMBOLIC_NAMES[ID]], ["'='", "ID"], "names");
 
-  const at = lex("y", 3, 7, 0);
+  same(DEFAULT_MODE, 0, "DEFAULT_MODE");
+  const at = lex("y", 3, 7, DEFAULT_MODE);
   same([at.lines[0], at.columns[0]], [3, 7], "line and column");
   const bad = lex("x = 1 # 2;");
   const err: LexError = bad.errors[0];

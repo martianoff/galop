@@ -34,7 +34,10 @@
 //     number of syntax errors.
 //
 // The same holds without a parse listener, where galop builds the contexts
-// directly when the parse has no errors. With BailErrorStrategy, both must
+// directly when the parse has no errors. galop's parse<Start> method must
+// report all of the lexer's errors, as ANTLR's lexer reports them lexing the
+// whole input, and then throw the first syntax error ANTLR reports (its
+// offending token and message), or, without one, return the same tree. With BailErrorStrategy, both must
 // throw the same, after the same errors, with the same exception set on the
 // contexts (as the strategy's recover or recoverInline leaves it).
 //
@@ -334,6 +337,39 @@ function parse(galop, text, bail = false, listen = true) {
     stream.index, parser.state, parser.syntaxErrorsCount];
 }
 
+// lexerErrors are the errors ANTLR's lexer reports lexing all of text.
+function lexerErrors(text) {
+  const out = [];
+  const lexer = new Lexer(CharStreams.fromString(text));
+  lexer.removeErrorListeners();
+  lexer.addErrorListener(new Errors(out, "lexer"));
+  new CommonTokenStream(lexer).fill();
+  return out;
+}
+
+const firstMethod = "parse" + start[0].toUpperCase() + start.slice(1);
+const GalopSyntaxError = galopModule[base + "GalopSyntaxError"];
+
+// parseFirst is galop's parse<Start> of text: its errors and the tree, or
+// the error it threw.
+function parseFirst(text) {
+  const out = [];
+  const lexer = new GalopLexer(CharStreams.fromString(text));
+  lexer.removeErrorListeners();
+  lexer.addErrorListener(new Errors(out, "lexer"));
+  const parser = new GalopParser(new CommonTokenStream(lexer));
+  parser.removeErrorListeners();
+  parser.addErrorListener(new Errors(out, "parser"));
+  try {
+    return [out, dump(parser[firstMethod]())];
+  } catch (e) {
+    if (!(e instanceof GalopSyntaxError)) {
+      throw e;
+    }
+    return [out, [tok(e.token), e.msg, e.message]];
+  }
+}
+
 // cancellation is the prototype of BailErrorStrategy's
 // ParseCancellationException, whose class the runtime does not export.
 const cancellation = (() => {
@@ -456,6 +492,14 @@ for (const [name, text] of inputs) {
     if (wantBail !== gotBail) {
       problems.push(name + " " + brief + ": BailErrorStrategy:\n  ANTLR " + wantBail + "\n  galop " + gotBail);
     }
+  }
+  // parse<Start>: the first syntax error ANTLR reports, or ANTLR's tree.
+  const firstError = want[0].find((e) => e[0] === "parser");
+  const wantFirst = show([lexerErrors(text), firstError === undefined ? want[1] :
+    [firstError[5], firstError[3], "line " + firstError[1] + ":" + firstError[2] + " " + firstError[3]]]);
+  const gotFirst = show(parseFirst(text));
+  if (wantFirst !== gotFirst) {
+    problems.push(name + " " + brief + ": " + firstMethod + ":\n  ANTLR " + wantFirst.slice(0, 600) + "\n  galop " + gotFirst.slice(0, 600));
   }
   // Without parse listeners galop builds the contexts directly where the
   // parse has no errors: the same tree and errors.
