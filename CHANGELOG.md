@@ -36,6 +36,13 @@ lists every merged pull request.
   empty ones. They are now ANTLR's Go lexer's lists: the lexer's own token
   types only, each list ending at its last name, as the Java, Python and
   TypeScript lexers already had them.
+- **Performance:** the Java antlr flavor's parser is faster with a parse
+  listener: rebuilding ANTLR's contexts for a valid parse, on the runtime's
+  own token streams, no longer walks the off-channel tokens at every
+  `consume`, `LT(1)` and `LT(-1)`. A thread whose parses outgrow the kept
+  node buffers allocates them at their size instead of doubling them again
+  on every parse (both Java flavors). The Java perf gate times graphql-java's
+  grammar and documents, with and without a parse listener.
 - **Documentation:** the [Bazel guide](docs/api/bazel.md) uses rules_gala 0.7.1
   and galop 1.0.0, which rules_gala 0.7.1 knows the checksums of; galop's own
   build moves to rules_gala 0.7.1.

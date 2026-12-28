@@ -4194,9 +4194,26 @@ flowchart LR
   fails, its contexts are dropped: under `BailErrorStrategy` the LL pass
   builds them again, and with the default strategy the recovering walk
   runs at once, since it parses as the LL pass would until the first error.
+- **Replaying without the stream's walks.** The replay of a parse without
+  syntax or lexer errors, by a parser with the runtime's own tree-building
+  methods, on a `CommonTokenStream` or `BufferedTokenStream` (the classes
+  themselves, not subclasses), knows which token each of `LT(1)`, `LT(-1)`
+  and `consume` gives: the stream holds every token, and the parse's
+  tokens are its default-channel ones, in order. It does what
+  `enterRule` and `exitRule` do itself, with those tokens as the start and
+  stop tokens, calling the parser's `triggerEnterRuleEvent` and
+  `triggerExitRuleEvent`, and moves the stream past each token with `seek`
+  to the next one's index, where `consume` reaches the same position by
+  walking the off-channel tokens between them. A parse listener sees the
+  contexts, the parser's state and the stream's position as `consume`
+  leaves them. The left-recursion methods, and every replay with an error,
+  still go through the parser's methods.
 - The native parse's node arrays, and the recovering walk's, are kept per
   thread (`_Buffers`) and reused by the next parse on that thread; a parse
-  allocates its tokens and contexts and little else. The token stream is
+  allocates its tokens and contexts and little else. Arrays that grew past
+  `_KEPT_NODES` are not kept, but their sizes are: the thread's next parse
+  makes its arrays that large (an eighth more) at once, instead of doubling
+  them from 64 again, and `_Fuse` sizes its contexts the same way. The token stream is
   read into an array once, without swapping the lexer's error listeners
   where it has none.
 - The classes declare the grammar's tokens, channels and modes as ANTLR

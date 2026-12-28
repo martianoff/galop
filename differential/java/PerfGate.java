@@ -30,6 +30,9 @@ import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenStream;
 import org.antlr.v4.runtime.atn.PredictionMode;
 import org.antlr.v4.runtime.misc.ParseCancellationException;
+import org.antlr.v4.runtime.tree.ErrorNode;
+import org.antlr.v4.runtime.tree.ParseTreeListener;
+import org.antlr.v4.runtime.tree.TerminalNode;
 
 /**
  * PerfGate is the Java performance gate: it measures galop's native Java
@@ -48,7 +51,9 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
  * (n inputs of about that many bytes joined from them; see Inputs.join),
  * "nth:&lt;n&gt;:&lt;rloc&gt;" (every nth file of a corpus manifest) or
  * "mutants:&lt;n&gt;:&lt;inputs&gt;" (n inputs with syntax errors made from
- * those inputs; see mutants).
+ * those inputs; see mutants). A rule ending in "+listener" (document+listener)
+ * parses with a parse listener on the parser (Counter), ANTLR's and the antlr
+ * flavor's alike.
  *
  * <p>ANTLR's lexer runs at its fastest: its nextToken loop with no error
  * listener, its DFA cache shared by every lexer of the process as ANTLR
@@ -101,6 +106,43 @@ public final class PerfGate {
   private static final int COLD_RUNS = 7;
   private static final int WARM_JVMS = 5;
 
+  /**
+   * Counter is the parse listener of a "+listener" rule: it counts the
+   * rules entered and the tokens matched, and tracks the depth, as
+   * graphql-java's limits listener does.
+   */
+  static final class Counter implements ParseTreeListener {
+    int rules;
+    int tokens;
+    int depth;
+    int maxDepth;
+
+    @Override
+    public void visitTerminal(TerminalNode node) {
+      tokens++;
+    }
+
+    @Override
+    public void visitErrorNode(ErrorNode node) {}
+
+    @Override
+    public void enterEveryRule(ParserRuleContext ctx) {
+      rules++;
+      depth++;
+      maxDepth = Math.max(maxDepth, depth);
+    }
+
+    @Override
+    public void exitEveryRule(ParserRuleContext ctx) {
+      depth--;
+    }
+  }
+
+  /** ruleOf is the rule of a workload's rule spec, without "+listener". */
+  static String ruleOf(String rule) {
+    return rule.endsWith("+listener") ? rule.substring(0, rule.length() - "+listener".length()) : rule;
+  }
+
   /** Engine lexes one input; it returns the number of tokens, to keep the work live. */
   interface Engine {
     int run(String text) throws Throwable;
@@ -136,14 +178,18 @@ public final class PerfGate {
     MethodHandle parser = MethodHandles.publicLookup()
         .findConstructor(pc, MethodType.methodType(void.class, TokenStream.class))
         .asType(MethodType.methodType(Parser.class, TokenStream.class));
-    MethodHandle parse = MethodHandles.publicLookup().unreflect(pc.getMethod(rule))
+    MethodHandle parse = MethodHandles.publicLookup().unreflect(pc.getMethod(ruleOf(rule)))
         .asType(MethodType.methodType(ParserRuleContext.class, Parser.class));
+    boolean listen = !ruleOf(rule).equals(rule);
     return (text) -> {
       Lexer l = (Lexer) lexer.invokeExact((CharStream) CharStreams.fromString(text));
       l.removeErrorListeners();
       CommonTokenStream tokens = new CommonTokenStream(l);
       Parser p = (Parser) parser.invokeExact((TokenStream) tokens);
       p.removeErrorListeners();
+      if (listen) {
+        p.addParseListener(new Counter());
+      }
       ParserRuleContext tree;
       if (sll) {
         p.getInterpreter().setPredictionMode(PredictionMode.SLL);
@@ -194,7 +240,7 @@ public final class PerfGate {
     MethodHandle parser = MethodHandles.publicLookup()
         .findConstructor(pc, MethodType.methodType(void.class, TokenStream.class))
         .asType(MethodType.methodType(Parser.class, TokenStream.class));
-    MethodHandle parse = MethodHandles.publicLookup().unreflect(pc.getMethod(rule))
+    MethodHandle parse = MethodHandles.publicLookup().unreflect(pc.getMethod(ruleOf(rule)))
         .asType(MethodType.methodType(ParserRuleContext.class, Parser.class));
     return (text) -> {
       Lexer l = (Lexer) lexer.invokeExact((CharStream) CharStreams.fromString(text));
@@ -238,7 +284,7 @@ public final class PerfGate {
     l.removeErrorListeners();
     Parser p = (Parser) Class.forName(prefix + "Parser").getConstructor(TokenStream.class).newInstance(new CommonTokenStream(l));
     p.removeErrorListeners();
-    p.getClass().getMethod(rule).invoke(p);
+    p.getClass().getMethod(ruleOf(rule)).invoke(p);
     if (p.getNumberOfSyntaxErrors() == 0) {
       return false;
     }
@@ -273,7 +319,7 @@ public final class PerfGate {
     Parser p = (Parser) Class.forName(prefix + "Parser").getConstructor(TokenStream.class).newInstance(new CommonTokenStream(l));
     p.removeErrorListeners();
     p.addErrorListener(count);
-    p.getClass().getMethod(rule).invoke(p);
+    p.getClass().getMethod(ruleOf(rule)).invoke(p);
     if (errors[0] > 0) {
       return false;
     }

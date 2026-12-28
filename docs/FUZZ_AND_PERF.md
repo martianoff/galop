@@ -820,6 +820,16 @@ recovering (`parse-signoz-errors`):
   `PlSqlLexer.g4`, whose superclass is `PlSqlLexerMembers`
   (`plsql_native_test` checks its tokens against ANTLR's). Its ratios,
   `plsql-native/w1/*/native-vs-antlr`, are held to the same bar.
+- **graphql:** graphql-java's `Graphql.g4` and four of its documents (13
+  KB to 70 KB; see the [differential
+  README](../differential/README.md#graphql-javas-grammar-and-documents)),
+  the antlr flavor's only, as graphql-java would run it: its lexer, whose
+  predicates run the grammar's code (`graphql`), its parser
+  (`antlrflavor-graphql`), and its parser with a parse listener on it that
+  counts rules, tokens and depth, as graphql-java's limits listener does,
+  on ANTLR's parser too (`antlrflavor-graphql-listener`). A listener makes
+  the flavor rebuild the contexts in ANTLR's order after the native parse,
+  so this one times that rebuild.
 
 It writes a report in the Go gate's format, and `//differential/cmd/perfjudge`
 judges it against
