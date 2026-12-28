@@ -300,35 +300,43 @@ public final class ApiTest {
         same(parsed.getText(), "y=2;", "parseStat");
     }
 
-    // antlrFlavorDifferences pins two documented differences from ANTLR's
-    // runtime (DESIGN.md, the Java antlr flavor): the parser reads the token
-    // stream to EOF before it parses, where ANTLR's parser reads only as far
-    // as it looks ahead; and the lexer counts lines itself, so an interpreter
-    // set with setInterpreter is not called.
+    // antlrFlavorDifferences checks, against ANTLR's parser, how far the
+    // antlr flavor's parser leaves the token stream read and where an
+    // exception the token source throws comes out (DESIGN.md, the Java
+    // antlr flavor), and pins a documented difference: the lexer counts
+    // lines itself, so an interpreter set with setInterpreter is not called.
     private static void antlrFlavorDifferences() {
-        // stat() stops after "x = 1;". ANTLR's stream then holds the tokens
-        // through the one after the statement, y; galop's every token.
+        // stat() stops after "x = 1;": the stream holds the tokens through
+        // the one after the statement, y, and reads the rest on demand.
         String src = "x = 1; y = 2;";
         CommonTokenStream antlrStream = new CommonTokenStream(new antlrflavor.CalcLexer(CharStreams.fromString(src)));
         antlrflavor.CalcParser.StatContext antlrStat = new antlrflavor.CalcParser(antlrStream).stat();
         CommonTokenStream galopStream = new CommonTokenStream(new antlrflavor.CalcGalopLexer(CharStreams.fromString(src)));
+        Lexer galopSource = (Lexer) galopStream.getTokenSource();
         antlrflavor.CalcParser.StatContext galopStat = new antlrflavor.CalcGalopParser(galopStream).stat();
         same(galopStat.getText(), antlrStat.getText(), "stat()");
         same(Arrays.asList(antlrStream.index(), antlrStream.size(), antlrStream.get(antlrStream.size() - 1).getText()),
                 Arrays.asList(4, 5, "y"), "ANTLR's stream after stat()");
-        same(Arrays.asList(galopStream.index(), galopStream.size(), galopStream.get(galopStream.size() - 1).getType()),
-                Arrays.asList(4, 9, Token.EOF), "galop's stream after stat()");
+        same(Arrays.asList(galopStream.index(), galopStream.size(), galopStream.get(galopStream.size() - 1).getText()),
+                Arrays.asList(4, 5, "y"), "galop's stream after stat()");
+        antlrStream.fill();
+        galopStream.fill();
+        same(galopStream.getTokens().toString(), antlrStream.getTokens().toString(), "the stream filled after stat()");
+        same(galopStream.getTokenSource() == galopSource, true, "the stream's own token source, once it has read the rest");
 
-        // A token source that throws at its sixth token: ANTLR's stat() never
-        // asks for it; galop's parser does before it parses.
-        new antlrflavor.CalcParser(new CommonTokenStream(new Limited(new antlrflavor.CalcLexer(CharStreams.fromString(src)), 5))).stat();
-        String thrown = null;
-        try {
-            new antlrflavor.CalcGalopParser(new CommonTokenStream(new Limited(new antlrflavor.CalcGalopLexer(CharStreams.fromString(src)), 5))).stat();
-        } catch (IllegalStateException e) {
-            thrown = e.getMessage();
-        }
-        same(thrown, "token limit 5", "galop's parser reads past the token limit");
+        // A token source that throws at its sixth token: stat() never asks
+        // for it, and the stream meets the exception when it reads on.
+        same(limitedStat(false, src, 5), "token limit 5", "ANTLR: the limit, after stat(), filling the stream");
+        same(limitedStat(true, src, 5), "token limit 5", "galop: the limit, after stat(), filling the stream");
+
+        // A parse listener that throws past depth 6 and a source that throws
+        // past 9 tokens, then past 2: whichever ANTLR's parse meets first
+        // comes out.
+        String deep = "print ((((((((1))))))));";
+        same(deepProg(true, deep, 9), deepProg(false, deep, 9), "a listener before the token limit");
+        same(deepProg(true, deep, 2), deepProg(false, deep, 2), "the token limit before a listener");
+        same(deepProg(false, deep, 9), "too deep", "ANTLR's listener first");
+        same(deepProg(false, deep, 2), "token limit 2", "ANTLR's limit first");
 
         // An interpreter that counts a lone CR as a line break: ANTLR's lexer
         // calls its consume, galop's does not.
@@ -475,6 +483,66 @@ public final class ApiTest {
         bail = new RecordingBail();
         same(strategyRun(true, "x = 1 print 1;", bail, bail.calls),
                 Arrays.asList(Arrays.asList(), true, Arrays.asList("recoverInline")), "galop's parser, failed match under bail");
+    }
+
+    // limitedStat parses src as stat() with galop's classes or ANTLR's, from a
+    // source that throws past max tokens, then fills the stream; it returns
+    // the exception's message.
+    private static String limitedStat(boolean galop, String src, int max) {
+        Lexer lexer = galop ? new antlrflavor.CalcGalopLexer(CharStreams.fromString(src)) : new antlrflavor.CalcLexer(CharStreams.fromString(src));
+        CommonTokenStream stream = new CommonTokenStream(new Limited(lexer, max));
+        try {
+            if (galop) {
+                new antlrflavor.CalcGalopParser(stream).stat();
+            } else {
+                new antlrflavor.CalcParser(stream).stat();
+            }
+        } catch (IllegalStateException e) {
+            return "during stat(): " + e.getMessage();
+        }
+        try {
+            stream.fill();
+        } catch (IllegalStateException e) {
+            return e.getMessage();
+        }
+        return "no exception";
+    }
+
+    // deepProg parses src as prog() with galop's classes or ANTLR's, from a
+    // source that throws past max tokens, with a parse listener that throws
+    // in a rule nested more than 6 deep; it returns the message of what was
+    // thrown.
+    private static String deepProg(boolean galop, String src, int max) {
+        Lexer lexer = galop ? new antlrflavor.CalcGalopLexer(CharStreams.fromString(src)) : new antlrflavor.CalcLexer(CharStreams.fromString(src));
+        CommonTokenStream stream = new CommonTokenStream(new Limited(lexer, max));
+        Parser p = galop ? new antlrflavor.CalcGalopParser(stream) : new antlrflavor.CalcParser(stream);
+        p.addParseListener(new org.antlr.v4.runtime.tree.ParseTreeListener() {
+            @Override
+            public void visitTerminal(org.antlr.v4.runtime.tree.TerminalNode node) {}
+
+            @Override
+            public void visitErrorNode(org.antlr.v4.runtime.tree.ErrorNode node) {}
+
+            @Override
+            public void enterEveryRule(org.antlr.v4.runtime.ParserRuleContext ctx) {
+                if (ctx.depth() > 6) {
+                    throw new IllegalStateException("too deep");
+                }
+            }
+
+            @Override
+            public void exitEveryRule(org.antlr.v4.runtime.ParserRuleContext ctx) {}
+        });
+        try {
+            if (galop) {
+                ((antlrflavor.CalcGalopParser) p).prog();
+            } else {
+                ((antlrflavor.CalcParser) p).prog();
+            }
+        } catch (IllegalStateException e) {
+            return e.getMessage();
+        }
+        return "no exception";
     }
 
     // Limited hands out its source's tokens and throws at the one past max.

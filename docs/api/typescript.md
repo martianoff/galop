@@ -222,22 +222,22 @@ ANTLR's TypeScript target generates (generate them as before), on the
 | `CalcGalopSyntaxError` | An `Error`: `token` (ANTLR's offending `Token`) and `msg` (ANTLR's message); `message` is ANTLR's `line L:C msg`. |
 
 For a grammar with code in its parser rules, the parser subclass is ANTLR's
-parser, unchanged but for the `parse<Rule>` methods and the syntax error
-class (see [Grammar code](#grammar-code)). Rules `x` and `parseX` are an
-error: both would get a method `parseX`. What differs from ANTLR's parser is
-in [DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor). Two differences
-matter to code that reads the token stream or replaces the lexer's
-interpreter: a rule method reads the stream to EOF before it parses, so after
-a parse that stops before EOF the stream's `tokens` end at EOF (ANTLR's end
-at the last token its lookahead read), and an exception the lexer throws
-comes before the parse; and the lexer counts lines itself, so a simulator put
-in its `_interp` is not called. A third matters to a program with an error
-strategy of its own: a rule method recovers as ANTLR's `DefaultErrorStrategy`
-does whatever the parser's `_errHandler` is, and calls none of its methods, a
-subclass of `DefaultErrorStrategy` that overrides them included; under a
+parser, unchanged but for the `parse<Rule>` methods and the syntax error class
+(see [Grammar code](#grammar-code)). Rules `x` and `parseX` are an error: both
+would get a method `parseX`. What differs from ANTLR's parser is in
+[DESIGN.md](../DESIGN.md#the-typescript-antlr-flavor). A rule method reads the
+token stream to EOF before it parses, then leaves it holding what ANTLR's
+parse read, and an exception the lexer throws comes where ANTLR's parse would
+meet it; the lexer is still asked for every token (see
+[DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)). The
+lexer counts lines itself, so a simulator put in its `_interp` is not called.
+Another difference matters to a program with an error strategy of its own: a
+rule method recovers as ANTLR's `DefaultErrorStrategy` does whatever the
+parser's `_errHandler` is, and calls none of its methods, a subclass of
+`DefaultErrorStrategy` that overrides them included; under a
 `BailErrorStrategy` (or a subclass) it calls only the method that throws, its
-`recover` (after a failed prediction or predicate, which it reports itself, not
-through `reportError`) or its `recoverInline` (after a failed match). A
+`recover` (after a failed prediction or predicate, which it reports itself,
+not through `reportError`) or its `recoverInline` (after a failed match). A
 grammar with code in its parser rules gets ANTLR's parser, which calls the
 strategy as ANTLR's does.
 

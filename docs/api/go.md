@@ -251,9 +251,10 @@ error strategy does, also under `BailErrorStrategy`, so its messages are the
 default strategy's) is in
 [DESIGN.md](../DESIGN.md#the-go-lexer-antlr-flavor) and the README's
 [Flavors](../../README.md#flavors) section. `NewCalcGalopParser` reads the
-stream to EOF, so after a parse that stops before EOF `GetAllTokens()` ends
-at EOF (ANTLR's ends at the last token its lookahead read), and a token
-source that panics panics there, before the parse.
+stream to EOF; after a parse that stops before EOF the parser leaves it
+holding what ANTLR's parse read, and a token source that panicked panics
+where ANTLR's parse would meet it. The token source is still asked for
+every token (see [DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)).
 
 <!-- api-check: -Dflavor=antlr -package calc differential/convert/grammars/Calc.g4 => calc_galop_lexer.go -->
 ```go

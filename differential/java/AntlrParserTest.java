@@ -369,9 +369,10 @@ public final class AntlrParserTest {
   }
 
   // parse is a parse of text with galop's classes or ANTLR's: its events,
-  // tree, toStringTree, walk, visits, stream position, parser state and
-  // syntax error count; with bail, its errors, what it threw, and the
-  // strategy's exceptions. Without listen, no parse listener: the events are
+  // tree, toStringTree, walk, visits, stream position, parser state, syntax
+  // error count, how many tokens the stream read and how many it holds once
+  // filled; with bail, its errors, what it threw, the strategy's exceptions,
+  // and the stream's position and size, before and after filling it. Without listen, no parse listener: the events are
   // the errors alone. fresh gives ANTLR's parser empty DFAs, as in a fresh
   // process.
   Object parse(boolean galop, String text, boolean bail, boolean listen, boolean fresh)
@@ -404,14 +405,24 @@ public final class AntlrParserTest {
         Throwable e = x.getCause();
         thrown = e instanceof RecognitionException ? kindOf(e) : e instanceof ParseCancellationException ? "cancelled" : "other " + e;
       }
-      return Arrays.asList(out, thrown, strategy.seen, parser.getState(), stream.index()).toString();
+      List<Integer> at = Arrays.asList(stream.index(), stream.size());
+      // Reading the stream on lexes the rest of the input, reporting the
+      // lexer's errors after where the parse stopped.
+      stream.fill();
+      return Arrays.asList(out, thrown, strategy.seen, parser.getState(), at, stream.size()).toString();
     }
     if (listen) {
       parser.addParseListener(new Trace(out));
     }
     ParserRuleContext tree = (ParserRuleContext) m.invoke(parser);
-    return Arrays.asList(out, dump(tree), tree.toStringTree(parser), walked(tree), visited(tree), stream.index(),
-        parser.getState(), parser.getNumberOfSyntaxErrors());
+    int read = stream.size();
+    List<Object> got = Arrays.asList(out, dump(tree), tree.toStringTree(parser), walked(tree), visited(tree), stream.index(),
+        parser.getState(), parser.getNumberOfSyntaxErrors(), read, 0);
+    // Reading the stream on lexes the rest of the input, reporting the
+    // lexer's errors after where the parse stopped (into out).
+    stream.fill();
+    got.set(9, stream.size());
+    return got;
   }
 
   // first is a parse of text with galop's parse<Start>: the lexer's errors
@@ -566,7 +577,7 @@ public final class AntlrParserTest {
     return new String(cs, from, to - from);
   }
 
-  private static final String[] PARTS = {"events", "tree", "toStringTree", "walk", "visits", "stream index", "state", "syntax errors"};
+  private static final String[] PARTS = {"events", "tree", "toStringTree", "walk", "visits", "stream index", "state", "syntax errors", "stream size", "filled size"};
 
   public static void main(String[] args) throws Exception {
     AntlrParserTest t = new AntlrParserTest(args[0], args[1], args[2], args[3]);

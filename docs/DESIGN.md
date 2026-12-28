@@ -1184,7 +1184,11 @@ ANTLR's DFA also outlives a parse, so after earlier parses in the same process
 its first error for the same input can differ. No parser can reproduce that from
 the input alone. galop matches ANTLR in a fresh process, whose DFA is empty when
 the parse starts, and the differential tests compare against that
-(`gala.FirstSyntaxError`). The replay also assumes that ANTLR's SLL pass
+(`gala.FirstSyntaxError`). The same holds for how far ANTLR's parse reads
+the token stream, which the antlr flavors leave their stream at (see
+[Where the antlr flavors leave the token stream](#where-the-antlr-flavors-leave-the-token-stream)):
+it is how far ANTLR's parse reads in a fresh process, and after earlier
+parses ANTLR's can read more or fewer tokens. The replay also assumes that ANTLR's SLL pass
 predicted what the replay predicts before the error. That holds unless the SLL
 pass took another alternative at a conflict before the error.
 
@@ -1379,6 +1383,58 @@ pass over the tokens with prediction at every runtime decision (no guessing,
 LL mode). On 200 corpus mutants and 200 editor-style edits, lexing included,
 a broken file takes 0.57 ms on average against 6.6 to 8.0 ms (two runs) for
 ANTLR's LL parse with a warm DFA, with a twentieth of the memory.
+
+### Where the antlr flavors leave the token stream
+
+The antlr flavors' parsers (Java, TypeScript, Python and Go) read the token
+stream to EOF before they parse, and ANTLR's parser reads only as far as its
+parse and its prediction look ahead. After a parse that stops before EOF (an
+entry rule without EOF on input that goes on after it, such as graphql-java's
+`document : definition+ ;`, or a parse `BailErrorStrategy` cancels), the
+parser leaves the stream as ANTLR's parse leaves it:
+
+- The stream holds the tokens through the last one ANTLR's parse read, and
+  its index is ANTLR's: for `s : 'a'+ ;` on `a a b`, it ends at `b`. Code that
+  compares the stream's last token with the context's stop token to find
+  input after the parse (graphql-java's does) sees what it sees with ANTLR.
+- Reading the stream on (`fill`, `LT`) gives the rest of the tokens, and the
+  token recognition errors after them reach the lexer's error listeners as
+  the stream reads them, as ANTLR's lexer reports them.
+- An exception the token source throws while the stream fills (a limit on
+  the number of tokens, say) is held back like a token recognition error:
+  the parse reads the tokens before it, then an EOF of its own, and the
+  exception is thrown where ANTLR's parse would ask the source for the token
+  it failed to make. Where ANTLR's parse never reads that far, the stream
+  throws it when it is read on.
+
+How far ANTLR's parse reads is what the recovering walk tracks for token
+recognition errors (see
+[Lexical errors among syntax errors](#recovering-from-syntax-errors-as-antlr-does)).
+A parse that reaches EOF reads to the end, so it changes nothing and costs
+nothing more. A parse that stops before EOF without errors runs the walk for
+how far it reads (one more pass over its tokens with prediction at every
+runtime decision); a parse with errors runs the walk already. The parser then
+cuts the stream back and gives it a token source of its own, which hands the
+cut tokens out again, reports the errors held back before each, and gives
+the stream its own token source back once it has handed out the last. Java's
+`BufferedTokenStream` and Go's `CommonTokenStream` keep the fields that
+takes unexported (`fetchedEOF`, `tokenSource`), which galop sets through
+reflection; in TypeScript and Python galop puts its own `nextToken` on the
+token source for that time.
+
+How far ANTLR's parse reads is how far it reads in a fresh process, as for
+its first error (see
+[Reporting syntax errors as ANTLR does](#reporting-syntax-errors-as-antlr-does)): after earlier
+parses in the same process, ANTLR's prediction can read more or fewer tokens.
+
+**Difference:** the token source is still asked for every token, past where
+ANTLR's parse stops: it lexes, or panics, where ANTLR's never does, and the
+lexer has read the whole input when the parse returns. Until the stream has
+read the cut tokens back, its token source (Java, Go) or the source's
+`nextToken` (TypeScript, Python) is galop's. The API tests of each target
+(`ApiTest.java`, `calc_antlr_api.ts`, `api_test.py`, `calc_api_test.go`) pin
+this beside ANTLR's behaviour, and the differential tests compare the
+stream's size after each parse, and once filled, with ANTLR's.
 
 ### Code in parser rules
 
@@ -2953,17 +3009,17 @@ ANTLR's parse read. `Parse<Rule>` reports them all first. Another token source
 (GALA's line-break rule wraps the lexer) reports its errors as it lexes, while
 the parser reads the tokens.
 
+After a parse that stops before EOF (an entry rule without EOF that stops
+early, or a syntax error), the stream holds what ANTLR's holds, and reading on
+reports the errors held back after it; a token source that panics while
+`New<Grammar>GalopParser` reads the tokens panics where ANTLR's parse would
+meet it (see
+[Where the antlr flavors leave the token stream](#where-the-antlr-flavors-leave-the-token-stream)).
+
 **Difference:** reading every token first, the antlr flavor's parser lexes the
-whole input, also past where ANTLR's parse stops (an entry rule without EOF
-that stops early, or a syntax error), so on such input it creates tokens ANTLR's
-never does. The errors it holds back there cost only their runs, and none are
-reported. After such a parse the stream's `GetAllTokens()` and `Size()` end at
-EOF, where ANTLR's end at the last token ANTLR's lookahead read (for
-`s : 'a'+ ;` on `a a b`, at `b`; the stream's `Index()` is ANTLR's). And
-`New<Grammar>GalopParser` reads the tokens, so a token source that panics (at
-a limit on the number of tokens, say) panics there, before the parse, also
-where ANTLR's parse never reads that far. `calc_api_test.go` in
-`//differential/convert` pins both.
+whole input, also past where ANTLR's parse stops, so on such input it calls
+the token source for tokens ANTLR's parse never asks for (see the section
+above).
 
 **Difference:** the parser never calls the embedded parser's error strategy
 (`SetErrorHandler`). A rule method recovers as ANTLR's `DefaultErrorStrategy`
@@ -3533,16 +3589,14 @@ the error, and one that moves the input changes no token; with ANTLR's
 parser, the lexer goes on from where the listener left it. Lexing alone
 (`nextToken`) follows ANTLR's lexer here.
 
-**Difference:** for the same reason, after a parse that stops before EOF (an
-entry rule without EOF, on input that goes on after it) the stream's `tokens`
-end at EOF, where ANTLR's end at the last token ANTLR's lookahead read (for
-`s : 'a'+ ;` on `a a b`, at `b`; the stream's `index` is ANTLR's), except
-after a parse `BailErrorStrategy` cancels, whose stream the bail cuts back
-(above). And an
-exception the token source raises (a limit on the number of tokens, say) is
-raised before the parse: ahead of the syntax errors, parse listener calls and
-exceptions ANTLR's parse raises before it reads that far, and also where
-ANTLR's parse never reads that far. `api_test.py` pins both.
+After a parse that stops before EOF (an entry rule without EOF, on input that
+goes on after it), the stream holds what ANTLR's holds, and an exception the
+token source raises comes where ANTLR's parse would meet it (see
+[Where the antlr flavors leave the token stream](#where-the-antlr-flavors-leave-the-token-stream)).
+**Difference:** the token source is still asked for every token, past where
+ANTLR's parse stops, and until the stream has read the rest back the token
+source's `nextToken` is galop's own attribute on it, which hands the rest
+out. `api_test.py` pins this.
 
 ### The TypeScript target
 
@@ -3781,11 +3835,13 @@ errors recorded while the stream fills, the precedence argument ignored):
   (see `BailErrorStrategy` above), and none of its other methods (`sync`,
   `reportMatch`, `reportError`). `calc_antlr_api.ts` pins both.
 - **The token stream is read to EOF before the parse**, as in the Java
-  flavor (see [its differences](#the-java-antlr-flavor)): after a parse that
-  stops before EOF, the stream's `tokens` end at EOF, where ANTLR's end at
-  the last token ANTLR's lookahead read; and an exception the lexer's
-  `nextToken` throws is thrown before the parse, also where ANTLR's parse
-  never reads that far. `calc_antlr_api.ts` pins both.
+  flavor, then left as ANTLR's parse leaves it (see
+  [Where the antlr flavors leave the token stream](#where-the-antlr-flavors-leave-the-token-stream)):
+  the stream's `tokens` are ANTLR's, and an exception the lexer's
+  `nextToken` throws comes where ANTLR's parse would meet it. The lexer is
+  still asked for every token, past where ANTLR's parse stops, and until the
+  stream has read the rest back the lexer's `nextToken` is galop's own
+  property on it, which hands the rest out. `calc_antlr_api.ts` pins this.
 
 ### The typed API of the TypeScript and native Python trees
 
@@ -4209,22 +4265,14 @@ static fields, with the same values, and its public methods. One of them,
 - **The token stream is read to EOF before the parse.** A rule method fills
   the stream (`BufferedTokenStream.fill`) and parses what it holds, where
   ANTLR's parser reads tokens only as far as its parse and its prediction
-  look ahead. Two things show it:
-  - After a parse that stops before EOF (an entry rule without EOF, such as
-    graphql-java's `document : definition+ ;`, on input that goes on after
-    it), the stream's `getTokens()` and `size()` end at EOF, where ANTLR's
-    end at the last token ANTLR's lookahead read: for `s : 'a'+ ;` on
-    `a a b`, at `b`. Code that compares the stream's last token with the
-    context's stop token to find input after the parse (graphql-java's
-    does) finds none. The stream's `index()` is ANTLR's.
-  - The whole input is lexed, also past a syntax error and past where
-    ANTLR's parse stops. An exception the token source throws (a limit on
-    the number of tokens, say) is thrown before the parse: ahead of the
-    syntax errors, parse listener calls and exceptions ANTLR's parse raises
-    before it reads that far, and also where ANTLR's parse never reads that
-    far.
-
-  `ApiTest.java` pins both.
+  look ahead. It then leaves the stream as ANTLR's parse leaves it (see
+  [Where the antlr flavors leave the token stream](#where-the-antlr-flavors-leave-the-token-stream)),
+  so `getTokens()` and `size()` are ANTLR's, and an exception the token
+  source throws comes where ANTLR's parse would meet it. Two differences
+  remain: the token source is still asked for every token, past where
+  ANTLR's parse stops, and until the stream has read the rest back its
+  `getTokenSource()` is galop's, which hands the rest out. `ApiTest.java`
+  pins this.
 
 ### The Rust target
 

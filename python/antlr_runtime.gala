@@ -89,6 +89,20 @@ class _StreamTokens:
         return self.hidden[lo:_bisect_right(self.hidden, i, lo=lo, key=_hidden_next)]
 
 
+# _FAILURE marks a recorded call that is an exception the token source raised
+# while the stream filled: (_FAILURE, e), which _report_call raises where
+# ANTLR's stream would have asked the source for the token it failed to make.
+_FAILURE = object()
+
+
+def _report_call(call):
+    """Reports a recorded lexer error to the lexer's error listeners, or
+    raises a recorded exception."""
+    if call[0] is _FAILURE:
+        raise call[1]
+    call[0].getErrorListenerDispatch().syntaxError(*call)
+
+
 class _LexerErrors(_ErrorListener):
     """Records a lexer's errors while its token stream fills, each with how
     many tokens the stream held then."""
@@ -111,7 +125,14 @@ def _stream_tokens(stream):
     if listeners is not None:
         source._listeners = [recorder]
     try:
-        stream.fill()
+        try:
+            stream.fill()
+        except Exception as e:
+            # ANTLR's parse meets the exception where it asks for the token
+            # the source failed to make, if it reads that far: it is
+            # recorded as a lexer error is, and the parse reads the tokens
+            # before it, then an EOF of its own.
+            recorder.calls.append((len(stream.tokens), (_FAILURE, e)))
     finally:
         if listeners is not None:
             source._listeners = listeners
@@ -121,7 +142,15 @@ def _stream_tokens(stream):
         antlr = tokens
     else:
         antlr = [t for t in tokens if t.channel == channel or t.type == EOF]
-    # fill reads to EOF, the last token.
+    # fill reads to EOF, the last token, unless the source raised.
+    if tokens[-1].type != EOF:
+        last = tokens[-1]
+        eof = _CommonToken(last.source, EOF, channel, last.stop + 1, last.stop)
+        eof.tokenIndex = len(stream.tokens)
+        eof.text = "<EOF>"
+        eof.line, eof.column = last.line, last.column
+        antlr = antlr + [eof] if antlr is not tokens else tokens
+        tokens.append(eof)
     ts = _StreamTokens(tokens, [t.type for t in antlr], antlr)
     ts.channel = channel
     # The lexer reported an error made while the stream held n tokens when the
@@ -136,29 +165,57 @@ def _stream_tokens(stream):
     return ts
 
 
-def _lex_later(stream, keep, pending):
-    """Leaves stream as ANTLR's parse leaves it when it stops reading early:
-    holding its first keep tokens, its lexer not yet at the end. Filling the
-    stream had lexed the rest; the lexer now hands those tokens out again as
-    the stream reads on, and reports each of pending's errors, (n, call),
-    where the lexer made it, as it hands out token n."""
-    lexer = stream.tokenSource
+def _lex_later(stream, ts, read, pending=True):
+    """Leaves stream as ANTLR's parse leaves it, which has read up to token
+    read of ts: holding the tokens through that one, its lexer not yet at the
+    end. Filling the stream had lexed the rest; the token source now hands
+    those tokens out again as the stream reads on, and reports each of the
+    lexer's errors not reported yet (or raises the exception the source
+    raised), with pending, as it hands out the token after it."""
+    keep = min(ts.antlr[read].tokenIndex + 1, len(stream.tokens))
+    calls = [(n, call) for n, call, at in zip(ts.error_n, ts.errors, ts.error_at) if at > read] if pending else []
+    if keep == len(stream.tokens) and not calls:
+        return
+    source = stream.tokenSource
     rest = stream.tokens[keep:]
     rest.reverse()
-    pending = pending[::-1]
+    calls.reverse()
     del stream.tokens[keep:]
     stream.fetchedEOF = False
+    own = "nextToken" in vars(source)
+    saved = vars(source).get("nextToken")
+
+    def restore():
+        if own:
+            source.nextToken = saved
+        else:
+            del source.nextToken
 
     def next_token():
-        t = rest.pop()
-        while pending and pending[-1][0] <= t.tokenIndex:
-            call = pending.pop()[1]
-            call[0].getErrorListenerDispatch().syntaxError(*call)
-        if not rest:
-            del lexer.nextToken
-        return t
+        # The stream gives the token it asks for the index len(tokens).
+        while calls and calls[-1][0] <= len(stream.tokens):
+            call = calls.pop()[1]
+            if call[0] is _FAILURE:
+                restore()
+            _report_call(call)
+        if rest:
+            t = rest.pop()
+            if not rest and not calls:
+                restore()
+            return t
+        restore()
+        return source.nextToken()
 
-    lexer.nextToken = next_token
+    source.nextToken = next_token
+
+
+def _read_to(ts, rule):
+    """How far ANTLR's parse of ts as rule reads, which the recovering walk
+    finds: for a parse that stopped before EOF without errors, whose own
+    parse does not track it."""
+    r = _Walk(ts)
+    r.recover(rule)
+    return r.read()
 
 
 class _Tables:
@@ -375,7 +432,7 @@ class _Build:
                 self.p.triggerExitRuleEvent()
             return
         if not isinstance(err, ParseError):
-            err[0].getErrorListenerDispatch().syntaxError(*err)
+            _report_call(err)
             return
         e = None
         if err.kind:
@@ -708,15 +765,13 @@ def _bail(parser, ts, rule):
     read = len(ts.types) - 1 if reported and err.fills else min(max(r.pos, r.peek), len(ts.types) - 1)
     for call, at in zip(ts.errors, ts.error_at):
         if at <= read:
-            call[0].getErrorListenerDispatch().syntaxError(*call)
+            _report_call(call)
     # The stream is where ANTLR's parse left it: a failed prediction back at
     # the decision's first token, otherwise at the token that failed.
     parser._input.seek(ts.antlr[err.start if kind == NO_VIABLE_ALT and err.start >= 0 else err.at].tokenIndex)
     # ANTLR's stream holds the tokens to the last one the parse read; its
     # lexer reports the later errors when the stream is read on (fill).
-    if read < len(ts.types) - 1:
-        keep = ts.antlr[read].tokenIndex + 1
-        _lex_later(parser._input, keep, [(n, call) for n, call in zip(ts.error_n, ts.errors) if n >= keep])
+    _lex_later(parser._input, ts, read)
     tok = ts.antlr[err.at]
     # The contexts of the rules being parsed, as ANTLR's code has entered
     # them, for the exception and the listeners: their classes, parents and
@@ -759,7 +814,7 @@ def _galop_parse(parser, rule, first=False):
     ts = _stream_tokens(parser._input)
     if first:
         for call in ts.errors:
-            call[0].getErrorListenerDispatch().syntaxError(*call)
+            _report_call(call)
     try:
         np = _first_pass(ts, rule)
     except _Stop:
@@ -773,14 +828,19 @@ def _galop_parse(parser, rule, first=False):
     exc_states = ()
     # A parse without errors to report.
     valid = np is not None and (first or not ts.errors)
+    # read is how far ANTLR's parse reads, where it stops before EOF.
+    read = -1
     if valid:
         tree, root, calls = np._tree(), np.root, np.calls
+        if ts.types[np.pos] != EOF:
+            read = _read_to(ts, rule)
     else:
         # The recovering walk, also for a valid parse with lexer errors: it
         # finds where ANTLR reads the token after each.
         r = _Walk(ts)
         root = r.recover(rule)
         tree = r.tree()
+        read = r.read()
         calls, exc_states = r.calls, r.exc_states
         points = tree.lexer_points
         # Where each error and lexer error is in events, to place iterations.
@@ -806,10 +866,14 @@ def _galop_parse(parser, rule, first=False):
             parser.state = d.state
         # The stream is past the tokens the parse consumed, as consume leaves it.
         parser._input.seek(ts.antlr[np.pos].tokenIndex)
+        if read >= 0:
+            _lex_later(parser._input, ts, read, not first)
         return ctx
     b = _Build(parser, tables, tree, events, calls, exc_states)
     b.flush(-1, 0, 0)
     ctx = b.build(root)
     b.finish()
+    if read >= 0:
+        _lex_later(parser._input, ts, read, not first)
     return ctx
 `

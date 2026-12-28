@@ -694,12 +694,12 @@ return ANTLR's contexts and, on input with syntax errors, report every error
 ANTLR reports to the error listeners and return the tree ANTLR's error
 recovery builds. Token recognition errors reach the lexer's listeners where
 ANTLR's would, among the syntax errors, though the parser reads every token
-before it parses. That reading shows in two places: after a parse that stops
-before EOF the token stream holds every token through EOF, where ANTLR's ends
-at the last token its lookahead read, and a token source that panics (at a
-token limit, say) does so before the parse (see
-[DESIGN.md](docs/DESIGN.md#the-go-lexer-antlr-flavor); the Java, Python and
-TypeScript flavors do the same):
+before it parses. After a parse that stops before EOF the parser leaves the
+stream holding what ANTLR's parse read, and a token source that panics (at a
+token limit, say) panics where ANTLR's parse would meet it; the token source
+is still asked for every token (see
+[DESIGN.md](docs/DESIGN.md#where-the-antlr-flavors-leave-the-token-stream);
+the Java, Python and TypeScript flavors do the same):
 
 ```go
 lexer := parser.NewExprGalopLexer(antlr.NewInputStream(src)) // was NewExprLexer

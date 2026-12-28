@@ -89,46 +89,76 @@ function errors(): void {
   same(out, ["lexer 1:14 token recognition error at: '#'"], "parseProg's errors");
 }
 
-// differences pins two documented differences from ANTLR's runtime
-// (DESIGN.md, the TypeScript antlr flavor): the parser reads the token stream
-// to EOF before it parses, where ANTLR's parser reads only as far as it looks
-// ahead; and the lexer counts lines itself, so an interpreter put in its
-// _interp is not called.
+// differences pins how the antlr flavor matches ANTLR's runtime, and a
+// documented difference (DESIGN.md, the TypeScript antlr flavor): the parser
+// reads the token stream to EOF before it parses, then leaves it holding
+// what ANTLR's parse reads, and an exception of the token source comes where
+// ANTLR's parse would meet it; the lexer counts lines itself, so an
+// interpreter put in its _interp is not called.
 function differences(): void {
-  // stat() stops after "x = 1;". ANTLR's stream then holds the tokens through
-  // the one after the statement, y; galop's every token.
+  // stat() stops after "x = 1;". Both streams then hold the tokens through
+  // the one after the statement, y.
   const src = "x = 1; y = 2;";
   const antlrStream = new CommonTokenStream(new CalcLexer(CharStreams.fromString(src)));
   const antlrStat: StatContext = new CalcParser(antlrStream).stat();
-  const galopStream = new CommonTokenStream(new CalcGalopLexer(CharStreams.fromString(src)));
+  const galopLexer = new CalcGalopLexer(CharStreams.fromString(src));
+  const galopStream = new CommonTokenStream(galopLexer);
   const galopStat: StatContext = new CalcGalopParser(galopStream).stat();
   same(galopStat.getText(), antlrStat.getText(), "stat()");
   const last = (s: CommonTokenStream): Token => s.tokens[s.tokens.length - 1];
   same([antlrStream.index, antlrStream.tokens.length, last(antlrStream).text], [4, 5, "y"], "ANTLR's stream after stat()");
-  same([galopStream.index, galopStream.tokens.length, last(galopStream).type], [4, 9, Token.EOF], "galop's stream after stat()");
+  same([galopStream.index, galopStream.tokens.length, last(galopStream).text], [4, 5, "y"], "galop's stream after stat()");
+  // Read on, the stream gets the rest of the tokens, and the lexer its own
+  // nextToken back.
+  const texts = (s: CommonTokenStream): string[] => s.tokens.map((t) => t.text);
+  antlrStream.fill();
+  galopStream.fill();
+  same(texts(galopStream), texts(antlrStream), "galop's stream filled");
+  same(Object.prototype.hasOwnProperty.call(galopLexer, "nextToken"), false, "galop's lexer's nextToken");
 
-  // A lexer that throws at its sixth token: ANTLR's stat() never asks for
-  // it; galop's parser does before it parses.
-  let n = 0;
-  const limited = <L extends Lexer>(lexer: L): L => {
+  // A lexer that throws at its token past limit.
+  const limited = <L extends Lexer>(lexer: L, limit: number): L => {
+    let n = 0;
     const next = lexer.nextToken.bind(lexer);
     lexer.nextToken = (): Token => {
-      if (++n > 5) {
-        throw new Error("token limit 5");
+      if (++n > limit) {
+        throw new Error("token limit " + limit);
       }
       return next();
     };
     return lexer;
   };
-  new CalcParser(new CommonTokenStream(limited(new CalcLexer(CharStreams.fromString(src))))).stat();
-  n = 0;
-  let thrown = "";
-  try {
-    new CalcGalopParser(new CommonTokenStream(limited(new CalcGalopLexer(CharStreams.fromString(src))))).stat();
-  } catch (e) {
-    thrown = (e as Error).message;
+  const thrown = (f: () => void): string => {
+    try {
+      f();
+    } catch (e) {
+      return (e as Error).message;
+    }
+    return "";
+  };
+  // stat() never asks for the sixth token, and reading on does.
+  for (const [name, stat] of [
+    ["ANTLR's", (s: CommonTokenStream) => new CalcParser(s).stat()],
+    ["galop's", (s: CommonTokenStream) => new CalcGalopParser(s).stat()],
+  ] as const) {
+    const lexer = name === "ANTLR's" ? new CalcLexer(CharStreams.fromString(src)) : new CalcGalopLexer(CharStreams.fromString(src));
+    const stream = new CommonTokenStream(limited(lexer, 5));
+    stat(stream);
+    same(thrown(() => stream.fill()), "token limit 5", name + " fill() after stat()");
   }
-  same(thrown, "token limit 5", "galop's parser reads past the token limit");
+  // prog() asks for the fourth, and throws before it reports the syntax
+  // error at the end of the tokens before it.
+  for (const [name, prog] of [
+    ["ANTLR's", (s: CommonTokenStream) => new CalcParser(s)],
+    ["galop's", (s: CommonTokenStream) => new CalcGalopParser(s)],
+  ] as const) {
+    const lexer = name === "ANTLR's" ? new CalcLexer(CharStreams.fromString(src)) : new CalcGalopLexer(CharStreams.fromString(src));
+    const parser = prog(new CommonTokenStream(limited(lexer, 3)));
+    const errors: string[] = [];
+    parser.removeErrorListeners();
+    parser.addErrorListener(new Errors<Token>(errors, "parser"));
+    same([thrown(() => parser.prog()), errors.length], ["token limit 3", 0], name + " prog()");
+  }
 
   // An interpreter that counts a lone CR as a line break: ANTLR's lexer
   // calls its consume, galop's does not.

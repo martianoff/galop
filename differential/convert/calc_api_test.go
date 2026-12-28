@@ -263,42 +263,100 @@ func TestListenerAndVisitor(t *testing.T) {
 	}
 }
 
-// errorListener records the syntax errors ANTLR's parser API reports.
-// TestANTLRFlavorDifferences pins a documented difference from ANTLR's
-// runtime (DESIGN.md, the Go lexer, antlr flavor): the parser reads the token
-// stream to EOF when it is made, where ANTLR's parser reads only as far as it
-// looks ahead.
+// TestANTLRFlavorDifferences pins how the antlr flavor's token stream
+// matches ANTLR's runtime (DESIGN.md, the Go lexer, antlr flavor): the parser
+// reads the token stream to EOF when it is made, then leaves it holding what
+// ANTLR's parse reads, and a panic of the token source comes where ANTLR's
+// parse would meet it.
 func TestANTLRFlavorDifferences(t *testing.T) {
 	const src = "x = 1; y = 2;"
-	// Stat stops after "x = 1;". ANTLR's stream then holds the tokens through
-	// the one after the statement, y; galop's every token.
+	// Stat stops after "x = 1;". Both streams then hold the tokens through
+	// the one after the statement, y.
 	antlrStream := antlr.NewCommonTokenStream(ca.NewCalcLexer(antlr.NewInputStream(src)), 0)
 	antlrStat := ca.NewCalcParser(antlrStream).Stat()
-	galopStream := antlr.NewCommonTokenStream(ca.NewCalcGalopLexer(antlr.NewInputStream(src)), 0)
+	galopLexer := ca.NewCalcGalopLexer(antlr.NewInputStream(src))
+	galopStream := antlr.NewCommonTokenStream(galopLexer, 0)
 	galopStat := ca.NewCalcGalopParser(galopStream).Stat()
 	if galopStat.GetText() != antlrStat.GetText() {
 		t.Fatalf("Stat: %s, want %s", galopStat.GetText(), antlrStat.GetText())
 	}
-	all := antlrStream.GetAllTokens()
-	if antlrStream.Index() != 4 || len(all) != 5 || all[4].GetText() != "y" {
-		t.Fatalf("ANTLR's stream after Stat: index %d, %d tokens", antlrStream.Index(), len(all))
+	for _, s := range []struct {
+		name   string
+		stream *antlr.CommonTokenStream
+	}{{"ANTLR's", antlrStream}, {"galop's", galopStream}} {
+		all := s.stream.GetAllTokens()
+		if s.stream.Index() != 4 || len(all) != 5 || all[4].GetText() != "y" {
+			t.Fatalf("%s stream after Stat: index %d, %d tokens", s.name, s.stream.Index(), len(all))
+		}
 	}
-	all = galopStream.GetAllTokens()
-	if galopStream.Index() != 4 || len(all) != 9 || all[8].GetTokenType() != antlr.TokenEOF {
-		t.Fatalf("galop's stream after Stat: index %d, %d tokens", galopStream.Index(), len(all))
+	// Read on, the stream gets the rest of the tokens, and its own lexer back.
+	antlrStream.Fill()
+	galopStream.Fill()
+	if got, want := tokenTexts(galopStream), tokenTexts(antlrStream); got != want {
+		t.Fatalf("galop's stream filled: %s, want %s", got, want)
+	}
+	if galopStream.GetTokenSource() != antlr.TokenSource(galopLexer) {
+		t.Fatalf("galop's stream's source: %T", galopStream.GetTokenSource())
 	}
 
-	// A lexer that panics at its sixth token: ANTLR's Stat never asks for it;
-	// galop's parser does when it is made.
-	ca.NewCalcParser(antlr.NewCommonTokenStream(&limitedLexer{Lexer: ca.NewCalcLexer(antlr.NewInputStream(src)), max: 5}, 0)).Stat()
-	func() {
-		defer func() {
-			if r := recover(); r != "token limit" {
-				t.Fatalf("NewCalcGalopParser: recovered %v, want the token limit", r)
-			}
-		}()
-		ca.NewCalcGalopParser(antlr.NewCommonTokenStream(&limitedLexer{Lexer: ca.NewCalcGalopLexer(antlr.NewInputStream(src)), max: 5}, 0))
-	}()
+	// A lexer that panics at its sixth token: Stat never asks for it, and
+	// reading on does.
+	for _, s := range []struct {
+		name  string
+		lexer antlr.Lexer
+		stat  func(antlr.TokenStream)
+	}{
+		{"ANTLR's", ca.NewCalcLexer(antlr.NewInputStream(src)), func(s antlr.TokenStream) { ca.NewCalcParser(s).Stat() }},
+		{"galop's", ca.NewCalcGalopLexer(antlr.NewInputStream(src)), func(s antlr.TokenStream) { ca.NewCalcGalopParser(s).Stat() }},
+	} {
+		stream := antlr.NewCommonTokenStream(&limitedLexer{Lexer: s.lexer, max: 5}, 0)
+		s.stat(stream)
+		if r := recovered(stream.Fill); r != "token limit" {
+			t.Fatalf("%s Fill after Stat: recovered %v, want the token limit", s.name, r)
+		}
+	}
+	// Prog asks for it, and panics before it reports the syntax error at the
+	// end of the tokens before it.
+	for _, s := range []struct {
+		name  string
+		lexer antlr.Lexer
+		prog  func(antlr.TokenStream, antlr.ErrorListener)
+	}{
+		{"ANTLR's", ca.NewCalcLexer(antlr.NewInputStream(src)), func(s antlr.TokenStream, l antlr.ErrorListener) {
+			p := ca.NewCalcParser(s)
+			p.RemoveErrorListeners()
+			p.AddErrorListener(l)
+			p.Prog()
+		}},
+		{"galop's", ca.NewCalcGalopLexer(antlr.NewInputStream(src)), func(s antlr.TokenStream, l antlr.ErrorListener) {
+			p := ca.NewCalcGalopParser(s)
+			p.RemoveErrorListeners()
+			p.AddErrorListener(l)
+			p.Prog()
+		}},
+	} {
+		l := &errorListener{DefaultErrorListener: antlr.NewDefaultErrorListener()}
+		stream := antlr.NewCommonTokenStream(&limitedLexer{Lexer: s.lexer, max: 3}, 0)
+		if r := recovered(func() { s.prog(stream, l) }); r != "token limit" || len(l.msgs) != 0 {
+			t.Fatalf("%s Prog: recovered %v, errors %v; want the token limit and no error", s.name, r, l.msgs)
+		}
+	}
+}
+
+// tokenTexts are the texts of the tokens stream holds.
+func tokenTexts(stream *antlr.CommonTokenStream) string {
+	var texts []string
+	for _, t := range stream.GetAllTokens() {
+		texts = append(texts, t.GetText())
+	}
+	return strings.Join(texts, " ")
+}
+
+// recovered is what f panics with, or nil.
+func recovered(f func()) (r any) {
+	defer func() { r = recover() }()
+	f()
+	return nil
 }
 
 // limitedLexer hands out its lexer's tokens and panics at the one past max.
@@ -315,6 +373,7 @@ func (l *limitedLexer) NextToken() antlr.Token {
 	return l.Lexer.NextToken()
 }
 
+// errorListener records the syntax errors ANTLR's parser API reports.
 type errorListener struct {
 	*antlr.DefaultErrorListener
 	msgs []string
