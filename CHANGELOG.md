@@ -14,7 +14,6 @@ lists every merged pull request.
   input `src.slice(starts[i], ends[i])` no longer gives a token's text:
   `text(i)` and `hiddenText(i)` do. Text without such characters is
   unchanged.
-
 - **Documentation:** the antlr flavor's parsers do not call an error strategy
   of the program's own. In Java, Python and TypeScript a rule method
   recovers as ANTLR's `DefaultErrorStrategy` does whatever strategy the
