@@ -298,7 +298,7 @@ public static final class SyntaxError extends RuntimeException {
 
 | Option | Effect |
 |---|---|
-| `-package name` | The package of the generated classes (none by default). |
+| `-package name` | The package of the generated classes (none by default). A `package` in the grammar's `@header` declares it too, as in ANTLR: a combined grammar's unscoped `@header` is the lexer's and the parser's. |
 | `-Dflavor=native\|antlr` | The flavor (`native` by default); error 508 for another. |
 | `-listener` / `-no-listener`, `-visitor` / `-no-visitor` | The native flavor's listener (on by default) and visitor (off). |
 | `-DlexerDepth=n` | The lexer DFA's rule-call depth (12 by default). |
