@@ -36,7 +36,8 @@ const FlavorLexer = flavorModule === undefined ? null :
   (await import(pathToFileURL(join(galopDir, flavorModule + ".js")).href)).default;
 
 // antlrTokens are ANTLR's lexer's tokens of text, through EOF, as [type,
-// channel, text, line, column], its errors, and for each error how many
+// channel, start, end, text, line, column] (start and end in code points, as
+// ANTLR's start and stop + 1), its errors, and for each error how many
 // default-channel tokens came before it; or the error it throws.
 function antlrTokens(text) {
   const lexer = new Lexer(CharStreams.fromString(text));
@@ -53,7 +54,7 @@ function antlrTokens(text) {
   try {
     for (;;) {
       const t = lexer.nextToken();
-      tokens.push([t.type, t.channel, t.text, t.line, t.column]);
+      tokens.push([t.type, t.channel, t.start, t.stop + 1, t.text, t.line, t.column]);
       if (t.type === -1) {
         return { tokens, errors, errorAt };
       }
@@ -79,9 +80,9 @@ function galopTokens(text) {
   for (let i = 0; i < ts.types.length; i++) {
     for (; h < ts.hidden.length && ts.hidden[h].next === i; h++) {
       const t = ts.hidden[h];
-      tokens.push([t.type, t.channel, text.slice(t.start, t.end), t.line, t.column]);
+      tokens.push([t.type, t.channel, t.start, t.end, ts.hiddenText(h), t.line, t.column]);
     }
-    tokens.push([ts.types[i], 0, ts.text(i), ts.lines[i], ts.columns[i]]);
+    tokens.push([ts.types[i], 0, ts.starts[i], ts.ends[i], ts.text(i), ts.lines[i], ts.columns[i]]);
   }
   return { tokens, errors: ts.errors.map((e) => [e.line, e.column, e.msg]), errorAt: ts.errorAt };
 }

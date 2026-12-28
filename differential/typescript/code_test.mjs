@@ -104,13 +104,20 @@ function random(seed) {
   };
 }
 
-// tokensOf are the [start, end) offsets of the default-channel tokens of s,
-// EOF left out.
+// tokensOf are the [start, end) string indexes of the default-channel
+// tokens of s, EOF left out (Tokens counts code points).
 function tokensOf(s) {
   const ts = native.lex(s);
+  const at = [];
+  for (let i = 0; i <= s.length; i++) {
+    if (i === s.length || !(s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff && i > 0 &&
+        s.charCodeAt(i - 1) >= 0xd800 && s.charCodeAt(i - 1) <= 0xdbff)) {
+      at.push(i);
+    }
+  }
   const out = [];
   for (let i = 0; i + 1 < ts.types.length; i++) {
-    out.push([ts.starts[i], ts.ends[i]]);
+    out.push([at[ts.starts[i]], at[ts.ends[i]]]);
   }
   return out;
 }

@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the TypeScript native lexer's token offsets (`Tokens.starts`,
+  `ends`, `Token.start` and `end`, and the hidden tokens') count code points,
+  as [docs/api/typescript.md](docs/api/typescript.md#positions) says and as
+  ANTLR's JavaScript runtime counts a token's start and stop. They counted
+  UTF-16 units, so after a character outside the Basic Multilingual Plane
+  (an emoji) they were past ANTLR's, though the columns were right. For such
+  input `src.slice(starts[i], ends[i])` no longer gives a token's text:
+  `text(i)` and `hiddenText(i)` do. Text without such characters is
+  unchanged.
+
 - **Documentation:** the [Bazel guide](docs/api/bazel.md) uses rules_gala 0.7.1
   and galop 1.0.0, which rules_gala 0.7.1 knows the checksums of; galop's own
   build moves to rules_gala 0.7.1.

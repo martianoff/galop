@@ -253,9 +253,10 @@ export function tokenName(t: number): string {
 
 /**
  * Token is one token: its type, the span [start, end) of its text in the
- * source, as JavaScript string indexes, and the line (from 1) and column (in
- * code points, from 0) where it starts, as ANTLR counts them. The EOF token is
- * empty and sits at the end of the input.
+ * source, in code points as ANTLR's start and stop count them (not UTF-16
+ * string indexes: text outside the Basic Multilingual Plane counts one per
+ * code point), and the line (from 1) and column (in code points, from 0)
+ * where it starts. The EOF token is empty and sits at the end of the input.
  */
 export interface Token {
   readonly type: number;
@@ -331,6 +332,9 @@ export class LexerModeError extends Error {
  * token after it. ANTLR's lexer runs as its token stream is read, so it
  * reports errors[i] when a parser first reads token errorAt[i].
  *
+ * starts and ends count code points, as Token's start and end do: use text(i)
+ * for a token's text, not src.slice.
+ *
  * A program may change token types before parsing, as long as it keeps the
  * arrays' lengths and the EOF token; a parser reads only the types.
  */
@@ -345,9 +349,13 @@ export class Tokens {
   readonly errors: LexError[];
   readonly errorAt: number[];
   readonly stopped: boolean;
+  // _off is each code point's string index and, last, src's length; null
+  // when every code point is one UTF-16 unit.
+  readonly _off: Int32Array | null;
 
   constructor(src: string, types: number[], starts: number[], ends: number[], lines: number[], columns: number[],
-    hidden: HiddenToken[], errors: LexError[], errorAt: number[], stopped: boolean) {
+    hidden: HiddenToken[], errors: LexError[], errorAt: number[], stopped: boolean,
+    _off: Int32Array | null = null) {
     this.src = src;
     this.types = types;
     this.starts = starts;
@@ -358,6 +366,7 @@ export class Tokens {
     this.errors = errors;
     this.errorAt = errorAt;
     this.stopped = stopped;
+    this._off = _off;
   }
 
   /** length is the number of tokens, EOF included. */
@@ -379,13 +388,18 @@ export class Tokens {
     if (this.types[i] === EOF && this.starts[i] === this.ends[i]) {
       return "<EOF>";
     }
-    return this.src.slice(this.starts[i], this.ends[i]);
+    return this._span(this.starts[i], this.ends[i]);
   }
 
   /** hiddenText is the text of off-channel token i. */
   hiddenText(i: number): string {
     const h = this.hidden[i];
-    return this.src.slice(h.start, h.end);
+    return this._span(h.start, h.end);
+  }
+
+  // _span is the text of code points [start, end) of src.
+  _span(start: number, end: number): string {
+    return _slice(this.src, this._off, start, end);
   }
 
   /**
@@ -490,13 +504,12 @@ export function lex(src: string, line: number = 1, column: number = 0, mode: num
       } else if (_mStop >= n && _mStop === at) {
         // A "more" token ran into the end of the input: ANTLR emits EOF from
         // where that token started.
-        const o = _offset(off, start);
         types.push(EOF);
-        starts.push(o);
-        ends.push(_offset(off, at));
+        starts.push(start);
+        ends.push(at);
         lines.push(startLine);
         columns.push(startColumn);
-        return new Tokens(src, types, starts, ends, lines, columns, hidden, errors, errorAt, false);
+        return new Tokens(src, types, starts, ends, lines, columns, hidden, errors, errorAt, false, off);
       } else {
         // ANTLR reports the text from the token's start through the code
         // point the scan stopped at, then skips that one.
@@ -505,13 +518,12 @@ export function lex(src: string, line: number = 1, column: number = 0, mode: num
           "token recognition error at: '" + _display(_slice(src, off, start, Math.min(stop + 1, n))) + "'"));
         errorAt.push(types.length);
         if (stopAtError) {
-          const o = _offset(off, start);
           types.push(EOF);
-          starts.push(o);
-          ends.push(o);
+          starts.push(start);
+          ends.push(start);
           lines.push(startLine);
           columns.push(startColumn);
-          return new Tokens(src, types, starts, ends, lines, columns, hidden, [errors[errors.length - 1]], errorAt, true);
+          return new Tokens(src, types, starts, ends, lines, columns, hidden, [errors[errors.length - 1]], errorAt, true, off);
         }
         end = stop < n ? stop + 1 : stop;
         ttype = _SKIP;
@@ -534,21 +546,20 @@ export function lex(src: string, line: number = 1, column: number = 0, mode: num
     }
     if (channel === DEFAULT_CHANNEL) {
       types.push(ttype);
-      starts.push(_offset(off, start));
-      ends.push(_offset(off, at));
+      starts.push(start);
+      ends.push(at);
       lines.push(startLine);
       columns.push(startColumn);
     } else {
-      hidden.push({ type: ttype, start: _offset(off, start), end: _offset(off, at), line: startLine, column: startColumn, channel: channel, next: types.length });
+      hidden.push({ type: ttype, start: start, end: at, line: startLine, column: startColumn, channel: channel, next: types.length });
     }
   }
-  const o = _offset(off, at);
   types.push(EOF);
-  starts.push(o);
-  ends.push(o);
+  starts.push(at);
+  ends.push(at);
   lines.push(line);
   columns.push(column);
-  return new Tokens(src, types, starts, ends, lines, columns, hidden, errors, errorAt, false);
+  return new Tokens(src, types, starts, ends, lines, columns, hidden, errors, errorAt, false, off);
 }
 
 // _escape is s with newlines, carriage returns and tabs escaped, for galop's

@@ -55,6 +55,26 @@ function lexer(): void {
   check(modeError === null && LexerModeError.prototype instanceof Error, "LexerModeError");
 }
 
+// positions: a token's start, end and column, a tree terminal's column and
+// an error's column count code points, as ANTLR's do, also past the Basic
+// Multilingual Plane, where a code point is two UTF-16 units.
+function positions(): void {
+  const src = "\u{1F3AE}x = 1; print \u{1F600}x;";
+  const ts = lex(src);
+  same([ts.starts[0], ts.ends[0], ts.columns[0], ts.text(0)], [1, 2, 1, "x"], "x after an astral code point");
+  same([ts.starts[4], ts.ends[4], ts.columns[4], ts.text(4)], [8, 13, 8, "print"], "print");
+  same([ts.starts[5], ts.ends[5], ts.columns[5], ts.text(5)], [15, 16, 15, "x"], "x after another");
+  same([ts.starts[7], ts.ends[7], ts.columns[7]], [17, 17, 17], "EOF");
+  const tok: Token = ts.token(5);
+  same([tok.start, tok.end, tok.column], [15, 16, 15], "token");
+  same(ts.errors.map((e) => [e.line, e.column]), [[1, 0], [1, 14]], "LexError columns");
+  const [prog] = parseProgWithRecovery(ts);
+  const print = (prog.children[1] as Node).children[0] as Terminal;
+  same([print.column, print.text], [8, "print"], "terminal");
+  const [, errs] = parseProgWithRecovery(lex("\u{1F3AE}x = ;"));
+  same(errs.map((e) => [e.line, e.column]), [[1, 5]], "ParseError column");
+}
+
 function parser(): void {
   const prog: ProgNode = parseProg(lex(SRC));
   check(prog instanceof Node, "ProgNode extends Node");
@@ -185,6 +205,7 @@ function listenerAndVisitor(): void {
 }
 
 lexer();
+positions();
 parser();
 errors();
 listenerAndVisitor();
