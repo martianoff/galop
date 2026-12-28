@@ -3559,9 +3559,11 @@ TypeScript output follows the JavaScript runtime where it does:
 - A failed precedence predicate reads `rule e failed predicate:
   {this.precpred(this._ctx, 2)}?`.
 - ANTLR's JavaScript lexer reads code points (`CharStreams.fromString`), as
-  galop's does for columns and for the lexer's matching; a token's start and
-  end in `Tokens` are UTF-16 offsets into the string, so that
-  `src.slice(start, end)` is its text.
+  galop's does: a token's start and end in `Tokens` (ANTLR's start and stop
+  + 1), its column and the columns of errors count code points, not UTF-16
+  units, so past the Basic Multilingual Plane `src.slice(start, end)` is not
+  its text; `text(i)` is. `Tokens` keeps each code point's string index
+  (none when every code point is one unit) to slice the text.
 
 One known exception: the JavaScript runtime's `IntervalSet.removeRange`
 drops the whole complement of a `~` set in the parser when the excluded

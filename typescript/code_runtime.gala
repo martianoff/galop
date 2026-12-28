@@ -398,7 +398,6 @@ abstract class _CodeParser {
   _toks: Token[] = [];
   _rawOf: Int32Array | null = null;
   _rawIndex: Int32Array | null = null;
-  _cps: Int32Array | null = null;
   _hiddenToks: Token[] = [];
 
   constructor(tokens: Tokens | string) {
@@ -548,25 +547,6 @@ abstract class _CodeParser {
     return [_node(r.tree(), root), stop ? [] : r.errors()];
   }
 
-  // _cp is the code point offset of UTF-16 offset off in the source.
-  _cp(off: number): number {
-    if (this._cps === null) {
-      const src = this._tokens.src;
-      const cps = new Int32Array(src.length + 1);
-      let n = 0;
-      for (let i = 0; i < src.length; i++) {
-        cps[i] = n;
-        const c = src.charCodeAt(i);
-        if (!(c >= 0xd800 && c <= 0xdbff && i + 1 < src.length)) {
-          n++;
-        }
-      }
-      cps[src.length] = n;
-      this._cps = cps;
-    }
-    return this._cps[off];
-  }
-
   // _raw is, by token stream index, the token there: its index (>= 0) or a
   // hidden token's (-1 - its index in Tokens.hidden).
   _raw(): Int32Array {
@@ -602,8 +582,7 @@ abstract class _CodeParser {
         t = new Token(typ, 0, -1, -1, -1, line, column, text);
       } else {
         this._raw();
-        const start = this._cp(ts.starts[i]);
-        t = new Token(ts.types[i], 0, start, this._cp(ts.ends[i]) - 1, this._rawIndex![i], ts.lines[i], ts.columns[i], ts.text(i));
+        t = new Token(ts.types[i], 0, ts.starts[i], ts.ends[i] - 1, this._rawIndex![i], ts.lines[i], ts.columns[i], ts.text(i));
       }
       this._toks[i] = t;
     }
@@ -620,8 +599,8 @@ abstract class _CodeParser {
     let t = this._hiddenToks[h];
     if (t === undefined) {
       const ht = this._tokens.hidden[h];
-      t = new Token(ht.type, ht.channel, this._cp(ht.start), this._cp(ht.end) - 1, i, ht.line, ht.column,
-        this._tokens.src.slice(ht.start, ht.end));
+      t = new Token(ht.type, ht.channel, ht.start, ht.end - 1, i, ht.line, ht.column,
+        this._tokens._span(ht.start, ht.end));
       this._hiddenToks[h] = t;
     }
     return t;

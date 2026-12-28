@@ -45,10 +45,11 @@ written). Any number of threads may lex and parse at once; there is no
 A `Token`'s `start` and `end` are **byte** offsets into `src`, which is
 UTF-8: `span()` is `start..end`, and `&src[tok.span()]` is the token's text
 (`text(src)`). They are not ANTLR's `startIndex` and `stopIndex`, which count
-code points (`stopIndex` is the last one, not the one after it); the Python,
-TypeScript and Java targets count code points too. `line` counts from 1 and
-`column` counts code points from 0, as ANTLR's `line` and
-`charPositionInLine` do, and so do the errors' `line` and `column`. For input
+code points (`stopIndex` is the last one, not the one after it); the Python
+and TypeScript targets count code points too, the Java target UTF-16 chars.
+`line` counts from 1 and `column` counts code points from 0, as ANTLR's
+`line` and `charPositionInLine` do, and so do the errors' `line` and
+`column`. For input
 that is all ASCII the two counts agree. Grammar code reads ANTLR's tokens
 (`CommonToken`), whose `start` and `stop` are ANTLR's code-point indexes.
 
