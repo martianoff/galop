@@ -26,9 +26,9 @@ Making galop's parser prints what making ANTLR's prints: ANTLR's version
 check, which galop's parser inherits, and nothing else.
 
 With BailErrorStrategy, both must raise ParseCancellationException with the
-same exception type and offending token, after the same errors; filling the
-token stream after it must then report the same lexer errors and read the
-same tokens.
+same exception type and offending token, after the same errors, and leave
+the token stream at the same position; filling the token stream after it
+must then report the same lexer errors and read the same tokens.
 
 Where ANTLR reports an error, ANTLR parses again as in a fresh process (see
 parser_test.py), which is what galop parses as; each parse starts with the
@@ -235,7 +235,8 @@ def main(argv):
 
     def parse(cls, text, bail=False, listen=True):
         """A parse of text with cls: its events, tree, stream position and
-        syntax error count; with bail, its events and the exception. Without
+        syntax error count; with bail, its events, the exception, the stream
+        position and the number of tokens the stream holds. Without
         listen, no parse listener: the events are the errors alone."""
         out = []
         lexer = lexer_cls(InputStream(text))
@@ -252,10 +253,13 @@ def main(argv):
                 cancelled = None
             except ParseCancellationException as e:
                 cancelled = exc(e.args[0] if e.args else None)
+            # Where the parse left the stream: the token that failed, or a
+            # failed prediction's first token.
+            index = stream.index
             # Reading the stream on lexes the rest of the input, reporting
             # the lexer's errors after where the parse stopped.
             stream.fill()
-            return [x for x in out if x[0] in ("lexer", "parser")], cancelled, len(stream.tokens)
+            return [x for x in out if x[0] in ("lexer", "parser")], cancelled, index, len(stream.tokens)
         if listen:
             parser.addParseListener(Trace(out))
         tree = getattr(parser, method)()

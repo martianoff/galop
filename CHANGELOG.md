@@ -26,6 +26,11 @@ lists every merged pull request.
   each target and flavor puts each named action, and where that differs
   from ANTLR, is in
   [Named actions in parsers](docs/DESIGN.md#named-actions-in-parsers).
+- **Fixed:** in the Python antlr flavor, a parse that `BailErrorStrategy`
+  cancels left the token stream's `index` where the parse began. It is now
+  where ANTLR's parse leaves it: at the token that failed, or for a failed
+  prediction at the decision's first token. The Java and TypeScript antlr
+  flavors already did this.
 
 ## 1.0.0
 
