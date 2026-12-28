@@ -122,6 +122,13 @@ lists every merged pull request.
   mode constants. docs/api/typescript.md says how positions count (code
   points) and which TypeScript, Node.js and `antlr4` versions galop is
   tested with.
+- **Added:** for a grammar with code in its parser rules, the TypeScript
+  `antlr` flavor's parser, ANTLR's own, has the `parse<Rule>()` methods
+  too, taking the rule's arguments (`parseProg(level)`), as Java's has:
+  the lexer's errors first, then the first syntax error ANTLR reports,
+  thrown as a `<Grammar>GalopSyntaxError`, with the parser's error
+  listeners silent and restored after. Rules `x` and `parseX` are an error
+  in that flavor for such a grammar too.
 - **Fixed:** the README said the Java native parser rejects code in parser
   rules and the TypeScript `antlr` flavor's lexer does not run lexer code;
   both do.

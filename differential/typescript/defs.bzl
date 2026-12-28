@@ -240,14 +240,16 @@ def _files(name, grammar_name, antlr4ng, prefix = ""):
 def _package(name, repo):
     return ["--package", name + "=$(rlocationpath " + repo + "//:package.json)"]
 
-def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, flags = [], size = None):
+def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, flags = [], size = None, native_flavor = True):
     """Checks galop's TypeScript lexers and parsers against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
     (ts_parsers), sentences from galop-sample (or samples), and runs
     parser_test.mjs over them with the antlr4 runtime as `<name>_test`; and
     galop's antlr flavor (ts_antlr_flavor), with antlr_parser_test.mjs over
-    the same inputs, as `<name>_antlr_test`.
+    the same inputs, as `<name>_antlr_test`. Without native_flavor, only
+    `<name>_antlr_test`: for a grammar with code in its parser rules, which
+    ts_code_test checks the native flavor on.
 
     Args:
       name: the test's name, also the prefix of the generated targets.
@@ -261,11 +263,14 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
       samples: a file of sentences in galop-sample's format, used instead of
         sampling.
       flags: parser_test.mjs's and antlr_parser_test.mjs's flags
-        (--negated-sets; parser_test.mjs's --mutant-rounds=A-B).
+        (--negated-sets; parser_test.mjs's --mutant-rounds=A-B;
+        antlr_parser_test.mjs's --args=<the start rule's arguments>).
       size: the test's size, by default large with a corpus and medium
         without.
+      native_flavor: whether to check the native flavor too.
     """
-    ts_parsers(name, grammar, grammar_name, lexer, imports)
+    if native_flavor:
+        ts_parsers(name, grammar, grammar_name, lexer, imports)
     ts_antlr_flavor(name, grammar, grammar_name, lexer, imports)
     if samples:
         native.genrule(
@@ -286,26 +291,8 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
             ),
         )
 
-    files, data = _files(name, grammar_name, False)
-    py_test(
-        name = name + "_test",
-        size = size or ("large" if corpus else "medium"),
-        srcs = ["node_run.py"],
-        main = "node_run.py",
-        args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
-               ["--file", "parser_test.mjs=$(rlocationpath :parser_test.mjs)", "--",
-                "parser_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start,
-                "rloc:$(rlocationpath :" + name + "_samples)"] +
-               (["@manifest:$(rlocationpath " + corpus + ")"] if corpus else []) + flags,
-        data = data + [
-            _NODE,
-            ":parser_test.mjs",
-            ":" + name + "_samples",
-            "@npm_antlr4//:files",
-            "@npm_antlr4//:package.json",
-        ] + ([corpus] if corpus else []),
-        deps = ["@rules_python//python/runfiles"],
-    )
+    if native_flavor:
+        _native_parser_test(name, grammar_name, start, corpus, flags, size)
 
     files, data = _antlr_flavor_files(name, grammar_name, "a/", grammar)
     py_test(
@@ -321,6 +308,29 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         data = data + [
             _NODE,
             ":antlr_parser_test.mjs",
+            ":" + name + "_samples",
+            "@npm_antlr4//:files",
+            "@npm_antlr4//:package.json",
+        ] + ([corpus] if corpus else []),
+        deps = ["@rules_python//python/runfiles"],
+    )
+
+def _native_parser_test(name, grammar_name, start, corpus, flags, size):
+    """ts_parser_test's `<name>_test`: parser_test.mjs on ts_parsers(name)."""
+    files, data = _files(name, grammar_name, False)
+    py_test(
+        name = name + "_test",
+        size = size or ("large" if corpus else "medium"),
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
+               ["--file", "parser_test.mjs=$(rlocationpath :parser_test.mjs)", "--",
+                "parser_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start,
+                "rloc:$(rlocationpath :" + name + "_samples)"] +
+               (["@manifest:$(rlocationpath " + corpus + ")"] if corpus else []) + flags,
+        data = data + [
+            _NODE,
+            ":parser_test.mjs",
             ":" + name + "_samples",
             "@npm_antlr4//:files",
             "@npm_antlr4//:package.json",
