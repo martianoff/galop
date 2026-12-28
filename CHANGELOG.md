@@ -3,6 +3,12 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Documentation:** the [Bazel guide](docs/api/bazel.md) uses rules_gala 0.7.1
+  and galop 1.0.0, which rules_gala 0.7.1 knows the checksums of; galop's own
+  build moves to rules_gala 0.7.1.
+
 ## 1.0.0
 
 - **Documentation:** the [stability policy](docs/STABILITY.md) is no longer a

@@ -13,10 +13,10 @@ releases.
 
 ```starlark
 # MODULE.bazel
-bazel_dep(name = "rules_gala", version = "0.7.0")
+bazel_dep(name = "rules_gala", version = "0.7.1")
 
 galop = use_extension("@rules_gala//galop:extensions.bzl", "galop")
-galop.toolchain(version = "0.19.0")
+galop.toolchain(version = "1.0.0")
 use_repo(galop, "galop_toolchains")
 register_toolchains("@galop_toolchains//:all")
 ```
@@ -25,7 +25,7 @@ register_toolchains("@galop_toolchains//:all")
 
 | Attribute | Meaning |
 |---|---|
-| `version` | The galop release, a bare tag such as `0.19.0`. Mandatory. |
+| `version` | The galop release, a bare tag such as `1.0.0`. Mandatory. |
 | `sha256` | Per-platform SHA-256 hashes (`linux_amd64`, `darwin_arm64`, `windows_amd64`, ...), for a release rules_gala's checksum table does not have yet; they override the table. |
 | `base_url` | Where release assets are fetched from, as `<base_url>/<version>/<asset>`, for a mirror. |
 
