@@ -15,6 +15,20 @@ lists every merged pull request.
   `text(i)` and `hiddenText(i)` do. Text without such characters is
   unchanged.
 
+- **Documentation:** the antlr flavor's parsers do not call an error strategy
+  of the program's own. In Java, Python and TypeScript a rule method
+  recovers as ANTLR's `DefaultErrorStrategy` does whatever strategy the
+  parser has, a subclass of `DefaultErrorStrategy` that overrides its
+  methods included; under `BailErrorStrategy` the Java and TypeScript
+  parsers call only the strategy's `recover` or `recoverInline`, the call
+  that throws, and the Python parser none of its methods. The Go parser uses
+  no strategy at all, `BailErrorStrategy` included; ANTLR's Go parser does
+  not stop under `BailErrorStrategy` either (its generated rules clear the
+  cancellation), but it reports a failed prediction where galop's reports
+  the default strategy's mismatch. A grammar with code in its parser rules gets ANTLR's
+  parser in Java, Python and TypeScript, which calls the strategy as ANTLR's
+  does. Each [API page](docs/api/README.md) and DESIGN.md's differences say
+  so, and each target's API test pins it against ANTLR's parser.
 - **Documentation:** the [Bazel guide](docs/api/bazel.md) uses rules_gala 0.7.1
   and galop 1.0.0, which rules_gala 0.7.1 knows the checksums of; galop's own
   build moves to rules_gala 0.7.1.

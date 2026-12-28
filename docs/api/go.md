@@ -246,7 +246,9 @@ ANTLR's generated code from ANTLR 4.13.0 or later.
 
 The contexts, listener and visitor are ANTLR's own. What differs from
 ANTLR's parser (an error strategy, parse listeners or a prediction mode set on
-the embedded parser are not used) is in
+the embedded parser are not used: a rule method recovers as ANTLR's default
+error strategy does, also under `BailErrorStrategy`, so its messages are the
+default strategy's) is in
 [DESIGN.md](../DESIGN.md#the-go-lexer-antlr-flavor) and the README's
 [Flavors](../../README.md#flavors) section. `NewCalcGalopParser` reads the
 stream to EOF, so after a parse that stops before EOF `GetAllTokens()` ends

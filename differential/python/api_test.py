@@ -11,6 +11,8 @@ import unittest
 import antlr4
 from antlr4.atn.LexerATNSimulator import LexerATNSimulator
 from antlr4.error.ErrorListener import ErrorListener
+from antlr4.error.Errors import ParseCancellationException
+from antlr4.error.ErrorStrategy import BailErrorStrategy, DefaultErrorStrategy
 
 import calc_lexer
 import calc_parser
@@ -304,6 +306,83 @@ class ANTLRFlavorDifferencesTest(unittest.TestCase):
             old = lexer._interp
             lexer._interp = CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache)
             self.assertEqual(lexer.getAllTokens()[1].line, line, cls.__name__)
+
+
+def recording(base):
+    """A subclass of the strategy base that records which of its methods the
+    parser calls, each once, in the order first called."""
+
+    class Recording(base):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def note(self, name):
+            if name not in self.calls:
+                self.calls.append(name)
+
+        def sync(self, recognizer):
+            self.note("sync")
+            super().sync(recognizer)
+
+        def reportError(self, recognizer, e):
+            self.note("reportError")
+            super().reportError(recognizer, e)
+
+        def recover(self, recognizer, e):
+            self.note("recover")
+            super().recover(recognizer, e)
+
+        def recoverInline(self, recognizer):
+            self.note("recoverInline")
+            return super().recoverInline(recognizer)
+
+    return Recording
+
+
+class ANTLRFlavorStrategyTest(unittest.TestCase):
+    """A documented difference from ANTLR's runtime (DESIGN.md, the Python
+    parser, antlr flavor): the rule methods recover as ANTLR's default error
+    strategy does whatever strategy the parser has, so a strategy of the
+    program's own is not called, a subclass of DefaultErrorStrategy included;
+    and under a BailErrorStrategy, or a subclass, the parse raises ANTLR's
+    ParseCancellationException without calling the strategy."""
+
+    ERRS = ["line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}"]
+    NO_VIABLE = ["line 1:4 no viable alternative at input ';'"]
+
+    def run_with(self, cls, src, base):
+        """Parses src with parser class cls under a recording subclass of base:
+        the errors heard, whether the parse was cancelled, and the calls."""
+        lexer = CalcLexer(antlr4.InputStream(src))
+        lexer.removeErrorListeners()
+        parser = cls(antlr4.CommonTokenStream(lexer))
+        errors = Errors()
+        parser.removeErrorListeners()
+        parser.addErrorListener(errors)
+        parser._errHandler = recording(base)()
+        cancelled = False
+        try:
+            parser.prog()
+        except ParseCancellationException:
+            cancelled = True
+        return errors.msgs, cancelled, parser._errHandler.calls
+
+    def test_own_strategy(self):
+        src = "x = ; print 1;"
+        self.assertEqual(self.run_with(CalcParser, src, DefaultErrorStrategy), (self.ERRS, False, ["sync", "reportError", "recover"]))
+        self.assertEqual(self.run_with(CalcGalopParser, src, DefaultErrorStrategy), (self.ERRS, False, []))
+        self.assertEqual(self.run_with(CalcGalopParser, "x = 1; print 1;", DefaultErrorStrategy), ([], False, []))
+
+    def test_bail_strategy(self):
+        # A failed prediction: reported, then cancelled; a failed match:
+        # cancelled unreported.
+        src = "x = ; print 1;"
+        self.assertEqual(self.run_with(CalcParser, src, BailErrorStrategy), (self.NO_VIABLE, True, ["sync", "reportError", "recover"]))
+        self.assertEqual(self.run_with(CalcGalopParser, src, BailErrorStrategy), (self.NO_VIABLE, True, []))
+        src = "x = 1 print 1;"
+        self.assertEqual(self.run_with(CalcParser, src, BailErrorStrategy), ([], True, ["sync", "recoverInline", "recover"]))
+        self.assertEqual(self.run_with(CalcGalopParser, src, BailErrorStrategy), ([], True, []))
 
 
 if __name__ == "__main__":

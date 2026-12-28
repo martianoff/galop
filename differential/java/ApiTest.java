@@ -5,10 +5,13 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
+import org.antlr.v4.runtime.ANTLRErrorStrategy;
+import org.antlr.v4.runtime.BailErrorStrategy;
 import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.DefaultErrorStrategy;
 import org.antlr.v4.runtime.Lexer;
 import org.antlr.v4.runtime.Parser;
 import org.antlr.v4.runtime.RecognitionException;
@@ -17,6 +20,7 @@ import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenFactory;
 import org.antlr.v4.runtime.TokenSource;
 import org.antlr.v4.runtime.atn.LexerATNSimulator;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 
 import galopgen.CalcLexer;
 import galopgen.CalcParser;
@@ -49,6 +53,7 @@ public final class ApiTest {
         listenerAndVisitor();
         antlrFlavor();
         antlrFlavorDifferences();
+        antlrFlavorStrategies();
         System.out.println("ApiTest: ok");
     }
 
@@ -333,6 +338,143 @@ public final class ApiTest {
         Lexer galopLexer = new antlrflavor.CalcGalopLexer(CharStreams.fromString("x\ry"));
         galopLexer.setInterpreter(new CrLines(galopLexer));
         same(galopLexer.getAllTokens().get(1).getLine(), 1, "galop's lexer with CrLines");
+    }
+
+    // Recording is a DefaultErrorStrategy that records which of its methods
+    // the parser calls, each once, in the order first called.
+    private static final class Recording extends DefaultErrorStrategy {
+        final List<String> calls = new ArrayList<>();
+
+        void note(String name) {
+            if (!calls.contains(name)) {
+                calls.add(name);
+            }
+        }
+
+        @Override
+        public void sync(Parser recognizer) {
+            note("sync");
+            super.sync(recognizer);
+        }
+
+        @Override
+        public void reportError(Parser recognizer, RecognitionException e) {
+            note("reportError");
+            super.reportError(recognizer, e);
+        }
+
+        @Override
+        public void recover(Parser recognizer, RecognitionException e) {
+            note("recover");
+            super.recover(recognizer, e);
+        }
+
+        @Override
+        public Token recoverInline(Parser recognizer) {
+            note("recoverInline");
+            return super.recoverInline(recognizer);
+        }
+    }
+
+    // RecordingBail is a BailErrorStrategy that records its calls as
+    // Recording does.
+    private static final class RecordingBail extends BailErrorStrategy {
+        final List<String> calls = new ArrayList<>();
+
+        void note(String name) {
+            if (!calls.contains(name)) {
+                calls.add(name);
+            }
+        }
+
+        @Override
+        public void sync(Parser recognizer) {
+            note("sync");
+            super.sync(recognizer);
+        }
+
+        @Override
+        public void reportError(Parser recognizer, RecognitionException e) {
+            note("reportError");
+            super.reportError(recognizer, e);
+        }
+
+        @Override
+        public void recover(Parser recognizer, RecognitionException e) {
+            note("recover");
+            super.recover(recognizer, e);
+        }
+
+        @Override
+        public Token recoverInline(Parser recognizer) {
+            note("recoverInline");
+            return super.recoverInline(recognizer);
+        }
+    }
+
+    // strategyRun parses src with ANTLR's parser or galop's under strategy:
+    // the errors heard, whether the parse was cancelled, and the strategy's
+    // calls.
+    private static List<Object> strategyRun(boolean galop, String src, ANTLRErrorStrategy strategy, List<String> calls) {
+        Lexer lexer = new antlrflavor.CalcLexer(CharStreams.fromString(src));
+        lexer.removeErrorListeners();
+        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        Errors errors = new Errors();
+        boolean cancelled = false;
+        try {
+            if (galop) {
+                antlrflavor.CalcGalopParser p = new antlrflavor.CalcGalopParser(tokens);
+                p.removeErrorListeners();
+                p.addErrorListener(errors);
+                p.setErrorHandler(strategy);
+                p.prog();
+            } else {
+                antlrflavor.CalcParser p = new antlrflavor.CalcParser(tokens);
+                p.removeErrorListeners();
+                p.addErrorListener(errors);
+                p.setErrorHandler(strategy);
+                p.prog();
+            }
+        } catch (ParseCancellationException e) {
+            cancelled = true;
+        }
+        return Arrays.asList(errors.msgs, cancelled, calls);
+    }
+
+    // antlrFlavorStrategies pins a documented difference from ANTLR's runtime
+    // (DESIGN.md, the Java antlr flavor): the rule methods recover as ANTLR's
+    // default error strategy does whatever strategy the parser has, so a
+    // strategy of the program's own is not called, a subclass of
+    // DefaultErrorStrategy included; and a BailErrorStrategy, or a subclass,
+    // gets the calls that throw (its recover, or its recoverInline for a
+    // failed match), not the others.
+    private static void antlrFlavorStrategies() {
+        String src = "x = ; print 1;";
+        List<String> errs = Arrays.asList("line 1:4 mismatched input ';' expecting {'-', '(', ID, INT}");
+        Recording mine = new Recording();
+        same(strategyRun(false, src, mine, mine.calls),
+                Arrays.asList(errs, false, Arrays.asList("sync", "reportError", "recover")), "ANTLR's parser with its own strategy");
+        mine = new Recording();
+        same(strategyRun(true, src, mine, mine.calls), Arrays.asList(errs, false, Arrays.asList()), "galop's parser with its own strategy");
+        mine = new Recording();
+        same(strategyRun(true, "x = 1; print 1;", mine, mine.calls),
+                Arrays.asList(Arrays.asList(), false, Arrays.asList()), "galop's parser with its own strategy, valid input");
+
+        // A failed prediction is reported and the strategy's recover cancels;
+        // a failed match cancels in its recoverInline.
+        List<String> noViable = Arrays.asList("line 1:4 no viable alternative at input ';'");
+        RecordingBail bail = new RecordingBail();
+        same(strategyRun(false, src, bail, bail.calls),
+                Arrays.asList(noViable, true, Arrays.asList("sync", "reportError", "recover")), "ANTLR's parser, failed prediction under bail");
+        bail = new RecordingBail();
+        same(strategyRun(true, src, bail, bail.calls),
+                Arrays.asList(noViable, true, Arrays.asList("recover")), "galop's parser, failed prediction under bail");
+        bail = new RecordingBail();
+        same(strategyRun(false, "x = 1 print 1;", bail, bail.calls),
+                Arrays.asList(Arrays.asList(), true, Arrays.asList("sync", "recoverInline")), "ANTLR's parser, failed match under bail");
+        bail = new RecordingBail();
+        same(strategyRun(true, "x = 1 print 1;", bail, bail.calls),
+                Arrays.asList(Arrays.asList(), true, Arrays.asList("recoverInline")), "galop's parser, failed match under bail");
     }
 
     // Limited hands out its source's tokens and throws at the one past max.
