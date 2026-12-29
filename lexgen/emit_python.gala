@@ -53,7 +53,7 @@ func EmitPython(d DFA, grammar string, className string, channels Array[string],
             "@NAMES@", names,
             "@CODEIMPORTS@", pyCodeImports + "\n" + namedAction(named, "header", "") + pySuperImport(base),
         ) + namedAction(named, "members", "    ") + (if (named.Contains("members")) "\n" else "") +
-            pyCodeMethods(d) + pySuperSimulatorTemplate + pyTables(d, true)
+            pyCodeMethods(d) + fill(pySuperSimulatorTemplate, "@CLASS@", className) + pyTables(d, true)
         case None() => {
             val code = d.Model.HasCode() || named.NonEmpty()
             val head = fill(
@@ -311,6 +311,9 @@ val pyNextTokenTemplate = `    def nextToken(self):
         classes = self._galop_classes
         n = len(classes)
         interp = self._interp
+        # A simulator put in place of the lexer's own counts the lines and
+        # columns, through its consume.
+        replay = interp.__class__ is not LexerATNSimulator
         # The position is kept in locals and written to the input stream and
         # the simulator before anything else can read it: before a token is
         # emitted and before an error is reported.
@@ -334,13 +337,17 @@ val pyNextTokenTemplate = `    def nextToken(self):
                         end = at
                     else:
                         end = stop
-                # Count lines as ANTLR's lexer does: one after each "\n".
-                lines = text.count("\n", at, end)
-                if lines:
-                    line += lines
-                    column = end - text.rfind("\n", at, end) - 1
+                # Count lines as ANTLR's lexer does: one after each "\n", or
+                # through a replacement simulator's consume.
+                if replay:
+                    line, column = _replay(interp, input, at, line, column, end)
                 else:
-                    column += end - at
+                    lines = text.count("\n", at, end)
+                    if lines:
+                        line += lines
+                        column = end - text.rfind("\n", at, end) - 1
+                    else:
+                        column += end - at
                 if ttype == 0:
                     # ANTLR's lexer reports the error with the input at the
                     # code point the scan stopped at, then skips that one.
@@ -417,6 +424,18 @@ def _classes(text):
     if _NUM_CLASSES <= 256:
         return text.translate(_CLASS_MAP).encode("latin-1")
     return [ord(c) for c in text.translate(_CLASS_MAP)]
+
+
+def _replay(counter, input, at, line, column, end):
+    """The line and column at index end, from index at on line and column,
+    as counter, a simulator put in the lexer's _interp in place of its own,
+    counts them: through its consume, which ANTLR's lexer calls for each
+    code point it matches. The input is left at end."""
+    counter.line, counter.column = line, column
+    input.seek(at)
+    for _ in range(at, end):
+        counter.consume(input)
+    return counter.line, counter.column
 `
 
 // pyMatchTemplate is the DFA scan: one longest match.

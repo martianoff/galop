@@ -5,6 +5,14 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the antlr flavor's Java, Python and TypeScript lexers honour a
+  lexer interpreter put in place of their own (`setInterpreter` in Java,
+  `_interp` in Python and TypeScript), as ANTLR's do: they still match with
+  galop's DFA, and count each token's characters through the interpreter's
+  `consume`, so one that counts a lone `\r` as a line break gives ANTLR's
+  lines and columns. Before, such an interpreter was not called, and in a
+  Java lexer with code it threw a `NullPointerException` at the first token.
+  A lexer that keeps its own interpreter is unchanged.
 - **Fixed:** the TypeScript native lexer's token offsets (`Tokens.starts`,
   `ends`, `Token.start` and `end`, and the hidden tokens') count code points,
   as [docs/api/typescript.md](docs/api/typescript.md#positions) says and as

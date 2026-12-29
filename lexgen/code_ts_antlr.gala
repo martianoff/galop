@@ -69,7 +69,9 @@ val tsAntlrSuperHeadTemplate = replaceAll(tsAntlrCodeHeadTemplate,
         "  private _galopData: number[] | null = null;\n\n",
     "",
     "    this._interp = new LexerATNSimulator(this, null!, [], null!);\n",
-    "    this._interp = new _GalopSimulator(this);\n",
+    "    const sim = new _GalopSimulator(this);\n" +
+        "    (this as unknown as { _galopSim: _GalopSimulator })._galopSim = sim;\n" +
+        "    this._interp = sim;\n",
 )
 
 // tsAntlrCodeNextTokenTemplate is the token loop of a lexer that runs
@@ -109,6 +111,9 @@ val tsAntlrCodeNextTokenTemplate = `  /**
     const classes = read.classes;
     const n = input.size;
     const interp = this._interp as unknown as _Sim;
+    // A simulator put in place of the lexer's own counts the lines and
+    // columns, through its consume.
+    const replay = (interp as object).constructor !== LexerATNSimulator;
     // The position is kept in locals and written to the input stream and the
     // simulator before anything else can read it: before a token is emitted,
     // an error reported, or the grammar's code run.
@@ -155,7 +160,13 @@ val tsAntlrCodeNextTokenTemplate = `  /**
             failed = true;
           }
         }
-        read.lineAt(at, line, column, end);
+        // Count lines as ANTLR's lexer does: one after each "\n", or through
+        // a replacement simulator's consume.
+        if (replay) {
+          _replay(interp as unknown as _Counter, input, at, line, column, end);
+        } else {
+          read.lineAt(at, line, column, end);
+        }
         line = _rLine;
         column = _rColumn;
         if (failed) {
@@ -261,7 +272,11 @@ val tsAntlrCodeNextTokenTemplate = `  /**
   _galopPred(p: number, at: number): boolean {
     const input = this._galopInput!;
     const interp = this._interp as unknown as _Sim;
-    this._galopRead.lineAt(this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    if ((interp as object).constructor !== LexerATNSimulator) {
+      _replay(interp as unknown as _Counter, input, this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    } else {
+      this._galopRead.lineAt(this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    }
     interp.line = _rLine;
     interp.column = _rColumn;
     input.seek(at);
@@ -298,10 +313,32 @@ class _GalopSimulator extends LexerATNSimulator {
   private _galopFrom = 0;
   private _galopFromLine = 1;
   private _galopFromColumn = 0;
+  // The simulator put in the lexer's _interp in place of this one, if any,
+  // whose consume counts the lines and columns (see _galopCount).
+  private _galopCounter: _Counter | null = null;
 
   constructor(lexer: @CLASS@) {
     super(lexer, null!, [], null!);
     this._galopLexer = lexer;
+  }
+
+  /**
+   * _galopCount is match with counter, a simulator put in the lexer's _interp
+   * in place of this one, counting the lines and columns through its
+   * consume, as ANTLR's lexer counts them, and keeping them in it.
+   */
+  _galopCount(counter: _Counter, input: CharStream, mode: number): number {
+    this.line = counter.line;
+    this.column = counter.column;
+    this._galopCounter = counter;
+    try {
+      return this.match(input, mode);
+    } finally {
+      this._galopCounter = null;
+      counter.line = this.line;
+      counter.column = this.column;
+      counter.startIndex = this.startIndex;
+    }
   }
 
   /**
@@ -326,6 +363,11 @@ class _GalopSimulator extends LexerATNSimulator {
     let line = this.line;
     let column = this.column;
     this.startIndex = at;
+    if (this._galopCounter !== null) {
+      // The grammar's code reads the token's text through the lexer's
+      // _interp, the simulator that counts.
+      this._galopCounter.startIndex = at;
+    }
     this._galopFrom = at;
     this._galopFromLine = line;
     this._galopFromColumn = column;
@@ -343,7 +385,11 @@ class _GalopSimulator extends LexerATNSimulator {
       }
       end = stop;
     }
-    this._galopRead.lineAt(at, line, column, end);
+    if (this._galopCounter !== null) {
+      _replay(this._galopCounter, input, at, line, column, end);
+    } else {
+      this._galopRead.lineAt(at, line, column, end);
+    }
     this.line = _rLine;
     this.column = _rColumn;
     input.seek(end);
@@ -406,13 +452,33 @@ class _GalopSimulator extends LexerATNSimulator {
    */
   _galopPred(p: number, at: number): boolean {
     const input = this._galopInput!;
-    this._galopRead.lineAt(this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    if (this._galopCounter !== null) {
+      _replay(this._galopCounter, input, this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    } else {
+      this._galopRead.lineAt(this._galopFrom, this._galopFromLine, this._galopFromColumn, at);
+    }
     this.line = _rLine;
     this.column = _rColumn;
     input.seek(at);
     return this._galopLexer.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
   }
 }
+
+// The lexer's _interp is its _GalopSimulator, or a simulator put in its
+// place, whose match then runs galop's DFA with that simulator's consume
+// counting the lines and columns (see _GalopSimulator._galopCount).
+Object.defineProperty(@CLASS@.prototype, "_interp", {
+  get(this: { _galopInterp: unknown }): unknown {
+    return this._galopInterp;
+  },
+  set(this: { _galopInterp: unknown; _galopSim?: _GalopSimulator }, interp: _Counter | null) {
+    const sim = this._galopSim;
+    if (interp !== null && interp !== sim && sim !== undefined) {
+      interp.match = (input: CharStream, mode: number): number => sim._galopCount(interp, input, mode);
+    }
+    this._galopInterp = interp;
+  },
+});
 `
 
 // tsAntlrCodeLexer renders the antlr flavor's lexer class for a grammar with

@@ -244,6 +244,9 @@ val tsNextTokenTemplate = `  /**
     const classes = read.classes;
     const n = input.size;
     const interp = this._interp as unknown as _Sim;
+    // A simulator put in place of the lexer's own counts the lines and
+    // columns, through its consume.
+    const replay = (interp as object).constructor !== LexerATNSimulator;
     // The position is kept in locals and written to the input stream and the
     // simulator before anything else can read it: before a token is emitted
     // and before an error is reported.
@@ -280,7 +283,13 @@ val tsNextTokenTemplate = `  /**
             end = stop;
           }
         }
-        read.lineAt(at, line, column, end);
+        // Count lines as ANTLR's lexer does: one after each "\n", or through
+        // a replacement simulator's consume.
+        if (replay) {
+          _replay(interp as unknown as _Counter, input, at, line, column, end);
+        } else {
+          read.lineAt(at, line, column, end);
+        }
         line = _rLine;
         column = _rColumn;
         if (ttype === 0) {
@@ -389,6 +398,28 @@ const _NO_READ = new _Read(0);
 // The line and column _Read.lineAt computes.
 let _rLine = 1;
 let _rColumn = 0;
+
+// _Counter is a simulator put in the lexer's _interp in place of its own,
+// whose consume counts the lines and columns.
+interface _Counter extends _Sim {
+  consume(input: CharStream): void;
+  match(input: CharStream, mode: number): number;
+}
+
+// _replay sets _rLine and _rColumn, as _Read.lineAt does, to the line and
+// column at index to, from index at on line and column, as counter counts
+// them: through its consume, which ANTLR's lexer calls for each code point
+// it matches. The input is left at to.
+function _replay(counter: _Counter, input: _Input, at: number, line: number, column: number, to: number): void {
+  counter.line = line;
+  counter.column = column;
+  input.seek(at);
+  for (let j = at; j < to; j++) {
+    counter.consume(input as unknown as CharStream);
+  }
+  _rLine = counter.line;
+  _rColumn = counter.column;
+}
 
 // _cpRead reads data, a stream's code points.
 function _cpRead(data: readonly number[]): _Read {

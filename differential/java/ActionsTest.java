@@ -31,7 +31,9 @@ import org.antlr.v4.runtime.Token;
  * recognition errors, in the same order, and what the lexer records: the log
  * its actions write, and what its superclass saw (JavaActionsBase's seen and
  * skips); where ANTLR's lexer throws, galop's must throw the same after the
- * same records.
+ * same records. The antlr flavor's lexer must do so also with its
+ * interpreter replaced by TokensTest.CrLines, on each input and on the input
+ * with its line feeds turned into carriage returns.
  *
  * <p>A native lexer gives its tokens as TokensTest.galopTokens shows them,
  * which ANTLR's lexer's are shown as for it (TokensTest.lexerTokens): each
@@ -53,9 +55,15 @@ public final class ActionsTest {
   /** RECORDS are the lexer's fields lex reports, where the class has them. */
   private static final String[] RECORDS = {"log", "seen", "skips"};
 
-  /** lex is what a lexer of class cls does on text, as a string. */
-  static String lex(Class<?> cls, String text) throws ReflectiveOperationException {
+  /**
+   * lex is what a lexer of class cls does on text, as a string; with
+   * crLines, with its interpreter replaced by TokensTest.CrLines.
+   */
+  static String lex(Class<?> cls, String text, boolean crLines) throws ReflectiveOperationException {
     Lexer lexer = (Lexer) cls.getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
+    if (crLines) {
+      lexer.setInterpreter(new TokensTest.CrLines(lexer));
+    }
     lexer.removeErrorListeners();
     StringBuilder out = new StringBuilder();
     lexer.addErrorListener(new BaseErrorListener() {
@@ -200,12 +208,26 @@ public final class ActionsTest {
     int failures = 0;
     int inserted = 0;
     for (String text : inputs) {
-      String want = nativeFlavor ? antlrNativeLex(antlr, text) : lex(antlr, text);
-      String got = nativeFlavor ? nativeLex(galop, text) : lex(galop, text);
+      String want = nativeFlavor ? antlrNativeLex(antlr, text) : lex(antlr, text, false);
+      String got = nativeFlavor ? nativeLex(galop, text) : lex(galop, text, false);
       if (!got.equals(want)) {
         failures++;
         if (failures <= 10) {
           System.out.printf("%s:%n galop:%n%s ANTLR:%n%s", Debug.quote(text), got, want);
+        }
+      }
+      // The antlr flavor's lexer with its interpreter replaced counts lines
+      // through the replacement, as ANTLR's does.
+      if (!nativeFlavor) {
+        for (String t : new String[] {text, text.replace('\n', '\r')}) {
+          String wantCr = lex(antlr, t, true);
+          String gotCr = lex(galop, t, true);
+          if (!gotCr.equals(wantCr)) {
+            failures++;
+            if (failures <= 10) {
+              System.out.printf("%s, with CrLines:%n galop:%n%s ANTLR:%n%s", Debug.quote(t), gotCr, wantCr);
+            }
+          }
         }
       }
       if (want.contains("] <;> ")) {

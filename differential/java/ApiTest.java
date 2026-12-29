@@ -303,8 +303,8 @@ public final class ApiTest {
     // antlrFlavorDifferences checks, against ANTLR's parser, how far the
     // antlr flavor's parser leaves the token stream read and where an
     // exception the token source throws comes out (DESIGN.md, the Java
-    // antlr flavor), and pins a documented difference: the lexer counts
-    // lines itself, so an interpreter set with setInterpreter is not called.
+    // antlr flavor), and that the lexer counts lines through an interpreter
+    // set with setInterpreter, as ANTLR's does.
     private static void antlrFlavorDifferences() {
         // stat() stops after "x = 1;": the stream holds the tokens through
         // the one after the statement, y, and reads the rest on demand.
@@ -338,14 +338,14 @@ public final class ApiTest {
         same(deepProg(false, deep, 9), "too deep", "ANTLR's listener first");
         same(deepProg(false, deep, 2), "token limit 2", "ANTLR's limit first");
 
-        // An interpreter that counts a lone CR as a line break: ANTLR's lexer
-        // calls its consume, galop's does not.
+        // An interpreter that counts a lone CR as a line break: both lexers
+        // count lines through its consume.
         Lexer antlrLexer = new antlrflavor.CalcLexer(CharStreams.fromString("x\ry"));
         antlrLexer.setInterpreter(new CrLines(antlrLexer));
         same(antlrLexer.getAllTokens().get(1).getLine(), 2, "ANTLR's lexer with CrLines");
         Lexer galopLexer = new antlrflavor.CalcGalopLexer(CharStreams.fromString("x\ry"));
         galopLexer.setInterpreter(new CrLines(galopLexer));
-        same(galopLexer.getAllTokens().get(1).getLine(), 1, "galop's lexer with CrLines");
+        same(galopLexer.getAllTokens().get(1).getLine(), 2, "galop's lexer with CrLines");
     }
 
     // Recording is a DefaultErrorStrategy that records which of its methods

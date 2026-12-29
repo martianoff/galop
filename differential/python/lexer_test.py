@@ -16,7 +16,8 @@ lexer the same tokens split into default-channel and hidden ones, each error
 with the index of the first default-channel token after it. Read through a
 CaseChangingStream, which upper- or lower-cases what LA returns, every input
 but the files and the joined one must give ANTLR's tokens from galop's lexer
-too. The class
+too, and so must every input, and the input with its line feeds turned into
+carriage returns, with the lexers' _interp replaced by CrLines. The class
 attributes ANTLR's lexer declares must be galop's too, and its constants the
 native module's. Making galop's lexer must print nothing: it checks no
 runtime version (ANTLR's lexer prints a warning when the runtime's differs
@@ -31,6 +32,7 @@ import sys
 import time
 
 from antlr4 import InputStream
+from antlr4.atn.LexerATNSimulator import LexerATNSimulator
 from antlr4.error.ErrorListener import ErrorListener
 from python.runfiles import runfiles
 
@@ -69,12 +71,31 @@ class CaseChangingStream:
         return ord(s) if len(s) == 1 else c
 
 
-def lex(cls, text, case=None):
+class CrLines(LexerATNSimulator):
+    """A simulator that also counts a carriage return not followed by a line
+    feed as a line break, as some projects put in their lexers' _interp:
+    ANTLR's lexer counts lines through its consume."""
+
+    def consume(self, input):
+        c = input.LA(1)
+        if c == 10 or (c == 13 and input.LA(2) != 10):
+            self.line += 1
+            self.column = 0
+        else:
+            self.column += 1
+        input.consume()
+
+
+def lex(cls, text, case=None, cr=False):
     """ANTLR-style lexing with cls, of text read through a CaseChangingStream
-    when case is "upper" or "lower": the tokens, the errors and, for each
-    error, how many default-channel tokens came before it."""
+    when case is "upper" or "lower", with a CrLines simulator when cr is set:
+    the tokens, the errors and, for each error, how many default-channel
+    tokens came before it."""
     stream = InputStream(text)
     lexer = cls(stream if case is None else CaseChangingStream(stream, case == "upper"))
+    if cr:
+        old = lexer._interp
+        lexer._interp = CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache)
     lexer.removeErrorListeners()
     tokens = []
     recorder = Recorder(tokens)
@@ -239,8 +260,20 @@ def main(argv):
                     problems.append("%s, %s-cased %r:" % (name, case, text[:80]))
                     diff = next(((x, y) for x, y in zip(a[0], b[0]) if x != y), (a[0][len(b[0]):][:1], b[0][len(a[0]):][:1]))
                     problems.append("  first different token: ANTLR %r, galop %r; errors: ANTLR %r, galop %r" % (diff + (a[1][:3], b[1][:3])))
-    print("%d inputs (%d files), %d mismatches, %d native, %d case-changed; ANTLR %.2fs, galop %.2fs, native %.2fs"
-          % (len(inputs), len(files), mismatches, native_mismatches, case_mismatches, times[0], times[1], times[2]))
+    cr_mismatches = 0
+    for name, text in inputs:
+        for t in (text, text.replace("\n", "\r")):
+            a, b = lex(antlr, t, cr=True), lex(galop, t, cr=True)
+            if a[:2] != b[:2]:
+                cr_mismatches += 1
+                if cr_mismatches <= 5:
+                    problems.append("%s, with CrLines %r:" % (name, t[:80]))
+                    diff = next(((x, y) for x, y in zip(a[0], b[0]) if x != y), (a[0][len(b[0]):][:1], b[0][len(a[0]):][:1]))
+                    problems.append("  first different token: ANTLR %r, galop %r; errors: ANTLR %r, galop %r" % (diff + (a[1][:3], b[1][:3])))
+    if cr_mismatches > 5:
+        problems.append("... %d inputs differ in all with CrLines" % cr_mismatches)
+    print("%d inputs (%d files), %d mismatches, %d native, %d case-changed, %d with CrLines; ANTLR %.2fs, galop %.2fs, native %.2fs"
+          % (len(inputs), len(files), mismatches, native_mismatches, case_mismatches, cr_mismatches, times[0], times[1], times[2]))
     if case_mismatches > 5:
         problems.append("... %d case-changed inputs differ in all" % case_mismatches)
     if mismatches > 5:

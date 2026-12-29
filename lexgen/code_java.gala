@@ -49,7 +49,7 @@ val javaAntlrCodeTemplate = replaceAll(javaAntlrHeadTemplate,
     JavaAntlrSuppress + "public class @CLASS@ extends @BASE@ {\n",
 ) + "@MEMBERS@" + replaceAll(javaAntlrCtorTemplate,
     "    _interp = new LexerATNSimulator(this, null, null, null);\n",
-    "    _interp = new _GalopSimulator(this);\n",
+    "    _galopSim = new _GalopSimulator(this);\n    _interp = _galopSim;\n",
 ) + "@METHODS@" + javaAntlrSimulatorTemplate + replaceAll(javaAntlrScannerTemplate,
     "    // token type, channel and mode operations, and where the scan stopped.\n",
     "    // token type, channel and mode operations, where the scan stopped, and,\n" +
@@ -62,7 +62,26 @@ val javaAntlrCodeTemplate = replaceAll(javaAntlrHeadTemplate,
 
 // javaAntlrSimulatorTemplate is the interpreter of a lexer that runs grammar
 // code or extends a superclass. @CLASS@ is the lexer class.
-val javaAntlrSimulatorTemplate = `  /**
+val javaAntlrSimulatorTemplate = `  // _galopSim is the lexer's own interpreter, which matches.
+  private _GalopSimulator _galopSim;
+
+  /**
+   * getInterpreter is the interpreter Lexer matches with: the lexer's own,
+   * also when another was put in its place (setInterpreter), which galop's
+   * DFA cannot run on. It then counts lines and columns through that one's
+   * consume, as ANTLR's lexer counts them, and keeps them in it.
+   */
+  @Override
+  public LexerATNSimulator getInterpreter() {
+    LexerATNSimulator interp = _interp;
+    _GalopSimulator sim = _galopSim;
+    if (interp != sim && interp != null && sim != null) {
+      sim.countThrough(interp);
+    }
+    return sim != null ? sim : interp;
+  }
+
+  /**
    * _GalopSimulator is the lexer's interpreter. It is a LexerATNSimulator with
    * no ATN, for the line and column, which live in its line and
    * charPositionInLine, and for consume, which Lexer calls to skip a code
@@ -93,6 +112,9 @@ val javaAntlrSimulatorTemplate = `  /**
     // uncached is set when a closure of the scanner's matchATN evaluated a
     // predicate or noted an embedded action's offset (see _DState).
     boolean uncached;
+    // counter is the interpreter put in the lexer's in place of this one, if
+    // any, whose consume counts the lines and columns (see countThrough).
+    private LexerATNSimulator counter;
 
     _GalopSimulator(@CLASS@ lexer) {
       super(lexer, null, null, null);
@@ -203,10 +225,53 @@ val javaAntlrSimulatorTemplate = `  /**
       return lexer.sempred(null, _PRED_RULE[p], _PRED_INDEX[p]);
     }
 
+    // countThrough makes counter, an interpreter put in the lexer's in place
+    // of this one, count the lines and columns from now on, starting from
+    // its own, as ANTLR's lexer would with it.
+    void countThrough(LexerATNSimulator counter) {
+      if (counter != this.counter) {
+        this.counter = counter;
+        line = counter.getLine();
+        charPositionInLine = counter.getCharPositionInLine();
+      }
+    }
+
+    /**
+     * consume skips the input's code point, as LexerATNSimulator.consume, or
+     * through the consume of the interpreter that counts (see countThrough).
+     */
+    @Override
+    public void consume(CharStream input) {
+      LexerATNSimulator c = counter;
+      if (c == null) {
+        super.consume(input);
+        return;
+      }
+      c.setLine(line);
+      c.setCharPositionInLine(charPositionInLine);
+      c.consume(input);
+      line = c.getLine();
+      charPositionInLine = c.getCharPositionInLine();
+    }
+
     // lineAt sets the line and column to those at index to, from index at on
     // the given line and column, counting lines as ANTLR's lexer does: one
-    // after each "\n".
+    // after each "\n", or through the consume of the interpreter that counts
+    // (see countThrough), which ANTLR's lexer calls for each code point it
+    // matches; the input is then at to.
     private void lineAt(int at, int line, int column, int to) {
+      LexerATNSimulator c = counter;
+      if (c != null) {
+        input.seek(at);
+        c.setLine(line);
+        c.setCharPositionInLine(column);
+        for (int j = at; j < to; j++) {
+          c.consume(input);
+        }
+        this.line = c.getLine();
+        charPositionInLine = c.getCharPositionInLine();
+        return;
+      }
       if (text != null) {
         for (int j = at; j < to; j++) {
           if (text.charAt(j) == '\n') {

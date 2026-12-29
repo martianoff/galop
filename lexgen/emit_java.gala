@@ -261,6 +261,9 @@ val javaAntlrNextTokenTemplate = `  /**
     int[] lastNl = _galopLastNl;
     int n = sc.n;
     LexerATNSimulator interp = getInterpreter();
+    // An interpreter put in place of the lexer's own (setInterpreter) counts
+    // the lines and columns, through its consume.
+    boolean replay = interp.getClass() != LexerATNSimulator.class;
     // The position is kept in locals and written to the input stream and the
     // interpreter before anything else can read it: before a token is
     // emitted and before an error is reported.
@@ -297,8 +300,19 @@ val javaAntlrNextTokenTemplate = `  /**
             end = stop;
           }
         }
-        // Count lines as ANTLR's lexer does: one after each "\n".
-        if (text != null) {
+        // Count lines as ANTLR's lexer does: one after each "\n", or through
+        // the consume of an interpreter put in place of the lexer's own,
+        // which ANTLR's lexer calls for each code point it matches.
+        if (replay) {
+          input.seek(at);
+          interp.setLine(line);
+          interp.setCharPositionInLine(column);
+          for (int j = at; j < end; j++) {
+            interp.consume(input);
+          }
+          line = interp.getLine();
+          column = interp.getCharPositionInLine();
+        } else if (text != null) {
           for (int j = at; j < end; j++) {
             if (text.charAt(j) == '\n') {
               line++;

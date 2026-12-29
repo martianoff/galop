@@ -235,10 +235,11 @@ parser, unchanged but for the `parse<Rule>` methods and `SyntaxError` (see
 stream to EOF before it parses, then leaves it holding what ANTLR's parse
 read, and an exception the token source throws comes where ANTLR's parse would
 meet it; the token source is still asked for every token (see
-[DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)). The
-lexer counts lines itself, so an interpreter set with `setInterpreter` is not
-called. Another difference matters to a program with an error strategy of its
-own: a rule method recovers as ANTLR's `DefaultErrorStrategy` does whatever
+[DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)). An
+interpreter set with `setInterpreter`, such as one whose `consume` counts a
+lone `\r` as a line break, counts the lines as in ANTLR's lexer. A
+difference matters to a program with an error strategy of its own: a rule
+method recovers as ANTLR's `DefaultErrorStrategy` does whatever
 `getErrorHandler()` is, and calls none of its methods, a subclass of
 `DefaultErrorStrategy` that overrides them included; under a
 `BailErrorStrategy` (or a subclass) it calls only the method that throws, its

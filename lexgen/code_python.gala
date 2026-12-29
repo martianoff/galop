@@ -42,6 +42,9 @@ val pyCodeNextTokenTemplate = `    def nextToken(self):
         classes = self._galop_classes
         n = len(classes)
         interp = self._interp
+        # A simulator put in place of the lexer's own counts the lines and
+        # columns, through its consume.
+        replay = interp.__class__ is not LexerATNSimulator
         # The position is kept in locals and written to the input stream and
         # the simulator before anything else can read it: before a token is
         # emitted, an error reported, or the grammar's code run.
@@ -73,13 +76,17 @@ val pyCodeNextTokenTemplate = `    def nextToken(self):
                         end = stop
                         failed = True
                 start = at
-                # Count lines as ANTLR's lexer does: one after each "\n".
-                lines = text.count("\n", at, end)
-                if lines:
-                    line += lines
-                    column = end - text.rfind("\n", at, end) - 1
+                # Count lines as ANTLR's lexer does: one after each "\n", or
+                # through a replacement simulator's consume.
+                if replay:
+                    line, column = _replay(interp, input, at, line, column, end)
                 else:
-                    column += end - at
+                    lines = text.count("\n", at, end)
+                    if lines:
+                        line += lines
+                        column = end - text.rfind("\n", at, end) - 1
+                    else:
+                        column += end - at
                 if failed:
                     # ANTLR's lexer reports the error with the input at the
                     # code point the scan stopped at, then skips that one.
@@ -155,11 +162,14 @@ val pyCodeNextTokenTemplate = `    def nextToken(self):
         start, line, column = self._galop_from
         text = self._galop_text
         interp = self._interp
-        lines = text.count("\n", start, at)
-        if lines:
-            interp.line, interp.column = line + lines, at - text.rfind("\n", start, at) - 1
+        if interp.__class__ is not LexerATNSimulator:
+            interp.line, interp.column = _replay(interp, self._input, start, line, column, at)
         else:
-            interp.line, interp.column = line, column + at - start
+            lines = text.count("\n", start, at)
+            if lines:
+                interp.line, interp.column = line + lines, at - text.rfind("\n", start, at) - 1
+            else:
+                interp.line, interp.column = line, column + at - start
         interp.startIndex = start
         self._input.seek(at)
         return self.sempred(None, _PRED_RULE[p], _PRED_INDEX[p])

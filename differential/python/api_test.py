@@ -253,12 +253,12 @@ class ANTLRFlavorTest(unittest.TestCase):
 
 
 class ANTLRFlavorDifferencesTest(unittest.TestCase):
-    """How the antlr flavor matches ANTLR's runtime, and a documented
-    difference (DESIGN.md, the Python parser, antlr flavor, and the Python
-    lexer): the parser reads the token stream to EOF before it parses, then
-    leaves it holding what ANTLR's parse reads, and an exception of the token
-    source comes where ANTLR's parse would meet it; the lexer counts lines
-    itself, so an interpreter put in its _interp is not called."""
+    """How the antlr flavor matches ANTLR's runtime (DESIGN.md, the Python
+    parser, antlr flavor, and the Python lexer): the parser reads the token
+    stream to EOF before it parses, then leaves it holding what ANTLR's parse
+    reads, and an exception of the token source comes where ANTLR's parse
+    would meet it; the lexer counts lines through a simulator put in its
+    _interp, as ANTLR's does."""
 
     SRC = "x = 1; y = 2;"
 
@@ -309,9 +309,9 @@ class ANTLRFlavorDifferencesTest(unittest.TestCase):
                 parser.prog()
             self.assertEqual(errors.msgs, [], parser_cls.__name__)
 
-    def test_interpreter_not_called(self):
-        # An interpreter that counts a lone CR as a line break: ANTLR's lexer
-        # calls its consume, galop's does not.
+    def test_interpreter_counts_lines(self):
+        # An interpreter that counts a lone CR as a line break: both lexers
+        # count lines through its consume.
         class CrLines(LexerATNSimulator):
             def consume(self, input):
                 c = input.LA(1)
@@ -322,7 +322,7 @@ class ANTLRFlavorDifferencesTest(unittest.TestCase):
                     self.column += 1
                 input.consume()
 
-        for cls, line in ((CalcLexer, 2), (CalcGalopLexer, 1)):
+        for cls, line in ((CalcLexer, 2), (CalcGalopLexer, 2)):
             lexer = cls(antlr4.InputStream("x\ry"))
             old = lexer._interp
             lexer._interp = CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache)
