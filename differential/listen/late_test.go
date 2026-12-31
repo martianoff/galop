@@ -2,6 +2,7 @@ package listen
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -176,6 +177,29 @@ var uses = []struct {
 		for i := 0; i < 5; i++ {
 			l.parsed(p.Item(), p, s)
 		}
+		return l
+	}},
+	{"a stream read on after another one's parse", func(t *testing.T, galop bool, lexer func(antlr.CharStream) antlr.Lexer, src string) (l late) {
+		var p parser
+		var first *antlr.CommonTokenStream
+		for _, in := range []string{src, "a # -> 1 # b", "a b # -> #"} {
+			lx := lexer(antlr.NewInputStream(in))
+			s := antlr.NewCommonTokenStream(lx, antlr.TokenDefaultChannel)
+			if first == nil {
+				first = s
+				p = newParser(galop, s)
+				l.attachParser(p)
+			} else {
+				p.SetTokenStream(s)
+			}
+			l.attach(lx)
+			l.parsed(p.Item(), p, s)
+		}
+		first.Fill()
+		l.parses = append(l.parses, dump(first.GetAllTokens()))
+		// Lexers that report as galop's parser reads them interleave the streams'
+		// errors otherwise; the order of the rest is compared through all.
+		slices.Sort(l.lexer)
 		return l
 	}},
 	{"another parser of the stream", func(t *testing.T, galop bool, lexer func(antlr.CharStream) antlr.Lexer, src string) (l late) {

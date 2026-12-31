@@ -234,8 +234,12 @@ type PARSER struct {
 	expectedTypes []int32
 	syntaxErrors  int
 	state         int32
-	// lex is what the lexer holds back until the parse reads that far.
-	lex *PFXHeld
+	// lex is what the lexer holds back until the parse reads that far: held,
+	// or what an earlier parse of the stream left. rest is what the last parse
+	// left the stream to read, if it stopped before EOF (see lexLater).
+	lex  *PFXHeld
+	held PFXHeld
+	rest *PFXRest
 	// failed says the last parse was a ParseX that failed: the next one
 	// starts where it did (see read).
 	failed bool
@@ -319,9 +323,15 @@ func (p *PARSER) read() {
 	if p.failed {
 		p.input.Seek(p.toks[0].GetTokenIndex())
 	}
-	*p = PARSER{ANTLRFIELD: p.ANTLRFIELD, input: p.BaseParser.GetTokenStream(), lex: &PFXHeld{},
+	if p.rest != nil {
+		// Its stream may read on after the parser goes on with another.
+		held := *p.rest.lex
+		p.rest.lex = &held
+	}
+	*p = PARSER{ANTLRFIELD: p.ANTLRFIELD, input: p.BaseParser.GetTokenStream(),
 		expected: p.expected, expectedTypes: p.expectedTypes, syntaxErrors: p.syntaxErrors,
 		recovering: p.recovering, lastIndex: p.lastIndex, lastStates: p.lastStates}
+	p.lex = &p.held
 	input := p.input
 	if cts, ok := input.(*antlr.CommonTokenStream); ok {
 		// Buffer the whole input first: its size bounds the on-channel tokens,
@@ -440,6 +450,7 @@ func (p *PARSER) lexLater(read int) {
 		return
 	}
 	r := &PFXRest{TokenSource: *f.source, lex: p.lex, f: f, rest: slices.Clone(all[keep:])}
+	p.rest = r
 	*f.tokens = all[:keep]
 	*f.fetchedEOF = false
 	*f.source = r
