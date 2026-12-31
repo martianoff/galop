@@ -560,24 +560,55 @@ func TestCombinedGrammarWithLexerAndVocabulary(t T) T = RunCases[string, string]
 // TestANTLRStateNumbers checks ANTLRStates against the numbers ANTLR 4.13.1's
 // generated parser sets (`self.state = N`) for this grammar: each match,
 // rule call and precedence predicate, and each decision, by rule. Rule b is
-// one set match in ANTLR, which galop decides at (its alternatives' matches
-// are not reached).
+// one set match.
 func TestANTLRStateNumbers(t T) T {
     val src = "grammar N;\ns : A b? (C | D) (b | A c)* E+ EOF ;\nb : A | B ;\nc : b C | ;\ne : e '*' e | '-' e | A ;\n" +
         "A : 'a' ; B : 'b' ; C : 'c' ; D : 'd' ; E : 'e' ;\n"
     val net = compiled(t, src).Parser.Get()
     val named = (s State) => s"${net.RuleNames.Get(s.Rule)}:${net.ANTLRStates.Get(s.Id)}"
-    val steps = net.States.Filter((s) => net.RuleNames.Get(s.Rule) != "b").FlatMap((s) => s.Out.Collect({
+    val steps = net.States.FlatMap((s) => s.Out.Collect({
         case RuleCall(_, _, _) => named(s)
         case Atom(_, _) => named(s)
         case SetMatch(_, _) => named(s)
         case PrecedencePredicate(_, _, _) => named(s)
     }).Take(1))
-    val t1 = Eq(t, steps.Sorted(), ArrayOf("c:30", "c:31", "e:37", "e:38", "e:39", "e:42", "e:43", "e:44",
+    val t1 = Eq(t, steps.Sorted(), ArrayOf("b:28", "c:30", "c:31", "e:37", "e:38", "e:39", "e:42", "e:43", "e:44",
         "s:12", "s:13", "s:14", "s:15", "s:21", "s:26", "s:8", "s:9").Sorted())
     val decisions = net.Decisions.Map((d) => named(net.State(d.State)))
-    Eq(t1, decisions.Sorted(), ArrayOf("b:28", "s:10", "s:16", "s:18", "s:24", "c:34", "e:40", "e:47").Sorted())
+    Eq(t1, decisions.Sorted(), ArrayOf("s:10", "s:16", "s:18", "s:24", "c:34", "e:40", "e:47").Sorted())
 }
+
+// TestRuleOfSingleTokensIsOneSet checks which parser rules are one set match
+// without a decision: those of ANTLR 4.13.1's ATN for the same grammar
+// (BlockSetTransformer), whose decisions each case counts.
+func TestRuleOfSingleTokensIsOneSet(t T) T = RunCases(t, (sub, alts, want) => {
+        val net = compiled(sub, "grammar R;\ntokens { V }\ns : r EOF ;\nr : " + alts + " ;\nx : X ;\nA : 'a' ; B : 'b' ; C : 'c' ; X : 'x' ;\n").Parser.Get()
+        val rule = net.RuleNames.IndexOf("r")
+        val sets = net.States.Filter((s) => s.Rule == rule).Map((s) => s.Out.Count((o) => o match {
+            case SetMatch(_, _) => true
+            case _ => false
+        })).FoldLeft(0, (n, k) => n + k)
+        Eq(sub, s"${net.Decisions.Count((d) => d.Rule == rule)} decisions, $sets sets", want)
+    },
+    Case[string, string](Name = "tokens", Input = "A | B | C", Expected = "0 decisions, 1 sets"),
+    Case[string, string](Name = "literals", Input = "'a' | 'y' | B", Expected = "0 decisions, 1 sets"),
+    Case[string, string](Name = "one token twice", Input = "A | A", Expected = "0 decisions, 1 sets"),
+    Case[string, string](Name = "a tokens{} name", Input = "V | A", Expected = "0 decisions, 1 sets"),
+    Case[string, string](Name = "EOF", Input = "EOF | A", Expected = "0 decisions, 1 sets"),
+    Case[string, string](Name = "an alternative's option", Input = "<assoc=right> A | B", Expected = "0 decisions, 1 sets"),
+    Case[string, string](Name = "one alternative", Input = "A", Expected = "0 decisions, 0 sets"),
+    Case[string, string](Name = "labeled alternatives", Input = "A # la | B # lb", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "a labeled element", Input = "t=A | B", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "an action", Input = "A {} | B", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "a predicate", Input = "{true}? A | B", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "a wildcard", Input = ". | A", Expected = "1 decisions, 1 sets"),
+    Case[string, string](Name = "a not-set", Input = "~A | B", Expected = "1 decisions, 1 sets"),
+    Case[string, string](Name = "an empty alternative", Input = "A |", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "a longer alternative", Input = "A | B C", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "a rule call", Input = "A | x", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "alternatives in parentheses", Input = "(A) | (B)", Expected = "1 decisions, 0 sets"),
+    Case[string, string](Name = "left recursion", Input = "r A | B | C", Expected = "2 decisions, 0 sets"),
+)
 
 // TestANTLRPredIndexes checks ANTLRPredIndexes against the predIndex ANTLR
 // 4.13.1's generated parser gives each predicate of this grammar in its

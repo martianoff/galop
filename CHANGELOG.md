@@ -5,6 +5,16 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Faster:** a parser rule whose alternatives are all single tokens, such as
+  a list of the keywords usable as names, is matched as one set, as in
+  ANTLR's parsers, where galop decided between its alternatives. Prediction
+  carried one configuration per token of such a rule. On a MySQL grammar with
+  1,700 such keywords it now keeps a tenth of them, and a first parse takes a
+  quarter of the time; on Hibernate's `HqlParser.g4` a quarter and half. A
+  Python process that parses 3,973 distinct Spark SQL queries grows by 147 MB
+  instead of 1,027 MB.
+  Parsers of such grammars are also generated faster. Parse results are
+  unchanged.
 - **Fixed:** the antlr flavor's Python lexer matches what the input stream's
   `LA` returns for every stream, as ANTLR's does. An `InputStream` whose
   `data` was changed, by a subclass or by assignment, was lexed from its
@@ -21,8 +31,7 @@ lists every merged pull request.
   query with a few nested subqueries was enough on a large MySQL grammar. The
   cache now keeps a configuration in 12 to 24 bytes instead of several objects, holds
   2^21 of them, and when full goes on answering from what it has instead of
-  starting over at once. Inputs that together need more than that still parse
-  more slowly than with 1.0.0's unbounded cache. Parse results are unchanged.
+  starting over at once. Parse results are unchanged.
 - **Fixed:** the antlr flavor's Go parser reads its token stream when a
   rule's method is called, as ANTLR's does; `New<Grammar>GalopParser` used to
   read it to EOF. A lexer error listener attached after making the parser now

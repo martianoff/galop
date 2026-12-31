@@ -354,9 +354,13 @@ func (b Ptr[builder]) plainRule(index int, r g4.Rule) RuleIR {
     }
 }
 
-// altsRule compiles a plain rule's alternatives between start and stop.
+// altsRule compiles a plain rule's alternatives between start and stop. A
+// parser rule of single tokens is one alternative with one set match, as
+// ANTLR's tool makes it (BlockSetTransformer): it has no decision, and a
+// configuration set that can start the rule holds one configuration for it,
+// not one per token, of which a rule of keywords has hundreds.
 func (b Ptr[builder]) altsRule(index int, r g4.Rule, start int, stop int) RuleIR =
-    r.Alts match {
+    (if (!b.lexer && isANTLRSetRule(r)) ArrayOf(setAlt(r.Alts)) else r.Alts) match {
         case Array(only) => {
             val p = b.alt(index, only)
             b.eps(start, p.Frag.Entry)
@@ -364,13 +368,7 @@ func (b Ptr[builder]) altsRule(index int, r g4.Rule, start int, stop int) RuleIR
             RuleIR(index, r.Name, None[int](), ArrayOf(AltIR(only.Label, p.Steps)))
         }
         case _ => {
-            val first = b.next
             val choice = b.choice(index, r.Alts, s"${r.Name} : ${ruleBody(r)}")
-            // ANTLR's tool matches a rule of single tokens as one set.
-            if !b.lexer && isANTLRSet(r.Alts) && r.Alts.Head().Label.IsEmpty() {
-                b.next = first
-                b.number(choice.Frag.Entry, b.take(2))
-            }
             b.eps(start, choice.Frag.Entry)
             b.eps(choice.Frag.Exit, stop)
             choice.Steps match {
@@ -809,6 +807,15 @@ func isSimple(e g4.Element) bool = e match {
     case g4.Repeat(_, _) => false
     case _ => true
 }
+
+// isANTLRSetRule says whether ANTLR's tool matches parser rule r as one set: as
+// a block of its alternatives, unless they are labeled (the first is, that is).
+func isANTLRSetRule(r g4.Rule) bool = isANTLRSet(r.Alts) && r.Alts.Head().Label.IsEmpty()
+
+// setAlt is the one alternative ANTLR's tool leaves of a rule it matches as one
+// set: the block of the rule's alternatives alts.
+func setAlt(alts Array[g4.Alt]) g4.Alt =
+    g4.Alt(Elements = ArrayOf[g4.Element](g4.Block(alts)), Label = None(), Commands = EmptyArray[g4.LexerCommand]())
 
 // isANTLRSet says whether ANTLR's tool matches a parser block of alts as one
 // set: two or more alternatives, each one unlabeled token or literal.
