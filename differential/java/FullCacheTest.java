@@ -47,7 +47,7 @@ public final class FullCacheTest {
 
     /** shape is a shape with BOXES boxes, one in the other, in i groups. */
     static String shape(int i) {
-        return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e";
+        return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e )";
     }
 
     /** cached is the value of the parser's private static field name. */
@@ -101,7 +101,8 @@ public final class FullCacheTest {
     /**
      * program is the i-th program: a type whose fields, one per binary digit
      * of i, take arguments where the digit is 1, so no two programs have the
-     * same tokens.
+     * same tokens. The ')' after it is left unread, so the parse runs in LL
+     * mode (see the grammar).
      */
     static String program(int i) {
         StringBuilder sb = new StringBuilder("type t {");
@@ -111,7 +112,7 @@ public final class FullCacheTest {
                 sb.append(" (a : 1)");
             }
         }
-        return sb.append(" }").toString();
+        return sb.append(" } )").toString();
     }
 
     private static long retained() {

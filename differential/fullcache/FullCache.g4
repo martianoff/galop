@@ -2,12 +2,13 @@
 // block, as in graphql-java's Graphql.g4: after `type t`, a '{' starts either
 // the type's fields or a query that follows the type, and a field
 // `f : g (a : 1)` is also a query's selection, so prediction reads to the
-// block's end. document doesn't end with EOF, so the parser predicts it with
-// full context at every type, and blocks with fields in other orders are
-// other token sequences: a cache that kept an automaton state per sequence
-// read grew with every new block. The test programs (fullcache tests of each
-// target's differential harness) parse thousands of such blocks and check
-// that the memory the parser keeps does not grow with them.
+// block's end. document doesn't end with EOF, and the test programs end with
+// a ')' it leaves unread, so an SLL pass does not settle them and the parser
+// predicts with full context at every type. Blocks with fields in other
+// orders are other token sequences: a cache that kept an automaton state per
+// sequence read grew with every new block. The test programs (fullcache tests
+// of each target's differential harness) parse thousands of such blocks and
+// check that the memory the parser keeps does not grow with them.
 //
 // shape is the same decision with a working set of its own: box? conflicts
 // with the box that may follow a shape, item's many alternatives give each

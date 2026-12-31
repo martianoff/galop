@@ -3,7 +3,8 @@
 // where that gives exactly ANTLR's result and behaviour, per grammar
 // (GrammarRepairable) and per entry rule. A Plan holds the decision for one
 // grammar; reading bracketed groups as one symbol depends on it too
-// (Plan.BracketsOff).
+// (Plan.BracketsOff). It decides too which entry rules parse with an SLL first
+// pass at all (Plan.SLLFirst).
 package repair
 
 import (
@@ -17,31 +18,31 @@ import (
 // Plan is where the parsers of one grammar may repair a failed SLL parse.
 // LeftRecursion is the grammar's left recursion; RepairableGrammar says
 // whether any parse may repair (GrammarRepairable); RepairableEntries are the
-// rules (by index) that end with EOF and that no rule they call can call
-// again: a call of the entry rule inside itself is where full-context merges
-// can drop the empty context ANTLR's LL prediction ends with. RunsCode says
-// whether the grammar runs code while parsing (an embedded action or a
-// semantic predicate).
+// rules (by index) that end with EOF and are not in SelfCalling, the rules
+// that call themselves, directly or through the rules they call, once ANTLR's
+// rewrite has turned left recursion into a loop: a call of the entry rule
+// inside itself is where full-context merges can drop the empty context
+// ANTLR's LL prediction ends with. RunsCode says whether the grammar runs code
+// while parsing (an embedded action or a semantic predicate).
 struct Plan(
     LeftRecursion leftrec.LeftRecursion,
     RepairableGrammar bool,
     RepairableEntries HashSet[int],
+    SelfCalling HashSet[int],
     RunsCode bool,
 )
 
 // PlanFor works out the plan of grammar g compiled to c, once: its left
-// recursion, whether it may repair, and its repairable entry rules, over one
-// call graph of the rules.
+// recursion, whether it may repair, its repairable entry rules and the rules
+// that call themselves, over one call graph of the rules.
 func PlanFor(g g4.Grammar, c atn.Compiled) Plan {
     val rules = c.Rules
     val lr = leftrec.FindLeftRecursion(g, c)
-    val calls = rules.Map((rule) =>
-        rule.Alts.FoldLeft(EmptyHashSet[int](), (acc, a) => acc.Union(callees(a.Steps))))
-    // The cheap check first: most rules do not end with EOF.
+    val selfCalling = selfCallingRules(rules.Map((rule) =>
+        rule.Alts.FoldLeft(EmptyHashSet[int](), (acc, a) => acc.Union(callees(a.Steps)))))
     val entries = rules.FoldLeft(EmptyHashSet[int](), (acc, r) =>
-        if (EndsWithEOF(rules, r) && !reaches(calls, calls.Get(r.Index), r.Index, EmptyHashSet[int]())) acc.Add(r.Index)
-        else acc)
-    Plan(lr, GrammarRepairable(rules, lr), entries, runsCode(rules))
+        if (EndsWithEOF(rules, r) && !selfCalling.Contains(r.Index)) acc.Add(r.Index) else acc)
+    Plan(lr, GrammarRepairable(rules, lr), entries, selfCalling, runsCode(rules))
 }
 
 // Repairs says whether a parse that starts at rule may repair a failed SLL
@@ -50,14 +51,15 @@ func (p Plan) Repairs(rule int) bool = p.RepairableGrammar && p.RepairableEntrie
 
 // SLLFirst says whether a parse that starts at rule may run an SLL first pass
 // that takes the smallest alternative left at an SLL conflict, and rerun in
-// LL mode only when that pass fails, as the Python, TypeScript and Java
-// native parsers do (their _SLL_FIRST): the entry rule is a repairable one
-// (it ends with EOF and cannot be called again from inside itself) and the
-// grammar runs no code, which a failed pass would run once more than ANTLR.
-// Left recursion does not stop it, as it stops a repair: a pass that parses
-// the whole input has built the LL tree there too (docs/DESIGN.md, "Why the
-// first pass is exact", on left recursion).
-func (p Plan) SLLFirst(rule int) bool = !p.RunsCode && p.RepairableEntries.Contains(rule)
+// LL mode only when that pass does not settle the parse: it settles it when it
+// met no conflict, or parsed the whole input. The entry rule cannot be called
+// again from inside itself, and the grammar runs no code, which a second pass
+// would run once more than ANTLR. The rule need not end with EOF: a pass that
+// stopped before EOF after a conflict runs again (docs/DESIGN.md, "Entry rules
+// that do not end with EOF"). Left recursion does not stop it, as it stops a
+// repair: a pass that parses the whole input has built the LL tree there too
+// (docs/DESIGN.md, "Why the first pass is exact", on left recursion).
+func (p Plan) SLLFirst(rule int) bool = !p.RunsCode && !p.SelfCalling.Contains(rule)
 
 // BracketsOff says why runtime prediction must read tokens only, never a
 // bracketed group as one symbol, if it must: -Xno-brackets (noBrackets), or no
@@ -96,18 +98,49 @@ func callees(steps Array[atn.Step]) HashSet[int] = steps.FoldLeft(EmptyHashSet[i
     case _ => acc
 })
 
-// reaches says whether target is reachable from the rules in frontier along
-// edges, skipping rules already seen.
-func reaches(edges Array[HashSet[int]], frontier HashSet[int], target int, seen HashSet[int]) bool {
-    if frontier.Contains(target) {
-        return true
+// selfCallingRules are the rules that can reach themselves along calls (by
+// rule, the rules it calls): those of the call graph's cycles, which are its
+// strongly connected components of several rules, and the rules that call
+// themselves. It is Tarjan's algorithm, one walk over the graph for all rules.
+func selfCallingRules(calls Array[HashSet[int]]) HashSet[int] =
+    calls.ZipWithIndex().FoldLeft(cycleWalk(), (w, ci) => if (w.Numbers.Contains(ci.V2)) w else w.visit(calls, ci.V2).V1).Found
+
+// cycleWalk is the state of selfCallingRules: Numbers numbers the visited
+// rules in the order they were visited; Path holds the visited rules whose
+// component is not complete, the latest first, and OnPath the same rules;
+// Found are the rules on cycles so far.
+struct cycleWalk(
+    Numbers HashMap[int, int] = EmptyHashMap[int, int](),
+    Path List[int] = EmptyList[int](),
+    OnPath HashSet[int] = EmptyHashSet[int](),
+    Found HashSet[int] = EmptyHashSet[int](),
+)
+
+// visit walks the rules reachable from rule, not visited yet, and completes
+// the components among them. It returns the walk and the lowest number of a
+// rule on Path that rule reaches, its own if none is lower: rule is then the
+// first visited of its component, which is complete.
+func (w cycleWalk) visit(calls Array[HashSet[int]], rule int) Tuple[cycleWalk, int] {
+    val number = w.Numbers.Size()
+    val called = calls.Get(rule)
+    val entered = w.Copy(Numbers = w.Numbers.Put(rule, number), Path = w.Path.Prepend(rule), OnPath = w.OnPath.Add(rule))
+    val (walked, lowest) = called.ToArray().FoldLeft((entered, number), (acc, callee) => {
+        val (next, reached) = acc.V1.Numbers.Get(callee) match {
+            case Some(n) => (acc.V1, if (acc.V1.OnPath.Contains(callee)) n else number)
+            case None() => acc.V1.visit(calls, callee)
+        }
+        (next, if (reached < acc.V2) reached else acc.V2)
+    })
+    if lowest < number {
+        return (walked, lowest)
     }
-    val fresh = frontier.Filter((r) => !seen.Contains(r))
-    if fresh.IsEmpty() {
-        return false
-    }
-    val next = fresh.ToArray().FoldLeft(EmptyHashSet[int](), (acc, r) => acc.Union(edges.Get(r)))
-    reaches(edges, next, target, seen.Union(fresh))
+    val component = walked.Path.TakeWhile((r) => r != rule).Prepend(rule)
+    val cyclic = component.Size() > 1 || called.Contains(rule)
+    (walked.Copy(
+        Path = walked.Path.Drop(component.Size()),
+        OnPath = component.FoldLeft(walked.OnPath, (acc, r) => acc.Remove(r)),
+        Found = if (cyclic) component.FoldLeft(walked.Found, (acc, r) => acc.Add(r)) else walked.Found,
+    ), number)
 }
 
 // EndsWithEOF says whether every way through rule r ends by matching EOF,

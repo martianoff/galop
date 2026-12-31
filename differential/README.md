@@ -25,6 +25,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `mutate/` | The token-level mutants the tests and the fuzz runs use |
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
+| `prefix/` | `Prefix.g4`, whose entry rule does not end with EOF and whose decisions meet SLL conflicts: both flavors against ANTLR's Go parser on every sequence of up to four tokens and on nested input, the full-context predictions a parse of nested input runs, and an entry rule that can call itself; the other targets' harnesses check it too |
 | `tails/` | `Tails.g4`, a grammar whose alternatives end in a call, after another call or with no call before, and a left-recursive rule that recovers at the input's start: both flavors against ANTLR's Go parser (below) |
 | `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: both flavors against ANTLR's Go parser (below), and `workload/`, the performance gate's `attrs` input |
 | `preds/` | `Preds.g4`, a grammar with semantic predicates, `Gate.g4`, one with side-effect-free predicates, and `Flip.g4`, whose predicates change value under the same call stack: the antlr and native flavors against ANTLR's Go parser (below) |

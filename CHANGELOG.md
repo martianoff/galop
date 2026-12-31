@@ -19,6 +19,20 @@ lists every merged pull request.
   settled it, with the same trees and errors. No grammar galop is tested
   with reaches the bound but two written for it, and the parsers of the
   others are unchanged.
+- **Performance:** parsing an entry rule that does not end with EOF starts with
+  an SLL pass in every target and flavor, as a rule that ends with EOF does,
+  and runs in LL mode only when that pass met a conflict and did not read the
+  whole input. Such a parse ran full-context prediction at every conflict, which
+  took work quadratic in the nesting of input such as Cypher's `CASE`
+  expressions. Trees and errors are unchanged. A rule that can call itself (an
+  `expr` parsed on its own) and grammars with code in their parser rules parse
+  as before, and nested input that the rule does not read to its end still
+  takes the LL pass.
+- **Documentation:** [DESIGN.md](docs/DESIGN.md#entry-rules-that-do-not-end-with-eof)
+  describes a difference from ANTLR on an entry rule that can call itself, where
+  ANTLR's Java, JavaScript and Python parsers can build one tree in a fresh
+  process and another later: galop's Java, TypeScript and Python parsers always
+  build the later one.
 
 ## 1.0.2
 

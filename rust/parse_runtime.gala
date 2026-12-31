@@ -451,44 +451,55 @@ mod imp {
     }
 
     // fast parses tokens, which end with EOF, as rule: first in SLL mode
-    // where SLL_FIRST allows it, reading bracketed groups, in LL mode
-    // otherwise; then where that was an SLL pass and failed, with an SLL
-    // pass over tokens alone if it read groups, then with an LL pass. It
+    // where SLL_FIRST allows it, reading bracketed groups where GROUP_FIRST
+    // does, and, where the pass read groups and failed, over tokens alone;
+    // then, where no SLL pass settled the parse (see Pass), in LL mode. It
     // gives the tree's nodes and root, or None for tokens with a syntax
     // error.
     fn fast(cache: &mut Cache, tokens: &Tokens<'_>, rule: usize) -> Option<(Nodes, u32)> {
-        let (parsed, grouped) = pass(cache, tokens, rule, SLL_FIRST[rule], SLL_FIRST[rule]);
-        if parsed.is_some() || !SLL_FIRST[rule] {
-            return parsed;
-        }
-        if grouped {
-            if let (Some(parsed), _) = pass(cache, tokens, rule, true, false) {
-                return Some(parsed);
+        if SLL_FIRST[rule] {
+            let mut p = pass(cache, tokens, rule, true, GROUP_FIRST[rule]);
+            if p.grouped && p.parsed.is_none() {
+                p = pass(cache, tokens, rule, true, false);
+            }
+            if p.settled {
+                return p.parsed;
             }
         }
-        pass(cache, tokens, rule, false, false).0
+        pass(cache, tokens, rule, false, false).parsed
+    }
+
+    // Pass is what a pass over the tokens did: the tree's nodes and root, or
+    // None where it failed, and whether it read bracketed groups. settled
+    // says an SLL pass gave LL's result: it met no conflict, so it made LL's
+    // choices alone, or it parsed the whole input. One that stopped before
+    // EOF after a conflict may not have: see "Entry rules that do not end
+    // with EOF" in galop's docs/DESIGN.md.
+    struct Pass {
+        parsed: Option<(Nodes, u32)>,
+        grouped: bool,
+        settled: bool,
     }
 
     // pass parses tokens as rule, in SLL mode if sll is set. With groups
     // set it reads bracketed groups, where the grammar has brackets and the
-    // input's all pair (see Predictor::pair_brackets), and it says whether
-    // it did. Groups over-approximate the tokens, so where SLL prediction
-    // over them leaves one alternative, it is the one SLL prediction over
-    // the tokens leaves, and a pass that parses the whole input with them
-    // has built the LL tree, as an SLL pass that does has (see "Why the
-    // first pass is exact" in galop's docs/DESIGN.md).
-    fn pass(
-        cache: &mut Cache,
-        tokens: &Tokens<'_>,
-        rule: usize,
-        sll: bool,
-        groups: bool,
-    ) -> (Option<(Nodes, u32)>, bool) {
+    // input's all pair (see Predictor::pair_brackets). Groups
+    // over-approximate the tokens, so where SLL prediction over them leaves
+    // one alternative, it is the one SLL prediction over the tokens leaves,
+    // and a pass that parses the whole input with them has built the LL tree,
+    // as an SLL pass that does has (see "Why the first pass is exact" in
+    // galop's docs/DESIGN.md).
+    fn pass(cache: &mut Cache, tokens: &Tokens<'_>, rule: usize, sll: bool, groups: bool) -> Pass {
         let mut p = Parser::new(cache, tokens, sll);
         p.pr.group = groups && GROUPS && p.pr.pair_brackets();
         let grouped = p.pr.group;
         let parsed = run(&mut p, rule).ok().map(|root| (p.nodes.exact(), root));
-        (parsed, grouped)
+        let settled = !p.pr.conflict || (parsed.is_some() && p.la(1) == token::EOF);
+        Pass {
+            parsed,
+            grouped,
+            settled,
+        }
     }
 /*}*/
 

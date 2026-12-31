@@ -102,12 +102,14 @@ galop's contract is "the same grammar means the same thing as in ANTLR 4":
        rerunning all of it in LL mode, and caches full-context predictions. A
        first pass that succeeds always gives the LL tree (see
        [Why the first pass is exact](#why-the-first-pass-is-exact)) when the
-       entry rule ends with EOF. A rule that does not (an expression parsed on
-       its own) runs in LL mode from its first pass: at an SLL conflict, the
-       lowest alternative may end the rule early and succeed, where ANTLR's
-       full-context prediction drops an alternative that ended the entry rule
-       once another one ends it further on (`a {} b` as an expression is the
-       composite literal `a {}`, not `a`).
+       entry rule ends with EOF. With a rule that does not (an expression parsed
+       on its own), the lowest alternative at an SLL conflict may end the rule
+       early and succeed, where ANTLR's full-context prediction drops an
+       alternative that ended the entry rule once another one ends it further
+       on (`a {} b` as an expression is the composite literal `a {}`, not `a`).
+       Such a first pass counts only when it met no conflict or read the whole
+       input, and otherwise the parse runs again in LL mode (see
+       [Entry rules that do not end with EOF](#entry-rules-that-do-not-end-with-eof)).
      - **Falling back where prediction fails.** Where SLL prediction finds no
        viable alternative but some configuration had already left the
        decision's rule, ANTLR takes the lowest such alternative and parses on.
@@ -1054,9 +1056,11 @@ is, gets no bracket families at all: its `repair.Plan` decides that once, and
 
 **Left recursion.** A first pass over tokens alone, with no brackets, guesses
 or repair, is exact in a left-recursive grammar too: the Go native flavor runs
-one in any grammar whose entry rule ends with EOF, and the Python, TypeScript
-and Java native parsers in one whose entry rule may be repaired and whose
-grammar runs no code (`repair.Plan.SLLFirst`, their `_SLL_FIRST`). Two things
+one in any grammar whose entry rule ends with EOF, and every native parser in
+one whose entry rule cannot be called again from inside itself and whose
+grammar runs no code (`repair.Plan.SLLFirst`; for a rule that does not end
+with EOF, see
+[below](#entry-rules-that-do-not-end-with-eof)). Two things
 make such a grammar's SLL prediction more than plain SLL, and neither breaks
 the argument above:
 
@@ -1085,6 +1089,91 @@ inputs ANTLR's SLL parse accepts; with the pass it takes a quarter of it
 errors against ANTLR's JavaScript runtime on Quint's specifications and 2,640
 mutants of them; the Python and Java parsers are checked on the left-recursive
 test and corpus grammars (Expr, Calc, CEL, Grule).
+
+### Entry rules that do not end with EOF
+
+The argument above needs a pass that can only succeed on the whole input. An
+entry rule that does not end with EOF (openCypher's `statement`, called on its
+own) can stop early, so its SLL first pass may succeed with another tree than
+LL's. Through 1.0.2 such a parse ran in LL mode from its first token, with
+full-context prediction at every SLL conflict. Where a conflict lasts to the
+end of a nested construct, each level reads all the levels inside it that way,
+so the work grew with the square of the nesting: `CASE` expressions nested 80
+deep in a Cypher grammar took 80 full-context predictions over 19,361 tokens.
+
+Now the SLL pass runs there too, over tokens alone (no brackets, guesses or
+repair), and its result stands in two cases:
+
+- **It met no SLL conflict.** LL mode differs from SLL mode only at a conflict,
+  so it makes the same choices and builds the same tree, or fails at the same
+  token, wherever the parse stops.
+- **It stopped at EOF.** Take the first decision where LL's choice differs from
+  the pass's, at an SLL conflict; before it both parses are in the same state.
+  The pass took *a*, the smallest alternative SLL had left, and *a* parsed the
+  rest of the input. So LL holds a configuration of *a* on that path at every
+  token, up to the end of the entry rule after the last one, where only
+  alternatives that end there too are left (one that ended the rule earlier is
+  dropped). LL therefore never finds another alternative alone, and picks *b*
+  only as the smallest of every group of configurations with the same state and
+  stack, the group of *a*'s path included. Then *b* is smaller than *a* and has
+  *a*'s future, so it parses the rest of the input too, and SLL, whose
+  configurations cover LL's, had not ruled it out: the pass would have taken
+  *b*.
+
+A pass that met a conflict and stopped before EOF, or failed after one, settles
+nothing, and the parse runs again in LL mode. So the most a parse costs is one
+SLL pass more than it did, and nested input followed by something the entry rule
+leaves unread, or by a syntax error, still takes quadratic work, as in ANTLR's
+LL mode.
+
+Fuzzing checks the claim on ANTLR's own Java runtime: over 77,305 random
+grammars, 6,156 of them with an entry rule that can call itself, an SLL parse
+read 432,296 inputs to EOF, and LL mode built the same tree on all of them but
+five, whose entry rules can call themselves.
+
+**Entry rules that can call themselves**, directly or through the rules they call
+(`repair.Plan.SelfCalling`: the rules on a cycle of the call graph), parse in LL
+mode from the start. The graph is of the rewritten rules, where a rule that is
+left-recursive only by suffix operators (`e : e '++' | ID`) is a loop and calls
+itself no more. The argument needs LL prediction to keep every live
+alternative, and ANTLR's runtimes do not where one state is reached both under
+the empty stack and under a longer one, which only such an entry rule allows:
+
+- The Go runtime's full-context merge of the empty stack with another drops the
+  empty one, and with it the alternatives that end the entry rule there.
+- The Java, JavaScript and Python runtimes cache the merges of one prediction and
+  use the same cache for its SLL stage and its full-context stage. In SLL mode
+  the empty stack is a wildcard, so merging it with another gives the empty one;
+  taken from the cache in the full-context stage, that answer drops the longer
+  stack. Once the SLL stage finds its DFA states built, it merges nothing, so
+  what LL prediction answers depends on what the process parsed before.
+
+In
+
+```antlr
+r0 : (A | r1 r1)?? r1?? A | ;
+r1 : B r0 ;
+```
+
+on `b b a a a`, ANTLR's Java, JavaScript and Python parsers in LL mode give
+`(r0 (r1 b r0) (r1 b (r0 a a)) a)` in a fresh process and
+`(r0 (r1 b (r0 (r1 b (r0 a)) a)) a)`, which is also SLL mode's tree, once they
+have parsed it before. ANTLR's Go parser gives an empty `r0`.
+
+**Difference:** galop's Go parsers give the Go runtime's answer. Its other targets
+keep the merges of the two stages apart, so on such an entry rule they give the
+answer ANTLR's Java parser gives once its DFA is warm, in a fresh process too:
+the Java, TypeScript and Python targets, which otherwise give what ANTLR gives in
+a fresh process, and the Rust target, whose reference is otherwise the Go runtime.
+`//differential/prefix:prefix_test`, `//differential/java:prefix_work_test` and
+`//differential/rust:prefix_again_test` pin them.
+
+So nested input can still take quadratic work with such an entry rule, an `expr`
+parsed on its own for one, as it does in ANTLR's LL mode. A rule `e : expr EOF ;`
+to parse from avoids it.
+
+Grammars that run code while parsing keep LL mode too: a second pass would run
+the code again.
 
 ### Why a retry of one item is exact
 
@@ -3380,15 +3469,17 @@ when imported, so that its lexer module is still written; generation and
   precedence; a loop entry's SLL start state gets ANTLR's precedence filter.
 - Two speedups keep the results ANTLR's. **An SLL first pass**: where the
   grammar's `repair.Plan` allows it (a grammar without actions or
-  predicates, an entry rule that ends with EOF and cannot be called again
-  from inside itself; `_SLL_FIRST`, `repair.Plan.SLLFirst`; left recursion
+  predicates, an entry rule that cannot be called again from inside itself;
+  `_SLL_FIRST`, `repair.Plan.SLLFirst`; left recursion
   is allowed, see [Why the first pass is exact](#why-the-first-pass-is-exact)), a parse first
   takes the smallest alternative left at an SLL conflict instead of
   predicting with full context, as ANTLR's SLL mode does. If that parses the
   whole input, it built the LL tree, by the property the Go target's first
   pass rests on (see [Why the first pass is exact](#why-the-first-pass-is-exact));
-  if it fails, the parse runs again in LL mode. In an entry rule with a loop
-  over one rule call, an item of the loop that fails is first parsed again on
+  if it fails, or stops before EOF after a conflict (see
+  [Entry rules that do not end with EOF](#entry-rules-that-do-not-end-with-eof)),
+  the parse runs again in LL mode. In an entry rule that ends with EOF and has
+  a loop over one rule call, an item of the loop that fails is first parsed again on
   its own in LL mode, and the first pass goes on (see
   [Why a retry of one item is exact](#why-a-retry-of-one-item-is-exact)). **A full-context cache**:
   full-context prediction is a function of the decision, the precedence, the
@@ -4731,7 +4822,8 @@ with the input it meets.
 Three things make it faster without changing an answer:
 
 - **The SLL pass reads bracketed groups**, as the Go native parser's first
-  pass does (see [Bracket abstraction](#bracket-abstraction)): where the
+  pass does (see [Bracket abstraction](#bracket-abstraction)), in an entry
+  rule that ends with EOF: where the
   analysis found bracket families (`gala.g4`'s `( … )`, `[ … ]` and
   `{ … }`), the pass pairs the input's brackets, and prediction reads an
   opener with its closer and everything between as one symbol, a DFA edge
@@ -5181,8 +5273,11 @@ runtime, as for the other native targets, since ANTLR has no Rust runtime:
   reports in a fresh process, which follows the Go runtime where ANTLR's
   runtimes differ; a `~` set keeps its correct complement where ANTLR
   4.13.1's Go runtime computes it wrongly; a wildcard at EOF recovers where
-  ANTLR's Go parser panics ([The Rust parser](#the-rust-parser), [Reporting
-  syntax errors as ANTLR does](#reporting-syntax-errors-as-antlr-does)).
+  ANTLR's Go parser panics; an entry rule that can call itself can give
+  another tree than ANTLR's Go parser ([The Rust parser](#the-rust-parser),
+  [Reporting syntax errors as ANTLR
+  does](#reporting-syntax-errors-as-antlr-does), [Entry rules that do not end
+  with EOF](#entry-rules-that-do-not-end-with-eof)).
 - **Parser code.** Each piece of code is a block of its own, so a local
   variable one action declares is not in scope in the next; return values
   and locals start at their type's `Default`; a labeled alternative's
