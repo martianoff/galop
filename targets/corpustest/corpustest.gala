@@ -5,7 +5,9 @@ package corpustest
 
 import (
     "errors"
+    "os"
     "path/filepath"
+    "strconv"
 
     . "martianoff/gala/collection_immutable"
     "martianoff/gala/fs"
@@ -43,6 +45,20 @@ func Grammars() Array[string] {
         .FlatMap((pattern) => fs.Glob(root + "/" + pattern).GetOrElse(EmptyArray[string]()))
         .Filter((g) => !excluded.Contains(filepath.Clean(g)))
 }
+
+// InShard are the items this process checks: all of them, or, when Bazel
+// splits the test into shards (shard_count), this shard's part of them.
+// Bazel runs every test of a GALA test target in every shard, so a test whose
+// time matters picks its part itself.
+func InShard[A any](items Array[A]) Array[A] {
+    val number = (name string) => strconv.Atoi(os.Getenv(name)).ToOption()
+    Shard(items, number("TEST_TOTAL_SHARDS").GetOrElse(1), number("TEST_SHARD_INDEX").GetOrElse(0))
+}
+
+// Shard is every total-th of items from the one at index on: the shards from
+// 0 to total - 1 together have each item once.
+func Shard[A any](items Array[A], total int, index int) Array[A] =
+    items.ZipWithIndex().Filter((p) => p.V2 % total == index).Map((p) => p.V1)
 
 // RepositoryRoot is dir or the nearest of its parents, up to levels above
 // it, that holds the corpus: Bazel runs the test in this package's
