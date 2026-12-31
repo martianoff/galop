@@ -585,7 +585,10 @@ more than one alternative is left after a token and either the configurations
 are an SLL conflict or the stopping rule picks the smallest. A decision whose
 alternatives never leave its rule has none, as none of them can end the entry
 rule, and the SLL automata below have none, as a conflict stops their
-construction.
+construction. The stopping rule may pick the smallest before any token is read,
+where every way on is common to the alternatives; ANTLR's prediction reads a
+token all the same, and reports one that no way takes, so such a decision is
+`Conflicting` as a whole.
 
 A parse leaves the decision to runtime prediction at a `Conflicting` node when
 its entry rule does not end with EOF and an alternative can have ended that rule
@@ -635,6 +638,16 @@ such a parse as well, notes that it did, and afterwards replays ANTLR's parse
 chose (`chooseSource` in `golang/errors_go.gala`), so that other parses need not
 keep the stack. `Early.g4`, in the parser tests of every target, has three
 shapes that need this.
+
+ANTLR's code generator makes a decision a switch on one token where the
+alternatives' lookahead sets are disjoint. A token in none of the sets is then
+an error in a block, and ends an optional block or a loop, with no prediction
+(`SwitchMiss` in `analysis/errorsets.gala`). The Python, TypeScript, Java and Rust
+parsers do the same. Runtime prediction, where every other decision sends such a
+token, falls back on an alternative that ended the decision's rule, as ANTLR's
+prediction does, and an entry rule without EOF would then end there without the
+error ANTLR reports (`either` in `Early.g4`). The Go parsers take that fallback
+only where their replay of ANTLR's parse did.
 
 The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an

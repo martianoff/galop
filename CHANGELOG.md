@@ -28,6 +28,16 @@ lists every merged pull request.
   in both flavors where there are two, and in Go the native flavor and the
   `Parse<Rule>` methods of the antlr flavor, not its rule methods. A parse whose
   entry rule ends with EOF was right, and gives the same result as before.
+- **Fixed:** a parse that starts at a rule that does not end with EOF could
+  accept input ANTLR reports a syntax error on. Where one token tells a rule's
+  alternatives apart, ANTLR's parser picks by that token and reports any other,
+  but galop's took an alternative that can match nothing and ended the parse
+  there: `r : A? | B` accepted `c`. The same happened where no token tells the
+  alternatives apart, as both can match nothing: ANTLR's prediction still reads
+  one, and reports it if neither goes on with it. Affected were the Python, TypeScript, Java
+  and Rust parsers, in both flavors where there are two; the Go parsers were
+  not. A parse whose entry rule ends with EOF was right, and gives the same
+  result as before.
 - **Faster:** generating a parser no longer takes minutes and gigabytes for
   some large grammars. A T-SQL grammar (609 parser rules), whose generation
   ran past 55 GB of memory, takes under a minute and about 1.5 GB; a MySQL

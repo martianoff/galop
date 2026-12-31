@@ -108,8 +108,9 @@ func parserBody(e penv, nodes string) string = if (e.hasCode()) codeParserBody(e
 func plainParserBody(e penv, nodes string) string {
     val setTable = atn.NewSetTable(e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps)))))
     val setNames = (s atn.IntervalSet) => s"_SET${setTable.IndexOf(s)}"
+    val errors = e.errorModel()
     val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (e.rules.Exists((r) => itemsIn(e, r))) itemMethod else "")
-    val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
+    val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames, errors.MissOf(p.Decision))).MkString("\n")
     val setCode = setTable.Sets.ZipWithIndex().Map((si) => s"_SET${si.V2} = frozenset((${si.V1.Values().MkString(", ")},))").MkString("\n") + earlySets(e)
     val ruleConsts = e.rules.Map((r) => s"RULE_${r.Name} = ${r.Index}").MkString("\n")
     val ruleNames = "RULE_NAMES = [\n" + e.rules.Grouped(8).Map((row) => "    " + row.Map((r) => strconv.Quote(r.Name)).MkString(", ") + ",").MkString("\n") + "\n]\n"
@@ -124,7 +125,7 @@ func plainParserBody(e penv, nodes string) string {
         pyInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.SLLFirst(r.Index)) 1 else 0)) +
         (if (e.rules.Exists((r) => itemsIn(e, r))) itemsSwitch else "")
     ruleConsts + "\n\n" + ruleNames + "\n" + variant(treeTemplate, false) + "\n" + nodes + "\n" +
-        atnTables(e) + errorTables(e) + recoveryTables(e) + variant(predictTemplate, false) + parserState(e) + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsCode(e) + variant(recoveryTemplate, false) + (if (e.antlr) firstPassTemplate else recoveryParseTemplate + parseTemplate + entries)
+        atnTables(e) + errorTables(e, errors) + recoveryTables(e) + variant(predictTemplate, false) + parserState(e) + rulesCode + "\n" + decisionsCode + "\n\n" + ruleFuncs + "\n" + setCode + "\n\n" + automatonTables(e.plans) + errorsCode(e) + variant(recoveryTemplate, false) + (if (e.antlr) firstPassTemplate else recoveryParseTemplate + parseTemplate + entries)
 }
 
 // stepSets are the token sets steps match with MatchSet.
@@ -367,7 +368,7 @@ func labelUses(ss Array[atn.Step]) Array[Tuple[atn.LabelRef, bool]] = ss.FlatMap
 })
 
 // emitDecision emits the method that picks an alternative of one decision.
-func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalSet) string) string {
+func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalSet) string, miss analysis.SwitchMiss) string {
     val d = plan.Decision.Id
     val text = strings.ReplaceAll(plan.Decision.Text, "\n", " ")
     val params = if (e.precedenceDecision(d)) ", _p" else ""
@@ -375,9 +376,9 @@ func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalS
         // One lookahead per range of the precedence the rule was called with.
         case analysis.ByPrecedence(bounds, cases) => cases.ZipWithIndex().FlatMap((ci) => {
             val test = bounds.GetOption(ci.V2).Map((b) => (if (ci.V2 == 0) "if" else "elif") + s" _p <= $b:").GetOrElse("else:")
-            ArrayOf("        " + test).AppendAll(lookahead(e, d, ci.V1, setName, "            "))
+            ArrayOf("        " + test).AppendAll(lookahead(e, d, ci.V1, setName, miss, "            "))
         })
-        case l => lookahead(e, d, l, setName, "        ")
+        case l => lookahead(e, d, l, setName, miss, "        ")
     }
     ArrayOf(s"    def _d$d(self$params):", s"        # ${e.rules.Get(plan.Decision.Rule).Name}: $text")
         .AppendAll(body)
@@ -399,12 +400,26 @@ func (e penv) earlyCall(d int, ind string) Array[string] {
     }
 }
 
+// missCall is what decision d does with a token its lookahead does not expect
+// first. Where ANTLR's code is a switch (analysis.SwitchMiss), so does galop's:
+// runtime prediction would fall back on an alternative that ended the rule, and
+// a parse whose entry rule may end there would not report the token.
+func (e penv) missCall(d int, miss analysis.SwitchMiss) string = miss match {
+    case analysis.SwitchPredicts() => e.runtimeCall(d)
+    case analysis.SwitchFails() => "raise _Stop"
+    case analysis.SwitchExits(alt) => s"return $alt"
+}
+
+// errorModel is what ANTLR's generated code and error strategy read of the
+// grammar.
+func (e penv) errorModel() analysis.ErrorModel = analysis.ErrorTables(e.parser, e.analysis, e.rules)
+
 // lookahead emits the code of a lookahead tree. Cases are made disjoint: a
 // token goes to the first case that has it, as in the Go target.
-func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSet) string, ind string) Array[string] = la match {
+func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSet) string, miss analysis.SwitchMiss, ind string) Array[string] = la match {
     case analysis.Predict(alt) => ArrayOf(s"${ind}return $alt")
     case analysis.Automaton(_) => ArrayOf(s"${ind}return self._automaton($d, _A$d${if (e.precedenceDecision(d)) ", _p" else ""})")
-    case analysis.Conflicting(then) => e.earlyCall(d, ind).AppendAll(lookahead(e, d, then, setName, ind))
+    case analysis.Conflicting(then) => e.earlyCall(d, ind).AppendAll(lookahead(e, d, then, setName, miss, ind))
     case analysis.Adaptive(_) => ArrayOf(ind + e.runtimeCall(d))
     case analysis.Otherwise() => ArrayOf(ind + e.runtimeCall(d))
     case analysis.Switch(depth, cases) => {
@@ -414,14 +429,14 @@ func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSe
             Tuple(if (own.IsEmpty()) acc.V1 else acc.V1.Append(analysis.LookaheadCase(own, c.Then)), acc.V2.Union(own))
         }).V1
         // A token no case takes, an Otherwise case's among them, goes to
-        // runtime prediction.
+        // runtime prediction, but for the first one of an ANTLR switch.
         val v = s"t$depth"
         ArrayOf(s"$ind$v = $subject")
             .AppendAll(disjoint.FlatMap((c) => {
                 val test = if (c.Tokens.Size() == 1) s"$v == ${c.Tokens.Min().Get()}" else s"$v in ${setName(c.Tokens)}"
-                ArrayOf(s"${ind}if $test:").AppendAll(lookahead(e, d, c.Then, setName, ind + "    "))
+                ArrayOf(s"${ind}if $test:").AppendAll(lookahead(e, d, c.Then, setName, miss, ind + "    "))
             }))
-            .Append(ind + e.runtimeCall(d))
+            .Append(ind + (if (depth == 1) e.missCall(d, miss) else e.runtimeCall(d)))
     }
     // emitDecision handles a precedence decision; the analysis never nests one.
     case analysis.ByPrecedence(_, _) => ArrayOf(s"${ind}raise NotImplementedError(\"galop: nested precedence decision $d\")")
@@ -538,9 +553,8 @@ func pyLiteral(l string) string = strconv.Quote(l)
 // decision its kind, whether it is an LL(1) switch, the alternative that runs a loop again and each
 // alternative's lookahead set; the sets; and each token type's name in
 // ANTLR's error messages.
-func errorTables(e penv) string {
+func errorTables(e penv, m analysis.ErrorModel) string {
     val a = e.parser
-    val m = analysis.ErrorTables(a, e.analysis, e.rules)
     // ANTLR's Python parser writes a literal name between double quotes as
     // its code generator renders it (atn.LiteralName), so Python reads its
     // escapes as this module does.

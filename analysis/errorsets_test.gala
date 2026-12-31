@@ -50,6 +50,26 @@ func TestDecisionLookaheadAtTheEndOfAStartRule(t T) T {
     Eq(t1, lookaheadOf("grammar L;\ns : A s? ;\nA : 'a' ;\n", "s"), ArrayOf(ArrayOf("A"), EmptyArray[string]()))
 }
 
+// TestMissOf checks what ANTLR's generated code does with a token a decision
+// does not expect: a switch reports it in a block and ends an optional block
+// or a loop, and a decision whose alternatives share a token predicts.
+func TestMissOf(t T) T = RunCases(t, (sub, rule, want) => {
+        val src = "grammar L;\ns : r EOF ;\nr : " + rule + " ;\nX : 'x' ; Y : 'y' ; Z : 'z' ;\n"
+        val (_, c) = grammartest.Compile(src)
+        val (a, an) = analyzed(src)
+        val d = a.Decisions.Find((d) => a.RuleNames.Get(d.Rule) == "r").Get()
+        Eq(sub, ErrorTables(a, an, c.Rules).MissOf(d) match {
+            case SwitchPredicts() => "predicts"
+            case SwitchFails() => "fails"
+            case SwitchExits(alt) => s"exits by $alt"
+        }, want)
+    },
+    Case[string, string](Name = "a block", Input = "X Y | Z", Expected = "fails"),
+    Case[string, string](Name = "an optional block", Input = "(X Y | Z)? Y", Expected = "exits by 3"),
+    Case[string, string](Name = "a loop", Input = "(X Y)* Z", Expected = "exits by 2"),
+    Case[string, string](Name = "a shared token", Input = "X Y | X Z", Expected = "predicts"),
+)
+
 // TestErrorTables checks how ErrorTables says ANTLR's generated code decides
 // and syncs: v's alternatives are one set match, which decides nothing; the
 // `*` loop is an LL(1) switch whose first alternative runs the body again,
