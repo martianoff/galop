@@ -291,6 +291,16 @@ bazel test //differential/diff:generated_large_1_test   # one of the four large 
   actions run (`actions`), which `//differential/deferred:deferred_test`
   holds to ANTLR's LL parse on every corpus file and every expression, and
   `allocs-per-pass`.
+- **codepass:** 400 programs of 20 statements each (seeds 1 to 400) in
+  `Pass.g4` ([`differential/codepass/workload`](../differential/codepass/workload)),
+  a grammar with actions, predicates and arguments that three programs in four
+  do not reach. The native flavor parses it for the native tree, with a first
+  pass that runs no code and stops where it meets some (see
+  [DESIGN.md](DESIGN.md#code-in-parser-rules)). ANTLR's side is its fastest
+  route, SLL prediction and LL again only after an SLL error, and the warm
+  ratio to it has a fixed bar of 1. It is timed on one goroutine only: the
+  actions append to a package variable. Its counters are attrs's; the
+  allocations are those of the programs whose contexts are built.
 - **cypher:** 500 openCypher queries made from a fixed seed (seeds 1 to 500,
   about 300 bytes each), parsed with openCypher's `Cypher.g4`
   ([`differential/cypher`](../differential/cypher)) by the antlr flavor, as a
@@ -345,7 +355,7 @@ for both flavors on gala.g4's inputs; on milvus, only `allocs-per-pass`, `files`
 `full-context`, the caches' states, contexts and resets, `allocs-per-pass`,
 `files` and `accepted`; on flow, for the antlr flavor: `replayed-files`,
 `predictions`, `full-context`, `allocs-per-pass`, `files` and `accepted`; on
-attrs, gala-actions and plan-actions, for the native flavor: `actions`,
+attrs, gala-actions, plan-actions and codepass, for the native flavor: `actions`,
 `allocs-per-pass`, `files` and `accepted`; on cypher, for the antlr flavor:
 `predictions`, `full-context`, `replayed-files`, `replays`, `allocs-per-pass`,
 `files` and `accepted`. Milvus's expressions are short (about 33 bytes), so the
@@ -364,7 +374,7 @@ generated parser is used out of the box, is mostly what setting up a parse costs
 | `sll-peak-states`, `sll-resets` | the most states the bounded SLL cache held, and how many times it started over (0 below its bound) |
 | `sll-contexts`, `full-context-contexts` | contexts the caches' current generations hold (chain only): the ones their states reach |
 | `full-context-resets` | how many times the full-context cache started over (chain only) |
-| `actions` | the actions run (attrs, gala-actions and plan-actions): each runs once, in ANTLR's order |
+| `actions` | the actions run (attrs, gala-actions, plan-actions and codepass): each runs once, in ANTLR's order |
 | `allocs-per-pass` | allocations of a warm pass: the fewest of three, on one P (the parsers reuse themselves through a `sync.Pool`, which on several Ps makes a new parser at random), since the count is process-wide and the Go runtime adds a few at random |
 | `files`, `accepted` | the input's size and how much of it parses (reported, not judged: the parity tests check acceptance) |
 
@@ -586,6 +596,7 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "flow/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "gala-actions/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "plan-actions/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
+  {"pattern": "codepass/w1/warm/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "plsql/w1/*/galop-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "plsql/w1/*/antlrflavor-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},

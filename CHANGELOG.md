@@ -33,6 +33,18 @@ lists every merged pull request.
   `no viable alternative`: at the end of a rule that one path leaves past an
   action and another without one, prediction followed both, where ANTLR's
   follows the first. The other targets were not affected.
+- **Faster:** the native Go parser of a grammar with code in its parser rules,
+  for callers that take the native tree (`Parse<Rule>(ts)`,
+  `Parse<Rule>WithRecovery(ts)`) of inputs that reach none of the code. It
+  parses without the code first, and builds ANTLR's contexts for the code
+  only where the parse meets some. On PostgreSQL's grammar, which has one
+  action and one predicate, statements that reach neither parse in about a
+  fifth of the time. Nothing changes for inputs that reach code, within 1%
+  there, for the rule methods that return contexts (`p.<Rule>()`), or for an
+  entry rule that does not end with EOF. Input with a syntax error takes 6 to
+  13% longer there, and the generated parser is 4% larger. The time of a parse
+  can depend on the inputs parsed before it: where most of them reach code,
+  the first parse is mostly skipped.
 
 ## 1.0.2
 

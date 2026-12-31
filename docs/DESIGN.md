@@ -1658,9 +1658,64 @@ place of the `antlr.` package (`ExprParserRuleContext` for
 The walk, prediction and error recovery are those of grammars without code,
 the same templates with lines marked for code grammars only (`/*P*/`) or for
 the others (`/*p*/`), so that a grammar without code gets the parser it got
-before. Any other grammar with code has no rule functions, decisions or
-first pass; its parse is the recovering walk in LL mode, on a pooled parser
-as `ParseWithRecovery`'s is.
+before. The parse of any other grammar with code is the recovering walk in LL mode,
+on a pooled parser as `ParseWithRecovery`'s is, after a first pass without the
+code where one may do (see below).
+
+**A first pass without the code (Go, native flavor).** The walk is the slow
+route, and most of its time goes into ANTLR's contexts, which it builds for
+the code to see. Yet much input runs none of a grammar's code: PostgreSQL's
+grammar has one action, in `CREATE FUNCTION`, and one predicate, on operators,
+and most statements meet neither. So where the caller wants the native tree
+alone (`ParseX(ts)`, `ParseXWithRecovery(ts)`), the entry rule allows an SLL
+pass (it ends with EOF and cannot be called inside itself) and the lexer
+reported no error, the rule functions parse first, as those of a grammar
+without code do: in SLL mode, and in LL mode if that fails. They run no code.
+Where ANTLR's parse would run some, the pass stops, and the walk parses from
+the start as if there had been no pass. What stops it:
+
+- an embedded action where the parse meets it; the start of a rule with an
+  `@init` or `@after` action, with an attribute whose initial value is not a
+  literal, or one some call passes an argument other than a literal or an
+  argument of the calling rule;
+- a semantic predicate, where the parse meets it or prediction evaluates it,
+  whatever its value; and an SLL conflict of a decision whose start state
+  collects a predicate, also where the configurations that carried it are gone,
+  since ANTLR's full-context prediction evaluates it again. So does a conflict
+  where SLL prediction left out a path that collects predicates, because one
+  past an action left the same rule first: full-context prediction follows
+  both.
+
+A predicate made of nothing but `LA(n)` and `LT(n)`, n > 0, of the parser's
+token stream, the grammar's token constants, literals and operators
+(`{p.GetTokenStream().LA(1) != ExprParserID}?`) changes nothing and reads
+nothing code can change, so the pass evaluates it, where ANTLR does: in
+prediction with the input at the decision's first token, in the parse at the
+current one. With a parser superclass, or a named action that mentions a
+`GetTokenStream` of its own, it counts as code.
+
+**Why it is exact.** Take a pass that ends. It evaluated every predicate it met
+or its predictions collected, as ANTLR does (they only read tokens), and
+met no other code. By [Why the first pass is
+exact](#why-the-first-pass-is-exact) its choices are LL mode's, and so ANTLR's
+parse goes the same way and meets the same rules, elements and decisions: it
+too runs no code, and its tree is the pass's. A false predicate cannot be
+missed. Where prediction evaluates it, or would in full context, the pass
+stops. Where it does not, because one alternative is left without it, ANTLR
+takes that alternative just as well, and then meets the predicate in the rule,
+where it fails with ANTLR's `FailedPredicateException`: the pass meets it there
+and stops. A pass that stops, or fails, has run no code and leaves nothing the
+walk reads, so the walk is the parse there was before, and runs each piece of
+code once. Only the time of the pass is lost.
+
+A program whose input nearly always runs code would lose it on every parse, so
+each entry rule counts its passes: once 16 more were wasted than useful, one
+parse in 32 tries a pass, until they are useful again. The count is shared by
+the process's parsers (atomic counters). It never changes a result, but it
+does make the time of a parse depend on the inputs parsed before it.
+`differential/codepass` compares the trees, the errors and the actions' trace
+with ANTLR's on a grammar made for the cases above, with inputs only LL mode
+accepts, before and after passes are skipped and on several goroutines.
 
 **Deferred actions.** The walk runs each action once, where ANTLR runs it,
 but it is the slow route: it builds ANTLR's contexts beside the native tree,
