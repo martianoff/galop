@@ -1,0 +1,51 @@
+// Package corpustest is what the tests that run the command line over the
+// repository's grammars share, and TestGotoCodeIsReducible, which takes long
+// enough to be a test target of its own.
+package corpustest
+
+import (
+    "errors"
+    "path/filepath"
+
+    . "martianoff/gala/collection_immutable"
+    "martianoff/gala/fs"
+
+    "github.com/martianoff/galop/tool"
+)
+
+// DropWrites is files with every write dropped.
+func DropWrites(files tool.Files) tool.Files = tool.Files(
+    Read = files.Read,
+    Write = (path, content) => Success[Void](Void()),
+    Kind = files.Kind,
+)
+
+// OneFile is a file system with only the file at path, holding text, where
+// writes are dropped.
+func OneFile(path string, text string) tool.Files = tool.Files(
+    Read = (p) => if (p == path) Success(text) else Failure[string](errors.New("no such file")),
+    Write = (p, content) => Success[Void](Void()),
+    Kind = (p) => if (p == path) tool.RegularFile() else tool.Missing(),
+)
+
+// targetCodeGrammars are the grammars with code in Python, TypeScript, Java
+// or Rust that the tests have as data for the API reference (api_test.gala in
+// targets): the Go target's generation, which parses the Go it writes, rejects them
+// where `-check` cannot, so the corpus leaves them out.
+val targetCodeGrammars = ArrayOf("differential/python/Code.g4", "differential/typescript/Code.g4", "differential/java/Code.g4", "differential/rust/RsAttrs.g4")
+
+// Grammars is every grammar of the corpus and of the differential tests, but
+// targetCodeGrammars.
+func Grammars() Array[string] {
+    val root = RepositoryRoot(".", 4)
+    val excluded = targetCodeGrammars.Map((g) => filepath.Clean(root + "/" + g))
+    return ArrayOf("testdata/grammars/*.g4", "differential/*/*.g4", "differential/*/*/*.g4")
+        .FlatMap((pattern) => fs.Glob(root + "/" + pattern).GetOrElse(EmptyArray[string]()))
+        .Filter((g) => !excluded.Contains(filepath.Clean(g)))
+}
+
+// RepositoryRoot is dir or the nearest of its parents, up to levels above
+// it, that holds the corpus: Bazel runs the test in this package's
+// directory of its runfiles.
+func RepositoryRoot(dir string, levels int) string =
+    if (fs.Exists(dir + "/testdata/grammars") || levels == 0) dir else RepositoryRoot(dir + "/..", levels - 1)

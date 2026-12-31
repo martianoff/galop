@@ -1,17 +1,13 @@
 package targets
 
 import (
-    "errors"
-    "math/rand"
     "os"
-    "path/filepath"
     "strings"
 
     . "martianoff/gala/collection_immutable"
-    m "martianoff/gala/collection_mutable"
-    "martianoff/gala/fs"
     . "martianoff/gala/test"
 
+    "github.com/martianoff/galop/targets/corpustest"
     "github.com/martianoff/galop/tool"
 )
 
@@ -24,21 +20,6 @@ import (
 func runWith(files tool.Files, args Array[string]) tool.Outcome =
     tool.Run(args, tool.Toolkit(Targets = All("9.9.9"), Files = files, Version = "9.9.9"))
 
-// dropWrites is files with every write dropped.
-func dropWrites(files tool.Files) tool.Files = tool.Files(
-    Read = files.Read,
-    Write = (path, content) => Success[Void](Void()),
-    Kind = files.Kind,
-)
-
-// oneFile is a file system with only the file at path, holding text, where
-// writes are dropped.
-func oneFile(path string, text string) tool.Files = tool.Files(
-    Read = (p) => if (p == path) Success(text) else Failure[string](errors.New("no such file")),
-    Write = (p, content) => Success[Void](Void()),
-    Kind = (p) => if (p == path) tool.RegularFile() else tool.Missing(),
-)
-
 // configurations are the -D options that pick each target and flavor galop
 // ships.
 func configurations() Array[Array[string]] = All("9.9.9").FlatMap((t) => {
@@ -49,28 +30,6 @@ func configurations() Array[Array[string]] = All("9.9.9").FlatMap((t) => {
     }
 })
 
-// targetCodeGrammars are the grammars with code in Python, TypeScript, Java
-// or Rust that the test has as data for the API reference (api_test.gala):
-// the Go target's generation, which parses the Go it writes, rejects them
-// where `-check` cannot, so the corpus leaves them out.
-val targetCodeGrammars = ArrayOf("differential/python/Code.g4", "differential/typescript/Code.g4", "differential/java/Code.g4", "differential/rust/RsAttrs.g4")
-
-// corpus is every grammar of the corpus and of the differential tests, but
-// targetCodeGrammars.
-func corpus() Array[string] {
-    val root = repositoryRoot(".", 4)
-    val excluded = targetCodeGrammars.Map((g) => filepath.Clean(root + "/" + g))
-    return ArrayOf("testdata/grammars/*.g4", "differential/*/*.g4", "differential/*/*/*.g4")
-        .FlatMap((pattern) => fs.Glob(root + "/" + pattern).GetOrElse(EmptyArray[string]()))
-        .Filter((g) => !excluded.Contains(filepath.Clean(g)))
-}
-
-// repositoryRoot is dir or the nearest of its parents, up to levels above
-// it, that holds the corpus: Bazel runs the test in this package's
-// directory of its runfiles.
-func repositoryRoot(dir string, levels int) string =
-    if (fs.Exists(dir + "/testdata/grammars") || levels == 0) dir else repositoryRoot(dir + "/..", levels - 1)
-
 // TestCheckAgreesWithGenerationOnTheCorpus checks, for every target and
 // flavor, that `-check` and generation report the same on every grammar of
 // the corpus and of the differential tests, and that `-check` says something
@@ -78,7 +37,7 @@ func repositoryRoot(dir string, levels int) string =
 // (`bazel test //targets:targets_test`); `gala test` runs tests in a build
 // workspace without them, so there it is skipped.
 func TestCheckAgreesWithGenerationOnTheCorpus(t T) T {
-    val grammars = corpus()
+    val grammars = corpustest.Grammars()
     val underBazel = os.Getenv("TEST_SRCDIR") != ""
     if grammars.IsEmpty() && !underBazel {
         return t.Skip()
@@ -87,105 +46,13 @@ func TestCheckAgreesWithGenerationOnTheCorpus(t T) T {
     configurations().FoldLeft(t1, (acc, cfg) => {
         val name = cfg.MkString(" ")
         val common = cfg.Append("-message-format").Append("gnu")
-        val checked = runWith(dropWrites(tool.OSFiles()), common.Append("-check").AppendAll(grammars))
-        val generated = runWith(dropWrites(tool.OSFiles()), common.Append("-o").Append("agreement-out").AppendAll(grammars))
+        val checked = runWith(corpustest.DropWrites(tool.OSFiles()), common.Append("-check").AppendAll(grammars))
+        val generated = runWith(corpustest.DropWrites(tool.OSFiles()), common.Append("-o").Append("agreement-out").AppendAll(grammars))
         val a1 = EqMsg(acc, checked.Stderr, generated.Stderr, name)
         val a2 = EqMsg(a1, checked.ExitCode, generated.ExitCode, name)
         grammars.FoldLeft(a2, (a, path) => EqMsg(a,
             strings.Contains(checked.Stdout, path + ": ok") || strings.Contains(checked.Stderr, path + ":"), true, name + ": " + path))
     })
-}
-
-// decideFunctions are the functions of generated Go code that hold a goto,
-// each as its lines.
-func decideFunctions(code string) Array[Array[string]] =
-    ArrayFromSlice(strings.Split(code, "\nfunc ")).Filter((f) => strings.Contains(f, "\tgoto s")).Map((f) =>
-        ArrayFromSlice(strings.Split(strings.SplitN(f, "\n}\n", 2)[0], "\n")))
-
-// gotos are the edges between the labels of a function's lines: from the
-// label (or "", the function's start) a line is under to the one it goes to
-// or, at a label the line before does not return ahead of, runs into.
-func gotos(lines Array[string]) Array[Tuple[string, string]] =
-    lines.FoldLeft(("", "", EmptyArray[Tuple[string, string]]()), (acc, line) => {
-        val (at, before, edges) = acc
-        val text = strings.TrimSpace(line)
-        if (strings.HasPrefix(line, "s") && strings.HasSuffix(line, ":")) {
-            val label = strings.TrimSuffix(line, ":")
-            (label, text, if (strings.HasPrefix(before, "return ")) edges else edges.Append((at, label)))
-        } else (at, text, if (strings.HasPrefix(text, "goto ")) edges.Append((at, strings.TrimPrefix(text, "goto "))) else edges)
-    }).V3.Distinct()
-
-// reached are the labels edges lead to from the start of a function without
-// passing through label without.
-func reached(edges Array[Tuple[string, string]], without string, seen Array[string]) Array[string] {
-    val next = seen.AppendAll(edges.Collect({ case (from, to) if to != without && seen.Contains(from) => to })).Distinct()
-    if (next.Size() == seen.Size()) seen else reached(edges, without, next)
-}
-
-// loops says whether edges have a loop: whether some are left once those out
-// of a label nothing leads to are taken away again and again.
-func loops(edges Array[Tuple[string, string]]) bool {
-    val left = edges.Filter((e) => edges.Exists((x) => x.V2 == e.V1))
-    if (left.Size() == edges.Size()) edges.NonEmpty() else loops(left)
-}
-
-// irreducible says whether edges have a loop that is entered at more than one
-// label: one left after the edges that lead back to a label every way to
-// their start passes through are taken away.
-func irreducible(edges Array[Tuple[string, string]]) bool =
-    loops(edges.Filter((e) => e.V1 != e.V2 && reached(edges, e.V2, ArrayOf("")).Contains(e.V1)))
-
-// goFiles generates each grammar at paths in files with the Go target, in both
-// flavors, and returns the text of every file written.
-func goFiles(files tool.Files, paths Array[string]) Array[string] {
-    val written = m.EmptyArray[string]()
-    val keeping = tool.Files(
-        Read = files.Read,
-        Write = (path, content) => {
-            written.Append(content)
-            Success[Void](Void())
-        },
-        Kind = files.Kind,
-    )
-    paths.ForEach((p) => ArrayOf("antlr", "native").ForEach((flavor) => {
-        runWith(keeping, ArrayOf("-Dlanguage=Go", "-Dflavor=" + flavor, "-o", "out", p))
-    }))
-    ArrayTabulate(written.Size(), (i) => written.Get(i))
-}
-
-// randomAlts are the alternatives of a rule or group over the tokens A, B and
-// C: each a token, with a group before and after it or not, groups nested up to
-// depth deep.
-func randomAlts(r Ptr[rand.Rand], depth int) string {
-    val group = () => if (depth == 0 || r.Intn(2) == 0) "" else "(" + randomAlts(r, depth - 1) + ")" + ArrayOf("", "?", "*", "+").Get(r.Intn(4))
-    ArrayTabulate(1 + r.Intn(3), (_) => s"${group()} ${ArrayOf("A", "B", "C").Get(r.Intn(3))} ${group()}").MkString(" | ")
-}
-
-// randomGrammar is grammar G, made from seed, whose rules a and b are told
-// apart by what follows them.
-func randomGrammar(seed int) string {
-    val r = RequirePtr(rand.New(rand.NewSource(int64(seed))))
-    s"grammar G;\ns : (x ';')* EOF ;\nx : a 'w' | b 'z' ;\na : ${randomAlts(r, 2)} ;\nb : ${randomAlts(r, 2)} ;\nA : 'a' ;\nB : 'b' ;\nC : 'c' ;\n"
-}
-
-// TestGotoCodeIsReducible checks the Go target's lookahead automata, for the
-// corpus and for random grammars, in both flavors: no function whose loops
-// goto writes has one that is entered at more than one label, which some Go
-// releases compile wrongly (golang/go#75569). Automata with such loops keep
-// their state in a variable, and there are some.
-func TestGotoCodeIsReducible(t T) T {
-    val random = ArrayTabulate(300, (i) => i + 1).FlatMap((seed) => goFiles(oneFile("G.g4", randomGrammar(seed)), ArrayOf("G.g4")))
-    val written = random.AppendAll(goFiles(tool.OSFiles(), corpus()))
-    val functions = written.FlatMap(decideFunctions)
-    val bad = functions.Filter((f) => irreducible(gotos(f))).Map(_.Head())
-    val t1 = Eq(t, bad, EmptyArray[string]())
-    val t2 = EqMsg(t1, functions.Size() >= 100, true, s"functions with goto: ${functions.Size()}")
-    val inVariable = random.Count((code) => strings.Contains(code, "\tstate := 0\n"))
-    val t3 = EqMsg(t2, inVariable >= 10, true, s"random grammars whose automaton keeps its state in a variable: $inVariable")
-    // The check itself finds a loop entered at two labels.
-    val two = ArrayOf(("", "s0"), ("s0", "s1"), ("s0", "s2"), ("s1", "s2"), ("s2", "s1"))
-    val one = ArrayOf(("", "s0"), ("s0", "s1"), ("s1", "s2"), ("s2", "s1"), ("s2", "s0"))
-    IsFalse(IsTrue(t3, irreducible(two)), irreducible(one))
 }
 
 // RejectCase is a grammar file and the options of one run.
@@ -220,7 +87,7 @@ func incomplete(at string, language string, msg string) string = s"warning(509):
 // message, at the grammar's name, and that generation reports the same.
 func TestCheckReportsWhatGenerationReports(t T) T = RunCases[RejectCase, string](t,
     (sub, in, want) => {
-        val files = oneFile(in.Path, in.Src)
+        val files = corpustest.OneFile(in.Path, in.Src)
         val options = if (in.Options == "") EmptyArray[string]() else ArrayOf(strings.Split(in.Options, " ")...)
         val checked = runWith(files, options.Append("-check").Append(in.Path))
         val generated = runWith(files, options.Append("-o").Append("out").Append(in.Path))

@@ -1,0 +1,110 @@
+package corpustest
+
+import (
+    "math/rand"
+    "os"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    m "martianoff/gala/collection_mutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/targets"
+    "github.com/martianoff/galop/tool"
+)
+
+// decideFunctions are the functions of generated Go code that hold a goto,
+// each as its lines.
+func decideFunctions(code string) Array[Array[string]] =
+    ArrayFromSlice(strings.Split(code, "\nfunc ")).Filter((f) => strings.Contains(f, "\tgoto s")).Map((f) =>
+        ArrayFromSlice(strings.Split(strings.SplitN(f, "\n}\n", 2)[0], "\n")))
+
+// gotos are the edges between the labels of a function's lines: from the
+// label (or "", the function's start) a line is under to the one it goes to
+// or, at a label the line before does not return ahead of, runs into.
+func gotos(lines Array[string]) Array[Tuple[string, string]] =
+    lines.FoldLeft(("", "", EmptyArray[Tuple[string, string]]()), (acc, line) => {
+        val (at, before, edges) = acc
+        val text = strings.TrimSpace(line)
+        if (strings.HasPrefix(line, "s") && strings.HasSuffix(line, ":")) {
+            val label = strings.TrimSuffix(line, ":")
+            (label, text, if (strings.HasPrefix(before, "return ")) edges else edges.Append((at, label)))
+        } else (at, text, if (strings.HasPrefix(text, "goto ")) edges.Append((at, strings.TrimPrefix(text, "goto "))) else edges)
+    }).V3.Distinct()
+
+// reached are the labels edges lead to from the start of a function without
+// passing through label without.
+func reached(edges Array[Tuple[string, string]], without string, seen Array[string]) Array[string] {
+    val next = seen.AppendAll(edges.Collect({ case (from, to) if to != without && seen.Contains(from) => to })).Distinct()
+    if (next.Size() == seen.Size()) seen else reached(edges, without, next)
+}
+
+// loops says whether edges have a loop: whether some are left once those out
+// of a label nothing leads to are taken away again and again.
+func loops(edges Array[Tuple[string, string]]) bool {
+    val left = edges.Filter((e) => edges.Exists((x) => x.V2 == e.V1))
+    if (left.Size() == edges.Size()) edges.NonEmpty() else loops(left)
+}
+
+// irreducible says whether edges have a loop that is entered at more than one
+// label: one left after the edges that lead back to a label every way to
+// their start passes through are taken away.
+func irreducible(edges Array[Tuple[string, string]]) bool =
+    loops(edges.Filter((e) => e.V1 != e.V2 && reached(edges, e.V2, ArrayOf("")).Contains(e.V1)))
+
+// goFiles generates each grammar at paths in files with the Go target, in both
+// flavors, and returns the text of every file written.
+func goFiles(files tool.Files, paths Array[string]) Array[string] {
+    val written = m.EmptyArray[string]()
+    val keeping = tool.Files(
+        Read = files.Read,
+        Write = (path, content) => {
+            written.Append(content)
+            Success[Void](Void())
+        },
+        Kind = files.Kind,
+    )
+    paths.ForEach((p) => ArrayOf("antlr", "native").ForEach((flavor) => {
+        tool.Run(ArrayOf("-Dlanguage=Go", "-Dflavor=" + flavor, "-o", "out", p), tool.Toolkit(Targets = targets.All("9.9.9"), Files = keeping, Version = "9.9.9"))
+    }))
+    ArrayTabulate(written.Size(), (i) => written.Get(i))
+}
+
+// randomAlts are the alternatives of a rule or group over the tokens A, B and
+// C: each a token, with a group before and after it or not, groups nested up to
+// depth deep.
+func randomAlts(r Ptr[rand.Rand], depth int) string {
+    val group = () => if (depth == 0 || r.Intn(2) == 0) "" else "(" + randomAlts(r, depth - 1) + ")" + ArrayOf("", "?", "*", "+").Get(r.Intn(4))
+    ArrayTabulate(1 + r.Intn(3), (_) => s"${group()} ${ArrayOf("A", "B", "C").Get(r.Intn(3))} ${group()}").MkString(" | ")
+}
+
+// randomGrammar is grammar G, made from seed, whose rules a and b are told
+// apart by what follows them.
+func randomGrammar(seed int) string {
+    val r = RequirePtr(rand.New(rand.NewSource(int64(seed))))
+    s"grammar G;\ns : (x ';')* EOF ;\nx : a 'w' | b 'z' ;\na : ${randomAlts(r, 2)} ;\nb : ${randomAlts(r, 2)} ;\nA : 'a' ;\nB : 'b' ;\nC : 'c' ;\n"
+}
+
+// TestGotoCodeIsReducible checks the Go target's lookahead automata, for the
+// corpus and for random grammars, in both flavors: no function whose loops
+// goto writes has one that is entered at more than one label, which some Go
+// releases compile wrongly (golang/go#75569). Automata with such loops keep
+// their state in a variable, and there are some.
+func TestGotoCodeIsReducible(t T) T {
+    // Bazel has the grammars as data; `gala test` runs without them.
+    val grammars = Grammars()
+    val underBazel = os.Getenv("TEST_SRCDIR") != ""
+    val t0 = EqMsg(t, grammars.Size() >= 40 || (grammars.IsEmpty() && !underBazel), true, s"grammars found: ${grammars.Size()}")
+    val random = ArrayTabulate(300, (i) => i + 1).FlatMap((seed) => goFiles(OneFile("G.g4", randomGrammar(seed)), ArrayOf("G.g4")))
+    val written = random.AppendAll(goFiles(tool.OSFiles(), grammars))
+    val functions = written.FlatMap(decideFunctions)
+    val bad = functions.Filter((f) => irreducible(gotos(f))).Map(_.Head())
+    val t1 = Eq(t0, bad, EmptyArray[string]())
+    val t2 = EqMsg(t1, functions.Size() >= 100, true, s"functions with goto: ${functions.Size()}")
+    val inVariable = random.Count((code) => strings.Contains(code, "\tstate := 0\n"))
+    val t3 = EqMsg(t2, inVariable >= 10, true, s"random grammars whose automaton keeps its state in a variable: $inVariable")
+    // The check itself finds a loop entered at two labels.
+    val two = ArrayOf(("", "s0"), ("s0", "s1"), ("s0", "s2"), ("s1", "s2"), ("s2", "s1"))
+    val one = ArrayOf(("", "s0"), ("s0", "s1"), ("s1", "s2"), ("s2", "s1"), ("s2", "s0"))
+    IsFalse(IsTrue(t3, irreducible(two)), irreducible(one))
+}
