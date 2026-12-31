@@ -68,7 +68,8 @@ func TestANTLRFlavorUsesANTLRNames(t T) T {
     val expected = ArrayOf(
         // The galop parser embeds ANTLR's, which its contexts record as ANTLR's do.
         "\t*ExprParser\n",
-        "p := &ExprGalopParser{ExprParser: NewExprParser(input), input: input}",
+        // Making it reads nothing of the input.
+        "func NewExprGalopParser(input antlr.TokenStream) *ExprGalopParser {\n\treturn &ExprGalopParser{ExprParser: NewExprParser(input)}\n}",
         // ANTLR's context constructors, labeled alternatives and token constants.
         "NewProgContext(p.ExprParser, parent, invokingState)",
         "localctx = NewExprStatContext(p.ExprParser, localctx)",
@@ -749,8 +750,8 @@ func TestANTLRFlavorRecoveringMethodsSkipTheReplay(t T) T {
     val code = parserFile(t)
     val (_, prog, _) = strings.Cut(code, "func (p *ExprGalopParser) Prog() IProgContext {\n")
     val (_, stat, _) = strings.Cut(code, "func (p *ExprGalopParser) Stat() IStatContext {\n")
-    val t1 = IsTrue(t, strings.HasPrefix(prog, "\tp.keepErr = true\n"))
-    IsTrue(t1, strings.HasPrefix(stat, "\tctx, err := p.parse("))
+    val t1 = IsTrue(t, strings.HasPrefix(prog, "\tp.read()\n\tp.keepErr = true\n"))
+    IsTrue(t1, strings.HasPrefix(stat, "\tp.read()\n\tctx, err := p.parse("))
 }
 
 func TestANTLRFlavorPassesEachCallsOwnState(t T) T {
@@ -870,7 +871,7 @@ func TestRuleNamedLikeTheEmbeddedParser(t T) T {
     val t1 = ArrayOf("type RBaseParser__ = RBaseParser\n", "type RParser struct {\n\t*RBaseParser__\n}", "\tthis.RBaseParser__ = rGalopNewBaseParser(ts, this)")
         .FoldLeft(t, (a, want) => IsTrue(a, strings.Contains(native, want)))
     val antlrCode = parserOf(generate("grammar R;\ns : rParser EOF ;\nrParser : X ;\nX : 'x' ;\n", antlrDefines))
-    val t2 = ArrayOf("type RParser_ = RParser\n", "\t*RParser_\n", "p := &RGalopParser{RParser_: NewRParser(input), input: input}", "NewRParserContext(p.RParser_, ")
+    val t2 = ArrayOf("type RParser_ = RParser\n", "\t*RParser_\n", "return &RGalopParser{RParser_: NewRParser(input)}", "NewRParserContext(p.RParser_, ")
         .FoldLeft(t1, (a, want) => IsTrue(a, strings.Contains(antlrCode, want)))
     val superClass = parserOf(generate("grammar R;\ns : rBaseParser EOF ;\nrBaseParser : X {p.Seen()} ;\nX : 'x' ;\n", ArrayOf(g4.OptionEntry("superClass", "B"))))
     val t3 = IsTrue(t2, strings.Contains(superClass, "type RParser struct {\n\tB\n}") && strings.Contains(superClass, "\tthis.B.RBaseParser = rGalopNewBaseParser(ts, this)"))
