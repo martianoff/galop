@@ -69,6 +69,12 @@ lists every merged pull request.
   loop over several alternatives, as in `(ID ID? | B)+`, and another error in the
   loop's first iteration: a `mismatched input` message then listed what an
   earlier loop expected. The trees and the other messages were right.
+- **Fixed:** in every target and both flavors, some input with a syntax error in
+  or after a left-recursive rule gave another error or tree than ANTLR's. Where
+  several alternatives of a block end in the same token, prediction carried
+  their contexts on apart from the end of the block, where ANTLR's merges them,
+  and could settle on an alternative where ANTLR reports `no viable
+  alternative`. The trees of valid input do not change.
 
 ## 1.0.2
 

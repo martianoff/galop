@@ -72,7 +72,7 @@ func CompileByOrigin(g g4.Grammar) Either[Problems, Compiled] {
     val tokenTypes = lexerRules.Map((r) => if (r.Fragment) None[int]() else vocab.TypeOf(r.Name))
     Right(Compiled(
         Vocab = vocab,
-        Parser = When(parserRules.NonEmpty(), parser.finish(ParserATN(), g.Name, None[int](), EmptyArray[Option[int]]())),
+        Parser = When(parserRules.NonEmpty(), parser.finish(ParserATN(), g.Name, None[int](), EmptyArray[Option[int]]()).Copy(Ends = returns)),
         Rules = ruleIRs,
         Lexer = When(lexerRules.NonEmpty(), lexer.finish(LexerATN(), g.Name, Some(modeStarts.Head()), tokenTypes)
             .Copy(ModeNames = modes, ModeStarts = modeStarts)),
@@ -119,8 +119,9 @@ type builder struct {
     labels Ptr[m.Array[Option[LabelRef]]]
     // wildcards marks the states that match a parser wildcard.
     wildcards Ptr[m.Array[bool]]
-    // tails marks the follow states of the rule calls whose right state
-    // ANTLR's ATN factory drops (see tailReturns).
+    // tails marks the follow states of the rule calls and the target states
+    // of the matches that ANTLR's tool leads to the block's end instead (see
+    // tailReturns).
     tails Ptr[m.Array[bool]]
     // precedences is the precedence each state's rule call passes.
     precedences Ptr[m.Array[int]]
@@ -135,6 +136,9 @@ type builder struct {
     antlr Ptr[m.Array[int]]
     var next int
     var dropRight bool
+    // toEnd says ANTLR's tool leads the simple element being compiled to the
+    // end of its block (see spot.leadsToEnd).
+    var toEnd bool
     // codes are the actions and predicates compiled so far; outerAlt is the
     // outer alternative being compiled (see CodeSite), and depth how many
     // elements enclose the element being compiled.
@@ -180,6 +184,7 @@ func newBuilder(
         antlr: m.EmptyArray[int](),
         next: 2 * rules.Size(),
         dropRight: false,
+        toEnd: false,
         codes: EmptyArray[CodeSite](),
         altOf: m.EmptyArray[int](),
         outerAlt: -1,
@@ -275,26 +280,34 @@ func (b Ptr[builder]) ruleName(rule int) string = b.names.Get(rule)
 // prediction can see: two alternatives whose paths meet in such a call have
 // the same context. ANTLR's remover walks the alternative from its start and
 // follows a rule call into the rule called, never to the state after it, so
-// it retargets only a call some path to which calls no rule: the calls whose
-// right state ANTLR drops (see spot). Two alternatives that end in a
-// call after another call keep their own return states, and full-context
-// prediction tells them apart. It retargets the calls and returns the return
-// state of each state (itself unless retargeted).
+// it retargets only a call some path to which calls no rule (see
+// spot.leadsToEnd). Two alternatives that end in a call after another call keep
+// their own return states, and full-context prediction tells them apart. It
+// retargets the calls and returns the return state of each state (itself
+// unless retargeted). ANTLR's remover does the same
+// to the last match of an alternative; the network keeps such a match's own
+// target state, which the static lookahead relies on (analysis.decider.walk),
+// and the returned states say where runtime prediction goes on instead (see
+// ATN.PredictionState).
 func (b Ptr[builder]) tailReturns() Array[int] {
-    val returns = ArrayTabulate(b.kinds.Size(), (q) => b.outs.Get(q) match {
-        case Array(Epsilon(r)) if b.kinds.Get(q) == BasicState() && b.tails.Get(q) => b.kinds.Get(r) match {
-            case BlockEndState() => r
-            case StarLoopBackState() => r
-            case PlusLoopBackState() => r
-            case _ => q
-        }
-        case _ => q
-    })
+    val returns = ArrayTabulate(b.kinds.Size(), (q) => When(b.tails.Get(q), q).FlatMap(b.endAfter).GetOrElse(q))
     b.outs = b.outs.Map((ts) => ts.Map((t) => t match {
         case RuleCall(target, rule, follow) => RuleCall(target, rule, returns.Get(follow))
         case _ => t
     }))
     returns
+}
+
+// endAfter is the block end or loop back that basic state q's one transition,
+// an epsilon, leads to, through the states of empty alternatives if any.
+func (b Ptr[builder]) endAfter(q int) Option[int] = b.outs.Get(q) match {
+    case Array(Epsilon(r)) if b.kinds.Get(q) == BasicState() => b.kinds.Get(r) match {
+        case BlockEndState() => Some(r)
+        case StarLoopBackState() => Some(r)
+        case PlusLoopBackState() => Some(r)
+        case _ => b.endAfter(r)
+    }
+    case _ => None[int]()
 }
 
 // retargetCalls makes the calls in steps return where tailReturns made the
@@ -429,6 +442,7 @@ func (b Ptr[builder]) choice(rule int, alts Array[g4.Alt], text string, at spot)
 func (b Ptr[builder]) element(rule int, e g4.Element, label Option[LabelRef], at spot) Piece {
     b.current = Some(e)
     b.dropRight = at.dropsRight(e)
+    b.toEnd = at.leadsToEnd(e)
     val first = b.next
     b.depth = b.depth + 1
     val p = b.compileElement(rule, e, label, at)
@@ -442,6 +456,8 @@ func (b Ptr[builder]) element(rule int, e g4.Element, label Option[LabelRef], at
     }
     if !b.lexer && antlrBlock && b.kinds.Get(p.Frag.Entry) == BasicState() {
         b.number(p.Frag.Entry, first + antlrSize(e, at) - 2)
+        // The match ends at the end of ANTLR's block, which it keeps.
+        b.tails.Set(p.Frag.Exit, false)
     }
     b.next = first + antlrSize(e, at)
     p
@@ -644,7 +660,7 @@ func (b Ptr[builder]) ruleCall(rule int, name string, label Option[LabelRef], pr
     val from = b.state(rule, BasicState())
     val follow = b.state(rule, BasicState())
     b.number(from, b.take(b.antlrStates()))
-    b.tails.Set(follow, b.dropRight)
+    b.tails.Set(follow, b.toEnd)
     b.edge(from, RuleCall(b.ruleStart.Get(target), target, follow))
     b.labels.Set(from, label)
     b.precedences.Set(from, precedence)
@@ -664,6 +680,7 @@ func (b Ptr[builder]) matchSet(rule int, set IntervalSet, label Option[LabelRef]
     val from = b.state(rule, BasicState())
     val to = b.state(rule, BasicState())
     b.number(from, b.take(b.antlrStates()))
+    b.tails.Set(to, b.toEnd)
     val atom = set.Size() == 1 && (b.lexer || (listed && !alternatives))
     if (atom) b.edge(from, Atom(to, set.Min().Get())) else b.edge(from, SetMatch(to, set))
     b.labels.Set(from, label)
@@ -777,6 +794,13 @@ func (s spot) element(elements Array[g4.Element], i int) spot {
 // walk reaches the states that follow it.
 func (s spot) dropsRight(e g4.Element) bool =
     s.Followed || (s.Chain >= 0 && s.Walks > s.Chain && (s.Chain == 0 || isPassable(e)))
+
+// leadsToEnd says whether the transition of e, an element that stands at s and
+// is one state with one transition, leads to its block's end in ANTLR's
+// network: whether enough walks reach e to drop its right state, unless it is
+// dropped already, and every state between it and the end.
+func (s spot) leadsToEnd(e g4.Element) bool =
+    s.Chain >= 0 && s.Walks >= s.Chain + (if (s.Followed) 0 else 1) && (s.Chain == 0 || isPassable(e))
 
 // antlrSize is how many states ANTLR 4.13.1's tool keeps in its ATN for
 // parser element e, which stands at at. Its ATN factory (ParserATNFactory)

@@ -40,5 +40,16 @@ s3 : z EOF ;
 z : z '-' z | w ;
 w : '-' ID | '-' '(' ID ')' | ID ;
 
+// Alternatives that end in a token. The remover points a last token's
+// transition at the block's end too, so the paths of f's alternatives ID and
+// ID ID are one configuration there, with their contexts merged. On
+// "C D a a a * a a", full-context prediction at f's loop asks whether all of
+// the merged contexts return to the end of an operand; asked of each path
+// alone it takes an alternative too early.
+s4 : t ';' EOF ;
+t : (u 'D' f)* ;
+u : 'C' | f f 'B' ;
+f : f '*' f | ID | ID ID ;
+
 ID : [a-z]+ ;
 WS : [ \t\r\n]+ -> skip ;

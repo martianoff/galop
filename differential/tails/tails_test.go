@@ -52,6 +52,14 @@ var entries = []entry{
 		func(src string) error { _, err := tn.ParseS3(tn.TailsLex(src)); return err },
 		[]string{"a - -b - -(c) - d", "-(a)"},
 	},
+	{
+		"s4",
+		func(p *ta.TailsParser) antlr.Tree { return p.S4() },
+		func(p *ta.TailsGalopParser) antlr.Tree { return p.S4() },
+		func(p *ta.TailsGalopParser) error { _, err := p.ParseS4(); return err },
+		func(src string) error { _, err := tn.ParseS4(tn.TailsLex(src)); return err },
+		[]string{"C D a a a * a a B D a;", "a a a B D a * a a;", "C D a * a a;", "a a a a B D a a * a;"},
+	},
 }
 
 // TestPredictionStopsAsANTLRs pins ANTLR's answers on inputs whose error
@@ -59,12 +67,14 @@ var entries = []entry{
 // last calls keep return states of their own (s1), full-context prediction
 // reads on to the error and fails at the decision; where they return to the
 // block's end (s2), it takes the first alternative in the calls, and the
-// error is found after them.
+// error is found after them. Where the paths of an alternative's tokens meet
+// at the block's end (s4), it fails at the decision too.
 func TestPredictionStopsAsANTLRs(t *testing.T) {
 	for _, c := range []struct{ entry, src, want string }{
 		{"s1", "l(a) = b c;", "line 1:0 no viable alternative at input 'l'"},
 		{"s1", "l(a) = b.c d;", "line 1:0 no viable alternative at input 'l'"},
 		{"s2", "k = b c;", "line 1:6 extraneous input 'c' expecting ';'"},
+		{"s4", "C D a a a * a a D a;", "line 1:4 no viable alternative at input 'a'"},
 	} {
 		e := entryNamed(c.entry)
 		errs, _ := parseANTLR(e, c.src)
