@@ -1,8 +1,8 @@
 // Package caseless checks that galop's antlr-flavor Go lexer reads its input
 // through the CharStream it is given, as ANTLR's lexer does: through a stream
 // that overrides LA to change the input's case (ANTLR's documented
-// CaseChangingStream), the tokens, errors and trees of Caseless.g4 must be
-// ANTLR's, with token texts in the input's own case.
+// CaseChangingStream) or the text it gives, the tokens, errors and trees of
+// Caseless.g4 must be ANTLR's, with token texts from the stream.
 package caseless
 
 import (
@@ -18,29 +18,10 @@ import (
 	"github.com/antlr4-go/antlr/v4"
 
 	ca "github.com/martianoff/galop/differential/caseless/antlr"
+	"github.com/martianoff/galop/differential/streams"
 )
 
 var inputsFile = flag.String("inputs", "caseless_inputs.txt", "the inputs file: one per line, with Python's backslash escapes (see unescape)")
-
-// CaseChangingStream is ANTLR's documented way to lex case insensitively
-// (doc/resources/case_changing_stream.go in ANTLR's repository): LA returns
-// each character upper- or lower-cased, everything else is the wrapped
-// stream's, so token texts keep the input's case.
-type CaseChangingStream struct {
-	antlr.CharStream
-	upper bool
-}
-
-func (is *CaseChangingStream) LA(offset int) int {
-	in := is.CharStream.LA(offset)
-	if in < 0 {
-		return in
-	}
-	if is.upper {
-		return int(unicode.ToUpper(rune(in)))
-	}
-	return int(unicode.ToLower(rune(in)))
-}
 
 // inputs are the inputs file's lines and mutants of each: characters
 // inserted, removed, swapped or changed in case.
@@ -122,25 +103,14 @@ func (r *recorder) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg 
 	r.errors = append(r.errors, fmt.Sprintf("%d:%d %s", line, column, msg))
 }
 
-// stream is src as ANTLR's InputStream, or wrapped in a CaseChangingStream
-// that upper-cases (how "upper") or lower-cases ("lower").
-func stream(src, how string) antlr.CharStream {
-	in := antlr.NewInputStream(src)
-	switch how {
-	case "upper", "lower":
-		return &CaseChangingStream{in, how == "upper"}
-	}
-	return in
-}
-
 // lexed is every token, on every channel, and every lexical error of ANTLR's
-// lexer or, with galop, the antlr flavor's, reading src as stream reads it.
-func lexed(src, how string, galop bool) (tokens, errors []string) {
+// lexer or, with galop, the antlr flavor's, reading in.
+func lexed(in antlr.CharStream, galop bool) (tokens, errors []string) {
 	var l antlr.Lexer
 	if galop {
-		l = ca.NewCaselessGalopLexer(stream(src, how))
+		l = ca.NewCaselessGalopLexer(in)
 	} else {
-		l = ca.NewCaselessLexer(stream(src, how))
+		l = ca.NewCaselessLexer(in)
 	}
 	rec := &recorder{}
 	l.RemoveErrorListeners()
@@ -157,13 +127,13 @@ func lexed(src, how string, galop bool) (tokens, errors []string) {
 
 // parsed is prog's tree from ANTLR's lexer and parser or, with galop, from
 // the antlr flavor's, with every error, the lexer's and the parser's.
-func parsed(src, how string, galop bool) (tree string, errors []string) {
+func parsed(in antlr.CharStream, galop bool) (tree string, errors []string) {
 	rec := &recorder{}
 	var lx antlr.Lexer
 	if galop {
-		lx = ca.NewCaselessGalopLexer(stream(src, how))
+		lx = ca.NewCaselessGalopLexer(in)
 	} else {
-		lx = ca.NewCaselessLexer(stream(src, how))
+		lx = ca.NewCaselessLexer(in)
 	}
 	lx.RemoveErrorListeners()
 	lx.AddErrorListener(rec)
@@ -182,6 +152,9 @@ func parsed(src, how string, galop bool) (tree string, errors []string) {
 	return p.Prog().ToStringTree(nil, p), rec.errors
 }
 
+// plain is ANTLR's own InputStream.
+var plain = streams.Stream{Name: "plain", New: func(src string) antlr.CharStream { return antlr.NewInputStream(src) }}
+
 func TestCaseChangingStream(t *testing.T) {
 	problems, valid := 0, 0
 	report := func(format string, args ...any) {
@@ -192,19 +165,19 @@ func TestCaseChangingStream(t *testing.T) {
 	}
 	all := inputs(t)
 	for _, src := range all {
-		for _, how := range []string{"upper", "lower", "plain"} {
-			wantTokens, wantErrors := lexed(src, how, false)
-			gotTokens, gotErrors := lexed(src, how, true)
+		for _, s := range append([]streams.Stream{plain}, streams.All...) {
+			wantTokens, wantErrors := lexed(s.New(src), false)
+			gotTokens, gotErrors := lexed(s.New(src), true)
 			if fmt.Sprint(gotTokens, gotErrors) != fmt.Sprint(wantTokens, wantErrors) {
-				report("%s, %q: tokens\n galop %q %q\n ANTLR %q %q", how, src, gotTokens, gotErrors, wantTokens, wantErrors)
+				report("%s, %q: tokens\n galop %q %q\n ANTLR %q %q", s.Name, src, gotTokens, gotErrors, wantTokens, wantErrors)
 				continue
 			}
-			want, wantAll := parsed(src, how, false)
-			got, gotAll := parsed(src, how, true)
+			want, wantAll := parsed(s.New(src), false)
+			got, gotAll := parsed(s.New(src), true)
 			if got != want || fmt.Sprint(gotAll) != fmt.Sprint(wantAll) {
-				report("%s, %q: tree\n galop %s %q\n ANTLR %s %q", how, src, got, gotAll, want, wantAll)
+				report("%s, %q: tree\n galop %s %q\n ANTLR %s %q", s.Name, src, got, gotAll, want, wantAll)
 			}
-			if how == "upper" && len(wantAll) == 0 {
+			if s.Name == "wrapper, upper case" && len(wantAll) == 0 {
 				valid++
 			}
 		}
@@ -220,7 +193,7 @@ func TestCaseChangingStream(t *testing.T) {
 // ANTLR's does.
 func TestPositionKept(t *testing.T) {
 	first := func(galop bool) string {
-		in := &CaseChangingStream{antlr.NewInputStream("from select"), true}
+		in := &streams.CaseChangingStream{CharStream: antlr.NewInputStream("from select"), Upper: true}
 		in.Seek(5)
 		var l antlr.Lexer
 		if galop {

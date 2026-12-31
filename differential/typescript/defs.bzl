@@ -611,13 +611,14 @@ def ts_lexer_test(name, grammar, grammar_name, inputs, defines = [], scripts = [
                    ["--file", "antlr/" + grammar_name + ".js=$(rlocationpath " + modules[0] + ")"] +
                    [arg for m in compiled for arg in ["--file", "galop/" + m + ".js=$(rlocationpath :" + name + "/galop/" + m + ".js)"]] +
                    _package("antlr4", "@npm_antlr4") +
-                   ["--file", script + "=$(rlocationpath :" + script + ")", "--",
+                   ["--file", script + "=$(rlocationpath :" + script + ")", "--file", "streams.mjs=$(rlocationpath :streams.mjs)", "--",
                     script, "dir:antlr", "dir:galop", grammar_name, galop_module,
                     "rloc:$(rlocationpath " + inputs + ")"] +
                    ([flavor_module] if antlr_flavor else []),
             data = modules + [
                 _NODE,
                 ":" + script,
+                ":streams.mjs",
                 inputs,
                 "@npm_antlr4//:files",
                 "@npm_antlr4//:package.json",
@@ -744,12 +745,13 @@ def ts_flavor_lexer_test(name, grammar, grammar_name, script, args = [], defines
                [arg for m in [grammar_name] + extra for arg in ["--file", "antlr/" + m + ".js=$(rlocationpath :" + name + "/antlr/" + m + ".js)"]] +
                [arg for m in compiled for arg in ["--file", "galop/" + m + ".js=$(rlocationpath :" + name + "/galop/" + m + ".js)"]] +
                _package("antlr4", "@npm_antlr4") +
-               ["--file", script + "=$(rlocationpath :" + script + ")", "--",
+               ["--file", script + "=$(rlocationpath :" + script + ")", "--file", "streams.mjs=$(rlocationpath :streams.mjs)", "--",
                 script, "dir:antlr", "dir:galop", grammar_name, flavor] +
                ["rloc:$(rlocationpath " + a[len("rloc:"):] + ")" if a.startswith("rloc:") else a for a in args],
         data = antlr_modules + galop_modules + data_files + [
             _NODE,
             ":" + script,
+            ":streams.mjs",
             "@npm_antlr4//:files",
             "@npm_antlr4//:package.json",
         ],

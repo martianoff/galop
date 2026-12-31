@@ -33,7 +33,8 @@ import org.antlr.v4.runtime.Token;
  * skips); where ANTLR's lexer throws, galop's must throw the same after the
  * same records. The antlr flavor's lexer must do so also with its
  * interpreter replaced by TokensTest.CrLines, on each input and on the input
- * with its line feeds turned into carriage returns.
+ * with its line feeds turned into carriage returns, and read through the
+ * streams of Streams, which change what LA returns or getText gives.
  *
  * <p>A native lexer gives its tokens as TokensTest.galopTokens shows them,
  * which ANTLR's lexer's are shown as for it (TokensTest.lexerTokens): each
@@ -60,7 +61,12 @@ public final class ActionsTest {
    * crLines, with its interpreter replaced by TokensTest.CrLines.
    */
   static String lex(Class<?> cls, String text, boolean crLines) throws ReflectiveOperationException {
-    Lexer lexer = (Lexer) cls.getConstructor(CharStream.class).newInstance(CharStreams.fromString(text));
+    return lex(cls, CharStreams.fromString(text), crLines);
+  }
+
+  /** lex is what a lexer of class cls does on input, as for a text. */
+  static String lex(Class<?> cls, CharStream input, boolean crLines) throws ReflectiveOperationException {
+    Lexer lexer = (Lexer) cls.getConstructor(CharStream.class).newInstance(input);
     if (crLines) {
       lexer.setInterpreter(new TokensTest.CrLines(lexer));
     }
@@ -207,7 +213,9 @@ public final class ActionsTest {
     List<String> inputs = mutants(Inputs.lines(args[2]), ALPHABETS.get(args[3]));
     int failures = 0;
     int inserted = 0;
+    int seen = 0;
     for (String text : inputs) {
+      int i = seen++;
       String want = nativeFlavor ? antlrNativeLex(antlr, text) : lex(antlr, text, false);
       String got = nativeFlavor ? nativeLex(galop, text) : lex(galop, text, false);
       if (!got.equals(want)) {
@@ -226,6 +234,16 @@ public final class ActionsTest {
             failures++;
             if (failures <= 10) {
               System.out.printf("%s, with CrLines:%n galop:%n%s ANTLR:%n%s", Debug.quote(t), gotCr, wantCr);
+            }
+          }
+        }
+        for (String name : Streams.namesFor(i, inputs.size())) {
+          String wantOther = lex(antlr, Streams.STREAMS.get(name).apply(text), false);
+          String gotOther = lex(galop, Streams.STREAMS.get(name).apply(text), false);
+          if (!gotOther.equals(wantOther)) {
+            failures++;
+            if (failures <= 10) {
+              System.out.printf("%s, through %s:%n galop:%n%s ANTLR:%n%s", Debug.quote(text), name, gotOther, wantOther);
             }
           }
         }

@@ -3185,12 +3185,18 @@ point:
 - The position lives in locals and reaches the input stream and the simulator
   only before a token is emitted or an error reported.
 
-The lexer reads the runtime's character streams (`InputStream` and its
-subclasses that keep its `LA`: `FileStream`, `StdinStream`) through their text
-(`strdata`). Any other stream, such as ANTLR's documented `CaseChangingStream`,
-which overrides `LA` to lex case insensitively, it reads once through `seek` and
-`LA(1)`, so it matches what ANTLR's lexer matches; token texts come from the
-stream's `getText` either way.
+The lexer matches the code points the stream's `LA` gives, as ANTLR's lexer
+does, and reads them once per stream. The runtime's
+`InputStream` and its subclasses that keep its `LA` (`FileStream`,
+`StdinStream`) it reads through the list of code points that `LA` reads
+(`data`), not through the text `getText` reads (`strdata`): a subclass may
+upper-case the one and leave the other, to lex case insensitively and keep the
+tokens' texts. Any other stream, such as ANTLR's documented
+`CaseChangingStream`, which overrides `LA`, it reads through `seek` and
+`LA(1)`. Token texts come from the stream's `getText` either way.
+`differential/python/streams.py` has each kind of stream, which the lexer tests
+read their inputs through, as `differential/streams` (Go), `Streams.java` and
+`streams.mjs` do for the other targets.
 Tokens are still made by the lexer's `emit`, through its token factory, so a
 subclass that overrides `emit` or sets a factory works as with ANTLR's lexer;
 that object creation is most of what is left of the time.

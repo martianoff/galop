@@ -17,8 +17,8 @@
 // With an antlr-flavor module (in the galop dir), its lexer, which extends
 // the runtime's Lexer as ANTLR's does, must give what ANTLR's lexer gives
 // too: the same tokens (start and stop too) and errors, read directly and
-// through a CaseChangingStream (which upper- or lower-cases what LA returns,
-// ANTLR's documented way to lex case insensitively), and with its _interp
+// through the streams of streams.mjs (which change what LA returns or
+// getText gives, to lex case insensitively), and with its _interp
 // replaced by CrLines, on the input and on the input with its line feeds
 // turned into carriage returns; and the same constants and static name
 // lists.
@@ -29,6 +29,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CharStreams, ErrorListener, LexerATNSimulator } from "antlr4";
+import { namesFor, STREAMS } from "./streams.mjs";
 
 const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, flavorModule] = process.argv.slice(2);
 
@@ -141,33 +142,6 @@ function mutants(inputs, rnd) {
   return out;
 }
 
-// caseChanging is ANTLR's CaseChangingStream (doc/resources in ANTLR's
-// repository) over stream: LA returns each character upper- or lower-cased,
-// everything else is the stream's. A character whose other case is longer
-// is left as it is.
-function caseChanging(stream, upper) {
-  return new Proxy(stream, {
-    get(target, prop) {
-      if (prop === "LA") {
-        return (i) => {
-          const c = target.LA(i);
-          if (c <= 0) {
-            return c;
-          }
-          const s = String.fromCodePoint(c);
-          const t = upper ? s.toUpperCase() : s.toLowerCase();
-          return [...t].length === 1 ? t.codePointAt(0) : c;
-        };
-      }
-      const v = Reflect.get(target, prop, target);
-      return typeof v === "function" ? v.bind(target) : v;
-    },
-    set(target, prop, value) {
-      return Reflect.set(target, prop, value, target);
-    },
-  });
-}
-
 // CrLines is a simulator that also counts a carriage return not followed by
 // a line feed as a line break, as some projects put in their lexers' _interp:
 // ANTLR's lexer counts lines through its consume.
@@ -184,13 +158,12 @@ class CrLines extends LexerATNSimulator {
   }
 }
 
-// lexWith is the tokens of cls's lexer for text, read through a
-// CaseChangingStream when upper is true or false, with a CrLines simulator
-// when cr is set: [type, channel, start, stop, text, line, column], with the
-// errors among them; or the error it throws.
-function lexWith(cls, text, upper, cr = false) {
-  const input = CharStreams.fromString(text);
-  const lexer = new cls(upper === undefined ? input : caseChanging(input, upper));
+// lexWith is the tokens of cls's lexer for text, read through the stream
+// that stream makes of it, with a CrLines simulator when cr is set: [type,
+// channel, start, stop, text, line, column], with the errors among them; or
+// the error it throws.
+function lexWith(cls, text, stream = CharStreams.fromString, cr = false) {
+  const lexer = new cls(stream(text));
   if (cr) {
     const old = lexer._interp;
     lexer._interp = new CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache);
@@ -261,7 +234,7 @@ for (const c of "\"'/\\{@$\x00é😀") {
 }
 
 let mismatches = 0;
-for (const [name, text] of inputs) {
+for (const [i, [name, text]] of inputs.entries()) {
   const want = antlrTokens(text);
   const got = galopTokens(text);
   if (show(want) !== show(got)) {
@@ -273,13 +246,13 @@ for (const [name, text] of inputs) {
   if (FlavorLexer === null) {
     continue;
   }
-  for (const upper of [undefined, true, false]) {
-    const w = lexWith(Lexer, text, upper);
-    const g = lexWith(FlavorLexer, text, upper);
+  for (const through of [undefined, ...namesFor(i, inputs.length)]) {
+    const w = lexWith(Lexer, text, STREAMS[through]);
+    const g = lexWith(FlavorLexer, text, STREAMS[through]);
     if (show(w) !== show(g)) {
       mismatches++;
       if (mismatches <= 5) {
-        problems.push(name + " " + show(text.slice(0, 80)) + ": antlr flavor" + (upper === undefined ? "" : upper ? ", upper case" : ", lower case") +
+        problems.push(name + " " + show(text.slice(0, 80)) + ": antlr flavor" + (through === undefined ? "" : " through " + through) +
           ":\n  ANTLR " + show(w).slice(0, 600) + "\n  galop " + show(g).slice(0, 600));
       }
       break;

@@ -10,7 +10,8 @@ superClass = PyActionsMembers, which only adds members: its tokens, errors
 and log must be ANTLR's, without the tokens PyActionsBase inserts.
 With its _interp replaced by CrLines, the antlr flavor lexer must give
 ANTLR's too, for each input and the input with its line feeds turned into
-carriage returns.
+carriage returns; and so it must read through the streams of streams.py,
+which change what LA returns or getText gives.
 """
 
 import random
@@ -20,6 +21,8 @@ from antlr4 import InputStream
 from antlr4.atn.LexerATNSimulator import LexerATNSimulator
 from antlr4.error.ErrorListener import ErrorListener
 from python.runfiles import runfiles
+
+from differential.python.streams import STREAMS, names_for
 
 import PyActions
 import PyActionsGalopLexer
@@ -50,11 +53,12 @@ class CrLines(LexerATNSimulator):
         input.consume()
 
 
-def lex(cls, text, cr=False):
-    """Lexes text with an ANTLR-style lexer class: the tokens in full, the
+def lex(cls, text, cr=False, stream=InputStream):
+    """Lexes text with an ANTLR-style lexer class, read through the character
+    stream that stream makes of it: the tokens in full, the
     errors, what the actions logged, what the superclass saw and how often
     skip was called, and what it raised."""
-    lexer = cls(InputStream(text))
+    lexer = cls(stream(text))
     if cr:
         old = lexer._interp
         lexer._interp = CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache)
@@ -119,7 +123,7 @@ def main():
     inputs = mutants(lines)
     failures = 0
     inserted = 0
-    for text in inputs:
+    for i, text in enumerate(inputs):
         want = lex(PyActions.PyActions, text)
         got = lex(PyActionsGalopLexer.PyActionsGalopLexer, text)
         if got != want:
@@ -131,6 +135,12 @@ def main():
             if got_cr != want_cr:
                 failures += 1
                 print("antlr flavor with CrLines, %r:\n galop %r\n ANTLR %r" % (t, got_cr, want_cr))
+        for name in names_for(i, len(inputs)):
+            want_other = lex(PyActions.PyActions, text, stream=STREAMS[name])
+            got_other = lex(PyActionsGalopLexer.PyActionsGalopLexer, text, stream=STREAMS[name])
+            if got_other != want_other:
+                failures += 1
+                print("antlr flavor through %s, %r:\n galop %r\n ANTLR %r" % (name, text, got_other, want_other))
         if any(t[6] == ";" for t in want[0]):
             inserted += 1
         if want[4] is not None:
