@@ -114,6 +114,40 @@ X : 'x' ; Y : 'y' ; Z : 'z' ;
     IsTrue(t2, strings.Contains(code, "goto s0"))
 }
 
+// graph is a DFA with the edges listed between its states, on tokens of their
+// own. A state without an edge is a final one.
+func graph(size int, edges ...Tuple[int, int]) Array[analysis.DFAState] {
+    val all = ArrayFromSlice(edges)
+    ArrayTabulate(size, (s) => {
+        val out = all.ZipWithIndex().Collect({ case ((from, to), i) if from == s => analysis.DFAEdge(atn.SetOf(i + 1), to) })
+        analysis.DFAState(out, When(out.IsEmpty(), 1))
+    })
+}
+
+func TestReducibleAutomata(t T) T = RunCases[Array[analysis.DFAState], bool](t, (sub, in, want) => Eq(sub, isReducible(in), want),
+    Case[Array[analysis.DFAState], bool](Name = "no loop", Input = graph(4, (0, 1), (0, 2), (1, 2), (2, 3)), Expected = true),
+    Case[Array[analysis.DFAState], bool](Name = "a state's loop to itself", Input = graph(2, (0, 0), (0, 1)), Expected = true),
+    Case[Array[analysis.DFAState], bool](Name = "a loop back to the start", Input = graph(4, (0, 1), (1, 2), (2, 0), (2, 3)), Expected = true),
+    Case[Array[analysis.DFAState], bool](Name = "a loop entered at one state", Input = graph(5, (0, 1), (0, 2), (1, 2), (2, 3), (3, 2), (3, 4)), Expected = true),
+    Case[Array[analysis.DFAState], bool](Name = "a loop in a loop", Input = graph(5, (0, 1), (1, 2), (2, 1), (2, 3), (3, 1), (3, 4)), Expected = true),
+    Case[Array[analysis.DFAState], bool](Name = "a loop entered at both its states", Input = graph(4, (0, 1), (0, 2), (1, 2), (2, 1), (2, 3)), Expected = false),
+    Case[Array[analysis.DFAState], bool](Name = "one inside a loop", Input = graph(5, (0, 1), (1, 2), (1, 3), (2, 3), (3, 2), (3, 0), (2, 4)), Expected = false),
+)
+
+func TestIrreducibleAutomatonKeepsItsStateInAVariable(t T) T {
+    // Runs in which X and Y alternate, told apart by what follows them: the
+    // start leads into the loop between "after X" and "after Y" at both.
+    val code = parserOf(generate(`grammar A;
+s : a W | b Z ;
+a : X? (Y X)* Y? ;
+b : X? (Y X)* Y? ;
+X : 'x' ; Y : 'y' ; Z : 'z' ; W : 'w' ;
+`, antlrDefines))
+    val t1 = IsTrue(t, strings.Contains(code, "\tstate := 0\n\tfor i := 1; ; i++ {\n\t\tswitch state {\n\t\tcase 0:\n\t\t\tswitch p.la(i) {\n"))
+    val t2 = IsTrue(t1, strings.Contains(code, "\t\t\tdefault:\n\t\t\t\treturn p.deadEnd("))
+    IsFalse(t2, strings.Contains(code, "goto s"))
+}
+
 func TestAdaptiveGrammarEmitsPredictor(t T) T {
     // Nesting deepens the contexts without bound, so the automaton stops at its
     // bound and the runtime predictor takes over from there.
