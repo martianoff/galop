@@ -27,6 +27,12 @@ lists every merged pull request.
   `<Grammar>MergeErrors` orders by, counts those tokens; the antlr flavor's
   token stream reports the errors as the code reads past them. The
   Python, TypeScript, Java and Rust parsers did already.
+- **Fixed:** the Go parsers of a grammar with both semantic predicates and
+  actions in its parser rules, in both flavors, could choose an alternative
+  whose predicate fails, or report `failed predicate` where ANTLR reports
+  `no viable alternative`: at the end of a rule that one path leaves past an
+  action and another without one, prediction followed both, where ANTLR's
+  follows the first. The other targets were not affected.
 
 ## 1.0.2
 
