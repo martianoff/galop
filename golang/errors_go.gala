@@ -701,6 +701,7 @@ type PFXSLLFailure struct {
 	// state is the predictor's (see PFXPredictor).
 	prec       int32
 	collect    bool
+	starting   bool
 	filter     bool
 	rule       int32
 	suppress   bool
@@ -830,7 +831,7 @@ func (m *PFXSLLFailure) visit(c PFXFlagConfig, depth int32, loop bool) bool {
 		key |= 1 << 62
 	}
 	if PFXHasPreds {
-		k := PFXBusySem{key, c.sem, m.collect}
+		k := PFXBusySem{key: key, sem: c.sem, collect: m.collect}
 		if _, seen := m.busySem[k]; seen {
 			return false
 		}
@@ -845,7 +846,7 @@ func (m *PFXSLLFailure) visit(c PFXFlagConfig, depth int32, loop bool) bool {
 func (m *PFXSLLFailure) seen(c PFXFlagConfig, depth int32) bool {
 	key := m.busyKey(c, depth)
 	if PFXHasPreds {
-		_, seen := m.busySem[PFXBusySem{key, c.sem, m.collect}]
+		_, seen := m.busySem[PFXBusySem{key: key, sem: c.sem, collect: m.collect}]
 		return seen
 	}
 	_, seen := m.busy.get(key)
@@ -919,10 +920,17 @@ func (m *PFXSLLFailure) follow(c PFXFlagConfig, out *PFXFlagSet, depth int32) {
 		if suppress {
 			m.suppress = true
 		}
-		if !m.seen(f, depth) {
-			out.dips = true
+		if PFXHasPreds && m.starting {
+			if PFXLeaves(m.busySem, m.busyKey(f, -1), f.sem) {
+				out.dips = true
+				m.closure(f, out, depth)
+			}
+		} else {
+			if !m.seen(f, depth) {
+				out.dips = true
+			}
+			m.closure(f, out, depth)
 		}
-		m.closure(f, out, depth)
 		if suppress {
 			m.suppress = false
 		}
@@ -1013,13 +1021,13 @@ func (m *PFXSLLFailure) start(d int, prec int32) int32 {
 	m.set.reset()
 	m.resetBusy()
 	s := PFXDecisionState[d]
-	m.prec, m.collect = prec, true
+	m.prec, m.collect, m.starting = prec, true, true
 	m.filter, m.rule = PFXDecisionLoopEntry[d], PFXStateRule[s]
 	m.suppressed.reset()
 	for i := PFXTransStart[s]; i < PFXTransStart[s+1]; i++ {
 		m.closure(PFXFlagConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0, 0, false}, &m.set, 0)
 	}
-	m.collect = false
+	m.collect, m.starting = false, false
 	if m.filter {
 		m.precedenceFilter(&m.set)
 		m.filter = false

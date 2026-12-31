@@ -2298,8 +2298,14 @@ a table of interned conjunctions of predicate numbers (0 is none). The
 static closure lists a predicate as an item of its own (`ClosPred`), and an
 action too (`ClosAction`), past which the closure collects no predicate; a
 grammar without predicates gets
-neither, and its tables are as before. The closure's busy set keys a
-configuration by its semantic context too, and by whether it is collecting.
+neither, and its tables are as before. ANTLR's closure keeps a busy set of the
+configurations with which a path left a rule with no caller known, by state,
+alternative, stack and semantic context, but not by whether the path still
+collects predicates. So where one path leaves a rule collecting them and
+another past an action, the first keeps the second from going on, and its
+predicates decide; each of galop's parsers keeps the same set. The Go parsers'
+closure also has a busy set of its own, of every state it goes through, whose
+key does tell the two paths apart.
 An SLL state that accepts or conflicts keeps its alternatives' predicates,
 and every prediction that reaches it evaluates them, as ANTLR evaluates
 them on every prediction through a predicated DFA state. The full-context

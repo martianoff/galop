@@ -765,6 +765,9 @@ type PFXPredictor struct {
 	// and collect says a start state is being computed (see closure).
 	prec    int32
 	collect bool
+	// starting says a start state is computed, past an action too, where
+	// collect is unset (see PFXLeaves).
+	starting bool
 	// While the start state of a left-recursive rule's loop entry is
 	// computed, filter is set and rule is the decision's rule; suppress
 	// says the closure being followed left an outermost call of that rule,
@@ -804,6 +807,25 @@ type PFXBusySem struct {
 	key     uint64
 	sem     int32
 	collect bool
+	// left marks a key of ANTLR's own busy set (see leaves).
+	left bool
+}
+
+// PFXLeaves adds c, with key key, to busy as ANTLR's closure adds it to its
+// busy set where a path leaves a rule with no caller known, and reports
+// whether it was new. That set does not know whether the path collects
+// predicates: once one that does has left the rule, one past an action goes no
+// further, and the other way round, so which comes first decides the
+// predicates of the configurations after the rule. The closure's own busy set,
+// which every state goes through, where ANTLR's has only these, keeps them
+// apart (see visit). Only a start state collects predicates.
+func PFXLeaves(busy map[PFXBusySem]struct{}, key uint64, sem int32) bool {
+	k := PFXBusySem{key: key, sem: sem, left: true}
+	if _, seen := busy[k]; seen {
+		return false
+	}
+	busy[k] = struct{}{}
+	return true
 }
 
 // visit adds c, met at depth, to the closure's busy set (with loop, as
@@ -816,7 +838,7 @@ func (pr *PFXPredictor) visit(c PFXConfig, depth int32, loop bool) bool {
 		key |= 1 << 62
 	}
 	if PFXHasPreds && (c.sem != 0 || pr.collect) {
-		k := PFXBusySem{key, c.sem, pr.collect}
+		k := PFXBusySem{key: key, sem: c.sem, collect: pr.collect}
 		if _, seen := pr.busySem[k]; seen {
 			return false
 		}
@@ -1146,15 +1168,19 @@ func (pr *PFXPredictor) follow(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool
 		return
 	}
 	for i := PFXFollowStart[rule]; i < PFXFollowStart[rule+1]; i++ {
-		if pr.filter && rule == pr.rule && PFXFollowOuter[i] && !pr.suppress {
-			// Past an outermost call of the decision's rule, the precedence
-			// filter spares what the closure reaches.
+		f := PFXConfig{PFXFollowState[i], c.alt, c.ctx, c.sem}
+		// Past an outermost call of the decision's rule, the precedence
+		// filter spares what the closure reaches.
+		suppress := pr.filter && rule == pr.rule && PFXFollowOuter[i] && !pr.suppress
+		if suppress {
 			pr.suppress = true
-			pr.closure(PFXConfig{PFXFollowState[i], c.alt, c.ctx, c.sem}, out, eofAsEpsilon, depth)
-			pr.suppress = false
-			continue
 		}
-		pr.closure(PFXConfig{PFXFollowState[i], c.alt, c.ctx, c.sem}, out, eofAsEpsilon, depth)
+		if !PFXHasPreds || !pr.starting || PFXLeaves(pr.busySem, pr.busyKey(f, -1), f.sem) {
+			pr.closure(f, out, eofAsEpsilon, depth)
+		}
+		if suppress {
+			pr.suppress = false
+		}
 	}
 }
 
@@ -1488,7 +1514,7 @@ func (pr *PFXPredictor) startSLL(d int, cur *PFXConfigSet) {
 	cur.reset()
 	pr.resetBusy()
 	s := PFXDecisionState[d]
-	pr.collect = true
+	pr.collect, pr.starting = true, true
 	pr.filter, pr.rule = PFXDecisionLoopEntry[d], PFXStateRule[s]
 	if pr.filter {
 		pr.suppressed.reset()
@@ -1496,7 +1522,7 @@ func (pr *PFXPredictor) startSLL(d int, cur *PFXConfigSet) {
 	for i := PFXTransStart[s]; i < PFXTransStart[s+1]; i++ {
 		pr.closure(PFXConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0, 0}, cur, false, 0)
 	}
-	pr.collect = false
+	pr.collect, pr.starting = false, false
 	if pr.filter {
 		pr.precedenceFilter(cur)
 		pr.filter = false
