@@ -48,8 +48,9 @@ val predictTemplate = `
         full: HashMap<Vec<i32>, usize>,
         full_seen: HashSet<Vec<i32>>,
         full_states: Vec<FullState>,
-        full_ids: HashMap<Vec<i32>, usize>,
+        full_ids: HashMap<Rc<[i32]>, usize>,
         full_configs: usize,
+        full_credit: usize,
 /*p*/        fresh: HashMap<Vec<i32>, i32>,
 /*p*/        pool: Pool,
 /*P*/        // full_pred holds the keys whose start state collects a semantic
@@ -63,9 +64,11 @@ val predictTemplate = `
     const FULL_MAX: usize = 4096;
     // FULL_MAX_STATES and FULL_MAX_CONFIGS bound the states of a thread's
     // full-context automata and the configurations they hold (see
-    // Cache::full_state).
+    // Cache::full_state), and FULL_CREDIT is how many more states a full
+    // cache refuses than it answers predictions before it is emptied.
     const FULL_MAX_STATES: usize = 1 << 15;
-    const FULL_MAX_CONFIGS: usize = 1 << 19;
+    const FULL_MAX_CONFIGS: usize = 1 << 21;
+    const FULL_CREDIT: usize = 4096;
 
     impl Cache {
         fn new() -> Self {
@@ -77,6 +80,7 @@ val predictTemplate = `
                 full_states: Vec::new(),
                 full_ids: HashMap::default(),
                 full_configs: 0,
+                full_credit: FULL_CREDIT,
 /*p*/                fresh: HashMap::default(),
 /*p*/                pool: Pool::default(),
 /*P*/                full_pred: HashSet::default(),
@@ -89,28 +93,46 @@ val predictTemplate = `
         // that reaches configurations an earlier one reached, along other
         // tokens, goes on from that one's state, and they grow with the
         // configurations prediction meets, not with the token sequences it
-        // reads. Where adding the state would pass FULL_MAX_STATES or
-        // FULL_MAX_CONFIGS, it empties the full-context cache instead and
-        // gives items back, and the prediction goes on uncached.
+        // reads. Where adding the state would pass a bound of the cache, it
+        // refuses instead, and the prediction goes on uncached.
+        //
+        // A full cache takes no more states and goes on answering from those
+        // it has, until it no longer pays: full_credit loses one for each
+        // state refused and gains one for each prediction answered, up to
+        // FULL_CREDIT, and where it runs out the cache is emptied. So inputs
+        // that need a little more than the cache holds, parsed over and over,
+        // predict only that little uncached, where emptying the cache would
+        // compute it all again each time, and inputs that need other states
+        // get them.
         fn full_state(&mut self, d: usize, items: Vec<Config>) -> Result<usize, Vec<Config>> {
-            let key = configs_key(&items, Some(d));
-            if let Some(&st) = self.full_ids.get(&key) {
+            let key = full_key(d, &items);
+            if let Some(&st) = self.full_ids.get(&key[..]) {
                 return Ok(st);
             }
             if self.full_states.len() >= FULL_MAX_STATES
                 || self.full_configs + items.len() > FULL_MAX_CONFIGS
             {
-                self.full_clear();
-                return Err(items);
+                return self.full_refuse(items);
             }
             self.full_configs += items.len();
+            let key: Rc<[i32]> = key.into();
             self.full_states.push(FullState {
-                items,
+                key: Rc::clone(&key),
                 edges: HashMap::default(),
             });
             let st = self.full_states.len() - 1;
             self.full_ids.insert(key, st);
             Ok(st)
+        }
+
+        // full_refuse counts a state with configurations items the full cache
+        // refuses, and gives items back.
+        fn full_refuse(&mut self, items: Vec<Config>) -> Result<usize, Vec<Config>> {
+            self.full_credit -= 1;
+            if self.full_credit == 0 {
+                self.full_clear();
+            }
+            Err(items)
         }
 
         // full_clear empties the full-context cache: the automata, their
@@ -121,6 +143,7 @@ val predictTemplate = `
             self.full_states.clear();
             self.full_ids.clear();
             self.full_configs = 0;
+            self.full_credit = FULL_CREDIT;
         }
     }
 
@@ -955,25 +978,36 @@ val predictTemplate = `
 /*P*/        }
 /*P*/    }
 
-    // configs_key is the key of a set of configurations, items: theirs,
-    // sorted. With a decision d, it is the key of a state of d's
-    // full-context automata, and holds d and how far each configuration
-    // reached into the outer context too, which full-context prediction
-    // reads.
-    fn configs_key(items: &[Config], d: Option<usize>) -> Vec<i32> {
+    // configs_key is the key of a set of configurations in an SLL DFA:
+    // theirs, sorted.
+    fn configs_key(items: &[Config]) -> Vec<i32> {
         let mut sorted = items.to_vec();
 /*p*/        sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup));
 /*P*/        sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup, c.sem));
-        let mut key = Vec::with_capacity(1 + 6 * sorted.len());
-        if let Some(d) = d {
-            key.push(d as i32);
-        }
+/*p*/        let mut key = Vec::with_capacity(4 * sorted.len());
+/*P*/        let mut key = Vec::with_capacity(5 * sorted.len());
         for c in &sorted {
 /*p*/            key.extend([c.state, c.alt, c.ctx, i32::from(c.sup)]);
 /*P*/            key.extend([c.state, c.alt, c.ctx, i32::from(c.sup), c.sem]);
-            if d.is_some() {
-                key.push(c.outer);
-            }
+        }
+        key
+    }
+
+    // full_key is the key of a state of decision d's full-context automata:
+    // d, then the state, alternative and context of each of its
+    // configurations, items (at most one per state and alternative), sorted.
+    // That is all a full-context configuration holds: only following a rule's
+    // end into the outer context sets outer and sup, and full-context closure
+    // stops there instead (see Walk::closure).
+/*P*/    // It evaluates semantic predicates at once, so sem is 0 as well.
+    // So the key is the state's configurations too (see FullState).
+    fn full_key(d: usize, items: &[Config]) -> Vec<i32> {
+        let mut sorted: Vec<&Config> = items.iter().collect();
+        sorted.sort_unstable_by_key(|c| (c.state, c.alt));
+        let mut key = Vec::with_capacity(1 + 3 * sorted.len());
+        key.push(d as i32);
+        for c in sorted {
+            key.extend([c.state, c.alt, c.ctx]);
         }
         key
     }
@@ -992,7 +1026,7 @@ val predictTemplate = `
         // state is the state with configs, added if new.
 /*p*/        fn state(&mut self, configs: Configs) -> u32 {
 /*P*/        fn state(&mut self, configs: Configs, cx: &Contexts) -> u32 {
-            let key = configs_key(&configs.items, None);
+            let key = configs_key(&configs.items);
             if let Some(&id) = self.ids.get(&key) {
                 return id;
             }
@@ -1004,11 +1038,29 @@ val predictTemplate = `
         }
     }
 
-    // FullState is a state of full-context prediction: its configurations,
-    // and by token type the next state, or the answer.
+    // FullState is a state of full-context prediction: its key, which holds
+    // its configurations (see full_key) and which Cache::full_ids shares, and
+    // by token type the next state, or the answer.
     struct FullState {
-        items: Vec<Config>,
+        key: Rc<[i32]>,
         edges: HashMap<i32, FullEdge>,
+    }
+
+    impl FullState {
+        // items is the state's configurations.
+        fn items(&self) -> Vec<Config> {
+            (1..self.key.len())
+                .step_by(3)
+                .map(|i| Config {
+                    state: self.key[i],
+                    alt: self.key[i + 1],
+                    ctx: self.key[i + 2],
+                    outer: 0,
+                    sup: false,
+/*P*/                    sem: 0,
+                })
+                .collect()
+        }
     }
 
     // FullEdge is where a full-context state goes on a token: an alternative
@@ -1398,7 +1450,8 @@ val predictTemplate = `
         // prediction that repeats an earlier one reads its answer instead of
         // computing closures. A key gets its automaton the second time it is
         // predicted (full_seen holds the keys seen once). At most FULL_MAX
-        // start states are kept, and both are emptied when full.
+        // start states are kept (see Cache::full_state), and full_seen is
+        // emptied when full.
         fn full(&mut self, pr: &Pred) -> Result<i32, Dead> {
             let mut key = Vec::with_capacity(self.stack.len() + 2);
             key.push(pr.decision as i32);
@@ -1418,9 +1471,6 @@ val predictTemplate = `
                         cache.full_seen.insert(key);
                         return self.full_uncached(pr);
                     }
-                    if cache.full.len() >= FULL_MAX {
-                        cache.full_clear();
-                    }
                     let ctx = outer_ctx(&mut cache.cx, &self.stack);
 /*p*/                    let items = start_state(&mut cache.cx, pr, ctx, true).items;
 /*P*/                    // With no evaluator, the start state notes the predicates
@@ -1434,7 +1484,12 @@ val predictTemplate = `
 /*P*/                        return self.full_uncached(pr);
 /*P*/                    }
 /*P*/                    let items = start.items;
-                    match cache.full_state(pr.decision, items) {
+                    let start = if cache.full.len() < FULL_MAX {
+                        cache.full_state(pr.decision, items)
+                    } else {
+                        cache.full_refuse(items)
+                    };
+                    match start {
                         Ok(st) => {
                             cache.full.insert(key, st);
                             st
@@ -1453,9 +1508,9 @@ val predictTemplate = `
                 let edge = match cache.full_states[st].edges.get(&t) {
                     Some(&edge) => edge,
                     None => {
-                        let items = &cache.full_states[st].items;
-                        let edge = match reach(&mut cache.cx, pr, items, t, false, true) {
-                            None => FullEdge::Alt(finished_entry_rule(&cache.cx, items)),
+                        let items = cache.full_states[st].items();
+                        let edge = match reach(&mut cache.cx, pr, &items, t, false, true) {
+                            None => FullEdge::Alt(finished_entry_rule(&cache.cx, &items)),
                             Some(r) => match unique_alt(&r.items) {
                                 0 => match single_viable(&r.items) {
                                     0 => match cache.full_state(pr.decision, r.items) {
@@ -1475,8 +1530,13 @@ val predictTemplate = `
                     }
                 };
                 match edge {
-                    FullEdge::Alt(0) => return Err(Dead { at: i, full: true }),
-                    FullEdge::Alt(alt) => return Ok(alt),
+                    FullEdge::Alt(alt) => {
+                        cache.full_credit = FULL_CREDIT.min(cache.full_credit + 1);
+                        return match alt {
+                            0 => Err(Dead { at: i, full: true }),
+                            alt => Ok(alt),
+                        };
+                    }
                     FullEdge::State(next) => st = next,
                 }
                 if t != token::EOF {

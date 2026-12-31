@@ -52,3 +52,42 @@ console.log(`antlr flavor: ${MORE} more programs grew the heap kept by ${grown >
 if (grown > LIMIT) {
   throw new Error(`fullcache_antlr: the heap kept grew by ${grown >> 10} KB, want at most ${LIMIT >> 10} KB`);
 }
+
+// GROUPS call stacks times BOXES depths of boxes are the working set of the
+// grammar's shape: over 2^19 configurations, the bound galop 1.0.1's cache
+// had. shape is one with BOXES boxes, one in the other, in i groups. It is
+// parsed three times, since a call stack's automaton is built the second time
+// it is predicted; a fourth pass must find every state it needs. The cache is
+// private to the parser, so the test counts the states it puts in its maps.
+const GROUPS = 100;
+const BOXES = 60;
+
+function shape(i: number): string {
+  return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e";
+}
+
+let states = 0;
+let configs = 0;
+const set = Map.prototype.set;
+Map.prototype.set = function (this: Map<unknown, unknown>, key: unknown, value: any) {
+  if (typeof key === "string" && value?.key === key && value.edges instanceof Map) {
+    states++;
+    configs += (key.length - 1) / 5;
+  }
+  return set.call(this, key, value);
+};
+for (let pass = 1; pass <= 4; pass++) {
+  if (pass === 4) {
+    console.log(`antlr flavor: the shapes keep ${states} full-context states with ${configs} configurations`);
+    if (configs <= 1 << 19) {
+      throw new Error(`fullcache_antlr: the shapes keep ${configs} configurations, want over 2^19`);
+    }
+    states = 0;
+  }
+  for (let i = 1; i <= GROUPS; i++) {
+    parse(shape(i));
+  }
+}
+if (states !== 0) {
+  throw new Error(`fullcache_antlr: a fourth pass over the shapes computed ${states} full-context states again`);
+}

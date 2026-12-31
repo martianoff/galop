@@ -622,15 +622,26 @@ _DFAS = [_DFA() for _ in _DEC_STATE]
 
 
 class _FullState:
-    """A state of full-context prediction: its configurations, and by token
-    type the next state, or the answer (an alternative; 0 where prediction
-    fails with no alternative to fall back on)."""
+    """A state of full-context prediction: its key, which holds its
+    configurations (see _full_state), and by token type the next state, or
+    the answer (an alternative; 0 where prediction fails with no alternative
+    to fall back on). A state is kept for as long as the cache is, and its
+    configurations are read only to compute an edge, so they are three
+    references each in the key rather than lists with an index."""
 
-    __slots__ = ("configs", "edges")
+    __slots__ = ("key", "edges")
 
-    def __init__(self, configs):
-        self.configs = configs
+    def __init__(self, key):
+        self.key = key
         self.edges = {}
+
+    def configs(self):
+        """The state's configurations."""
+        out = _Configs(True)
+        k = self.key
+/*p*/        out.items = [[s, a, c, 0, False] for s, a, c in zip(k[1::3], k[2::3], k[3::3])]
+/*P*/        out.items = [[s, a, c, 0, False, 0] for s, a, c in zip(k[1::3], k[2::3], k[3::3])]
+        return out
 
 
 # Full-context prediction is a function of the decision, the precedence its
@@ -646,50 +657,72 @@ class _FullState:
 # grow with the configurations prediction meets, not with the token sequences
 # it reads. _FULL holds at most _FULL_MAX start states, and _FULL_STATES at
 # most _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations
-# (_full_configs counts them); the cache is emptied when one is full (see
-# _full_clear). Threads that race to add a state may count it twice, which
-# only empties the cache sooner.
+# (_full_configs counts them). A full cache takes no more states and goes on
+# answering from those it has, until it no longer pays: _full_credit loses one
+# for each state refused and gains one for each prediction answered, up to
+# _FULL_CREDIT, and where it runs out the cache is emptied (see _full_clear).
+# So inputs that need a little more than the cache holds, parsed over and
+# over, predict only that little uncached, where emptying the cache would
+# compute it all again each time, and inputs that need other states get them.
+# Threads that race to add a state may count it twice, or lose a count of
+# _full_credit, which only empties the cache sooner or later.
 _FULL = {}
 _FULL_SEEN = set()
 _FULL_STATES = {}
 _FULL_MAX = 4096
 _FULL_MAX_STATES = 1 << 15
-_FULL_MAX_CONFIGS = 1 << 19
+_FULL_MAX_CONFIGS = 1 << 21
+_FULL_CREDIT = 4096
 _full_configs = 0
+_full_credit = _FULL_CREDIT
 
 
 def _full_state(d, configs):
     """The state of decision d's full-context automata with configurations
     configs: the one _FULL_STATES holds, or a new one, which it adds. Where
-    adding it would pass _FULL_MAX_STATES or _FULL_MAX_CONFIGS, it empties the
-    cache instead and returns None, and the prediction goes on uncached. The
-    key holds how far each configuration reached into the outer context,
-    which full-context prediction reads and the SLL DFA's key leaves out."""
+    adding it would pass a bound of the cache, it refuses instead, and the
+    prediction goes on uncached.
+
+    The key is d, then the state, alternative and context of each
+    configuration, sorted. That is all a full-context configuration holds:
+    only following a rule's end into the outer context sets the other fields,
+    and full-context closure stops there instead (see _closure)."""
+/*P*/    # It evaluates semantic predicates at once, so the semantic context is 0.
     global _full_configs
     # A list comprehension, which runs in this frame, not a generator: this
     # runs for every state a prediction reaches past the cached edges.
-/*p*/    key = (d, tuple(sorted([(c[0], c[1], c[2], c[4], c[3]) for c in configs.items])))
-/*P*/    key = (d, tuple(sorted([(c[0], c[1], c[2], c[4], c[5], c[3]) for c in configs.items])))
+    key = [d]
+    for c in sorted([(c[0], c[1], c[2]) for c in configs.items]):
+        key += c
+    key = tuple(key)
     st = _FULL_STATES.get(key)
     if st is None:
         n = len(configs.items)
         if len(_FULL_STATES) >= _FULL_MAX_STATES or _full_configs + n > _FULL_MAX_CONFIGS:
-            _full_clear()
-            return None
-        st = _FullState(configs)
+            return _full_refuse()
+        st = _FullState(key)
         _FULL_STATES[key] = st
         _full_configs += n
     return st
 
 
+def _full_refuse():
+    """Counts a state the full cache refuses, None (see _FULL)."""
+    global _full_credit
+    _full_credit -= 1
+    if _full_credit <= 0:
+        _full_clear()
+
+
 def _full_clear():
     """Empties the full-context cache: the automata, their states and the
     keys seen once."""
-    global _full_configs
+    global _full_configs, _full_credit
     _FULL.clear()
     _FULL_SEEN.clear()
     _FULL_STATES.clear()
     _full_configs = 0
+    _full_credit = _FULL_CREDIT
 /*P*/# _FULL_PRED holds the keys whose start state collects a semantic predicate:
 /*P*/# what it holds depends on what the predicate evaluates to, so their
 /*P*/# prediction is never cached. It holds at most _FULL_MAX keys, and is
@@ -804,6 +837,7 @@ class _Predictor:
     def _predict_full(self, pr):
         """ANTLR's execATNWithFullContext, from the parser's call stack,
         through the automaton _FULL caches."""
+        global _full_credit
         key = (pr.decision, pr.prec, tuple(self.stack))
 /*P*/        if key in _FULL_PRED:
 /*P*/            return self._predict_full_stack(pr)
@@ -814,8 +848,6 @@ class _Predictor:
                     _FULL_SEEN.clear()
                 _FULL_SEEN.add(key)
                 return self._predict_full_stack(pr)
-            if len(_FULL) >= _FULL_MAX:
-                _full_clear()
 /*P*/            # With no evaluator, the start state notes the predicates it
 /*P*/            # collects.
             start = _start(pr, self._outer_ctx(), True)
@@ -824,7 +856,7 @@ class _Predictor:
 /*P*/                    _FULL_PRED.clear()
 /*P*/                _FULL_PRED.add(key)
 /*P*/                return self._predict_full_stack(pr)
-            st = _full_state(pr.decision, start)
+            st = _full_state(pr.decision, start) if len(_FULL) < _FULL_MAX else _full_refuse()
             if st is None:
                 return self._predict_full_from(pr, start, self.pos)
             _FULL[key] = st
@@ -834,17 +866,20 @@ class _Predictor:
             t = types[i]
             nxt = st.edges.get(t)
             if nxt is None:
-                reach = _reach(pr, st.configs, t, True)
+                configs = st.configs()
+                reach = _reach(pr, configs, t, True)
                 if reach is None:
-                    nxt = _finished_entry_rule(st.configs.items)
+                    nxt = _finished_entry_rule(configs.items)
                 else:
                     nxt = _unique_alt(reach.items) or _single_viable(reach.items) or _full_state(pr.decision, reach)
                     if nxt is None:
-                        return self._predict_full_from(pr, st.configs, i)
+                        return self._predict_full_from(pr, configs, i)
                 st.edges[t] = nxt
             if i > self.peek:
                 self.peek = i
             if nxt.__class__ is int:
+                if _full_credit < _FULL_CREDIT:
+                    _full_credit += 1
                 return nxt if nxt else self._dead_end(pr.decision, i)
             st = nxt
             if t != EOF:
