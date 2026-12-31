@@ -4222,7 +4222,10 @@ there), but for four things, which galop's Java parser follows:
   than the JavaScript one's: with `s : e ';' ; e : ID ('+' ID)* ;`, the
   input `a b` is `mismatched input 'b' expecting {';', '+'}` in Java, as
   the loop's sync in `e` noted its state, and `expecting ';'` in
-  JavaScript. galop's replay and recovery note
+  JavaScript. The generated code syncs twice before the first iteration of a
+  `+` loop over several alternatives, once for the loop and once for the
+  block, so where the first sync deletes a token, the second forgets the noted
+  state (`differential/java/PlusLoops.g4`). galop's replay and recovery note
   and forget as the Java runtime does, and keep the call stack the context
   stands for.
 - The token single-token insertion makes up is named by the vocabulary's
