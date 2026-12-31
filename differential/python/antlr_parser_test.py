@@ -162,28 +162,14 @@ def state_problems(galop, atn):
     """Where galop's module's _ANTLR_STATE gives a state of ANTLR's ATN of
     another kind than galop's state."""
     A, trans, dec = galop._ANTLR_STATE, galop._TRANS, galop._S_DEC
-    # The states inside a set decision's alternatives, which the parse skips.
-    skipped = set()
-    for s in range(len(A)):
-        if dec[s] >= 0 and galop._DEC_SET_AFTER[dec[s]] >= 0:
-            todo = [t[1] for t in trans[s]]
-            while todo:
-                x = todo.pop()
-                if x not in skipped and x != galop._DEC_SET_AFTER[dec[s]]:
-                    skipped.add(x)
-                    todo.extend(t[1] for t in trans[x])
     block_starts = (ATNState.BLOCK_START, ATNState.STAR_BLOCK_START, ATNState.PLUS_BLOCK_START)
     decision_types = {0: block_starts, 1: (ATNState.BLOCK_START,), 2: (ATNState.STAR_LOOP_ENTRY,), 3: (ATNState.PLUS_LOOP_BACK,)}
     problems = []
     for s in range(len(A)):
-        if s in skipped:
-            continue
         a = atn.states[A[s]] if 0 <= A[s] < len(atn.states) else None
         t = a.transitions[0] if a is not None and a.transitions else None
         kind, target, arg = trans[s][0] if trans[s] else (0, -1, 0)
-        if dec[s] >= 0 and galop._DEC_SET_AFTER[dec[s]] >= 0:
-            what, ok = "a set decision", t is not None and t.serializationType in (Transition.SET, Transition.ATOM)
-        elif dec[s] >= 0:
+        if dec[s] >= 0:
             what = "a decision of kind %d" % galop._DEC_KIND[dec[s]]
             ok = a is not None and a.stateType in decision_types[galop._DEC_KIND[dec[s]]] and a.decision >= 0
         elif galop._S_SYNC[s] == 2:
