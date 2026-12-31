@@ -136,7 +136,8 @@ func predictor(e env) string {
         case NativeFlavor(x) => (nativeErrorHelpers, x + "EOF")
         case ANTLRFlavor() => (antlrErrorHelpers, "antlr.TokenEOF")
     }
-    val code = fill(predictorSource + repairSource + guessSource + (if (guessesGoOn(e)) guessOrSource else "") + (if (readsAutomata(e)) scanSource else "") + (if (e.rules.Exists(_.Rewrite.IsDefined())) predictAtSource else "") + fullCacheSource + errorsSource + helpers,
+    val code = fill(predictorSource + repairSource + guessSource + (if (guessesGoOn(e)) guessOrSource else "") + (if (readsAutomata(e)) scanSource else "") + (if (e.rules.Exists(_.Rewrite.IsDefined())) predictAtSource else "") + fullCacheSource + errorsSource + (if (choosesLate(e)) chooseSource else "") + helpers,
+        "@CHOICE@", if (choosesLate(e)) fill(choiceNote, "PFX", e.pfx) else "",
         "@RULE@", ruleFuncType(e), "@ROOT@", root, "@ZERO@", zero, "@SYNTAXERROR@", syntaxError, "@EOF@", eof,
         "PARSER", e.parserType, "PFX", e.pfx,
         "@FIRSTCONFLICT@", if (guessesAmong(e)) " || p.first" else "",
@@ -171,7 +172,9 @@ func tokenAssertions(e env) string {
 // the input's bracket pairs, group says prediction reads bracketed groups,
 // and stats counts the parse's work for the differential harness.
 func predictorFields(e env) string =
-    s"\n\tstack []int32\n\tll    bool\n\tpred  ${e.pfx}Predictor\n\trp    ${e.pfx}Repair\n\tpairs []int32\n\tgroup bool\n\tllBad bool\n\tfirst bool\n\tgs    ${e.pfx}Guesses\n\tstats ${e.pfx}Stats\n\n\t// keepErr skips antlrError: a recovering parse finds ANTLR's errors itself.\n\tkeepErr bool\n\t// peek is the furthest token prediction read (see peekAt).\n\tpeek int\n\t// fallbacks are where ANTLR's prediction falls back on an alternative (see deadEnd).\n\tfallbacks []${e.pfx}Fallback\n\t// prec is the precedence of the left-recursive rule a runtime prediction is for (see predictAt).\n\tprec int32"
+    s"\n\tstack []int32\n\tll    bool\n\tpred  ${e.pfx}Predictor\n\trp    ${e.pfx}Repair\n\tpairs []int32\n\tgroup bool\n\tllBad bool\n\tfirst bool\n\tgs    ${e.pfx}Guesses\n\tstats ${e.pfx}Stats\n\n\t// keepErr skips antlrError: a recovering parse finds ANTLR's errors itself.\n\tkeepErr bool\n\t// peek is the furthest token prediction read (see peekAt).\n\tpeek int\n\t// fallbacks are where ANTLR's prediction falls back on an alternative (see deadEnd).\n\tfallbacks []${e.pfx}Fallback\n\t// prec is the precedence of the left-recursive rule a runtime prediction is for (see predictAt).\n\tprec int32" +
+        (if (endsEarly(e)) "\n\t// early says that the entry rule may end before the input does.\n\tearly bool" else "") +
+        (if (choosesLate(e)) s"\n\t// unsure, replayed, choices and next are chosen's.\n\tunsure, replayed bool\n\tchoices []${e.pfx}Fallback\n\tnext int" else "")
 
 // retryCode handles a failed SLL parse, whose result is in variable root.
 // With runtime prediction the parse runs in SLL mode first, as GALA does with
@@ -185,8 +188,21 @@ func predictorFields(e env) string =
 // Before all that, a first pass that guessed is searched (see guessSource);
 // when the search finds no parse, the first pass runs again without guessing,
 // and what follows is exactly what follows a first pass without the search.
+//
+// Without runtime prediction, a parse that was unsure runs again with ANTLR's
+// choices (see chooseSource).
 func retryCode(e env, root string) string =
-    if (e.adaptive) s"\n\tif err != nil && p.first && p.gs.guessed() {\n\t\tr, ok := ${searchCall(e)}\n\t\tp.first = false\n\t\tif ok {\n\t\t\t$root, err = r, nil\n\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}${itemsOff(e)}\n\tp.first = false\n\tif err != nil {\n\t\tgrouped := p.group\n\t\tp.group = false\n\t\tif grouped && p.rp.seen == 0 {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t\tif err != nil {\n\t\t\t$root, err = p.llParse(rule, repair, err)\n\t\t}\n\t}" else ""
+    if (e.adaptive) s"\n\tif err != nil && p.first && p.gs.guessed() {\n\t\tr, ok := ${searchCall(e)}\n\t\tp.first = false\n\t\tif ok {\n\t\t\t$root, err = r, nil\n\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}${itemsOff(e)}\n\tp.first = false\n\tif err != nil {\n\t\tgrouped := p.group\n\t\tp.group = false\n\t\tif grouped && p.rp.seen == 0 {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t\tif err != nil {\n\t\t\t$root, err = p.llParse(rule, repair, err)\n\t\t}\n\t}"
+    else if (choosesLate(e)) chooseCode(root)
+    else ""
+
+// chooseCode is retryCode in a grammar without runtime prediction (see
+// chooseSource).
+func chooseCode(root string) string {
+    val failed = if (root == "ctx") "\t\t\tctx = nil\n" else "\t\t\troot = -1\n"
+    "\n\tif p.unsure {\n\t\tif err = p.choose(start); err != nil {\n" + failed +
+        s"\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}"
+}
 
 // itemsOff ends going item by item (see itemSource) after the first pass and
 // its search, in a parser that goes item by item.
@@ -942,6 +958,14 @@ func emitDecision(e env, plan analysis.DecisionPlan) string {
 // (a token goes to the first case that has it), as Go requires.
 func emitLookahead(e env, d int, la analysis.Lookahead, ind string) Array[string] = la match {
     case analysis.Predict(alt) => ArrayOf(s"${ind}return $alt")
+    // A parse whose entry rule may end before the input does leaves the
+    // decision to runtime prediction here (see llFirst and chooseSource).
+    case analysis.Conflicting(then) =>
+        ArrayOf(s"${ind}if p.early {")
+            .AppendAll(if (e.adaptive) ArrayOf(s"$ind\t${runtimeChoice(e, d, allAlts(e, d))}")
+                else ArrayOf(s"$ind\tif alt := p.chosen($d); alt != 0 {", s"$ind\t\treturn alt", s"$ind\t}"))
+            .Append(s"$ind}")
+            .AppendAll(emitLookahead(e, d, then, ind))
     case analysis.Adaptive(alts) => ArrayOf(ind + runtimeChoice(e, d, alts))
     case analysis.Otherwise() => ArrayOf(ind + runtimeChoice(e, d, allAlts(e, d)))
     case analysis.Automaton(states) => emitAutomaton(e, d, states)
@@ -1143,7 +1167,7 @@ func reduced(edges Array[Tuple[int, int]]) bool {
 // Without bracket families (none inferred, or none allowed: see repair.Plan)
 // a parse never reads groups.
 func groupsOn(e env) string =
-    if (!e.adaptive) ""
+    if (!e.adaptive) (if (choosesLate(e)) s"\n\tp.early = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]\n\tp.unsure, p.replayed, p.choices, p.next = false, false, p.choices[:0], 0" else "")
     else llFirst(e) + "\n\tp.first = repair" + (if (e.brackets.Families.NonEmpty())
         s"\n\tp.group = repair\n\tif p.group {\n\t\tvar balanced bool\n\t\tp.pairs, balanced = ${e.pfx}BracketMatch(p.types, p.pairs)\n\t\tp.first = p.first && balanced\n\t}"
     else "")
@@ -1161,7 +1185,18 @@ func groupsOn(e env) string =
 // predicates hold. The rule functions run no other code (the native flavor
 // runs no action in such a grammar, and the antlr flavor parses one with
 // code by its walk: see codeParse).
-func llFirst(e env) string = s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]"
+//
+// Such a parse also leaves lookahead past an SLL conflict to runtime
+// prediction (p.early; see analysis.Conflicting).
+func llFirst(e env) string = s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]" + (if (endsEarly(e)) "\n\tp.early = p.ll" else "")
+
+// endsEarly says whether a parse of some rule leaves lookahead with a conflict
+// to runtime prediction (see analysis.EarlyEntries).
+func endsEarly(e env) bool = e.analysis.EarlyEntries(e.rules).Contains(true)
+
+// choosesLate says whether such a parse has no runtime prediction to leave
+// it to, and runs again with ANTLR's choices (see chooseSource).
+func choosesLate(e env) bool = !e.adaptive && endsEarly(e)
 
 // resetPass clears what one pass of a parse leaves behind (see attempt): the
 // call stack, the conflict count and the guess points met; and it counts the

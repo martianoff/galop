@@ -116,9 +116,11 @@ func ruleFunctions(e penv) ruleFuncs {
         (if (e.antlr) treeFinishers(e) else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
     val setCode = setTable.Sets.ZipWithIndex().Map((si) => s"const _SET${si.V2} = _tset([${si.V1.Values().MkString(", ")}]);").MkString("\n")
-    val funcs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) =>
-        if (e.recursive(r.Index)) s"  (p) => p._r${r.Index}(0)," else s"  (p) => p._r${r.Index}(),"
-    ).MkString("\n") + "\n];\n"
+    val early = e.analysis.EarlyEntries(e.rules)
+    val funcs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) => {
+        val call = if (e.recursive(r.Index)) s"p._r${r.Index}(0)" else s"p._r${r.Index}()"
+        if (early.Get(r.Index)) s"  (p) => {\n    p.early = true;\n    return $call;\n  }," else s"  (p) => $call,"
+    }).MkString("\n") + "\n];\n"
     ruleFuncs(
         Tables = setCode + "\n\n" + automatonTables(e.plans),
         Parser = parserCode(e) + rulesCode + "\n" + decisionsCode + "}\n\n" + funcs,
@@ -143,11 +145,15 @@ func errorsCode(e penv) string =
         "@CALLPOP@", "\n        this.calls.pop();")
     else fill(errorsTemplate, "@CALLFIELD@", "", "@CALLPUSH@", "", "@CALLPOP@", "")
 
-// parserCode is parserTemplate, with the antlr flavor's calls: the state, in
-// ANTLR's numbers, of the rule call that made each node.
+// parserCode is parserTemplate, with the antlr flavor's calls (the state, in
+// ANTLR's numbers, of the rule call that made each node) and, where an entry
+// rule may end early, early.
 func parserCode(e penv) string =
-    if (e.antlr) fill(parserTemplate, "@CALLFIELD@", "\n  calls: number[] = [];")
-    else fill(parserTemplate, "@CALLFIELD@", "")
+    fill(parserTemplate, "@CALLFIELD@", (if (e.analysis.EarlyEntries(e.rules).Contains(true)) earlyField else "") +
+        (if (e.antlr) "\n  calls: number[] = [];" else ""))
+
+// earlyField is the parser's early.
+val earlyField = "\n  // early says that the entry rule may end before the input does: the parse\n  // leaves lookahead with an SLL conflict to _adaptive.\n  early = false;"
 
 // stepSets are the token sets steps match with MatchSet.
 func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) => s match {
@@ -160,6 +166,7 @@ func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) 
 // lookaheadSets are the token sets of a lookahead tree's cases with more than
 // one token (one token is compared directly).
 func lookaheadSets(l analysis.Lookahead) Array[atn.IntervalSet] = l match {
+    case analysis.Conflicting(then) => lookaheadSets(then)
     case analysis.Switch(_, cases) => cases.FlatMap((c) => (if (c.Tokens.Size() > 1) ArrayOf(c.Tokens) else EmptyArray[atn.IntervalSet]()).AppendAll(lookaheadSets(c.Then)))
     case analysis.ByPrecedence(_, cases) => cases.FlatMap(lookaheadSets)
     case _ => EmptyArray[atn.IntervalSet]()
@@ -393,11 +400,17 @@ func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalS
 // runtimeCall is runtime prediction of decision d.
 func (e penv) runtimeCall(d int) string = if (e.precedenceDecision(d)) s"return this._adaptive($d, _p);" else s"return this._adaptive($d, 0);"
 
+// earlyCall leaves decision d to runtime prediction where lookahead has a
+// conflict and the entry rule may end before the input does (see
+// analysis.Conflicting).
+func (e penv) earlyCall(d int, ind string) Array[string] = ArrayOf(s"${ind}if (this.early) {", s"$ind  ${e.runtimeCall(d)}", s"$ind}")
+
 // lookahead emits the code of a lookahead tree. Cases are made disjoint: a
 // token goes to the first case that has it, as in the Go target.
 func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSet) string, ind string) Array[string] = la match {
     case analysis.Predict(alt) => ArrayOf(s"${ind}return $alt;")
     case analysis.Automaton(_) => ArrayOf(s"${ind}return this._automaton($d, _A$d, ${if (e.precedenceDecision(d)) "_p" else "0"});")
+    case analysis.Conflicting(then) => e.earlyCall(d, ind).AppendAll(lookahead(e, d, then, setName, ind))
     case analysis.Adaptive(_) => ArrayOf(ind + e.runtimeCall(d))
     case analysis.Otherwise() => ArrayOf(ind + e.runtimeCall(d))
     case analysis.Switch(depth, cases) => {

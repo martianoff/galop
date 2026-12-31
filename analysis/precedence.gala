@@ -33,8 +33,7 @@ func (g grammarInfo) planByPrecedence(dec atn.Decision, maxK int, levels Array[i
     val ranges = levels.Append(levels.Last() + 1)
     // The ranges are independent, and a rule of many levels makes them many.
     val trees = concurrent.Traverse(ranges, (p) => concurrent.Future(g.treeAtPrecedence(dec, maxK, p))).Get()
-    val first = render(trees.Head())
-    val l = if (trees.ForAll((t) => render(t) == first)) trees.Head() else ByPrecedence(levels, trees)
+    val l = sameLookahead(trees).GetOrElse(ByPrecedence(levels, trees))
     DecisionPlan(dec, classify(l), l, conflictsOf(l, EmptyArray[int]()))
 }
 
@@ -58,9 +57,16 @@ func (g grammarInfo) treeAtPrecedence(dec atn.Decision, maxK int, p int) Lookahe
 // lower (`a < x < b` with a range alternative and a relational one), so it
 // keeps what the static tree says, as does a token that can also follow the
 // rule elsewhere (externalFollow) or after which only leaving can go on.
+//
+// ANTLR settles most of these tokens before its prediction reads them: it
+// drops a configuration of leaving that is one of continuing too
+// (applyPrecedenceFilter). Only where the enclosing invocation was reached
+// past the end of a call with precedence 0 (returnsToLoop) does it keep them,
+// and meets a conflict (Conflicting).
 func (g grammarInfo) continueOnOperators(dec atn.Decision, tree Lookahead) Lookahead = tree match {
     case Switch(1, cases) => {
         val external = g.externalFollow(dec.Rule, dec.State).Union(g.sharedOperatorStarts(dec))
+        val conflicts = g.returnsToLoop(dec)
         Switch(1, cases.FlatMap((c) => {
             val leaves = leafAlts(c.Then)
             val ambiguous = leaves.Exists(_.Contains(1)) && leaves.Exists(_.Contains(2)) && leaves.ForAll(_.Contains(1))
@@ -68,12 +74,21 @@ func (g grammarInfo) continueOnOperators(dec atn.Decision, tree Lookahead) Looka
             if (!ambiguous || own.IsEmpty()) ArrayOf(c)
             else {
                 val shared = c.Tokens.Intersect(external)
-                val resolved = LookaheadCase(own, Predict(1))
+                val resolved = LookaheadCase(own, if (conflicts) Conflicting(Predict(1)) else Predict(1))
                 if (shared.IsEmpty()) ArrayOf(resolved) else ArrayOf(resolved, LookaheadCase(shared, c.Then))
             }
         }).SortWith((x, y) => x.Tokens.Min().GetOrElse(0) < y.Tokens.Min().GetOrElse(0)))
     }
     case _ => tree
+}
+
+// returnsToLoop says whether some call of dec's rule with precedence 0, an
+// operand that ends no operator, returns to where the parse can reach the
+// loop whose entry is dec without a token (`e '+' e+`).
+func (g grammarInfo) returnsToLoop(dec atn.Decision) bool {
+    val returns = g.a.Callers(dec.Rule).Collect({ case c if g.a.CallPrecedence.Get(c.From) == 0 => c.Follow })
+    val leads = leadingTo(g.a.States.Size(), withinRules(g.a, g.nullable).AppendAll(pastRules(g.a)), ArrayOf(dec.State))
+    returns.Exists((s) => leads.Get(s))
 }
 
 // sharedOperatorStarts are the tokens that start more than one alternative
@@ -96,6 +111,7 @@ func leafAlts(l Lookahead) Array[Array[int]] = l match {
     case Adaptive(alts) => ArrayOf(alts)
     case Otherwise() => EmptyArray[Array[int]]()
     case Automaton(states) => states.Collect({ case s if s.Final.IsDefined() => ArrayOf(s.Final.Get()) })
+    case Conflicting(then) => leafAlts(then)
     case Switch(_, cases) => cases.FlatMap((c) => leafAlts(c.Then))
     case ByPrecedence(_, cases) => cases.FlatMap(leafAlts)
 }
@@ -128,16 +144,24 @@ func PredicateHits(a atn.ATN, nullable Array[bool], semantic bool) Array[bool] {
         case atn.Predicate(_, _, _) => semantic
         case _ => false
     })).Map(_.Id)
-    // Where a path goes on in the rule it is in without reading a token.
-    val along = a.States.FlatMap((s) => s.Out.Filter((t) => t match {
+    val along = withinRules(a, nullable)
+    val into = a.States.FlatMap((s) => s.Out.Collect({ case atn.RuleCall(target, _, _) => (s.Id, target) }))
+    val called = leadingTo(a.States.Size(), along.AppendAll(into), hits)
+    leadingTo(a.States.Size(), along.AppendAll(pastRules(a)), ArrayTabulate(a.States.Size(), (s) => s).Filter((s) => called.Get(s)))
+}
+
+// withinRules lists where a path goes on in the rule it is in without reading
+// a token, as edges from state to state.
+func withinRules(a atn.ATN, nullable Array[bool]) Array[Tuple[int, int]] =
+    a.States.FlatMap((s) => s.Out.Filter((t) => t match {
         case atn.RuleCall(_, rule, _) => nullable.Get(rule)
         case _ => t.IsEpsilon()
     }).Map((t) => (s.Id, t.WithinRule())))
-    val into = a.States.FlatMap((s) => s.Out.Collect({ case atn.RuleCall(target, _, _) => (s.Id, target) }))
-    val called = leadingTo(a.States.Size(), along.AppendAll(into), hits)
-    val past = a.States.Filter(_.IsRuleStop()).FlatMap((s) => a.Callers(s.Rule).Map((c) => (s.Id, c.Follow)))
-    leadingTo(a.States.Size(), along.AppendAll(past), ArrayTabulate(a.States.Size(), (s) => s).Filter((s) => called.Get(s)))
-}
+
+// pastRules lists where a path goes on past the end of a rule, as edges from
+// the rule's stop state: after every call of the rule.
+func pastRules(a atn.ATN) Array[Tuple[int, int]] =
+    a.States.Filter(_.IsRuleStop()).FlatMap((s) => a.Callers(s.Rule).Map((c) => (s.Id, c.Follow)))
 
 // leadingTo says, for each of n states, whether edges (from, to) lead from it
 // to one of goals, itself included.

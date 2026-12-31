@@ -16,6 +16,18 @@ lists every merged pull request.
   Python parser error recovery does, and could end in `AttributeError: ...
   has no attribute 'followState'` on input with a syntax error. Affected are
   0.16.0 to 1.0.2. Native parsers were not.
+- **Fixed:** a parse that starts at a rule that does not end with EOF could go
+  wrong on valid input: build another tree than ANTLR's, fail with `galop: no
+  syntax error found where the parse failed`, or, in Go, report a syntax error
+  ANTLR does not. It took a rule's alternatives to be told apart only by what
+  follows the rule where other rules call it, which nothing does for the rule
+  a parse starts at. An example is an operator that repeats, or is one of
+  several in parentheses, in a grammar like `op : op B B op+ | A`: on `a b`,
+  ANTLR ends `op` after the `a`. A plain binary operator was not affected.
+  Affected were the parsers of all targets: Python, TypeScript, Java and Rust,
+  in both flavors where there are two, and in Go the native flavor and the
+  `Parse<Rule>` methods of the antlr flavor, not its rule methods. A parse whose
+  entry rule ends with EOF was right, and gives the same result as before.
 - **Faster:** generating a parser no longer takes minutes and gigabytes for
   some large grammars. A T-SQL grammar (609 parser rules), whose generation
   ran past 55 GB of memory, takes under a minute and about 1.5 GB; a MySQL

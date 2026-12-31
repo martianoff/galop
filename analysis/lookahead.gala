@@ -8,6 +8,7 @@ import (
     "martianoff/gala/stream"
 
     "github.com/martianoff/galop/atn"
+    "github.com/martianoff/galop/repair"
 )
 
 // Static lookahead for one decision. Each alternative is followed through the
@@ -407,6 +408,8 @@ struct decider(
     followBodies Ptr[m.HashMap[int, follows]],
     holders Ptr[m.HashMap[int64, Ptr[m.Array[int]]]],
     work Ptr[closureWork],
+    // sll is the working memory of merged and sllConflict.
+    sll Ptr[frontierWork],
     // trackExit records Exit on configurations leaving the decision's rule;
     // the SLL automaton does not need it.
     trackExit bool,
@@ -437,6 +440,7 @@ func newDecider(
         m.EmptyHashMap[int, follows](),
         m.EmptyHashMap[int64, Ptr[m.Array[int]]](),
         newClosureWork(),
+        newFrontierWork(),
         trackExit,
         precedence,
     )
@@ -872,15 +876,21 @@ func (d decider) decide(moves Ptr[m.Array[move]], depth int) Lookahead {
     }
     d.spend(moves.Size())
     resolved(moves) match {
-        case Some(alt) => Predict(alt)
-        case None() => Switch(depth, mergeCases(tokenClasses(moves).Map((cls) => {
-            d.spend(cls.Next.Size())
-            val clsAlts = sortedAlts(cls.Next.Map(_.Alt))
-            val then Lookahead =
-                if (clsAlts.Size() == 1) Predict(clsAlts.Head())
-                else d.after(cls.Next, depth, cls.Tokens.Contains(atn.TokenEOF))
-            LookaheadCase(cls.Tokens, then)
-        })))
+        case Some(alt) => if (depth > 1) Conflicting(Predict(alt)) else Predict(alt)
+        case None() => {
+            // The closures of the subtrees overwrite moves.
+            val conflict = depth > 1 && d.sllConflict(d.merged(moves))
+            val cases = Switch(depth, mergeCases(tokenClasses(moves).Map((cls) => {
+                d.spend(cls.Next.Size())
+                val clsAlts = sortedAlts(cls.Next.Map(_.Alt))
+                val then Lookahead =
+                    if (clsAlts.Size() == 1) Predict(clsAlts.Head())
+                    else d.after(cls.Next, depth, cls.Tokens.Contains(atn.TokenEOF))
+                LookaheadCase(cls.Tokens, then)
+            })))
+            // Past the first conflict of a path, the others change nothing.
+            if (conflict) Conflicting(withoutConflicts(cases)) else cases
+        }
     }
 }
 
@@ -921,7 +931,10 @@ func (d decider) after(next Ptr[m.Array[config]], depth int, atEOF bool) Lookahe
             val alts = sortedAlts(next.Map(_.Alt))
             val result =
                 if (d.maxK > 1 && d.overBudget()) Adaptive(alts)
-                else if (atEOF || depth >= d.maxK) d.settle(next, depth, alts)
+                else if (atEOF || depth >= d.maxK) d.settle(next, depth, alts) match {
+                    case Predict(alt) => Conflicting(Predict(alt))
+                    case l => l
+                }
                 else {
                     val r = d.closure(next, depth)
                     if (r.Overflow) Adaptive(alts) else d.decide(r.Moves, depth + 1)
@@ -1034,17 +1047,32 @@ func lowered[K comparable](recorded Ptr[m.HashMap[K, int]], k K, alt int) bool {
 }
 
 // mergeCases joins the cases that continue the same way and orders them by
-// their smallest token.
+// their smallest token. Cases that differ in what is Conflicting alone are one,
+// Conflicting as a whole: a parse that may end early predicts more than it has
+// to there, and the others test no more cases than without conflicts.
 func mergeCases(cases Array[LookaheadCase]) Array[LookaheadCase] {
     // The cases by how they continue, and those groups in order of first case.
     val groups = m.EmptyHashMap[string, Ptr[m.Array[LookaheadCase]]]()
     val order = m.EmptyArray[Ptr[m.Array[LookaheadCase]]]()
-    cases.ForEach((c) => groups.GetOrElseUpdate(render(c.Then), () => {
+    cases.ForEach((c) => groups.GetOrElseUpdate(render(withoutConflicts(c.Then)), () => {
         val group = m.EmptyArray[LookaheadCase]()
         order.Append(group)
         group
     }).Append(c))
-    frozen(order).Map((group) => LookaheadCase(atn.UnionAll(frozen(group).Map(_.Tokens)), group.Get(0).Then)).SortWith((x, y) => x.Tokens.Min().Get() < y.Tokens.Min().Get())
+    frozen(order).Map((group) =>
+        LookaheadCase(atn.UnionAll(frozen(group).Map(_.Tokens)), sameLookahead(frozen(group).Map(_.Then)).GetOrElse(group.Get(0).Then))
+    ).SortWith((x, y) => x.Tokens.Min().Get() < y.Tokens.Min().Get())
+}
+
+// sameLookahead is one lookahead for all of ls, if they differ in what is
+// Conflicting alone.
+func sameLookahead(ls Array[Lookahead]) Option[Lookahead] {
+    val first = ls.Head()
+    val same = render(first)
+    val plain = withoutConflicts(first)
+    val samePlain = render(plain)
+    if (ls.ForAll((l) => render(l) == same)) Some(first)
+    else When(ls.ForAll((l) => render(withoutConflicts(l)) == samePlain), Conflicting(plain))
 }
 
 // render is a canonical text form of a lookahead tree, with token types as numbers.
@@ -1054,6 +1082,7 @@ func render(l Lookahead) string = l match {
     case Automaton(states) => s"automaton(${states.Size()})"
     case ByPrecedence(bounds, cases) => "precedence{" + cases.ZipWithIndex().Map((ci) => s"${bounds.GetOption(ci.V2).Map((b) => s"<=$b").GetOrElse("else")}:${render(ci.V1)}").MkString(" ") + "}"
     case Otherwise() => "otherwise"
+    case Conflicting(then) => "conflict " + render(then)
     case Switch(depth, cases) => s"LA$depth{" + cases.Map((c) => c.Tokens.String() + ":" + render(c.Then)).MkString(" ") + "}"
 }
 
@@ -1094,9 +1123,19 @@ func (g grammarInfo) lookaheadTree(
         return (allAdaptive(dec), false)
     }
     val tree = d.decide(withSeed(start.Moves, r.Moves), 1)
+    // Where no alternative leaves the decision's rule, none ends the entry
+    // rule, so a conflict changes nothing.
+    val settled = if (d.followKeys.IsEmpty()) withoutConflicts(tree) else tree
     // Past the budget the rest of the tree was cut short: a shallower tree
     // takes its place. One token deep, a tree is built whatever it takes.
-    if (maxK > 1 && d.overBudget()) g.lookaheadTree(dec, maxK - 1, precedence) else (tree, true)
+    if (maxK > 1 && d.overBudget()) g.lookaheadTree(dec, maxK - 1, precedence) else (settled, true)
+}
+
+// withoutConflicts is l without its Conflicting nodes.
+func withoutConflicts(l Lookahead) Lookahead = l match {
+    case Conflicting(then) => withoutConflicts(then)
+    case Switch(depth, cases) => Switch(depth, cases.Map((c) => LookaheadCase(c.Tokens, withoutConflicts(c.Then))))
+    case _ => l
 }
 
 // withSeed is the moves of a decision's seed followed by moves.
@@ -1124,13 +1163,34 @@ func classify(l Lookahead) DecisionClass =
 // l: a decision's lookahead.
 func NeedsRuntime(l Lookahead) bool = l match {
     case Adaptive(_) | Otherwise() => true
+    case Conflicting(then) => NeedsRuntime(then)
     case Switch(_, cases) => cases.Exists((c) => NeedsRuntime(c.Then))
     case ByPrecedence(_, cases) => cases.Exists(NeedsRuntime)
     case _ => false
 }
 
+// HasConflict says whether a lookahead has a Conflicting part.
+// l: a decision's lookahead.
+func HasConflict(l Lookahead) bool = l match {
+    case Conflicting(_) => true
+    case Switch(_, cases) => cases.Exists((c) => HasConflict(c.Then))
+    case ByPrecedence(_, cases) => cases.Exists(HasConflict)
+    case _ => false
+}
+
+// EarlyEntries says, by rule, whether a parse that starts at the rule may end
+// before the input does, as the rule does not end with EOF, and there is
+// lookahead it leaves to runtime prediction: no rule where no plan has a
+// Conflicting part.
+// rules: the parser rules, indexed by rule number.
+func (a Analysis) EarlyEntries(rules Array[atn.RuleIR]) Array[bool] {
+    val conflicts = a.Plans.Exists((p) => HasConflict(p.Lookahead))
+    rules.Map((r) => conflicts && !repair.EndsWithEOF(rules, r))
+}
+
 // depthOf is the deepest token a lookahead tree looks at.
 func depthOf(l Lookahead) int = l match {
+    case Conflicting(then) => depthOf(then)
     case Switch(depth, cases) => cases.FoldLeft(depth, (acc, c) => atn.MaxInt(acc, depthOf(c.Then)))
     case ByPrecedence(_, cases) => cases.FoldLeft(0, (acc, c) => atn.MaxInt(acc, depthOf(c)))
     case _ => 0
@@ -1144,6 +1204,7 @@ func conflictsOf(l Lookahead, prefix Array[int]) Array[Conflict] = l match {
     case Automaton(_) => EmptyArray[Conflict]()
     case Otherwise() => EmptyArray[Conflict]()
     case ByPrecedence(_, cases) => cases.FlatMap((c) => conflictsOf(c, prefix))
+    case Conflicting(then) => conflictsOf(then, prefix)
     case Switch(_, cases) => cases.FlatMap((c) => conflictsOf(c.Then, prefix.Append(exampleToken(c.Tokens))))
 }
 
@@ -1164,6 +1225,7 @@ func unique[T comparable](xs Array[T]) Array[T] {
 // stop at a conflict before that token, and the syntax error is then found
 // where ANTLR finds it.
 func deferUnexpected(l Lookahead) Lookahead = l match {
+    case Conflicting(then) => Conflicting(deferUnexpected(then))
     case Switch(depth, cases) => {
         val inner = cases.Map((c) => LookaheadCase(c.Tokens, deferUnexpected(c.Then)))
         if (depth > 1) Switch(depth, inner.Append(LookaheadCase(atn.EmptySet(), Otherwise()))) else Switch(depth, inner)

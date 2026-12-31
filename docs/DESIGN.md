@@ -496,7 +496,8 @@ warm throughput on 32 goroutines is under 10 times either one (see
 
 - `First`, `Follow`, `Nullable` per rule.
 - One `DecisionPlan` per decision: its `Lookahead` tree (`Predict`, `Switch` on
-  `LA(depth)`, `Adaptive` for the residue), its class (`LL1`, `LLk`,
+  `LA(depth)`, `Adaptive` for the residue, `Conflicting` for entry rules
+  without EOF), its class (`LL1`, `LLk`,
   `NeedsAdaptive`) and, for the report, example conflicting lookahead prefixes.
 
 Lookahead sets are computed by walking the ATN from each alternative with an
@@ -547,6 +548,29 @@ the rule's end with the caller's stack). So a true ambiguity such as
 `typeAlias : identifier | type` resolves statically to alternative 1 after the
 identifier, as ANTLR resolves it. A decision whose alternatives start with a
 predicate is always adaptive: ANTLR evaluates those predicates while predicting.
+
+That argument needs an entry rule that ends with EOF. Any rule can be an entry,
+and where it does not end with EOF, full-context prediction knows that nothing
+called it: an alternative that ends the entry rule stays possible whatever token
+comes next, until another alternative ends it further on. Static lookahead
+follows the rule's end into every call of it instead. ANTLR's SLL prediction
+does too, so the two only part where SLL prediction meets a conflict and full
+context takes over. The tree marks those places: a node is `Conflicting` where
+more than one alternative is left after a token and either the configurations
+are an SLL conflict or the stopping rule picks the smallest. A decision whose
+alternatives never leave its rule has none, as none of them can end the entry
+rule, and the SLL automata below have none, as a conflict stops their
+construction.
+
+A parse that starts at a rule without EOF leaves the decision to runtime
+prediction at a `Conflicting` node (`early` in the generated parsers); every
+other parse tests one field there and reads on. The Go parser of a grammar
+without runtime prediction keeps no call stack to predict with. It reads on in
+such a parse as well, notes that it did, and afterwards replays ANTLR's parse
+(as it does for a syntax error) and parses again with the alternatives ANTLR
+chose (`chooseSource` in `golang/errors_go.gala`), so that other parses need not
+keep the stack. `Early.g4`, in the parser tests of every target, has three
+shapes that need this.
 
 The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an
