@@ -140,9 +140,16 @@ func predictor(e env) string {
         "@RULE@", ruleFuncType(e), "@ROOT@", root, "@ZERO@", zero, "@SYNTAXERROR@", syntaxError, "@EOF@", eof,
         "PARSER", e.parserType, "PFX", e.pfx,
         "@FIRSTCONFLICT@", if (guessesAmong(e)) " || p.first" else "",
-        "@ONEALT@", if (guessesAmong(e)) "" else " && alts&(alts-1) == 0")
+        "@ONEALT@", if (guessesAmong(e)) "" else " && alts&(alts-1) == 0",
+        "@DECISION@", codeHook(e, "\n\tpr.decision = d"),
+        "@DECISIONFIELD@", codeHook(e, "\n\t// decision is the one startSLL starts (see PFXCollects).\n\tdecision int"),
+        "@COLLECTED@", codeHook(e, collectedHook), "@LEAVING@", codeHook(e, "\t\tpr.leaving(f)\n"), "@CODECONFLICT@", codeHook(e, conflictHook))
     strings.TrimPrefix(code, "\n")
 }
+
+// codeHook is a hook of the first pass of a native code grammar (see
+// firstPassSource), nothing in another parser.
+func codeHook(e env, hook string) string = if (e.passesCode()) fill(hook, "PFX", e.pfx, "@X@", e.exported()) else ""
 
 // ruleFuncType is the Go type of a rule function as attempt takes it.
 func ruleFuncType(e env) string = e.flavor match {
@@ -807,6 +814,12 @@ func emitStep(e env, s atn.Step, ind string, sc scope) Array[string] = s match {
     // A deferred action is logged, to run once the pass succeeds (see
     // nativeDeferredSource).
     case atn.RunAction(_, state) if e.defers() => ArrayOf(s"${ind}p.acts = append(p.acts, ${deferredActions(e).Map(_.State).IndexOf(state)})")
+    case atn.RunAction(_, _) if e.passesCode() => ArrayOf(s"${ind}p.meetCode()")
+    // One that only reads tokens is checked; the walk reports that it fails.
+    case atn.CheckPredicate(_, state) if e.passesCode() => {
+        val k = codegen.PredicateNumbers(e.parser).GetOrElse(state, -1)
+        if (readsTokensOnly(e, k)) ArrayOf(s"${ind}if !p.sempred($k) {", s"$ind\tp.noViableAlt(-1)", s"$ind}") else ArrayOf(s"${ind}p.meetCode()")
+    }
     case atn.RunAction(body, _) => ArrayOf(ind + strings.TrimSpace(body))
     // Only the native flavor's rules check predicates: the antlr flavor's
     // walk parses a grammar with code.

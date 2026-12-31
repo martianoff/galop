@@ -1,0 +1,205 @@
+package golang
+
+import (
+    "regexp"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/g4"
+)
+
+// The first pass of a native code grammar. The recovering walk runs the
+// grammar's code, and is the slow route: it builds ANTLR's contexts for the
+// code to see. But a parse may well run none, as where an action or a predicate
+// belongs to a statement the input has none of. So where the caller wants the
+// native tree alone, and the entry rule allows an SLL pass (repair.Plan), the
+// rule functions parse first. They run none of the code: at the first place
+// where ANTLR's parse would, the pass stops, and the walk parses from the
+// start, as it does without the pass. A pass that ends has ANTLR's tree, and
+// ANTLR's parse ran no code either (see "Code in parser rules" in
+// docs/DESIGN.md).
+
+// passesCode says e is a native code grammar whose rule functions pass its
+// code by: any but one whose actions are deferred (see defers).
+func (e env) passesCode() bool = e.flavor match {
+    case NativeFlavor(_) => e.hasCode() && !e.defers()
+    case _ => false
+}
+
+// ruleRunsCode says whether a call of rule (its index) runs code whatever its
+// alternative: an @init or @after action, a call's arguments (of any call of
+// it) or a declaration's initial value that may do more than give a value.
+func ruleRunsCode(e env, rule int) bool {
+    val r = e.grammarRule(rule)
+    val declared = ArrayOf(r.Args(), r.Returns(), r.Locals()).Collect({ case Some(a) => a.Text })
+    r.Actions().NonEmpty() || declared.Exists((t) => g4.ParseAttrDecls(t).Exists((d) => d.Init.Exists((i) => !literal.MatchString(i)))) ||
+        callSites(e).Exists((c) => calleeOf(e, c.State) == rule && !harmlessArgs(c.Args.Text, callerArgs(e, c.Rule)))
+}
+
+// readsTokensOnly says whether semantic predicate k of e does nothing but read
+// the types and texts of tokens, so that the first pass may evaluate it: it
+// is made of LA(n) and LT(n) of the parser's token stream, the grammar's token
+// constants, literals and operators. A parser superclass or a member may put
+// a GetTokenStream of its own in place of the runtime's, which counts as code:
+// no named action may name it but to call it on a parser.
+func readsTokensOnly(e env, k int) bool = e.preds.GetOption(k).Exists((p) =>
+    e.superClass.IsEmpty() && !e.code.Exists((c) => c.Grammar.Actions.Exists((a) => ownTokenStream.MatchString(a.Body))) &&
+        onlyReadsTokens(p.Site.Body, ArrayTabulate(e.vocab.MaxType(), (t) => e.names.TokenConst(e.vocab.Name(t + 1)))))
+
+// ownTokenStream matches GetTokenStream where it is not called on something.
+val ownTokenStream = regexp.MustCompile(`(^|[^.\pL\pN_])GetTokenStream\b`)
+
+// tokenRead matches a read of a token's type or text, from the current token
+// on, where there is always one: before the first, ANTLR's LT gives nil, and
+// its LA panics on it.
+val tokenRead = regexp.MustCompile(`\bp\.GetTokenStream\(\)\.(LA\([1-9][0-9]*\)|LT\([1-9][0-9]*\)\.(GetTokenType|GetText|GetStart|GetStop|GetLine|GetColumn)\(\))`)
+
+// plainValue matches a string or a number, operators, parentheses and spaces.
+val plainValue = regexp.MustCompile(`"[^"\\\n]*"|\b[0-9]+\b|\b(true|false)\b|&&|\|\||[=!<>]=|[!<>()+\-]|\s`)
+
+// onlyReadsTokens says whether nothing is left of Go expression text but the
+// names in constants once token reads and plain values are taken out.
+func onlyReadsTokens(text string, constants Array[string]) bool {
+    val rest = plainValue.ReplaceAllString(tokenRead.ReplaceAllString(text, " 0 "), " ")
+    tokenRead.MatchString(text) && ArrayFromSlice(strings.Fields(rest)).ForAll((w) => constants.Contains(w))
+}
+
+// callerArgs are the names of the arguments rule (its index) declares.
+func callerArgs(e env, rule int) Array[string] =
+    e.grammarRule(rule).Args().Map((a) => g4.ParseAttrDecls(a.Text).Map(_.Name)).GetOrElse(EmptyArray[string]())
+
+// literal matches a literal: a number, a string or character without an
+// escape or a line break, true, false or nil.
+val literal = regexp.MustCompile(`^\s*(-?[0-9]+(\.[0-9]+)?|"[^"\\\n]*"|'[^'\\\n]*'|true|false|nil)\s*$`)
+
+// argument matches a reference to an argument, `$x` or `x`.
+val argument = regexp.MustCompile(`^\s*\$?([A-Za-z_][A-Za-z_0-9]*)\s*$`)
+
+// harmlessArgs says whether a call's arguments text only pass values on:
+// each a literal or one of the caller's own arguments (names). It is
+// deliberately narrow; anything else counts as code.
+func harmlessArgs(text string, names Array[string]) bool =
+    g4.SplitArgs(text).ForAll((a) => literal.MatchString(a) || (ArrayFromSlice(argument.FindStringSubmatch(a)) match {
+        case Array(_, name) => names.Contains(name)
+        case _ => false
+    }))
+
+// firstPassCode is firstPassSource for e, a grammar whose rule functions pass
+// its code by (see passesCode), whose rules PFXFirstPass says may
+// be parsed so.
+func firstPassCode(e env) string =
+    "\n" + fill(firstPassSource, "@X@", e.exported(), "RULES", s"${e.rules.Size()}", "DECISIONS", s"${e.parser.Decisions.Size()}", "PARSER", e.parserType, "PFX", e.pfx) +
+        s"\n// ${e.pfx}FirstPass says, by rule, whether a parse that starts there may take a\n// first pass (see firstPass).\n" +
+        goSlice(s"${e.pfx}FirstPass", "bool", e.rules.Map((r) => s"${e.analysis.Repair.RepairableEntries.Contains(r.Index)}")) +
+        s"\n// ${e.pfx}PredTokens says, by predicate, whether it only reads tokens: the first\n// pass evaluates it.\n" +
+        goSlice(s"${e.pfx}PredTokens", "bool", e.preds.ZipWithIndex().Map((pi) => s"${readsTokensOnly(e, pi.V2)}"))
+
+// freeField is the parser's field for the first pass.
+val freeField = `	// free says the pass runs none of the grammar's code and stops where it
+	// meets some (see firstPass).
+	free bool
+`
+
+// The hooks of the first pass in the native code runtime: where codeParse
+// takes it, and where the pass meets a predicate.
+val firstPassHook = `	if b.galopTree && PFXFirstPass[rule] && len(ts.Errors) == 0 {
+		if root, ok := g.firstPass(rule); ok {
+			t = g.tree
+			b.root = @X@NodeRef{t, root}
+			return nil, nil
+		}
+	}
+`
+
+val predicateHook = `	if p.free && !PFXPredTokens[k] {
+		p.meetCode()
+	}
+`
+
+// The hooks of the first pass in the runtime both flavors share.
+val collectedHook = `
+			if !PFXPredTokens[k] {
+				PFXCollects[pr.decision].Store(true)
+			}`
+
+val conflictHook = `
+	if p.free && PFXCollects[d].Load() {
+		p.meetCode()
+	}`
+
+val firstPassSource = `// PFXCollects says, by decision, whether its prediction collects a semantic
+// predicate at its start that may do more than read tokens (PFXPredTokens),
+// or may miss one (see leaving):
+// at an SLL conflict ANTLR's full-context prediction then evaluates it, also
+// where the SLL configurations that carried it are gone. It is set before the
+// decision's first prediction ends.
+var PFXCollects [DECISIONS]atomic.Bool
+
+// leaving notes that the closure of a start state reaches f, past a rule's
+// end with no caller known. ANTLR's follows only the first path there (see
+// PFXLeaves). Where that one is past an action and a later one is not, the
+// predicates the later one would collect stay unseen, but full-context
+// prediction, which knows the caller, follows both and evaluates them.
+func (pr *PFXPredictor) leaving(f PFXConfig) {
+	if !PFXHasPreds || !pr.starting || pr.full {
+		return
+	}
+	k := PFXBusySem{key: pr.busyKey(f, -1), sem: f.sem, collect: true, left: true}
+	if !pr.collect {
+		pr.busySem[k] = struct{}{}
+	} else if _, past := pr.busySem[k]; past {
+		PFXCollects[pr.decision].Store(true)
+	}
+}
+
+// PFXPassed counts, by entry rule, how the first passes went, to skip most of
+// them where they do not help (see firstPass): the wasted ones less the
+// useful, from 0 to PFXWasted, and the parses since the last one tried.
+var PFXPassed [RULES]struct{ wasted, skipped atomic.Int32 }
+
+const (
+	// PFXWasted is how many more passes must be wasted than useful before
+	// most are skipped, and PFXRetry how often one is tried then.
+	PFXWasted = 16
+	PFXRetry  = 32
+)
+
+// PFXMetCode is what a first pass that meets code stops with. All parsers
+// share it: firstPass drops it, and nothing writes to it on the way there.
+var PFXMetCode = &@X@SyntaxError{Msg: "the parse runs code"}
+
+// meetCode stops the first pass, where ANTLR's parse runs some of the
+// grammar's code. The pass is not run again in LL mode.
+func (p *PARSER) meetCode() {
+	p.ll = true
+	panic(PFXMetCode)
+}
+
+// firstPass parses the tokens as rule with the rule functions, SLL first,
+// evaluating the semantic predicates that only read tokens and running no
+// other code. It reports false where it meets some, or a syntax error; the
+// walk then parses from the start. Else p.tree is ANTLR's tree, and root its
+// root. Where the passes of an entry rule are mostly wasted, it tries one
+// parse in PFXRetry.
+func (p *PARSER) firstPass(rule int) (root int32, ok bool) {
+	c := &PFXPassed[rule]
+	if c.wasted.Load() >= PFXWasted && c.skipped.Add(1)%PFXRetry != 0 {
+		return -1, false
+	}
+	p.free, p.keepErr = true, true
+	_, root, err := p.run(PFXRuleFuncs[rule], PFXRuleStartState[rule], false)
+	p.free, p.keepErr = false, false
+	p.pred.answerStack = p.pred.answerStack[:0]
+	if err != nil {
+		if c.wasted.Load() < PFXWasted {
+			c.wasted.Add(1)
+		}
+		return -1, false
+	}
+	if c.wasted.Load() > 0 {
+		c.wasted.Add(-1)
+	}
+	return root, true
+}
+`

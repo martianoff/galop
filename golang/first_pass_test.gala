@@ -1,0 +1,81 @@
+package golang
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+)
+
+func TestOnlyReadsTokens(t T) T = RunCases(t, (sub, text, want) => Eq(sub, onlyReadsTokens(text, ArrayOf("XParserA", "XParserB")), want),
+    Case[string, bool](Name = "a token's type", Input = "p.GetTokenStream().LA(1) != XParserA", Expected = true),
+    Case[string, bool](Name = "two, with operators", Input = "!(p.GetTokenStream().LA(1) == XParserA && p.GetTokenStream().LA(3) != XParserB)", Expected = true),
+    Case[string, bool](Name = "a text", Input = `p.GetTokenStream().LT(2).GetText() == "b c"`, Expected = true),
+    Case[string, bool](Name = "adjacent", Input = "p.GetTokenStream().LT(1).GetStop()+1 == p.GetTokenStream().LT(2).GetStart()", Expected = true),
+    // Before the first token ANTLR's LT is nil.
+    Case[string, bool](Name = "a token before", Input = `p.GetTokenStream().LT(-1).GetText() == "a"`, Expected = false),
+    Case[string, bool](Name = "a type before", Input = "p.GetTokenStream().LA(-1) != XParserA", Expected = false),
+    Case[string, bool](Name = "no token", Input = "p.GetTokenStream().LA(0) != XParserA", Expected = false),
+    Case[string, bool](Name = "no read", Input = "true", Expected = false),
+    Case[string, bool](Name = "a variable", Input = "p.GetTokenStream().LA(1) != XParserA && On", Expected = false),
+    Case[string, bool](Name = "a call", Input = "p.GetTokenStream().LA(next()) != XParserA", Expected = false),
+    Case[string, bool](Name = "a method", Input = "p.Allowed(p.GetTokenStream().LA(1))", Expected = false),
+    Case[string, bool](Name = "another parser", Input = "q.p.GetTokenStream().LA(1) == XParserA", Expected = false),
+    Case[string, bool](Name = "an unknown constant", Input = "p.GetTokenStream().LA(1) != XParserC", Expected = false),
+    Case[string, bool](Name = "a function literal", Input = "func() bool { return p.GetTokenStream().LA(1) == XParserA }()", Expected = false),
+    Case[string, bool](Name = "an attribute", Input = "$n > 1 && p.GetTokenStream().LA(1) == XParserA", Expected = false),
+)
+
+func TestHarmlessArgs(t T) T = RunCases(t, (sub, text, want) => Eq(sub, harmlessArgs(text, ArrayOf("n")), want),
+    Case[string, bool](Name = "a string", Input = `"ANY"`, Expected = true),
+    Case[string, bool](Name = "numbers", Input = "1, -2.5", Expected = true),
+    Case[string, bool](Name = "the caller's argument", Input = "$n, n", Expected = true),
+    Case[string, bool](Name = "another name", Input = "m", Expected = false),
+    Case[string, bool](Name = "a call", Input = "next()", Expected = false),
+    Case[string, bool](Name = "an expression", Input = "$n + 1", Expected = false),
+    Case[string, bool](Name = "a label's text", Input = "$n.text", Expected = false),
+    Case[string, bool](Name = "one of two", Input = `"A", f("B")`, Expected = false),
+)
+
+// firstPassOf is the generated parser of a grammar G whose rules follow head.
+func firstPassOf(head string, rules string) string =
+    nativeFiles("grammar G;\n" + head + rules + "A : 'a' ;\nB : 'b' ;\n").Get("g_parser.go").GetOrElse("")
+
+// ruleBodyOf is the body of rule name's function in code.
+func ruleBodyOf(code string, name string) string {
+    val (_, rest, _) = strings.Cut(code, "func (p *gGalopParser) " + name + "(")
+    val (body, _, _) = strings.Cut(rest, "\n}\n")
+    body
+}
+
+// TestFirstPassMeetsCode checks what the rule functions of a code grammar
+// count as code, where the first pass stops: they run none of it.
+func TestFirstPassMeetsCode(t T) T = RunCases(t, (sub, rules, want) => {
+    val code = firstPassOf("", "s : r EOF ;\n" + rules)
+    val t1 = IsFalse(sub, strings.Contains(ruleBodyOf(code, "ruleR"), "Run(p"))
+    Eq(t1, strings.Count(ruleBodyOf(code, "ruleR"), "p.meetCode()"), want)
+},
+    Case[string, int](Name = "an action", Input = "r : A { Run(p) } ;\n", Expected = 1),
+    Case[string, int](Name = "a predicate", Input = "r : { p.On }? A { Run(p) } ;\n", Expected = 2),
+    Case[string, int](Name = "@init and @after", Input = "r @init { Run(p) } @after { Run(p) } : A ;\n", Expected = 1),
+    Case[string, int](Name = "a predicate that reads tokens", Input = "r locals [int x] : {p.GetTokenStream().LA(1) == GParserA}? A ;\n", Expected = 0),
+    Case[string, int](Name = "arguments passed on", Input = "r : q[1] ;\nq[int n] : u[$n] ;\nu[int m] : A ;\n", Expected = 0),
+)
+
+// TestDeferringGrammarTakesNoFirstPass checks that a grammar whose actions are
+// deferred gets nothing of the first pass, which it never takes, and that one
+// with a predicate, which is not deferred, gets all of it.
+func TestDeferringGrammarTakesNoFirstPass(t T) T {
+    val names = ArrayOf("\tdecision int\n", "free bool", "pr.decision = d", "pr.leaving(f)", ") leaving(f ", "gGalopCollects", "gGalopPredTokens", "gGalopFirstPass", ") firstPass(rule ", ") meetCode()")
+    val deferred = firstPassOf("@parser::members { var N int }\n", "s : r* EOF ;\nr : A { N++ } | B ;\n")
+    val t1 = IsTrue(t, strings.Contains(deferred, "const gGalopDefers = true"))
+    val t2 = Eq(t1, names.Filter((n) => strings.Contains(deferred, n)), EmptyArray[string]())
+    val passes = firstPassOf("@parser::members { var N int }\n", "s : r* EOF ;\nr : { N < 3 }? A { N++ } | B ;\n")
+    val t3 = IsTrue(t2, strings.Contains(passes, "const gGalopDefers = false"))
+    Eq(t3, names.Filter((n) => !strings.Contains(passes, n)), EmptyArray[string]())
+}
+
+// TestFirstPassNeedsEOF checks that only an entry rule that ends with EOF
+// takes a first pass.
+func TestFirstPassNeedsEOF(t T) T =
+    IsTrue(t, strings.Contains(firstPassOf("", "s : r EOF ;\nr : A { Run(p) } ;\n"), "var gGalopFirstPass = []bool{\n\ttrue, false,\n}"))

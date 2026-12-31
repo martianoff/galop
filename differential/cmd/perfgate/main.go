@@ -52,6 +52,11 @@
 // galop's antlr flavor, lexer and parser, is timed against ANTLR's fastest
 // route, SLL prediction and LL only after an SLL error, and must not be
 // slower; it has no counters.
+// The fifteenth, codepass, is programs in Pass.g4, a grammar with code most of
+// them do not reach (see //differential/codepass): galop's native flavor,
+// called for the native tree, whose first pass runs no code, is timed against
+// ANTLR's fastest route, SLL prediction and LL only after an SLL error, on
+// one goroutine, and must not be slower; its counters are attrs's.
 // For each input it records
 //
 //   - deterministic counters, each in a fresh process so the process-wide
@@ -104,6 +109,7 @@ import (
 	"github.com/martianoff/galop/differential/antlrgala"
 	"github.com/martianoff/galop/differential/attrs/workload"
 	"github.com/martianoff/galop/differential/chain"
+	passload "github.com/martianoff/galop/differential/codepass/workload"
 	"github.com/martianoff/galop/differential/corpus"
 	"github.com/martianoff/galop/differential/cypher"
 	"github.com/martianoff/galop/differential/deferred"
@@ -132,7 +138,7 @@ var (
 	runs        = flag.Int("runs", 5, "fresh processes per first-pass time, one per round (the median is kept)")
 	passes      = flag.Int("passes", 5, "warm samples per time, one per round (the median is kept)")
 	times       = flag.Bool("times", true, "measure wall-clock times (false: counters only)")
-	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:recovery, counters:recovery-antlr, counters:milvus, counters:milvus-antlr, counters:chain, counters:flow, counters:attrs, counters:gala-actions, counters:plan-actions, counters:cypher or time:<input>:<phase>:<workers>)")
+	child       = flag.String("child", "", "internal: run one measurement in this fresh process (counters:<flavor>, counters:recovery, counters:recovery-antlr, counters:milvus, counters:milvus-antlr, counters:chain, counters:flow, counters:attrs, counters:gala-actions, counters:plan-actions, counters:codepass, counters:cypher or time:<input>:<phase>:<workers>)")
 	inputFile   = flag.String("input_file", "", "internal, with -child: the input to measure, in galop-sample's format")
 	milvusExprs = flag.String("milvus", "", "Milvus's filter expressions, a JSON array of strings, by runfiles location or path")
 	plsqlLexer  = flag.String("plsql", "", "PlSqlLexer.g4, whose keywords plsql's input uses, by runfiles location or path")
@@ -149,7 +155,7 @@ var galaInputs = []string{"corpus", "generated", "mutants", "large"}
 // inputNames are the measured inputs. recovery is gala.g4's too, parsed
 // with error recovery by both flavors (see recoveryCounters and
 // recoveryANTLRCounters), and it has no conversion to time.
-var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow", "attrs", "gala-actions", "plan-actions", "cypher", "plsql", "postgres")
+var inputNames = append(slices.Clone(galaInputs), "recovery", "milvus", "chain", "flow", "attrs", "gala-actions", "plan-actions", "codepass", "cypher", "plsql", "postgres")
 
 // flavors are galop's two output flavors, as the counters name them.
 var flavors = []string{"native", "antlrflavor"}
@@ -286,6 +292,7 @@ func measureCounters(files map[string]string) map[string]int64 {
 	add("attrs", "native", "attrs")
 	add("gala-actions", "native", "gala-actions")
 	add("plan-actions", "native", "plan-actions")
+	add("codepass", "native", "codepass")
 	add("cypher", "antlrflavor", "cypher")
 	if *genalloc != "" && *allocGram != "" {
 		wg.Go(func() {
@@ -359,12 +366,12 @@ func timedPhases(input string) []string {
 // timedWorkers are the goroutine counts measureTimes times an input on. The
 // large input is one file, which one goroutine parses whatever the count;
 // chain's ten files would leave most of 32 goroutines idle; the actions of
-// attrs, gala-actions and plan-actions write package variables, which one
+// attrs, gala-actions, plan-actions and codepass write package variables, which one
 // goroutine at a time may; plsql is judged on one goroutine only, against
 // ANTLR's lexer on one.
 func timedWorkers(input string) []int {
 	switch input {
-	case "large", "chain", "attrs", "gala-actions", "plan-actions", "plsql":
+	case "large", "chain", "attrs", "gala-actions", "plan-actions", "codepass", "plsql":
 		return []int{1}
 	}
 	return []int{1, 32}
@@ -549,6 +556,13 @@ func phasesOf(input string) map[string]func(string) {
 			"antlr":  func(src string) { workload.ANTLR(src) },
 			"lexer":  workload.Lex,
 		}
+	case "codepass":
+		// ANTLR's side is its fastest route, as on flow.
+		return map[string]func(string){
+			"native": func(src string) { passload.Native(src) },
+			"antlr":  func(src string) { passload.SLLFirst(src) },
+			"lexer":  passload.Lex,
+		}
 	case "gala-actions":
 		// ANTLR's side is its fastest route, as on flow: an SLL pass, and
 		// LL only after an SLL error.
@@ -614,7 +628,10 @@ func runChild(srcs []string) {
 			check(json.NewEncoder(os.Stdout).Encode(flowCounters(srcs)))
 			return
 		case "attrs":
-			check(json.NewEncoder(os.Stdout).Encode(attrsCounters(srcs)))
+			check(json.NewEncoder(os.Stdout).Encode(actionCounters(srcs, workload.Native)))
+			return
+		case "codepass":
+			check(json.NewEncoder(os.Stdout).Encode(actionCounters(srcs, passload.Native)))
 			return
 		case "gala-actions":
 			check(json.NewEncoder(os.Stdout).Encode(deferredCounters(srcs, deferred.GalaNative)))
@@ -832,14 +849,14 @@ func flowCounters(srcs []string) map[string]int64 {
 	return c
 }
 
-// attrsCounters parses srcs once with Attrs.g4's native parser, in a fresh
-// process, and counts the actions its code ran (each traces a line, and the
-// workload's test holds the count to ANTLR's). Then warm passes count the
-// allocations (see warmAllocs).
-func attrsCounters(srcs []string) map[string]int64 {
+// actionCounters parses srcs once with parse, the native parser of Attrs.g4 or
+// Pass.g4, in a fresh process, and counts the actions its code ran (each
+// traces a line, and the workload's test holds the count to ANTLR's). Then
+// warm passes count the allocations (see warmAllocs).
+func actionCounters(srcs []string, parse func(string) (errors, actions int)) map[string]int64 {
 	c := map[string]int64{"files": int64(len(srcs))}
 	for _, src := range srcs {
-		errs, actions := workload.Native(src)
+		errs, actions := parse(src)
 		if errs == 0 {
 			c["accepted"]++
 		}
@@ -847,7 +864,7 @@ func attrsCounters(srcs []string) map[string]int64 {
 	}
 	c["allocs-per-pass"] = warmAllocs(func() {
 		for _, src := range srcs {
-			workload.Native(src)
+			parse(src)
 		}
 	})
 	return c
@@ -977,7 +994,7 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs, "postgres": postgres.Input(),
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs, "codepass": passload.Input(passload.Files, passload.Statements), "postgres": postgres.Input(),
 		"plsql": plsqlinput.Input(plsqlinput.Keywords(string(grammar)), plsqlinput.Files, plsqlinput.Lines)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {

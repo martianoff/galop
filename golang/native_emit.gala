@@ -40,9 +40,9 @@ func nativeParser(
 ) string {
     // The rules, decisions and handles are emitted concurrently, all three
     // groups at once.
-    // A code grammar is parsed by the recovering walk alone (see
-    // code_native.gala): its rules get no functions of their own.
-    val rulesF = Traverse(if (e.hasCode() && !e.defers()) EmptyArray[atn.RuleIR]() else e.rules, (r) => Future(emitNativeRule(e, r)))
+    // A code grammar's rule functions run none of its code: they parse
+    // first, to find what its walk need not (see firstPassSource).
+    val rulesF = Traverse(e.rules, (r) => Future(emitNativeRule(e, r)))
     val decisionsF = Traverse(e.plans, (plan) => Future(emitDecision(e, plan)))
     val handlesF = Traverse(e.rules, (r) => Future(nativeHandles(e, r)))
     val ruleCode = rulesF.Get()
@@ -192,7 +192,8 @@ func emitNativeRule(e env, r atn.RuleIR) string {
     val labMark = if (e.tokenLabels) ArrayOf("\tlabs := len(p.labs)") else EmptyArray[string]()
     val finish = if (e.tokenLabels) s"\treturn p.finishLabeled(${r.Index}, $altArg, start, mark, labs)" else s"\treturn p.finish(${r.Index}, $altArg, start, mark)"
     val params = if (r.Rewrite.IsDefined()) "_p int32" else ""
-    val header = ArrayOf(s"func (p *${e.parserType}) ${e.ruleFunc(r.Index)}($params) int32 {", vars).AppendAll(labMark)
+    val runs = if (e.passesCode() && ruleRunsCode(e, r.Index)) ArrayOf("\tp.meetCode()") else EmptyArray[string]()
+    val header = ArrayOf(s"func (p *${e.parserType}) ${e.ruleFunc(r.Index)}($params) int32 {", vars).AppendAll(labMark).AppendAll(runs)
     val body = ruleBody(e, r, (alt, ind) => alt.Label match {
         case Some(l) => ArrayOf(s"${ind}alt = ${altLabels.IndexOf(l) + 1}").AppendAll(emitSteps(e, alt.Steps, ind, sc))
         case None() => emitSteps(e, alt.Steps, ind, sc)
@@ -289,14 +290,12 @@ func nativeParserCore(e env) string {
     // The helpers go in through one placeholder, and fill does not rescan
     // what it inserts, so their own placeholders are filled first.
     val labelHelpers = if (e.tokenLabels) fill(nativeLabelHelpers, "PARSER", e.parserType, "@X@", e.exported()) else ""
-    // A code grammar's rules have no functions (see nativeParser), unless
-    // its actions are deferred (see nativeDeferredSource).
-    val ruleFuncs = if (e.hasCode() && !e.defers()) "" else e.rules.Map((r) => s"\n\t${nativeRuleRef(e, r)},").MkString("")
+    val ruleFuncs = e.rules.Map((r) => s"\n\t${nativeRuleRef(e, r)},").MkString("")
     val items = retriesItems(e)
     val itemHelpers = if (items) itemCode(e) else ""
     fill(codeVariant(nativeCoreTemplate, e.hasCode()), "@XP@", e.names.ParserType(), "PREDICTOR", predictor + (if (items) itemFields(e) else ""), "SCOPE", if (items) s"\n\tp.scoped, p.ss, p.items, p.itemAt = p.first && !${e.pfx}ItemsOff, ${e.pfx}Search{}, p.items[:0], 0" else "",
         "KEEPITEMS", if (items) "\n\titems := p.items[:0]" else "", "RESTOREITEMS", if (items) "\n\tp.items = items" else "", "ITEMS", itemHelpers, "RULEFUNCS", ruleFuncs, "GROUPON", groupsOn(e), "LABS", labs, "RETRY", retry, "ERRORS", errorsHook("root"), "RESETSTACK", resetPass,
-        "RESETLABS", resetLabs, "LABELHELPERS", labelHelpers, "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported())
+        "RESETLABS", resetLabs, "@FREE@", codeHook(e, freeField), "LABELHELPERS", labelHelpers, "PARSER", e.parserType, "PFX", e.pfx, "@X@", e.exported())
 }
 
 val nativeLabelHelpers = `
@@ -333,7 +332,7 @@ type PARSER struct {
 	rec *PFXRecovery
 /*P*/	// acts are the actions a pass deferred, in order (see PFXDeferred).
 /*P*/	acts []int32
-}
+@FREE@}
 
 // PFXParse parses the tokens of ts as the rule with index rule (one of the
 // @X@RULE_ constants), SLL first and LL on a syntax error (LL from the start for a rule
@@ -346,6 +345,7 @@ func PFXParse(ts *@X@Tokens, rule int) (*@X@Tree, int32, error) {
 /*P*/			return t, root, nil
 /*P*/		}
 /*P*/		p := New@XP@(ts)
+/*P*/		p.galopTree = true
 /*P*/		if _, err := p.codeParse(rule, true); err != nil {
 /*P*/			return nil, -1, err
 /*P*/		}
