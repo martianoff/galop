@@ -276,7 +276,7 @@ func (b Ptr[builder]) ruleName(rule int) string = b.names.Get(rule)
 // the same context. ANTLR's remover walks the alternative from its start and
 // follows a rule call into the rule called, never to the state after it, so
 // it retargets only a call some path to which calls no rule: the calls whose
-// right state ANTLR drops (see dropsRight). Two alternatives that end in a
+// right state ANTLR drops (see spot). Two alternatives that end in a
 // call after another call keep their own return states, and full-context
 // prediction tells them apart. It retargets the calls and returns the return
 // state of each state (itself unless retargeted).
@@ -362,13 +362,13 @@ func (b Ptr[builder]) plainRule(index int, r g4.Rule) RuleIR {
 func (b Ptr[builder]) altsRule(index int, r g4.Rule, start int, stop int) RuleIR =
     (if (!b.lexer && isANTLRSetRule(r)) ArrayOf(setAlt(r.Alts)) else r.Alts) match {
         case Array(only) => {
-            val p = b.alt(index, only)
+            val p = b.alt(index, only, b.ruleSpot(index))
             b.eps(start, p.Frag.Entry)
             b.eps(p.Frag.Exit, stop)
             RuleIR(index, r.Name, None[int](), ArrayOf(AltIR(only.Label, p.Steps)))
         }
         case _ => {
-            val choice = b.choice(index, r.Alts, s"${r.Name} : ${ruleBody(r)}")
+            val choice = b.choice(index, r.Alts, s"${r.Name} : ${ruleBody(r)}", b.ruleSpot(index))
             b.eps(start, choice.Frag.Entry)
             b.eps(choice.Frag.Exit, stop)
             choice.Steps match {
@@ -379,19 +379,18 @@ func (b Ptr[builder]) altsRule(index int, r g4.Rule, start int, stop int) RuleIR
     }
 
 // alt compiles one alternative: its elements in sequence, then its lexer
-// commands. dropTail says ANTLR drops the right state of the alternative's
-// last element (see antlrSize).
-func (b Ptr[builder]) alt(rule int, a g4.Alt, dropTail bool = false) Piece {
+// commands. at is where the alternative stands (see spot).
+func (b Ptr[builder]) alt(rule int, a g4.Alt, at spot) Piece {
     if b.depth == 0 {
         b.outerAlt = b.outerAlt + 1
     }
     val entry = b.state(rule, BasicState())
-    // ANTLR makes two states for an empty alternative.
-    if a.Elements.IsEmpty() {
-        b.number(entry, b.take(if (dropTail) 1 else 2))
+    // ANTLR makes two states for an empty alternative, and may drop both.
+    if a.Elements.IsEmpty() && altSize(a, at) > 0 {
+        b.number(entry, b.take(altSize(a, at)))
     }
     val (last, steps) = a.Elements.ZipWithIndex().FoldLeft((entry, EmptyArray[Step]()), (acc, ei) => {
-        val p = b.element(rule, ei.V1, None[LabelRef](), dropsRight(a.Elements, ei.V2, dropTail))
+        val p = b.element(rule, ei.V1, None[LabelRef](), at.element(a.Elements, ei.V2))
         b.eps(acc.V1, p.Frag.Entry)
         (p.Frag.Exit, acc.V2.AppendAll(p.Steps))
     })
@@ -404,17 +403,18 @@ func (b Ptr[builder]) alt(rule int, a g4.Alt, dropTail bool = false) Piece {
 }
 
 // block compiles a group of alternatives; a single alternative is inlined.
-// drop is element's drop for a single alternative (see antlrSize).
-func (b Ptr[builder]) block(rule int, alts Array[g4.Alt], drop bool = false) Piece = alts match {
-    case Array(only) => b.alt(rule, only, drop)
-    case _ => b.choice(rule, alts, g4.FormatElement(g4.Block(alts)))
+// at is where the group stands (see spot).
+func (b Ptr[builder]) block(rule int, alts Array[g4.Alt], at spot) Piece = alts match {
+    case Array(only) => b.alt(rule, only, at)
+    case _ => b.choice(rule, alts, g4.FormatElement(g4.Block(alts)), at)
 }
 
-// choice compiles a decision between two or more alternatives.
-func (b Ptr[builder]) choice(rule int, alts Array[g4.Alt], text string) Piece {
+// choice compiles a decision between two or more alternatives, a block that
+// stands at at.
+func (b Ptr[builder]) choice(rule int, alts Array[g4.Alt], text string, at spot) Piece {
     val start = b.state(rule, BlockStartState())
     val end = b.state(rule, BlockEndState())
-    val pieces = alts.Map((a) => b.alt(rule, a, true))
+    val pieces = alts.Map((a) => b.alt(rule, a, at.inBlock()))
     b.numberBlock(start, end)
     pieces.ForEach((p) => {
         b.eps(start, p.Frag.Entry)
@@ -425,13 +425,13 @@ func (b Ptr[builder]) choice(rule int, alts Array[g4.Alt], text string) Piece {
 }
 
 // element compiles e, noting it as the element any problem found is placed
-// at; drop says ANTLR drops e's right state (see antlrSize).
-func (b Ptr[builder]) element(rule int, e g4.Element, label Option[LabelRef], drop bool = false) Piece {
+// at; at is where e stands (see spot).
+func (b Ptr[builder]) element(rule int, e g4.Element, label Option[LabelRef], at spot) Piece {
     b.current = Some(e)
-    b.dropRight = drop
+    b.dropRight = at.dropsRight(e)
     val first = b.next
     b.depth = b.depth + 1
-    val p = b.compileElement(rule, e, label, drop)
+    val p = b.compileElement(rule, e, label, at)
     b.depth = b.depth - 1
     // Where galop's network differs from ANTLR's (a block galop matches as
     // a set), ANTLR's block start stands for galop's set match, and the
@@ -441,14 +441,14 @@ func (b Ptr[builder]) element(rule int, e g4.Element, label Option[LabelRef], dr
         case _ => false
     }
     if !b.lexer && antlrBlock && b.kinds.Get(p.Frag.Entry) == BasicState() {
-        b.number(p.Frag.Entry, first + antlrSize(e, drop) - 2)
+        b.number(p.Frag.Entry, first + antlrSize(e, at) - 2)
     }
-    b.next = first + antlrSize(e, drop)
+    b.next = first + antlrSize(e, at)
     p
 }
 
-func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelRef], drop bool) Piece = e match {
-    case g4.Labeled(name, appendTo, inner) => b.element(rule, inner, Some(LabelRef(name, appendTo)), drop)
+func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelRef], at spot) Piece = e match {
+    case g4.Labeled(name, appendTo, inner) => b.element(rule, inner, Some(LabelRef(name, appendTo)), at)
     case g4.RuleRef(name) => b.ruleCall(rule, name, label)
     // EOF in a lexer rule matches the end of the input, without consuming:
     // ANTLR's lexer tries it once the input runs out.
@@ -467,9 +467,9 @@ func (b Ptr[builder]) compileElement(rule int, e g4.Element, label Option[LabelR
     case g4.Block(alts) => b.setOf(rule, e) match {
         case Some(set) => b.matchSet(rule, set, label, true, alts.Size() > 1)
         case None() if label.IsDefined() => b.empty(rule, diag.LabelBlockNotASet.New(label.Get().Name))
-        case None() => b.block(rule, alts, drop)
+        case None() => b.block(rule, alts, at)
     }
-    case g4.Repeat(inner, q) => b.repeat(rule, inner, q)
+    case g4.Repeat(inner, q) => b.repeat(rule, inner, q, at)
     case g4.Action(body) => b.passThrough(rule, Action(-1, rule, body), (s) => RunAction(body, s))
     case g4.Predicate(body) => b.passThrough(rule, Predicate(-1, rule, body), (s) => CheckPredicate(body, s))
     case g4.CharSet(body) if b.lexer => b.charSet(rule, body) match {
@@ -546,26 +546,28 @@ func singleChar(body string) Option[int] = DecodeLiteral(body) match {
 // repeat compiles `x?`, `x*` and `x+` the way ANTLR does. A block under a
 // quantifier keeps its own alternatives; an optional block's alternatives and
 // its exit share one decision, while a loop's alternatives get a decision of
-// their own inside the loop decision.
-func (b Ptr[builder]) repeat(rule int, inner g4.Element, q g4.Quantifier) Piece {
+// their own inside the loop decision. at is where the subrule stands (see
+// spot).
+func (b Ptr[builder]) repeat(rule int, inner g4.Element, q g4.Quantifier, at spot) Piece {
     val text = g4.FormatElement(g4.Repeat(inner, q))
     val alts = inner match {
         case g4.Block(blockAlts) if b.setOf(rule, inner).IsEmpty() => blockAlts
         case _ => ArrayOf(g4.Alt(ArrayOf(inner), None[string](), EmptyArray[g4.LexerCommand]()))
     }
     // ANTLR numbers the subrule's own states last: last is the number after them.
-    val last = b.next + antlrSize(g4.Repeat(inner, q), false)
+    val last = b.next + antlrSize(g4.Repeat(inner, q), at)
     q match {
-        case g4.Optional(greedy) => b.optional(rule, alts, greedy, text, last)
-        case g4.Star(greedy) => b.star(rule, alts, greedy, text, last)
-        case g4.Plus(greedy) => b.plus(rule, alts, greedy, text, last)
+        case g4.Optional(greedy) => b.optional(rule, alts, greedy, text, last, at.inBlock())
+        case g4.Star(greedy) => b.star(rule, alts, greedy, text, last, at)
+        case g4.Plus(greedy) => b.plus(rule, alts, greedy, text, last, at)
     }
 }
 
-func (b Ptr[builder]) optional(rule int, alts Array[g4.Alt], greedy bool, text string, last int) Piece {
+// optional compiles `( alts )?`, whose alternatives stand at in.
+func (b Ptr[builder]) optional(rule int, alts Array[g4.Alt], greedy bool, text string, last int, in spot) Piece {
     val start = b.state(rule, BlockStartState())
     val end = b.state(rule, BlockEndState())
-    val pieces = alts.Map((a) => b.alt(rule, a, true))
+    val pieces = alts.Map((a) => b.alt(rule, a, in))
     b.number(start, last - 2)
     b.number(end, last - 1)
     if !greedy {
@@ -583,9 +585,16 @@ func (b Ptr[builder]) optional(rule int, alts Array[g4.Alt], greedy bool, text s
     Piece(Frag(start, end), ArrayOf(Choose(d, pieces.Map(_.Steps), Some(exitAlt))))
 }
 
-func (b Ptr[builder]) star(rule int, alts Array[g4.Alt], greedy bool, text string, last int) Piece {
+// loopBody compiles the alternatives of a loop that stands at at: a block in
+// ANTLR's network, one alternative too.
+func (b Ptr[builder]) loopBody(rule int, alts Array[g4.Alt], at spot) Piece = alts match {
+    case Array(only) => b.alt(rule, only, at.inBlock())
+    case _ => b.block(rule, alts, at)
+}
+
+func (b Ptr[builder]) star(rule int, alts Array[g4.Alt], greedy bool, text string, last int, at spot) Piece {
     val entry = b.state(rule, StarLoopEntryState())
-    val body = b.block(rule, alts, true)
+    val body = b.loopBody(rule, alts, at)
     val loopBack = b.state(rule, StarLoopBackState())
     val end = b.state(rule, LoopEndState())
     b.number(entry, last - 3)
@@ -604,8 +613,8 @@ func (b Ptr[builder]) star(rule int, alts Array[g4.Alt], greedy bool, text strin
     Piece(Frag(entry, end), ArrayOf(Loop(false, d, if (greedy) 1 else 2, body.Steps)))
 }
 
-func (b Ptr[builder]) plus(rule int, alts Array[g4.Alt], greedy bool, text string, last int) Piece {
-    val body = b.block(rule, alts, true)
+func (b Ptr[builder]) plus(rule int, alts Array[g4.Alt], greedy bool, text string, last int, at spot) Piece {
+    val body = b.loopBody(rule, alts, at)
     val loopBack = b.state(rule, PlusLoopBackState())
     val end = b.state(rule, LoopEndState())
     // ANTLR's code syncs at the loop's block start before the first
@@ -732,30 +741,66 @@ func (b Ptr[builder]) numberBlock(start int, end int) {
     b.number(end, n + 1)
 }
 
+// spot is where an element stands in its rule, or an alternative that ANTLR's
+// network has no block for, as far as it decides which of its states ANTLR's
+// tool drops. Followed says that a simple element's right state is dropped as
+// another element follows it (elemList). Walks is how many of the
+// TailEpsilonRemover's walks reach it: one starts at each alternative of a
+// block, for every block it is in, once the block is made, and follows the
+// calls of the rules before the block's (see ruleSpot). Each walk drops the
+// last of the states with nothing but an epsilon transition that lead to the
+// block's end. Chain is how many such states follow the element's right state,
+// those of empty alternatives, or -1 where something else does, or no block's
+// end. After says that a state of the kind a walk can drop the next one from
+// comes right before it.
+struct spot(Followed bool = false, Walks int = 0, Chain int = -1, After bool = false)
+
+// inBlock is where the alternatives of a block that stands at s stand.
+func (s spot) inBlock() spot = spot(Walks = s.Walks + 1, Chain = 0)
+
+// element is where element i of an alternative of elements that stands at s
+// stands. A walk follows a rule call into the rule called, never to the state
+// after the call, so it stops at an element it cannot pass without one (see
+// isPassable).
+func (s spot) element(elements Array[g4.Element], i int) spot {
+    val rest = elements.Drop(i + 1)
+    spot(
+        Followed = if (rest.IsEmpty()) s.Followed else isSimple(elements.Get(i)),
+        Walks = if (elements.Take(i).ForAll(isPassable)) s.Walks else 0,
+        Chain = if (s.Chain >= 0 && rest.ForAll(isEmptyBlock)) s.Chain + sizeOf(rest, spot()) else -1,
+        After = if (i == 0) s.After else endsBasic(elements.Get(i - 1)),
+    )
+}
+
+// dropsRight says whether ANTLR drops the right state of e, an element that
+// stands at s and is one state with one transition to it. After a rule call no
+// walk reaches the states that follow it.
+func (s spot) dropsRight(e g4.Element) bool =
+    s.Followed || (s.Chain >= 0 && s.Walks > s.Chain && (s.Chain == 0 || isPassable(e)))
+
 // antlrSize is how many states ANTLR 4.13.1's tool keeps in its ATN for
-// parser element e, whose right state it drops when drop is set. Its ATN
-// factory (ParserATNFactory) makes two states for a token, set, wildcard,
-// rule call, action or predicate (left and right), and for an empty
-// alternative; an alternative's elements; a block's alternatives, then a
-// start and an end state (none for a block of one alternative that is not
-// a subrule), and the block of a `?`, `*` or `+` none, three or two more.
-// The tool first makes a block of single tokens one set (its
-// BlockSetTransformer). The factory numbers states in the order it makes
+// parser element e, which stands at at. Its ATN factory (ParserATNFactory)
+// makes two states for a token, set, wildcard, rule call, action or predicate
+// (left and right), and for an empty alternative; an alternative's elements; a
+// block's alternatives, then a start and an end state (none for a block of one
+// alternative that is not a subrule), and the block of a `?`, `*` or `+` none,
+// three or two more. The tool first makes a block of single tokens one set
+// (its BlockSetTransformer). The factory numbers states in the order it makes
 // them, and its optimizer numbers them again in that order without the
 // states it dropped: the right state of a simple element (see isSimple) that
 // another follows in its alternative (elemList), and of the element that
 // ends an alternative of a block it makes a start state for, through blocks
 // of one alternative, when no rule call is in the way (TailEpsilonRemover;
-// see dropsRight). The generated code's state numbers are the final ones.
-func antlrSize(e g4.Element, drop bool) int = e match {
-    case g4.Labeled(_, _, inner) => antlrSize(inner, drop)
-    case g4.Block(alts) if isANTLRSet(alts) => if (drop) 1 else 2
-    case g4.Block(Array(only)) => altSize(only, drop)
-    case g4.Block(alts) => 2 + alts.FoldLeft(0, (n, a) => n + altSize(a, true))
+// see spot). The generated code's state numbers are the final ones.
+func antlrSize(e g4.Element, at spot) int = e match {
+    case g4.Labeled(_, _, inner) => antlrSize(inner, at)
+    case g4.Block(alts) if isANTLRSet(alts) => if (at.dropsRight(e)) 1 else 2
+    case g4.Block(Array(only)) => altSize(only, at)
+    case g4.Block(alts) => 2 + alts.FoldLeft(0, (n, a) => n + altSize(a, at.inBlock()))
     case g4.Repeat(inner, q) => {
         val body = inner match {
-            case g4.Block(alts) if !isANTLRSet(alts) => alts.FoldLeft(0, (n, a) => n + altSize(a, true))
-            case _ => antlrSize(inner, true)
+            case g4.Block(alts) if !isANTLRSet(alts) => alts.FoldLeft(0, (n, a) => n + altSize(a, at.inBlock()))
+            case _ => antlrSize(inner, at.inBlock())
         }
         body + (q match {
             case g4.Optional(_) => 2
@@ -763,24 +808,88 @@ func antlrSize(e g4.Element, drop bool) int = e match {
             case g4.Plus(_) => 4
         })
     }
-    case _ => if (drop) 1 else 2
+    case _ => if (at.dropsRight(e)) 1 else 2
 }
 
-// altSize is antlrSize of an alternative whose last element's right state
-// ANTLR drops when dropTail is set.
-func altSize(a g4.Alt, dropTail bool) int =
-    if (a.Elements.IsEmpty()) (if (dropTail) 1 else 2)
-    else a.Elements.ZipWithIndex().FoldLeft(0, (n, ei) => n + antlrSize(ei.V1, dropsRight(a.Elements, ei.V2, dropTail)))
+// altSize is antlrSize of an alternative that stands at at. An empty one is a
+// state with an epsilon transition to its right state, and once that is
+// dropped, one the next walk drops from the state before it.
+func altSize(a g4.Alt, at spot) int =
+    if (a.Elements.NonEmpty()) sizeOf(a.Elements, at)
+    else {
+        val right = if (at.Followed || (at.Chain >= 0 && at.Walks > at.Chain)) 0 else 1
+        val behind = at.Chain + (if (at.Followed) 0 else 1)
+        val left = if (at.After && at.Chain >= 0 && at.Walks > behind) 0 else 1
+        left + right
+    }
 
-// dropsRight says whether ANTLR drops the right state of element i of an
-// alternative of elements: of a simple element another follows; of the last
-// one when dropTail is set, if the TailEpsilonRemover's walk from the
-// alternative's start reaches it: the walk follows a rule call into the rule
-// called, never to the state after the call, so it stops at an element it
-// cannot pass without one (see isPassable).
-func dropsRight(elements Array[g4.Element], i int, dropTail bool) bool =
-    if (i < elements.Size() - 1) isSimple(elements.Get(i))
-    else dropTail && elements.Take(i).ForAll(isPassable)
+// sizeOf is antlrSize of the elements of an alternative that stands at at.
+func sizeOf(elements Array[g4.Element], at spot) int =
+    elements.ZipWithIndex().FoldLeft(0, (n, ei) => n + antlrSize(ei.V1, at.element(elements, ei.V2)))
+
+// isEmptyBlock says whether e is an empty alternative in parentheses, `()`, or
+// several of them.
+func isEmptyBlock(e g4.Element) bool = e match {
+    case g4.Block(Array(only)) => only.Elements.ForAll(isEmptyBlock)
+    case _ => false
+}
+
+// endsBasic says whether the last of ANTLR's states for e is one of a simple
+// element's, not the end of a block or a loop.
+func endsBasic(e g4.Element) bool = e match {
+    case g4.Block(Array(only)) => only.Elements.LastOption().ForAll(endsBasic)
+    case _ => isSimple(e)
+}
+
+// ruleSpot is where rule index's body stands: the walks that reach its start
+// come from the blocks of later rules, as a rule's start leads to its body only
+// once the rule is made. They matter to an empty alternative alone.
+func (b Ptr[builder]) ruleSpot(index int) spot =
+    if (b.lexer || !b.rules.Get(index).AnyNode(isEmptyBlock)) spot()
+    else spot(Walks = ArrayTabulate(b.rules.Size() - index - 1, (i) => index + 1 + i).FoldLeft(0, (n, later) =>
+        n + b.bodies(later).FlatMap(walkStarts).Count((from) => b.enters(b.firstCalls(from), index, later, EmptyHashSet[int]()))))
+
+// bodies are rule index's body as an element: for a rewritten rule, its primary
+// block and its loop.
+func (b Ptr[builder]) bodies(index int) Array[g4.Element] = b.rewrites.GetOption(index).FlatMap((rw) => rw) match {
+    case Some(rw) => ArrayOf[g4.Element](recBody(rw.Primary), g4.Repeat(recBody(rw.Ops), g4.Star(true)))
+    case None() => ArrayOf[g4.Element](g4.Block(b.rules.Get(index).Alts))
+}
+
+func recBody(alts Array[RecAlt]) g4.Element = g4.Block(alts.Map((a) => g4.Alt(a.Elements, None(), EmptyArray[g4.LexerCommand]())))
+
+// enters says whether a walk that starts by calling the rules in calls, of
+// which the ones before rule below are made, reaches the start of rule target.
+func (b Ptr[builder]) enters(calls Array[int], target int, below int, seen HashSet[int]) bool {
+    val next = calls.Filter((r) => r >= 0 && r < below && !seen.Contains(r)).Distinct()
+    next.Contains(target) || (next.NonEmpty() &&
+        b.enters(next.FlatMap((r) => b.firstCalls(b.bodies(r))), target, below, next.FoldLeft(seen, (s, r) => s.Add(r))))
+}
+
+// firstCalls are the rules a walk from the start of elements calls: it does not
+// go on after a call.
+func (b Ptr[builder]) firstCalls(elements Array[g4.Element]) Array[int] =
+    elements.Take(elements.TakeWhile(isPassable).Size() + 1).FlatMap((e) => e match {
+        case g4.RuleRef(name) => ArrayOf(b.names.IndexOf(name))
+        case g4.Labeled(_, _, inner) => b.firstCalls(ArrayOf(inner))
+        case g4.Block(alts) => alts.FlatMap((a) => b.firstCalls(a.Elements))
+        case g4.Repeat(inner, _) => b.firstCalls(ArrayOf(inner))
+        case _ => EmptyArray[int]()
+    })
+
+// walkStarts are the alternatives in e that a walk starts at: those of every
+// block ANTLR's network has for e.
+func walkStarts(e g4.Element) Array[Array[g4.Element]] = e match {
+    case g4.Labeled(_, _, inner) => walkStarts(inner)
+    case g4.Block(alts) if isANTLRSet(alts) => EmptyArray[Array[g4.Element]]()
+    case g4.Block(Array(only)) => only.Elements.FlatMap(walkStarts)
+    case g4.Block(alts) => alts.Map(_.Elements).AppendAll(alts.FlatMap((a) => a.Elements.FlatMap(walkStarts)))
+    case g4.Repeat(inner, _) => inner match {
+        case g4.Block(alts) if alts.Size() > 1 && !isANTLRSet(alts) => walkStarts(inner)
+        case _ => ArrayOf(ArrayOf(inner)).AppendAll(walkStarts(inner))
+    }
+    case _ => EmptyArray[Array[g4.Element]]()
+}
 
 // isPassable says whether some path through parser element e calls no rule.
 func isPassable(e g4.Element) bool = e match {

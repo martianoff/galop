@@ -158,7 +158,9 @@ func (b Ptr[builder]) recRule(index int, r g4.Rule, rw Rewrite) RuleIR {
     // ANTLR's code sets no state at an action.
     b.take(1)
     val action = if (keepAction) Some(b.state(index, BasicState())) else None[int]()
-    val alts = rw.Primary.Map((a) => b.recAlt(index, a, false, rw.Primary.Size() > 1))
+    val body = b.ruleSpot(index)
+    val at = if (rw.Primary.Size() > 1) body.inBlock() else body
+    val alts = rw.Primary.ZipWithIndex().Map((ai) => b.recAlt(index, ai.V1, false, at, ai.V2 == 0))
     val first = action match {
         case Some(s) => {
             val head = alts.Head()
@@ -168,7 +170,7 @@ func (b Ptr[builder]) recRule(index int, r g4.Rule, rw Rewrite) RuleIR {
         case None() => alts
     }
     val primary = b.recBlock(index, first, s"${r.Name} : ${recText(rw.Primary)}")
-    val loop = b.recLoop(index, rw.Ops, s"(${recText(rw.Ops)})")
+    val loop = b.recLoop(index, rw.Ops, s"(${recText(rw.Ops)})", body.element(b.bodies(index), 1))
     b.eps(start, primary.Frag.Entry)
     b.eps(primary.Frag.Exit, loop.Frag.Entry)
     b.eps(loop.Frag.Exit, stop)
@@ -185,10 +187,10 @@ func recText(alts Array[RecAlt]) string =
 // starts with its precedence predicate and a new recursion context; a
 // labeled primary one replaces the rule's context with its label's. The
 // call the rewrite gives a precedence (Next) is the alternative's last
-// element before any trailing actions and predicates. dropTail says ANTLR
-// drops the right state of its last element (see antlrSize): the
-// alternative is one of a block of several, or of the loop.
-func (b Ptr[builder]) recAlt(rule int, a RecAlt, op bool, dropTail bool) Piece {
+// element before any trailing actions and predicates. at is where the
+// alternative stands (see spot): in a block, when it is one of several or one
+// of the loop's. first says it is the first primary alternative.
+func (b Ptr[builder]) recAlt(rule int, a RecAlt, op bool, at spot, first bool = false) Piece {
     b.outerAlt = a.Index
     val entry = b.state(rule, BasicState())
     val context = if (op) Some[Step](RecursionStart(a.Label, a.Left)) else a.Label.Map((l) => ReplaceContext(l))
@@ -200,13 +202,20 @@ func (b Ptr[builder]) recAlt(rule int, a RecAlt, op bool, dropTail bool) Piece {
         b.edge(entry, PrecedencePredicate(after, rule, a.Precedence))
         (after, ArrayOf[Step](CheckPrecedence(a.Precedence), RecursionStart(a.Label, a.Left)))
     } else (entry, context.Map((c) => ArrayOf(c)).GetOrElse(EmptyArray[Step]()))
+    // An empty alternative has a state of its own, but for the first, which
+    // the rewrite starts with an action.
+    if !op && !first && a.Elements.IsEmpty() {
+        b.number(entry, b.take(1))
+    }
+    // The rewrite's predicate or action comes right before the elements.
+    val spotted = at.Copy(After = op || first)
     val trailing = a.Elements.Reverse().TakeWhile(isEpsilonElement).Size()
     val withPrecedence = a.Next.Map((_) => a.Elements.Size() - 1 - trailing)
     val (exit, steps) = a.Elements.ZipWithIndex().FoldLeft(lead, (acc, ei) => {
-        val drop = dropsRight(a.Elements, ei.V2, dropTail)
+        val here = spotted.element(a.Elements, ei.V2)
         val p = (withPrecedence, a.Next) match {
-            case (Some(i), Some(next)) if i == ei.V2 => b.recCall(rule, ei.V1, next, drop)
-            case _ => b.element(rule, ei.V1, None[LabelRef](), drop)
+            case (Some(i), Some(next)) if i == ei.V2 => b.recCall(rule, ei.V1, next, here)
+            case _ => b.element(rule, ei.V1, None[LabelRef](), here)
         }
         b.eps(acc.V1, p.Frag.Entry)
         (p.Frag.Exit, acc.V2.AppendAll(p.Steps))
@@ -215,13 +224,13 @@ func (b Ptr[builder]) recAlt(rule int, a RecAlt, op bool, dropTail bool) Piece {
 }
 
 // recCall compiles e, a call of the rule, passing precedence.
-func (b Ptr[builder]) recCall(rule int, e g4.Element, precedence int, drop bool) Piece {
+func (b Ptr[builder]) recCall(rule int, e g4.Element, precedence int, at spot) Piece {
     b.current = Some(e)
-    b.dropRight = drop
+    b.dropRight = at.dropsRight(e)
     e match {
         case g4.Labeled(name, appendTo, g4.RuleRef(callee)) => b.ruleCall(rule, callee, Some(LabelRef(name, appendTo)), precedence)
         case g4.RuleRef(callee) => b.ruleCall(rule, callee, None[LabelRef](), precedence)
-        case _ => b.element(rule, e, None[LabelRef](), drop)
+        case _ => b.element(rule, e, None[LabelRef](), at)
     }
 }
 
@@ -243,10 +252,10 @@ func (b Ptr[builder]) recBlock(rule int, pieces Array[Piece], text string) Piece
 }
 
 // recLoop compiles the rewritten rule's greedy star loop over its op
-// alternatives, text being their block's.
-func (b Ptr[builder]) recLoop(rule int, ops Array[RecAlt], text string) Piece {
+// alternatives, text being their block's. at is where the loop stands (see spot).
+func (b Ptr[builder]) recLoop(rule int, ops Array[RecAlt], text string, at spot) Piece {
     val entry = b.state(rule, StarLoopEntryState())
-    val body = b.recBlock(rule, ops.Map((a) => b.recAlt(rule, a, true, true)), text)
+    val body = b.recBlock(rule, ops.Map((a) => b.recAlt(rule, a, true, at.inBlock())), text)
     val loopBack = b.state(rule, StarLoopBackState())
     val end = b.state(rule, LoopEndState())
     // A loop block of one alternative has a start and end in ANTLR's network.

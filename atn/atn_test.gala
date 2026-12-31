@@ -564,7 +564,15 @@ func TestCombinedGrammarWithLexerAndVocabulary(t T) T = RunCases[string, string]
 func TestANTLRStateNumbers(t T) T {
     val src = "grammar N;\ns : A b? (C | D) (b | A c)* E+ EOF ;\nb : A | B ;\nc : b C | ;\ne : e '*' e | '-' e | A ;\n" +
         "A : 'a' ; B : 'b' ; C : 'c' ; D : 'd' ; E : 'e' ;\n"
-    val net = compiled(t, src).Parser.Get()
+    val (steps, decisions) = antlrNumbers(compiled(t, src).Parser.Get())
+    val t1 = Eq(t, steps, ArrayOf("b:28", "c:30", "c:31", "e:37", "e:38", "e:39", "e:42", "e:43", "e:44",
+        "s:12", "s:13", "s:14", "s:15", "s:21", "s:26", "s:8", "s:9").Sorted())
+    Eq(t1, decisions, ArrayOf("s:10", "s:16", "s:18", "s:24", "c:34", "e:40", "e:47").Sorted())
+}
+
+// antlrNumbers are ANTLR's state numbers of net's matches, rule calls and
+// precedence predicates, and of its decisions, each as rule:number, sorted.
+func antlrNumbers(net ATN) Tuple[Array[string], Array[string]] {
     val named = (s State) => s"${net.RuleNames.Get(s.Rule)}:${net.ANTLRStates.Get(s.Id)}"
     val steps = net.States.FlatMap((s) => s.Out.Collect({
         case RuleCall(_, _, _) => named(s)
@@ -572,10 +580,24 @@ func TestANTLRStateNumbers(t T) T {
         case SetMatch(_, _) => named(s)
         case PrecedencePredicate(_, _, _) => named(s)
     }).Take(1))
-    val t1 = Eq(t, steps.Sorted(), ArrayOf("b:28", "c:30", "c:31", "e:37", "e:38", "e:39", "e:42", "e:43", "e:44",
-        "s:12", "s:13", "s:14", "s:15", "s:21", "s:26", "s:8", "s:9").Sorted())
-    val decisions = net.Decisions.Map((d) => named(net.State(d.State)))
-    Eq(t1, decisions.Sorted(), ArrayOf("s:10", "s:16", "s:18", "s:24", "c:34", "e:40", "e:47").Sorted())
+    (steps.Sorted(), net.Decisions.Map((d) => named(net.State(d.State))).Sorted())
+}
+
+// TestANTLRStateNumbersOfEmptyAlternatives checks ANTLRStates against ANTLR
+// 4.13.1's ATN where the tool counts an empty alternative's states in other
+// ways: `()` at the end of a block in a block, and of a rule that a later
+// rule's block starts with, which loses both its states, and an empty primary
+// alternative that is not the first, which keeps one (Empties.g4 in
+// differential/convert).
+func TestANTLRStateNumbersOfEmptyAlternatives(t T) T {
+    val src = "grammar N;\nnested : ( ( A () | B ) | C D ) E ;\nfirst : D | E () ;\nsum : A C* | | sum PLUS sum ;\n" +
+        "call : ( first | B ) nested | C sum ;\nprog : ( call SEMI )* EOF ;\n" +
+        "A : 'a' ; B : 'b' ; C : 'c' ; D : 'd' ; E : 'e' ; PLUS : '+' ; SEMI : ';' ;\n"
+    val (steps, decisions) = antlrNumbers(compiled(t, src).Parser.Get())
+    val t1 = Eq(t, steps, ArrayOf("nested:10", "nested:11", "nested:14", "nested:15", "nested:18", "first:20", "first:21",
+        "sum:25", "sum:26", "sum:35", "sum:36", "sum:37", "call:43", "call:44", "call:47", "call:48", "call:49",
+        "prog:52", "prog:53", "prog:60").Sorted())
+    Eq(t1, decisions, ArrayOf("nested:12", "nested:16", "first:22", "sum:29", "sum:33", "sum:40", "call:45", "call:50", "prog:57").Sorted())
 }
 
 // TestRuleOfSingleTokensIsOneSet checks which parser rules are one set match
