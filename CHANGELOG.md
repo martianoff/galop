@@ -19,6 +19,14 @@ lists every merged pull request.
   settled it, with the same trees and errors. No grammar galop is tested
   with reaches the bound but two written for it, and the parsers of the
   others are unchanged.
+- **Fixed:** in a grammar with code in its parser rules, both flavors of the
+  Go parser report a lexer error where ANTLR does when a predicate or an
+  action reads tokens (`LT`, `LA`, `GetTextFromInterval`,
+  `GetHiddenTokensToRight`) further ahead than the parse: before the syntax
+  errors reported later. The native flavor's `ParseError.Read`, which
+  `<Grammar>MergeErrors` orders by, counts those tokens; the antlr flavor's
+  token stream reports the errors as the code reads past them. The
+  Python, TypeScript, Java and Rust parsers did already.
 
 ## 1.0.2
 

@@ -1733,7 +1733,13 @@ read): the trace, the contexts' tree and the native tree, the return value
 and every syntax error, on valid programs and 3,000 (Attrs) and 5,000
 (Preds) mutants, and `Parse<Rule>`'s first error with the trace up to it.
 `differential/lexcode` does the same on a grammar with code in its lexer
-and parser rules. The performance gate's `attrs` input times it against
+and parser rules. Tokens the code reads count as read by the parse (`peek`),
+as ANTLR's stream lexes them then, which decides where a lexer error comes
+among the parser's: `differential/codereads` checks the order on a grammar
+whose code looks ahead of the parse. In the antlr flavor the code reads
+ANTLR's own stream, so while the walk runs with a lexer error held back, the stream is cut to
+its first token and lexes on as it is read (see [Where the antlr flavors leave
+the token stream](#where-the-antlr-flavors-leave-the-token-stream)). The performance gate's `attrs` input times it against
 ANTLR's generated parser: on 40 Attrs programs of 200 statements, whose
 actions format strings on every statement, lexing and parsing take about
 15% less time than ANTLR's (see [FUZZ_AND_PERF.md](FUZZ_AND_PERF.md)).

@@ -78,6 +78,12 @@ func (p *PARSER) recoverParse(rule int, ll bool) (antlr.ParserRuleContext, int) 
 			r.lastIndex = 0
 		}
 	}
+	// The grammar's code reads the token stream. With an error of the lexer
+	// held back, the stream lexes on as it is read, and reports it then.
+	lexesOn := PFXHasCode && (p.lex.next < len(p.lex.held) || p.lex.failure != nil)
+	if lexesOn {
+		p.lexLater(0)
+	}
 	r.parse(rule)
 	if p.recovering = r.recovering; p.recovering {
 		p.lastIndex, p.lastStates = -1, r.lastStates
@@ -89,7 +95,12 @@ func (p *PARSER) recoverParse(rule int, ll bool) (antlr.ParserRuleContext, int) 
 	e.release()
 	p.flushLexErrors(r.read())
 	p.input.Seek(p.toks[p.pos].GetTokenIndex())
-	p.lexLater(r.read())
+	if cts, ok := p.input.(*antlr.CommonTokenStream); ok && lexesOn {
+		// The stream may hold more, where the code read it.
+		cts.Sync(p.toks[r.read()].GetTokenIndex())
+	} else {
+		p.lexLater(r.read())
+	}
 	p.SetParserRuleContext(nil)
 	p.SetState(-1)
 	return r.root, r.errors
@@ -390,6 +401,9 @@ func (r *PFXRecovery) syncParser() {
 	p.state = r.state
 	p.SetState(int(PFXANTLRStateOf(r.state)))
 	p.SetParserRuleContext(r.top())
+	if PFXHasCode {
+		p.flushLexErrors(r.read())
+	}
 	p.input.Seek(p.toks[p.pos].GetTokenIndex())
 }
 
