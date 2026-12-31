@@ -180,6 +180,26 @@ runtime prediction and the speed ratios from regressing (see
   `TokensStart` with one alternative per token rule, `RuleTokenType` per rule.
   Lexer commands sit on `LexerActions` transitions at the end of an alternative.
 
+### Rules of single tokens
+
+ANTLR's tool makes a parser block of two or more alternatives, each one token
+or literal without a label, into one set transition (its
+`BlockSetTransformer`), and the same with a rule's alternatives if the first
+is not labeled (`# name`). `altsRule` in `atn/build.gala` does as the tool
+does: the rule becomes one alternative that holds the block, so it has one set
+match and no decision. A token listed twice, `EOF`, a `tokens {}` name and an
+`<assoc>` option do not prevent it; an action, a predicate, a label, a
+wildcard, a `~` set, parentheses, an empty or longer alternative and left
+recursion do (`TestRuleOfSingleTokensIsOneSet` lists them, checked against ANTLR
+4.13.1's ATN). For every grammar in `testdata/grammars` galop then has as many
+parser decisions as ANTLR.
+
+It matters most for a rule that lists the keywords usable as names. Through
+1.0.1 galop kept an alternative per token there, and every configuration set
+that could start a name held a configuration for each: on a MySQL grammar about
+1,500 a set where ANTLR's hold 157. `RuleSets.g4` checks such rules' trees,
+errors and recovery against ANTLR in every target.
+
 ### ANTLR's state numbers
 
 The antlr flavor hands ANTLR's state numbers to whoever reads them: a
@@ -1159,8 +1179,7 @@ end with EOF meets this on ordinary input: prediction that reads to the end of
 the input finds nothing after the rule and falls back (37 of Milvus's 1,613
 filter expressions). It walks the ATN with
 the call stack. It makes each decision with a one-token switch where ANTLR's
-code generator would, and with the runtime predictor elsewhere. For rule-level
-token alternatives it does the one set match ANTLR's tool turns them into.
+code generator would, and with the runtime predictor elsewhere.
 Where the predictor fails, the replay finds where SLL prediction ran out, and
 which alternatives had left the decision's rule, with a small SLL simulation
 on its own context pool. As in ANTLR, "has left the rule" is a flag on a
