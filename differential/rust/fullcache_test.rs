@@ -44,7 +44,8 @@ const LIMIT: isize = 4 << 20;
 
 // program is the i-th program: a type whose fields, one per binary digit of
 // i, take arguments where the digit is 1, so no two programs have the same
-// tokens.
+// tokens. The ')' after it is left unread, so the parse runs in LL mode (see
+// the grammar).
 fn program(i: u32) -> String {
     let mut s = String::from("type t {");
     let mut n = i;
@@ -55,7 +56,7 @@ fn program(i: u32) -> String {
         }
         n >>= 1;
     }
-    s.push_str(" }");
+    s.push_str(" } )");
     s
 }
 
@@ -73,7 +74,7 @@ const BOXES: usize = 60;
 fn shape(i: usize) -> String {
     let (open, close) = (" < A 1".repeat(BOXES), " >".repeat(BOXES));
     let (enter, leave) = ("[ ".repeat(i), " ]".repeat(i));
-    format!("{enter}shape s{open}{close}{leave} shape e")
+    format!("{enter}shape s{open}{close}{leave} shape e )")
 }
 
 // The counts are the process's, so one test runs both checks in turn.

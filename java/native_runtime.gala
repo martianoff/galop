@@ -857,7 +857,7 @@ val parseTemplate = `
     _checkTokens(ts);
     _Parser p;
     try {
-      p = _firstPass(ts, rule);
+      p = _firstPass(ts, rule, false);
     } catch (_Stop e) {
       throw _syntaxError(ts, rule);
     }
@@ -919,14 +919,10 @@ val recoveredTemplate = `
 val parseWithRecoveryTemplate = `
   private static <T extends Node> Recovered<T> _parseWithRecovery(@LEXER@.Tokens ts, int rule, Class<T> c) {
     _checkTokens(ts);
-    _Parser p = new _Parser(ts);
-    // Where the SLL pass fails, recovery parses as the LL pass would until
-    // the first error, so it runs in the LL pass's place.
-    p.sll = _SLL_FIRST[rule] != 0;
+    _Parser p;
     try {
-      p.root = _runRule(p, rule);
+      p = _firstPass(ts, rule, true);
     } catch (_Stop e) {
-      p._release();
       _Recovery r = new _Recovery(ts);
       int root = r.recover(rule);
       Tree tree = r.tree();
@@ -956,20 +952,34 @@ val parseWithRecoveryTemplate = `
 // parsers call.
 val firstPassTemplate = `
   // _firstPass parses tokens as rule: an SLL first pass where _SLL_FIRST
-  // allows it (see _Predictor), then, if that fails, in LL mode. It returns
-  // the parser, its root in root, whose buffers the caller releases; it
-  // throws _STOP where LL fails.
-  private static _Parser _firstPass(@LEXER@.Tokens tokens, int rule@FUSEPARAM@) {
+  // allows it (see _Predictor), then, if that does not settle the parse, in
+  // LL mode. It returns the parser, its root in root, whose buffers the caller
+  // releases; it throws _STOP where the parse fails. With recovers set, the
+  // caller recovers from the syntax error a failed SLL pass may have met,
+  // which parses as the LL pass would until the first error, so it runs in
+  // the LL pass's place.
+  //
+  // An SLL pass that met no conflict made LL's choices alone, and one that
+  // parsed the whole input has built the LL tree. One that stopped before EOF
+  // after a conflict may not have: see docs/DESIGN.md, "Entry rules that do
+  // not end with EOF".
+  private static _Parser _firstPass(@LEXER@.Tokens tokens, int rule, boolean recovers@FUSEPARAM@) {
     _Parser p = new _Parser(tokens);@FUSESET@
     if (_SLL_FIRST[rule] != 0) {
       p.sll = true;
       try {
         p.root = _runRule(p, rule);
-        return p;
+        if (!p.conflict || p._la(1) == EOF) {
+          return p;
+        }
+        p._release();
       } catch (_Stop e) {
         p._release();
-        p = new _Parser(tokens);@FUSESET@
+        if (recovers || !p.conflict) {
+          throw e;
+        }
       }
+      p = new _Parser(tokens);@FUSESET@
     }
     try {
       p.root = _runRule(p, rule);

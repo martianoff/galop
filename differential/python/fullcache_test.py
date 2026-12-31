@@ -35,7 +35,9 @@ LIMIT = 4 << 20
 
 def program(i):
     """The i-th program: a type whose fields, one per binary digit of i, take
-    arguments where the digit is 1, so no two programs have the same tokens."""
+    arguments where the digit is 1, so no two programs have the same tokens.
+    The ')' after it is left unread, so the parse runs in LL mode (see the
+    grammar)."""
     out = ["type t {"]
     n = i
     while n:
@@ -43,7 +45,7 @@ def program(i):
         if n & 1:
             out.append(" (a : 1)")
         n >>= 1
-    out.append(" }")
+    out.append(" } )")
     return "".join(out)
 
 
@@ -55,7 +57,7 @@ BOXES = 60
 
 def shape(i):
     """A shape with BOXES boxes, one in the other, in i groups."""
-    return "[ " * i + "shape s" + " < A 1" * BOXES + " >" * BOXES + " ]" * i + " shape e"
+    return "[ " * i + "shape s" + " < A 1" * BOXES + " >" * BOXES + " ]" * i + " shape e )"
 
 
 def native(text):

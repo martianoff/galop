@@ -382,7 +382,7 @@ class _Parser(_Predictor):
     calls being parsed, for full-context prediction."""
 
     __slots__ = ("ts", "types", "pos", "kids", "labs", "rule", "alt", "start", "stop",
-                 "node_kids", "node_label", "token_labels", "stack", "peek", "dfas", "sll", "root"@CALLSLOT@)
+                 "node_kids", "node_label", "token_labels", "stack", "peek", "dfas", "sll", "conflict", "root"@CALLSLOT@)
 
     def __init__(self, ts):
         self.ts = ts
@@ -402,6 +402,7 @@ class _Parser(_Predictor):
         self.peek = 0
         self.dfas = _DFAS
         self.sll = False
+        self.conflict = False
         self.root = -1@CALLINIT@
 
     def _la(self, i):
@@ -510,16 +511,24 @@ val firstPassTemplate = `
 
 def _first_pass(tokens, rule):
     """Parses tokens as rule: an SLL first pass where _SLL_FIRST allows it (see
-    _Predictor), then, if that fails, in LL mode. Returns the parser, its root
-    in root; raises _Stop where LL fails."""
+    _Predictor), then, if that does not settle the parse, in LL mode. Returns
+    the parser, its root in root; raises _Stop where the parse fails.
+
+    An SLL pass that met no conflict made LL's choices alone, and one that
+    parsed the whole input has built the LL tree. One that stopped before EOF
+    after a conflict may not have: see docs/DESIGN.md, "Entry rules that do not
+    end with EOF"."""
     p = _Parser(tokens)
     if _SLL_FIRST[rule]:
         p.sll = True
         try:
             p.root = _RULE_FUNCS[rule](p)
-            return p
+            if not p.conflict or p._la(1) == EOF:
+                return p
         except _Stop:
-            p = _Parser(tokens)
+            if not p.conflict:
+                raise
+        p = _Parser(tokens)
     p.root = _RULE_FUNCS[rule](p)
     return p
 `

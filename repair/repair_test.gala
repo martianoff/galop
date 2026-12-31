@@ -57,10 +57,32 @@ func sllFirst(src string) bool {
 func TestSLLFirst(t T) T = RunCases(t, (sub, src, want) => Eq(sub, sllFirst(src), want),
     Case[string, bool](Name = "a repairable entry", Input = "grammar F;\ns : e EOF ;\ne : '(' e ')' | X ;\nX : 'x' ;\n", Expected = true),
     Case[string, bool](Name = "left recursion", Input = "grammar F;\ns : e EOF ;\ne : e '+' e | X ;\nX : 'x' ;\n", Expected = true),
-    Case[string, bool](Name = "no EOF", Input = "grammar F;\ns : e ;\ne : e '+' e | X ;\nX : 'x' ;\n", Expected = false),
+    Case[string, bool](Name = "no EOF", Input = "grammar F;\ns : e ;\ne : e '+' e | X ;\nX : 'x' ;\n", Expected = true),
+    Case[string, bool](Name = "no EOF, an entry that calls itself", Input = "grammar F;\ns : '(' s ')' | X ;\nX : 'x' ;\n", Expected = false),
+    Case[string, bool](Name = "no EOF, an entry called again", Input = "grammar F;\ns : e ;\ne : '(' f ')' | X ;\nf : s X ;\nX : 'x' ;\n", Expected = false),
+    // ANTLR rewrites left recursion into a loop, which leaves only the calls
+    // of s after an operator.
+    Case[string, bool](Name = "no EOF, an entry with a suffix operator", Input = "grammar F;\ns : s X | X ;\nX : 'x' ;\n", Expected = true),
+    Case[string, bool](Name = "no EOF, an entry with a binary operator", Input = "grammar F;\ns : s '+' s | X ;\nX : 'x' ;\n", Expected = false),
     Case[string, bool](Name = "an entry called again", Input = "grammar F;\ns : e EOF ;\ne : '(' s ')' | X ;\nX : 'x' ;\n", Expected = false),
     Case[string, bool](Name = "an action", Input = "grammar F;\ns : e EOF ;\ne : e '+' e | X {} ;\nX : 'x' ;\n", Expected = false),
     Case[string, bool](Name = "a predicate", Input = "grammar F;\ns : {true}? X EOF ;\nX : 'x' ;\n", Expected = false),
+)
+
+// selfCalling names the rules of src that call themselves, in order.
+func selfCalling(src string) string {
+    val (g, c) = grammartest.Compile(src)
+    val plan = PlanFor(g, c)
+    c.Rules.Filter((r) => plan.SelfCalling.Contains(r.Index)).Map(_.Name).MkString(" ")
+}
+
+func TestSelfCalling(t T) T = RunCases(t, (sub, src, want) => Eq(sub, selfCalling(src), want),
+    Case[string, string](Name = "none", Input = "grammar C;\ns : a b ;\na : b X ;\nb : X ;\nX : 'x' ;\n", Expected = ""),
+    Case[string, string](Name = "directly", Input = "grammar C;\ns : a ;\na : X a | X ;\nX : 'x' ;\n", Expected = "a"),
+    Case[string, string](Name = "through others", Input = "grammar C;\ns : a ;\na : X b ;\nb : X c | X ;\nc : X a ;\nX : 'x' ;\n", Expected = "a b c"),
+    Case[string, string](Name = "two cycles that share a rule", Input = "grammar C;\ns : a d ;\na : X b | X c | X ;\nb : X a ;\nc : X a ;\nd : X a ;\nX : 'x' ;\n", Expected = "a b c"),
+    Case[string, string](Name = "between two cycles", Input = "grammar C;\ns : a ;\na : X a | b ;\nb : X c ;\nc : X c | X ;\nX : 'x' ;\n", Expected = "a c"),
+    Case[string, string](Name = "a cycle back to an early rule", Input = "grammar C;\ns : a ;\na : X b c ;\nb : X ;\nc : X d ;\nd : X b | X s | X ;\nX : 'x' ;\n", Expected = "s a c d"),
 )
 
 func bracketsOff(src string) string {

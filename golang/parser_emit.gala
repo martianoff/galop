@@ -179,7 +179,7 @@ func predictorFields(e env) string =
 // when the search finds no parse, the first pass runs again without guessing,
 // and what follows is exactly what follows a first pass without the search.
 func retryCode(e env, root string) string =
-    if (e.adaptive) s"\n\tif err != nil && p.first && p.gs.guessed() {\n\t\tr, ok := ${searchCall(e)}\n\t\tp.first = false\n\t\tif ok {\n\t\t\t$root, err = r, nil\n\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}${itemsOff(e)}\n\tp.first = false\n\tif err != nil {\n\t\tgrouped := p.group\n\t\tp.group = false\n\t\tif grouped && p.rp.seen == 0 {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t\tif err != nil {\n\t\t\t$root, err = p.llParse(rule, repair, err)\n\t\t}\n\t}" else ""
+    if (e.adaptive) s"\n\tif err != nil && p.first && p.gs.guessed() {\n\t\tr, ok := ${searchCall(e)}\n\t\tp.first = false\n\t\tif ok {\n\t\t\t$root, err = r, nil\n\t\t} else {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t}${itemsOff(e)}\n\tp.first = false\n\tif err != nil {\n\t\tgrouped := p.group\n\t\tp.group = false\n\t\tif grouped && p.rp.seen == 0 {\n\t\t\t$root, err = p.attempt(rule)\n\t\t}\n\t\tif err != nil {\n\t\t\t$root, err = p.llParse(rule, repair, err)\n\t\t}\n\t}${prefixCheck(root)}" else ""
 
 // itemsOff ends going item by item (see itemSource) after the first pass and
 // its search, in a parser that goes item by item.
@@ -1091,12 +1091,13 @@ func groupsOn(e env) string =
         s"\n\tp.group = repair\n\tif p.group {\n\t\tvar balanced bool\n\t\tp.pairs, balanced = ${e.pfx}BracketMatch(p.types, p.pairs)\n\t\tp.first = p.first && balanced\n\t}"
     else "")
 
-// llFirst runs a parse in LL mode from its first pass when its entry rule
-// does not end with EOF. An SLL pass that succeeds has ANTLR's LL tree only
-// when it had to read the whole input (see llParse): a rule that can stop
-// early may succeed with the lowest alternative of an SLL conflict, where
-// ANTLR's full-context prediction drops an alternative that ended the entry
-// rule once another one ends it further on.
+// llFirst runs a parse in LL mode from its first pass where an SLL pass could
+// not settle it: when its entry rule does not end with EOF and either can be
+// called again from inside itself or the grammar runs code (see
+// repair.Plan.SLLFirst). Any other parse starts with an SLL pass. One that
+// succeeds has ANTLR's LL tree when it read the whole input (see llParse) or
+// met no SLL conflict; another entry than one that ends with EOF may succeed
+// without either, and parses again in LL mode (see prefixCheck).
 //
 // The rule holds in a grammar with semantic predicates too: the first pass
 // evaluates a predicate where ANTLR's prediction does, with the same
@@ -1104,7 +1105,15 @@ func groupsOn(e env) string =
 // predicates hold. The rule functions run no other code (the native flavor
 // runs no action in such a grammar, and the antlr flavor parses one with
 // code by its walk: see codeParse).
-func llFirst(e env) string = s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]"
+func llFirst(e env) string = s"\n\tp.ll = ${e.pfx}RuleLLFirst[${e.pfx}StateRule[start]]"
+
+// prefixCheck parses again in LL mode, with its result in variable root, when
+// the parse stopped before EOF in an SLL pass that met a conflict: the lowest
+// alternative of the conflict may have ended the entry rule early, where
+// ANTLR's full-context prediction drops an alternative that ended it once
+// another one ends it further on.
+func prefixCheck(root string) string =
+    s"\n\tif err == nil && !p.ll && p.rp.seen > 0 && p.la(1) != -1 {\n\t\tp.ll = true\n\t\t$root, err = p.attempt(rule)\n\t}"
 
 // resetPass clears what one pass of a parse leaves behind (see attempt): the
 // call stack, the conflict count and the guess points met; and it counts the

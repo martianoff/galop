@@ -15,13 +15,14 @@ const LIMIT = 4 << 20;
 
 // program is the i-th program: a type whose fields, one per binary digit of
 // i, take arguments where the digit is 1, so no two programs have the same
-// tokens.
+// tokens. The ')' after it is left unread, so the parse runs in LL mode (see
+// the grammar).
 function program(i: number): string {
   let s = "type t {";
   for (let n = i; n > 0; n >>= 1) {
     s += " f : g" + (n & 1 ? " (a : 1)" : "");
   }
-  return s + " }";
+  return s + " } )";
 }
 
 // Node.js runs the test without --expose-gc; v8 turns it on, and a new
@@ -60,7 +61,7 @@ const GROUPS = 100;
 const BOXES = 60;
 
 function shape(i: number): string {
-  return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e";
+  return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e )";
 }
 
 let states = 0;
