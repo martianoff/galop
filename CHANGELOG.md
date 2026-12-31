@@ -53,6 +53,11 @@ lists every merged pull request.
   way, since 0.1.0. It no longer does, so a parser generated again is right with
   every Go release. Until then, build with Go 1.24.8, 1.25.2 or newer. Few
   grammars have such lookahead, and the parsers of the others are unchanged.
+- **Fixed:** in both flavors of the Java parser, the message of a syntax error
+  could name the wrong expected tokens. It took a token deleted before a `+`
+  loop over several alternatives, as in `(ID ID? | B)+`, and another error in the
+  loop's first iteration: a `mismatched input` message then listed what an
+  earlier loop expected. The trees and the other messages were right.
 
 ## 1.0.2
 
