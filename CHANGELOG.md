@@ -31,8 +31,7 @@ lists every merged pull request.
   query with a few nested subqueries was enough on a large MySQL grammar. The
   cache now keeps a configuration in 12 to 24 bytes instead of several objects, holds
   2^21 of them, and when full goes on answering from what it has instead of
-  starting over at once. Inputs that together need more than that still parse
-  more slowly than with 1.0.0's unbounded cache. Parse results are unchanged.
+  starting over at once. Parse results are unchanged.
 - **Fixed:** the antlr flavor's Go parser reads its token stream when a
   rule's method is called, as ANTLR's does; `New<Grammar>GalopParser` used to
   read it to EOF. A lexer error listener attached after making the parser now
@@ -44,7 +43,6 @@ lists every merged pull request.
   first left the stream, as in ANTLR; it used to parse from the start again,
   which a call after a `Parse<Rule>` that failed still does. The Java, Python
   and TypeScript parsers already read nothing before a rule's method.
-  starting over at once. Parse results are unchanged.
 
 ## 1.0.1
 
