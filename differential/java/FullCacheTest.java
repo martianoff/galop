@@ -1,5 +1,8 @@
 package galopdiff;
 
+import java.lang.reflect.Field;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.function.IntConsumer;
 
 import org.antlr.v4.runtime.CharStreams;
@@ -10,7 +13,10 @@ import org.antlr.v4.runtime.CommonTokenStream;
  * galop's native and antlr-flavor Java parsers, each a block full-context
  * prediction reads to its end, and checks that the heap the process keeps
  * does not grow with them: the full-context cache keeps a state per set of
- * configurations, which the blocks share, not per token sequence read.
+ * configurations, which the blocks share, not per token sequence read. Then it
+ * parses the programs of the grammar's shape, a large working set, again and
+ * again, and checks that the cache settles: it neither starts over nor
+ * computes a state once it has seen them.
  */
 public final class FullCacheTest {
     // WARM programs fill the caches; MORE programs after them may grow the
@@ -26,7 +32,70 @@ public final class FullCacheTest {
         check("native", i -> galopgen.FullCacheParser.parseDocument(program(i)));
         check("antlr flavor", i -> new antlrflavor.FullCacheGalopParser(new CommonTokenStream(
                 new antlrflavor.FullCacheGalopLexer(CharStreams.fromString(program(i))))).document());
+        settles("native", galopgen.FullCacheParser.class,
+                i -> galopgen.FullCacheParser.parseDocument(shape(i)));
+        settles("antlr flavor", antlrflavor.FullCacheGalopParser.class,
+                i -> new antlrflavor.FullCacheGalopParser(new CommonTokenStream(
+                        new antlrflavor.FullCacheGalopLexer(CharStreams.fromString(shape(i))))).document());
         System.out.println("FullCacheTest: ok");
+    }
+
+    // GROUPS call stacks times BOXES depths of boxes are the shapes' working
+    // set: over 2^19 configurations, the bound galop 1.0.1's cache had.
+    private static final int GROUPS = 100;
+    private static final int BOXES = 60;
+
+    /** shape is a shape with BOXES boxes, one in the other, in i groups. */
+    static String shape(int i) {
+        return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e";
+    }
+
+    /** cached is the value of the parser's private static field name. */
+    private static Object cached(Class<?> parser, String name) {
+        try {
+            Field f = parser.getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * settles parses the shapes three times: a call stack's automaton is
+     * built the second time it is predicted. A fourth pass must find every
+     * state it needs, so the cache then holds the very states it held before.
+     */
+    private static void settles(String flavor, Class<?> parser, IntConsumer parse) {
+        Map<Object, Object> before = null;
+        for (int pass = 1; pass <= 4; pass++) {
+            if (pass == 4) {
+                before = new IdentityHashMap<>();
+                for (Object st : ((Map<?, ?>) cached(parser, "_FULL_STATES")).values()) {
+                    before.put(st, st);
+                }
+            }
+            for (int i = 1; i <= GROUPS; i++) {
+                parse.accept(i);
+            }
+        }
+        int configs = (Integer) cached(parser, "_fullConfigs");
+        int added = 0;
+        Map<?, ?> after = (Map<?, ?>) cached(parser, "_FULL_STATES");
+        for (Object st : after.values()) {
+            if (!before.containsKey(st)) {
+                added++;
+            }
+        }
+        System.out.println(flavor + ": the shapes keep " + after.size() + " full-context states with " + configs
+                + " configurations");
+        if (added != 0 || after.size() != before.size()) {
+            throw new AssertionError(flavor + ": a fourth pass over the shapes computed " + added
+                    + " full-context states again and left " + after.size() + " of " + before.size());
+        }
+        if (configs <= 1 << 19) {
+            throw new AssertionError(flavor + ": the shapes keep " + configs + " configurations, want over 2^19");
+        }
     }
 
     /**

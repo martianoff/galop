@@ -818,7 +818,7 @@ class _DFA {
   readonly states = new Map<string, _DFAState>();
 
   state(configs: _Configs): _DFAState {
-    const key = _configsKey(configs.items, -1);
+    const key = _configsKey(configs.items);
     let st = this.states.get(key);
     if (st === undefined) {
       st = new _DFAState(configs);
@@ -841,26 +841,54 @@ class _DFA {
 
 const _DFAS: _DFA[] = Array.from(_DEC_STATE, () => new _DFA());
 
-// _configsKey is the key of a set of configurations, items: theirs, sorted.
-// With d a decision (not -1), it is the key of a state of d's full-context
-// automata, and holds d and how far each configuration reached into the
-// outer context too, which full-context prediction reads.
-function _configsKey(items: _Config[], d: number): string {
-/*p*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + (d < 0 ? "" : "," + c.outer));
-/*P*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem + (d < 0 ? "" : "," + c.outer));
+// _configsKey is the key of a set of configurations in an SLL DFA: theirs,
+// sorted.
+function _configsKey(items: _Config[]): string {
+/*p*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0));
+/*P*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem);
   keys.sort();
-  return d < 0 ? keys.join(";") : d + ":" + keys.join(";");
+  return keys.join(";");
 }
 
-// _FullState is a state of full-context prediction: its configurations, and
-// by token type the next state, or the answer (an alternative; 0 where
-// prediction fails with no alternative to fall back on).
+// _fullKey is the key of a state of decision d's full-context automata: d,
+// then the state, alternative and context of each of its configurations (at
+// most one per state and alternative), sorted. That is all a full-context
+// configuration holds: only following a rule's end into the outer context
+// sets outer and sup, and full-context closure stops there instead (see
+// _closure).
+/*P*/// It evaluates semantic predicates at once, so sem is 0 as well.
+// So the key is the state's configurations too (see _FullState).
+function _fullKey(d: number, items: _Config[]): string {
+  const key = [d];
+  for (const c of items.slice().sort((x, y) => x.state - y.state || x.alt - y.alt)) {
+    key.push(c.state, c.alt, c.ctx);
+  }
+  return key.join(",");
+}
+
+// _FullState is a state of full-context prediction: its key, which holds its
+// configurations (see _fullKey), and by token type the next state, or the
+// answer (an alternative; 0 where prediction fails with no alternative to
+// fall back on). A state is kept for as long as the cache is, and its
+// configurations are read only to compute an edge, so they are some 15 bytes
+// each in the key rather than _Config objects with an index.
 class _FullState {
-  readonly configs: _Configs;
+  readonly key: string;
   readonly edges = new Map<number, _FullState | number>();
 
-  constructor(configs: _Configs) {
-    this.configs = configs;
+  constructor(key: string) {
+    this.key = key;
+  }
+
+  // configs is the state's configurations.
+  configs(): _Configs {
+    const out = new _Configs(true);
+    const k = this.key.split(",");
+    for (let i = 1; i < k.length; i += 3) {
+/*p*/      out.items.push(new _Config(+k[i], +k[i + 1], +k[i + 2], 0, false));
+/*P*/      out.items.push(new _Config(+k[i], +k[i + 1], +k[i + 2], 0, false, 0));
+    }
+    return out;
   }
 }
 
@@ -876,35 +904,49 @@ class _FullState {
 // tokens, goes on from that one's state, and the automata grow with the
 // configurations prediction meets, not with the token sequences it reads.
 // _FULL holds at most _FULL_MAX start states, and _FULL_STATES at most
-// _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations; the cache is
-// emptied when one is full (see _fullClear).
+// _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations. A full cache
+// takes no more states and goes on answering from those it has, until it no
+// longer pays: _fullCredit loses one for each state refused and gains one for
+// each prediction answered, up to _FULL_CREDIT, and where it runs out the
+// cache is emptied (see _fullClear). So inputs that need a little more than
+// the cache holds, parsed over and over, predict only that little uncached,
+// where emptying the cache would compute it all again each time, and inputs
+// that need other states get them.
 const _FULL = new Map<string, _FullState>();
 const _FULL_SEEN = new Set<string>();
 const _FULL_STATES = new Map<string, _FullState>();
 const _FULL_MAX = 4096;
 const _FULL_MAX_STATES = 1 << 15;
-const _FULL_MAX_CONFIGS = 1 << 19;
+const _FULL_MAX_CONFIGS = 1 << 21;
+const _FULL_CREDIT = 4096;
 // _fullConfigs counts the configurations of _FULL_STATES.
 let _fullConfigs = 0;
+let _fullCredit = _FULL_CREDIT;
 
 // _fullState is the state of decision d's full-context automata with
 // configurations configs: the one _FULL_STATES holds, or a new one, which it
-// adds. Where adding it would pass _FULL_MAX_STATES or _FULL_MAX_CONFIGS, it
-// empties the cache instead and returns null, and the prediction goes on
-// uncached.
+// adds. Where adding it would pass a bound of the cache, it refuses
+// instead, and the prediction goes on uncached.
 function _fullState(d: number, configs: _Configs): _FullState | null {
-  const k = _configsKey(configs.items, d);
+  const k = _fullKey(d, configs.items);
   let st = _FULL_STATES.get(k);
   if (st === undefined) {
     if (_FULL_STATES.size >= _FULL_MAX_STATES || _fullConfigs + configs.items.length > _FULL_MAX_CONFIGS) {
-      _fullClear();
-      return null;
+      return _fullRefuse();
     }
-    st = new _FullState(configs);
+    st = new _FullState(k);
     _FULL_STATES.set(k, st);
     _fullConfigs += configs.items.length;
   }
   return st;
+}
+
+// _fullRefuse counts a state the full cache refuses, null (see _FULL).
+function _fullRefuse(): null {
+  if (--_fullCredit <= 0) {
+    _fullClear();
+  }
+  return null;
 }
 
 // _fullClear empties the full-context cache: the automata, their states and
@@ -914,6 +956,7 @@ function _fullClear(): void {
   _FULL_SEEN.clear();
   _FULL_STATES.clear();
   _fullConfigs = 0;
+  _fullCredit = _FULL_CREDIT;
 }
 /*P*/// _FULL_PRED holds the keys whose start state collects a semantic predicate:
 /*P*/// what it holds depends on what the predicate evaluates to, so their
@@ -1118,9 +1161,6 @@ abstract class _Predictor {
         _FULL_SEEN.add(key);
         return this._predictFullStack(pr);
       }
-      if (_FULL.size >= _FULL_MAX) {
-        _fullClear();
-      }
 /*P*/      // With no evaluator, the start state notes the predicates it collects.
       const start = _start(pr, this._outerCtx(), true);
 /*P*/      if (pr.met) {
@@ -1130,7 +1170,7 @@ abstract class _Predictor {
 /*P*/        _FULL_PRED.add(key);
 /*P*/        return this._predictFullStack(pr);
 /*P*/      }
-      const st0 = _fullState(pr.decision, start);
+      const st0 = _FULL.size < _FULL_MAX ? _fullState(pr.decision, start) : _fullRefuse();
       if (st0 === null) {
         return this._predictFullFrom(pr, start, this.pos);
       }
@@ -1144,14 +1184,15 @@ abstract class _Predictor {
       const t = types[i];
       let nxt: _FullState | number | null | undefined = st.edges.get(t);
       if (nxt === undefined) {
-        const reach = _reach(pr, st.configs, t, true);
+        const configs = st.configs();
+        const reach = _reach(pr, configs, t, true);
         if (reach === null) {
-          nxt = _finishedEntryRule(st.configs.items);
+          nxt = _finishedEntryRule(configs.items);
         } else {
           const alt = _uniqueAlt(reach.items) || _singleViable(reach.items);
           nxt = alt !== 0 ? alt : _fullState(pr.decision, reach);
           if (nxt === null) {
-            return this._predictFullFrom(pr, st.configs, i);
+            return this._predictFullFrom(pr, configs, i);
           }
         }
         st.edges.set(t, nxt);
@@ -1160,6 +1201,9 @@ abstract class _Predictor {
         this.peek = i;
       }
       if (typeof nxt === "number") {
+        if (_fullCredit < _FULL_CREDIT) {
+          _fullCredit++;
+        }
         return nxt !== 0 ? nxt : this._deadEnd(pr.decision, i);
       }
       st = nxt;

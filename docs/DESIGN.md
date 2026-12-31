@@ -949,12 +949,36 @@ conflicts the repair checks, and the whole-input rerun where that still runs.
 
 The Python, TypeScript, Java and Rust targets cache full-context prediction
 the same way, as a DFA per (decision, precedence, call stack) whose states are
-interned by the decision and their configurations (with how far each reached
-into the outer context, which their prediction reads), and bound it by
-states and configurations as well as start states: 32,768 states and 2^19
-configurations (fewer than Go's 2^21, since their configurations are objects
-in a set with an index of its own), past which the cache is emptied and the
-prediction goes on uncached. Through 1.0.0 they built a new state for every
+interned by the decision and their configurations, and bound it by start
+states (4,096), states (32,768) and configurations (2^21, Go's bound).
+
+A state keeps its configurations only as its key: the decision, then the state,
+alternative and context of each, sorted. That is all a full-context
+configuration holds. How far it reached into the outer context and whether the
+precedence filter is suppressed for it are set where the closure follows a
+rule's end into the outer context, which full-context closure does not do: it
+stops at the end of the call stack; and it evaluates semantic predicates where
+it meets them instead of collecting them. A configuration is then 12 bytes in
+Java and Rust, some 15 in TypeScript and three references in Python, and only a
+prediction past the cached edges reads them, into the objects the closure works
+on. In 1.0.1 a state kept those objects, an index of them and a key besides,
+and the bound was 2^19 configurations. A grammar can need more: Hibernate's
+`HqlParser.g4` over 1,141 queries needs 3,101 states with 1.0 million
+configurations, so every pass over them emptied the cache and computed it
+again, and the Java native parser took 60 times as long as 1.0.0's.
+
+A full cache takes no more states, and predictions that need others finish
+uncached. It counts what that costs: a credit of 4,096 loses one for each state
+refused and gains one back for each prediction the cache answers, and where it
+runs out, the cache is emptied. So inputs that need somewhat more than the
+bound, parsed over and over, find most of their states and compute only the
+rest, where emptying the cache at the bound would compute everything on every
+pass (as would dropping the states used least recently, since a repeated pass
+always needs the ones it used longest ago), and a process whose inputs change
+gets a cache of the new ones. `FullCache.g4`'s `shape` is such a working set,
+and the four harnesses check that a repeated pass over it computes no state.
+
+Through 1.0.0 they built a new state for every
 token a prediction read past the cached edges, so the automata were tries of
 the token sequences read, and only their start states were bounded (4,096).
 A decision that full-context prediction settles at the end of a long block
@@ -3339,9 +3363,9 @@ when imported, so that its lexer module is still written; generation and
   automata are DFAs, as the Go target's are: their states are interned by
   decision and configurations, so a prediction that reaches configurations
   another reached along other tokens goes on from that one's state. The
-  cache holds at most 4,096 start states, 32,768 states and 2^19
-  configurations, and is emptied when one is full; a prediction that would
-  pass a bound goes on uncached. The Java, TypeScript and Rust targets cache
+  cache holds at most 4,096 start states, 32,768 states and 2^21
+  configurations; a prediction that would pass a bound goes on uncached, and
+  a full cache that answers too little is emptied. The Java, TypeScript and Rust targets cache
   it the same way (see [Full-context cache](#full-context-cache)).
 - **Not ported: guessing and bracket abstraction.** In the Go target they
   make the first pass predict less: a decision the guess plan lets guess
