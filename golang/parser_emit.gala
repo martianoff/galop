@@ -214,8 +214,10 @@ func parserCore(e env) string {
 // invoking state, an exception's offending state) are ANTLR's; the parser
 // answers GetExpectedTokens, IsExpectedToken and
 // GetExpectedTokensWithinCurrentRule itself, as ANTLR's does while an error
-// listener runs, unless a rule's method has the name. Each instance is
-// single-use and not safe for concurrent use; separate instances are
+// listener runs, unless a rule's method has the name. As in ANTLR, nothing is
+// read before a rule's method is called, each call parses from the token
+// stream's position, and SetTokenStream gives the parser another stream. An
+// instance is not safe for concurrent use; separate instances are
 // independent.
 type PARSER struct {
 	*ANTLRFIELD
@@ -232,24 +234,17 @@ type PARSER struct {
 	expectedTypes []int32
 	syntaxErrors  int
 	state         int32
-	// lexErrs are, for each run of token recognition errors the lexer holds
-	// back (see NewPARSER), the token ANTLR's parse first reads after it (an
-	// index into the parser's tokens); lexSrc is the lexer, and lexNext the
-	// first run not reported yet.
-	lexErrs []int
-	lexSrc  PFXErrorSource
-	lexNext int
-	// lexHeld are, for each run, how many tokens the stream held when the
-	// lexer made it: the run comes before the stream's token lexHeld[i].
-	lexHeld []int
-	// failure is what the token source panicked with while the stream
-	// filled, if it did, with failHeld how many tokens the stream held then
-	// and failAt the token ANTLR's parse reads where it meets it (see
-	// flushLexErrors): the parse reads the tokens before, then an EOF of its
-	// own.
-	failure  any
-	failHeld int
-	failAt   int
+	// lex is what the lexer holds back until the parse reads that far.
+	lex *PFXHeld
+	// failed says the last parse was a ParseX that failed: the next one
+	// starts where it did (see read).
+	failed bool
+	// recovering says the last parse ended in ANTLR's error recovery mode,
+	// which the next one goes on in, with the error strategy's lastErrorIndex
+	// and lastErrorStates then (see recoverParse).
+	recovering bool
+	lastIndex  int
+	lastStates []int32
 
 	// In a grammar with code, entry makes the entry rule's context with the
 	// arguments its entry method was given, and stopFirst stops a parse at
@@ -265,7 +260,54 @@ type PFXErrorSource interface {
 	galopReportErrors(run int)
 }
 
-// NewPARSER reads the on-channel tokens of input for parsing.
+// PFXHeld is what filling a token stream lexed before ANTLR's parse would
+// have: the lexer's token recognition errors, held back in runs, and a panic
+// of the token source.
+type PFXHeld struct {
+	// src is the lexer that holds the runs, and next the first run not
+	// reported yet.
+	src  PFXErrorSource
+	next int
+	// held are, for each run, how many tokens the stream held when the
+	// lexer made it: the run comes before the stream's token held[i]. at are,
+	// for each, the token ANTLR's parse first reads after it (an index into
+	// the parser's tokens).
+	held []int
+	at   []int
+	// failure is what the token source panicked with while the stream
+	// filled, if it did, with failHeld how many tokens the stream held then
+	// and failAt the token ANTLR's parse reads where it meets it: the parse
+	// reads the tokens before, then an EOF of its own.
+	failure  any
+	failHeld int
+	failAt   int
+}
+
+// report reports the runs that come before position to, given each run's
+// position in at, in input order; then it panics as the token source did, if
+// that came before to as well (failAt is its position).
+func (h *PFXHeld) report(at []int, failAt, to int) {
+	for h.next < len(at) && at[h.next] <= to {
+		h.src.galopReportErrors(h.next)
+		h.next++
+	}
+	if h.failure != nil && failAt <= to {
+		failure := h.failure
+		h.failure = nil
+		panic(failure)
+	}
+}
+
+// NewPARSER returns a parser of input. As ANTLR's, it reads nothing of it
+// until a rule's method is called: listeners, a token factory or an
+// interpreter set on the lexer before that see every token.
+func NewPARSER(input antlr.TokenStream) *PARSER {
+	return &PARSER{ANTLRFIELD: NewANTLRPARSER(input)}
+}
+
+// read reads the on-channel tokens of the parser's token stream from its
+// position, as a rule's method starts, and makes the parser ready to parse
+// them; after a ParseX that failed, from where that one started.
 //
 // ANTLR's token stream lexes as its parser reads, so a token recognition
 // error reaches the error listeners when the parse first reads past it, and
@@ -273,29 +315,25 @@ type PFXErrorSource interface {
 // first: with galop's antlr flavor lexer under a CommonTokenStream it holds
 // those errors back and reports each when ANTLR's would be (see
 // flushLexErrors). Any other token source reports them as it lexes, here.
-func NewPARSER(input antlr.TokenStream) *PARSER {
-	// ANTLR's parser reads the first token as it starts.
-	p := &PARSER{ANTLRFIELD: NewANTLRPARSER(input), input: input}
+func (p *PARSER) read() {
+	if p.failed {
+		p.input.Seek(p.toks[0].GetTokenIndex())
+	}
+	*p = PARSER{ANTLRFIELD: p.ANTLRFIELD, input: p.BaseParser.GetTokenStream(), lex: &PFXHeld{},
+		expected: p.expected, expectedTypes: p.expectedTypes, syntaxErrors: p.syntaxErrors,
+		recovering: p.recovering, lastIndex: p.lastIndex, lastStates: p.lastStates}
+	input := p.input
 	if cts, ok := input.(*antlr.CommonTokenStream); ok {
-		src, deferring := cts.GetTokenSource().(PFXErrorSource)
-		if deferring {
-			// A run's errors arise while the stream's next token is lexed.
-			p.lexSrc = src
-			src.galopDeferErrors(func() { p.lexErrs = append(p.lexErrs, cts.Size()) })
-		}
 		// Buffer the whole input first: its size bounds the on-channel tokens,
 		// so the slices below are allocated once instead of grown.
 		p.fill(cts)
-		if deferring {
-			src.galopDeferErrors(nil)
-		}
 		p.toks = make([]antlr.Token, 0, cts.Size()+1)
 		p.types = make([]int32, 0, cts.Size()+1)
-		if p.failure != nil {
+		if p.lex.failure != nil {
 			p.readFailed(cts)
 		}
 	}
-	for p.failure == nil {
+	for p.lex.failure == nil {
 		t := input.LT(1)
 		p.toks = append(p.toks, t)
 		p.types = append(p.types, int32(t.GetTokenType()))
@@ -305,28 +343,49 @@ func NewPARSER(input antlr.TokenStream) *PARSER {
 		input.Consume()
 	}
 	// From the stream's token index to the first on-channel token at or after it.
-	p.lexHeld = slices.Clone(p.lexErrs)
+	h := p.lex
+	h.at = make([]int, len(h.held))
 	j := 0
-	for i, at := range p.lexErrs {
-		for j < len(p.toks)-1 && p.toks[j].GetTokenIndex() < at {
+	for i, held := range h.held {
+		for j < len(p.toks)-1 && p.toks[j].GetTokenIndex() < held {
 			j++
 		}
-		p.lexErrs[i] = j
+		h.at[i] = j
 	}
-	if p.failure != nil {
-		for j < len(p.toks)-1 && p.toks[j].GetTokenIndex() < p.failHeld {
+	if h.failure != nil {
+		for j < len(p.toks)-1 && p.toks[j].GetTokenIndex() < h.failHeld {
 			j++
 		}
-		p.failAt = j
+		h.failAt = j
 	}
-	return p
 }
 
-// fill fills cts, recording a panic of its token source (see failure).
+// readFirst reads the tokens for a ParseX, which reports the lexer's token
+// recognition errors, all of them, first and leaves no error recovery on.
+func (p *PARSER) readFirst() {
+	p.read()
+	p.recovering = false
+	p.flushLexErrors(len(p.toks))
+}
+
+// fill fills cts, holding back its lexer's errors and a panic of its token
+// source. After a parse that stopped before EOF the stream was filled
+// already, and has what that parse left (see lexLater).
 func (p *PARSER) fill(cts *antlr.CommonTokenStream) {
+	h := p.lex
+	switch src := cts.GetTokenSource().(type) {
+	case *PFXRest:
+		p.lex = src.putBack()
+		return
+	case PFXErrorSource:
+		// A run's errors arise while the stream's next token is lexed.
+		h.src = src
+		src.galopDeferErrors(func() { h.held = append(h.held, cts.Size()) })
+		defer src.galopDeferErrors(nil)
+	}
 	defer func() {
 		if r := recover(); r != nil {
-			p.failure, p.failHeld = r, cts.Size()
+			h.failure, h.failHeld = r, cts.Size()
 		}
 	}()
 	cts.Fill()
@@ -335,7 +394,10 @@ func (p *PARSER) fill(cts *antlr.CommonTokenStream) {
 // readFailed reads the on-channel tokens of cts, which its token source
 // failed to fill, from its position, and an EOF after them.
 func (p *PARSER) readFailed(cts *antlr.CommonTokenStream) {
-	// The stream read its first token, on its channel, before the fill.
+	if cts.Size() == 0 {
+		// It failed before the first token, which every parse reads.
+		p.lex.report(p.lex.held, 0, 0)
+	}
 	first := cts.LT(1)
 	all := cts.GetAllTokens()
 	for _, t := range all[cts.Index():] {
@@ -355,17 +417,7 @@ func (p *PARSER) readFailed(cts *antlr.CommonTokenStream) {
 // flushLexErrors reports the held-back token recognition errors that
 // ANTLR's parse has lexed once it has read token read, in input order.
 // ANTLR's parse meets the token source's failure once it reads that far.
-func (p *PARSER) flushLexErrors(read int) {
-	for p.lexNext < len(p.lexErrs) && p.lexErrs[p.lexNext] <= read {
-		p.lexSrc.galopReportErrors(p.lexNext)
-		p.lexNext++
-	}
-	if p.failure != nil && p.failAt <= read {
-		failure := p.failure
-		p.failure = nil
-		panic(failure)
-	}
-}
+func (p *PARSER) flushLexErrors(read int) { p.lex.report(p.lex.at, p.lex.failAt, read) }
 
 // lexLater leaves the token stream as ANTLR's parse leaves it, which has
 // read up to token read: holding the tokens through that one. Filling the
@@ -380,14 +432,14 @@ func (p *PARSER) lexLater(read int) {
 	}
 	all := cts.GetAllTokens()
 	keep := min(p.toks[read].GetTokenIndex()+1, len(all))
-	if keep == len(all) && p.lexNext == len(p.lexErrs) && p.failure == nil {
+	if keep == len(all) && p.lex.next == len(p.lex.held) && p.lex.failure == nil {
 		return
 	}
 	f := PFXStreamFields(cts)
 	if f == nil {
 		return
 	}
-	r := &PFXRest{TokenSource: *f.source, p: p, f: f, rest: slices.Clone(all[keep:])}
+	r := &PFXRest{TokenSource: *f.source, lex: p.lex, f: f, rest: slices.Clone(all[keep:])}
 	*f.tokens = all[:keep]
 	*f.fetchedEOF = false
 	*f.source = r
@@ -423,7 +475,7 @@ func PFXStreamFields(cts *antlr.CommonTokenStream) *PFXStream {
 // source back.
 type PFXRest struct {
 	antlr.TokenSource
-	p    *PARSER
+	lex  *PFXHeld
 	f    *PFXStream
 	rest []antlr.Token
 }
@@ -431,7 +483,7 @@ type PFXRest struct {
 // NextToken is the stream's next token: the next of the rest.
 func (r *PFXRest) NextToken() antlr.Token {
 	// The stream asks for its token len(tokens).
-	r.p.restLexErrors(len(*r.f.tokens))
+	r.lex.report(r.lex.held, r.lex.failHeld, len(*r.f.tokens))
 	if len(r.rest) == 0 {
 		*r.f.source = r.TokenSource
 		return r.TokenSource.NextToken()
@@ -444,18 +496,13 @@ func (r *PFXRest) NextToken() antlr.Token {
 	return t
 }
 
-// restLexErrors reports the held-back token recognition errors that come
-// before the stream's token held, or panics as the token source did.
-func (p *PARSER) restLexErrors(held int) {
-	for p.lexNext < len(p.lexHeld) && p.lexHeld[p.lexNext] <= held {
-		p.lexSrc.galopReportErrors(p.lexNext)
-		p.lexNext++
-	}
-	if p.failure != nil && p.failHeld <= held {
-		failure := p.failure
-		p.failure = nil
-		panic(failure)
-	}
+// putBack gives the stream the rest of its tokens and its own source back,
+// as filling it left them, and returns what is still held back.
+func (r *PFXRest) putBack() *PFXHeld {
+	*r.f.tokens = append(*r.f.tokens, r.rest...)
+	*r.f.fetchedEOF = r.lex.failure == nil
+	*r.f.source = r.TokenSource
+	return r.lex
 }
 
 // lexErrorsRead reports the held-back token recognition errors after a parse
@@ -464,7 +511,7 @@ func (p *PARSER) restLexErrors(held int) {
 // false, reporting none, when some come later: how far ANTLR's parse read
 // then decides (see recoverParse).
 func (p *PARSER) lexErrorsRead() bool {
-	if p.lexNext < len(p.lexErrs) && p.lexErrs[len(p.lexErrs)-1] > p.pos || p.failure != nil {
+	if h := p.lex; h.next < len(h.at) && h.at[len(h.at)-1] > p.pos || h.failure != nil {
 		return false
 	}
 	p.flushLexErrors(p.pos)
@@ -575,12 +622,13 @@ func plainEntryMethod(e env, r atn.RuleIR) string {
     fill(`// METHOD parses the input as RULE, as ANTLRPARSER's METHOD does: on a
 // syntax error it reports each error ANTLR reports to the parser's error
 // listeners, and returns the context ANTLR's default error strategy builds.
-func (p *PARSER) METHOD() IFACE {KEEPERR
+func (p *PARSER) METHOD() IFACE {
+	p.read()KEEPERR
 	ctx, err := p.parse(RULEREF, START, REPAIR)
 	// Token recognition errors past the parse's end are reported where
 	// ANTLR's parse reads them, which its recovering replay finds; it finds
 	// how far ANTLR's parse reads where the parse stops before EOF too.
-	if err != nil || !p.lexErrorsRead() || p.types[p.pos] != antlr.TokenEOF {
+	if err != nil || p.recovering || !p.lexErrorsRead() || p.types[p.pos] != antlr.TokenEOF {
 		ctx, _ = p.recoverParse(INDEX, true)
 	}
 	return ctx.(IFACE)
@@ -590,9 +638,10 @@ func (p *PARSER) METHOD() IFACE {KEEPERR
 // error ANTLR reports and no tree, and reports nothing to the error listeners
 // but the lexer's token recognition errors, all of them, first.
 func (p *PARSER) ParseMETHOD() (IFACE, error) {
-	p.flushLexErrors(len(p.toks))
+	p.readFirst()
 	ctx, err := p.parse(RULEREF, START, REPAIR)
 	if err != nil {
+		p.failed = true
 		return nil, err
 	}
 	return ctx.(IFACE), nil

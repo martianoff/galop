@@ -71,7 +71,20 @@ func (p *PARSER) recoverParse(rule int, ll bool) (antlr.ParserRuleContext, int) 
 	// The replay's scratch is pooled (see PFXEmuScratch).
 	e := p.newEmu()
 	r := &PFXRecovery{e: *e, lastIndex: -1}
+	if p.recovering {
+		// ANTLR's error strategy keeps its state from one rule call to the next.
+		r.recovering, r.lastStates = true, p.lastStates
+		if p.lastIndex == p.toks[0].GetTokenIndex() {
+			r.lastIndex = 0
+		}
+	}
 	r.parse(rule)
+	if p.recovering = r.recovering; p.recovering {
+		p.lastIndex, p.lastStates = -1, r.lastStates
+		if r.lastIndex >= 0 {
+			p.lastIndex = p.toks[r.lastIndex].GetTokenIndex()
+		}
+	}
 	e.sll, e.precs = r.e.sll, r.e.precs
 	e.release()
 	p.flushLexErrors(r.read())
@@ -403,7 +416,8 @@ func PFXANTLRStateOf(s int32) int32 {
 `
 
 // antlrParserMethods are the methods of ANTLR's parser API the antlr flavor's
-// parser answers itself, from galop's state machine, by name. A rule whose
+// parser answers itself, by name: from galop's state machine, or as the galop
+// parser keeps the state they reset. A rule whose
 // method has one of their names takes it instead (see antlrParserOverrides).
 val antlrParserMethods = ArrayOf(
     ("GetExpectedTokens", `
@@ -460,6 +474,21 @@ func (p *PARSER) GetExpectedTokensWithinCurrentRule() *antlr.IntervalSet {
 // GetNumberOfSyntaxErrors is the number of syntax errors the parser reported
 // to its error listeners, as ANTLR's.
 func (p *PARSER) GetNumberOfSyntaxErrors() int { return p.syntaxErrors }
+`),
+    ("SetTokenStream", `
+// SetTokenStream makes input the parser's token stream and resets the parser,
+// as ANTLR's does; the next rule's method called reads it.
+func (p *PARSER) SetTokenStream(input antlr.TokenStream) {
+	p.ANTLRP.SetTokenStream(input)
+	p.syntaxErrors, p.failed, p.recovering = 0, false, false
+}
+`),
+    ("SetInputStream", `
+// SetInputStream is SetTokenStream, as in ANTLR.
+func (p *PARSER) SetInputStream(input antlr.TokenStream) {
+	p.ANTLRP.SetInputStream(input)
+	p.syntaxErrors, p.failed, p.recovering = 0, false, false
+}
 `),
 )
 

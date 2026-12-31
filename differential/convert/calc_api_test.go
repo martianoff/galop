@@ -265,7 +265,7 @@ func TestListenerAndVisitor(t *testing.T) {
 
 // TestANTLRFlavorDifferences pins how the antlr flavor's token stream
 // matches ANTLR's runtime (DESIGN.md, the Go lexer, antlr flavor): the parser
-// reads the token stream to EOF when it is made, then leaves it holding what
+// reads the token stream to EOF before it parses, then leaves it holding what
 // ANTLR's parse reads, and a panic of the token source comes where ANTLR's
 // parse would meet it.
 func TestANTLRFlavorDifferences(t *testing.T) {

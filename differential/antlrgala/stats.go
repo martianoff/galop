@@ -10,6 +10,7 @@ type Stats = galaGalopStats
 // NewgalaGalopParser(stream).ParseSourceFile() does, and reports the parse's work.
 func ParseGalopWithStats(stream antlr.TokenStream) (antlr.ParserRuleContext, Stats, error) {
 	p := NewgalaGalopParser(stream)
+	p.read()
 	rule := galaParserRULE_sourceFile
 	ctx, err := p.parse(p.ruleSourceFile, galaGalopRuleStartState[rule], galaGalopRuleRepairs[rule])
 	return ctx, p.stats, err

@@ -23,6 +23,17 @@ lists every merged pull request.
   2^21 of them, and when full goes on answering from what it has instead of
   starting over at once. Inputs that together need more than that still parse
   more slowly than with 1.0.0's unbounded cache. Parse results are unchanged.
+- **Fixed:** the antlr flavor's Go parser reads its token stream when a
+  rule's method is called, as ANTLR's does; `New<Grammar>GalopParser` used to
+  read it to EOF. A lexer error listener attached after making the parser now
+  hears every error: with a lexer grammar with a `superClass`, ANTLR's own
+  lexer or a token source of the program's own, the errors went to the
+  listeners attached before, by default stderr. The rest set after making the
+  parser counts too, the lexer's position and `SetTokenStream` included, which
+  the parser ignored. A second call of a rule's method goes on from where the
+  first left the stream, as in ANTLR; it used to parse from the start again,
+  which a call after a `Parse<Rule>` that failed still does. The Java, Python
+  and TypeScript parsers already read nothing before a rule's method.
 
 ## 1.0.1
 

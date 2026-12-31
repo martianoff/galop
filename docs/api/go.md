@@ -250,10 +250,14 @@ the embedded parser are not used: a rule method recovers as ANTLR's default
 error strategy does, also under `BailErrorStrategy`, so its messages are the
 default strategy's) is in
 [DESIGN.md](../DESIGN.md#the-go-lexer-antlr-flavor) and the README's
-[Flavors](../../README.md#flavors) section. `NewCalcGalopParser` reads the
-stream to EOF; after a parse that stops before EOF the parser leaves it
-holding what ANTLR's parse read, and a token source that panicked panics
-where ANTLR's parse would meet it. The token source is still asked for
+[Flavors](../../README.md#flavors) section. `NewCalcGalopParser` reads nothing,
+as ANTLR's constructor: listeners set on the lexer after it hear every error,
+and `SetTokenStream` gives the parser another stream. A rule's method reads
+the stream from its position to EOF before it parses; after a parse that
+stops before EOF the parser leaves it holding what ANTLR's parse read, so the
+next call goes on from there, and a token source that panicked panics
+where ANTLR's parse would meet it. After a `ParseProg` that failed, the next
+call parses from where that one started. The token source is still asked for
 every token (see [DESIGN.md](../DESIGN.md#where-the-antlr-flavors-leave-the-token-stream)).
 
 <!-- api-check: -Dflavor=antlr -package calc differential/convert/grammars/Calc.g4 => calc_galop_lexer.go -->
