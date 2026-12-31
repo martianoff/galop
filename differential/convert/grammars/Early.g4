@@ -17,6 +17,8 @@ maybe : C?? ;
 // `a b a`: the operator that starts with `b` does not go on with `a`, so op
 // ends before it.
 op : op ( B B op+ | C ) | C | C op | A ;
+// An entry that does end with EOF, for parsers that parse one after the other.
+whole : prog EOF ;
 
 A : 'a' ;
 B : 'b' ;
