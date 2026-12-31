@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 1.0.2
 
 - **Faster:** a parser rule whose alternatives are all single tokens, such as
   a list of the keywords usable as names, is matched as one set, as in
