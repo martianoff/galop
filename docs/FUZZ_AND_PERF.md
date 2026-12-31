@@ -132,7 +132,7 @@ both corpora and both generated sets:
   converted and recovered trees; Text.g4 and fileseq.g4 make whitespace a token, so
   nodes' tokens are contiguous and `GetText` returns a slice of the source, and
   Text.g4's entry rule goes on after EOF. **`TestVerdictsMatchANTLR`** parses
-  mutants and pairs of sentences (one after the other) with ANTLR and both
+  sentences, mutants and pairs of sentences (one after the other) with ANTLR and both
   flavors: where ANTLR reports no error, both must accept with ANTLR's tree,
   and native recovery must report nothing; where it reports one, both must
   report ANTLR's first error. Stops.g4's entry rule has no EOF and ends in

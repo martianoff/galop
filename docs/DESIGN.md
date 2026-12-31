@@ -596,6 +596,14 @@ lookahead tree stays in front: its unsettled leaves, and any token past the firs
 expect, go to runtime prediction, which finds a syntax error where ANTLR's SLL
 prediction finds it.
 
+The Go target writes an automaton as a `switch` per state, with a label and
+`goto` between them. Where a loop of the automaton is entered at more than one
+state (`isReducible` in `golang/parser_emit.gala`), it writes a loop over a
+variable that holds the state instead: Go up to 1.24.7, and 1.25.0 and 1.25.1,
+can compile `goto` code with such loops wrongly (golang/go#75569), and the
+automaton then rejected valid input or never returned
+(`differential/irreducible`). Among the corpus grammars only fileseq's has one.
+
 The Go target writes the tree as nested `switch` statements, one per token
 read, and drops what does not change the answer. A case whose code is what
 the switch does with a token no case has (its default, or the dead end after

@@ -1074,8 +1074,13 @@ func fill(template string, pairs ...string) string = strings.NewReplacer(pairs..
 // emitAutomaton emits a lookahead DFA as a state machine: a label for each
 // state some edge leads to (Go rejects unused labels), an offset counting the
 // tokens read so far, and a switch in each reading state. A final state's alt
-// is returned directly by the edge into it.
+// is returned directly by the edge into it. One whose loops goto may not write
+// (see isReducible) keeps its state in a variable instead (see
+// emitStateLoop).
 func emitAutomaton(e env, d int, states Array[analysis.DFAState]) Array[string] {
+    if !isReducible(states) {
+        return emitStateLoop(e, d, states)
+    }
     val targets = states.FlatMap((s) => s.Edges.Map(_.Target)).Distinct()
     val reading = states.ZipWithIndex().Filter((si) => si.V1.Final.IsEmpty())
     val jump = (target int) => states.Get(target).Final match {
@@ -1091,6 +1096,41 @@ func emitAutomaton(e env, d int, states Array[analysis.DFAState]) Array[string] 
             .AppendAll(si.V1.Edges.FlatMap((edge) => ArrayOf(s"\tcase ${e.tokenList(edge.Tokens)}:", s"\t\t${jump(edge.Target)}")))
             .AppendAll(ArrayOf("\t}", s"\treturn p.deadEnd($d)"))
     }))
+}
+
+// emitStateLoop emits a lookahead DFA as a loop over a variable holding its
+// state.
+func emitStateLoop(e env, d int, states Array[analysis.DFAState]) Array[string] =
+    ArrayOf("\tstate := 0", "\tfor i := 1; ; i++ {", "\t\tswitch state {")
+        .AppendAll(states.ZipWithIndex().Filter((si) => si.V1.Final.IsEmpty()).FlatMap((si) =>
+            ArrayOf(s"\t\tcase ${si.V2}:", "\t\t\tswitch p.la(i) {")
+                .AppendAll(si.V1.Edges.FlatMap((edge) => ArrayOf(s"\t\t\tcase ${e.tokenList(edge.Tokens)}:", states.Get(edge.Target).Final match {
+                    case Some(alt) => s"\t\t\t\treturn $alt"
+                    case None() => s"\t\t\t\tstate = ${edge.Target}"
+                })))
+                .AppendAll(ArrayOf("\t\t\tdefault:", s"\t\t\t\treturn p.deadEnd($d)", "\t\t\t}"))
+        ))
+        .AppendAll(ArrayOf("\t\t}", "\t}"))
+
+// isReducible says whether each loop of a DFA is entered at one state only.
+// Go up to 1.24.7, and 1.25.0 and 1.25.1, can compile goto code with other
+// loops wrongly (golang/go#75569): the automaton of a decision then rejected
+// input it should accept, or never returned.
+func isReducible(states Array[analysis.DFAState]) bool = reduced(states.ZipWithIndex().FlatMap((si) =>
+    si.V1.Edges.Collect({ case edge if states.Get(edge.Target).Final.IsEmpty() => (si.V2, edge.Target) })
+).Distinct())
+
+// reduced says whether edges, the edges between the states of a graph
+// entered at state 0, vanish when each edge from a state to itself is dropped
+// and each other state that a single state leads to is merged into that one.
+// They do where the graph is reducible, in whatever order that is done.
+func reduced(edges Array[Tuple[int, int]]) bool {
+    val proper = edges.Filter((x) => x.V1 != x.V2)
+    val single = proper.Find((x) => x.V2 != 0 && proper.Count((y) => y.V2 == x.V2) == 1)
+    single match {
+        case Some((from, merged)) => reduced(proper.Filter((x) => x.V2 != merged).Map((x) => if (x.V1 == merged) (from, x.V2) else x).Distinct())
+        case None() => proper.IsEmpty()
+    }
 }
 
 // groupsOn starts a parse's first pass. The first pass of an entry that may

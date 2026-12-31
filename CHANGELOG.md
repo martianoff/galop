@@ -45,6 +45,14 @@ lists every merged pull request.
   13% longer there, and the generated parser is 4% larger. The time of a parse
   can depend on the inputs parsed before it: where most of them reach code,
   the first parse is mostly skipped.
+- **Fixed:** Go parsers of some grammars, built with Go 1.21 to 1.24.7, 1.25.0
+  or 1.25.1, could reject valid input or never return from the parse functions
+  that stop at the first error (`Parse<Rule>`), in both flavors. Those Go
+  releases can compile `goto` code whose loops are entered at more than one
+  point wrongly (golang/go#75569), and galop wrote some static lookahead that
+  way, since 0.1.0. It no longer does, so a parser generated again is right with
+  every Go release. Until then, build with Go 1.24.8, 1.25.2 or newer. Few
+  grammars have such lookahead, and the parsers of the others are unchanged.
 
 ## 1.0.2
 
