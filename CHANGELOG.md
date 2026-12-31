@@ -5,6 +5,20 @@ lists every merged pull request.
 
 ## 1.0.2
 
+- **Faster:** generating a parser no longer takes minutes and gigabytes for
+  some large grammars. A T-SQL grammar (609 parser rules), whose generation
+  ran past 55 GB of memory, takes under a minute and about 1.5 GB; a MySQL
+  one 8 s instead of 174 s, and a Cypher grammar with rule arguments 2 s
+  instead of 117 s for the Java native parser. Three steps took time
+  that grew with the square of the grammar's size or worse: numbering the
+  token sets the TypeScript, Python and Java parsers refer to, placing the
+  calls written with arguments in the Java and TypeScript parsers, and
+  looking for predicates ahead of a decision. And the static analysis of one
+  decision is now bounded, by a count of its steps: a decision past the
+  bound is left to runtime prediction where more lookahead would have
+  settled it, with the same trees and errors. No grammar galop is tested
+  with reaches the bound but two written for it, and the parsers of the
+  others are unchanged.
 - **Faster:** a parser rule whose alternatives are all single tokens, such as
   a list of the keywords usable as names, is matched as one set, as in
   ANTLR's parsers, where galop decided between its alternatives. Prediction

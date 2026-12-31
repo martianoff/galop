@@ -123,23 +123,20 @@ struct engine(
 
 // engineWork is the working memory of an engine's closures, kept from one to
 // the next rather than allocated for each: the configurations a closure has
-// seen, those still to follow (todo), the consuming ones it found (out), and
-// the configurations a step starts the closure from. An engine keeps it
-// until its automaton is built, and automata are built in parallel, so what
-// one closure grew past keptSize elements goes to the collector instead of
-// being kept (see reused).
+// seen, those still to follow (todo) and the consuming ones it found (out).
+// An engine keeps it until its automaton is built, and automata are built in
+// parallel, so what one closure grew past keptSize elements goes to the
+// collector instead of being kept (see reused).
 type engineWork struct {
     var seen Ptr[m.HashSet[int64]]
     var todo Ptr[m.Array[int64]]
     var out Ptr[m.Array[int64]]
-    var start Ptr[m.Array[int64]]
 }
 
 func newEngineWork() Ptr[engineWork] = &engineWork(
     seen = m.EmptyHashSet[int64](),
     todo = m.EmptyArray[int64](),
     out = m.EmptyArray[int64](),
-    start = m.EmptyArray[int64](),
 )
 
 // keptSize bounds the sets and arrays working memory keeps for the next use.
@@ -196,7 +193,7 @@ func byRule(rules int, calls Array[Tuple[int, int]]) Array[Array[int]] {
 struct closureResult(Configs Array[int64], Ends bool)
 
 // closure follows every path that consumes nothing from start.
-func (en engine) closure(start Ptr[m.Array[int64]]) closureResult {
+func (en engine) closure(start Array[int64]) closureResult {
     val w = en.work
     w.seen = reused(w.seen)
     w.out = emptied(w.out)
@@ -253,18 +250,28 @@ func (en engine) closure(start Ptr[m.Array[int64]]) closureResult {
     closureResult(ArrayFromSlice(sorted), ends)
 }
 
-// step is the closure of what configs reach on symbol sym.
-func (en engine) step(configs Array[int64], sym int) closureResult {
-    en.work.start = emptied(en.work.start)
-    val start = en.work.start
-    configs.ForEach((k) => en.edges.Get(stateOf(k)).ForEach((e) => {
-        if e.Symbol == sym {
-            start.Append(pack(e.Target, stackOf(k), droppedOf(k), altOf(k)))
-        }
-    }))
-    en.closure(start)
-}
+// symbolStep is a step of an automaton: the symbols Symbols, in increasing
+// order, all lead to the configurations of Reached.
+struct symbolStep(Symbols Array[int], Reached closureResult)
 
-// symbolsOut are the symbols some configuration of configs can consume.
-func (en engine) symbolsOut(configs Array[int64]) Array[int] =
-    configs.FlatMap((k) => en.edges.Get(stateOf(k)).Map(_.Symbol)).Distinct().Sorted()
+// steps are the closures of what configs reach on each symbol some of them
+// consume, in order of their smallest symbols. Symbols that reach the same
+// configurations share a step, and its closure is built once: a rule that
+// names every keyword gives an automaton's state a thousand symbols that
+// lead to a handful of closures.
+func (en engine) steps(configs Array[int64]) Array[symbolStep] {
+    // What each symbol reaches, each edge of each configuration read once.
+    val reached = m.EmptyHashMap[int, Ptr[m.Array[int64]]]()
+    configs.ForEach((k) => en.edges.Get(stateOf(k)).ForEach((e) =>
+        reached.GetOrElseUpdate(e.Symbol, () => m.EmptyArray[int64]()).Append(pack(e.Target, stackOf(k), droppedOf(k), altOf(k)))))
+    val starts = m.EmptyArray[Array[int64]]()
+    val symbols = m.EmptyHashMap[Array[int64], Ptr[m.Array[int]]]()
+    reached.Keys().Sorted().ForEach((sym) => {
+        val start = ArrayFromSlice(reached.Apply(sym).ToGoSlice())
+        symbols.GetOrElseUpdate(start, () => {
+            starts.Append(start)
+            m.EmptyArray[int]()
+        }).Append(sym)
+    })
+    ArrayFromSlice(starts.ToGoSlice()).Map((start) => symbolStep(ArrayFromSlice(symbols.Apply(start).ToGoSlice()), en.closure(start)))
+}

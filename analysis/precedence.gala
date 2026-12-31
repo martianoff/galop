@@ -109,48 +109,55 @@ func leafAlts(l Lookahead) Array[Array[int]] = l match {
 func (g grammarInfo) externalFollow(r int, entry int) atn.IntervalSet =
     g.callerFollows.Get(r).FoldLeft(atn.EmptySet(), (acc, follow) => acc.Union(g.tokensAfter(follow, r, entry)))
 
-// lookStep is a state ANTLR's LL1Analyzer visits: the return states of the
-// calls it is inside, innermost first, and the rules those calls entered.
-struct lookStep(State int, Returns List[int], Called List[int])
+// PredicateHits says, for each state of a, whether ANTLR's LL1Analyzer,
+// collecting the tokens a path from it can begin with, meets a predicate
+// before a token (its HIT_PRED): a precedence predicate or, with semantic, a
+// semantic one. It enters rule calls, goes on after the call of a rule that
+// can match nothing (nullable, by rule), and at the end of the state's own
+// rule goes on after every call of the rule. ANTLR's code generator makes no
+// LL(1) switch of a decision with such an alternative: it predicts adaptively.
+//
+// The LL1Analyzer walks every path with its call stack. Whether one meets a
+// predicate only takes reachability, first inside the rules called, whose
+// ends lead nowhere of their own, then from the state's own rule. (A path
+// that calls a rule it is inside before it reads a token would tell the two
+// apart, and only a left-recursive rule, which the rewrite removes, has one.)
+func PredicateHits(a atn.ATN, nullable Array[bool], semantic bool) Array[bool] {
+    val hits = a.States.Filter((s) => s.Out.Exists((t) => t match {
+        case atn.PrecedencePredicate(_, _, _) => true
+        case atn.Predicate(_, _, _) => semantic
+        case _ => false
+    })).Map(_.Id)
+    // Where a path goes on in the rule it is in without reading a token.
+    val along = a.States.FlatMap((s) => s.Out.Filter((t) => t match {
+        case atn.RuleCall(_, rule, _) => nullable.Get(rule)
+        case _ => t.IsEpsilon()
+    }).Map((t) => (s.Id, t.WithinRule())))
+    val into = a.States.FlatMap((s) => s.Out.Collect({ case atn.RuleCall(target, _, _) => (s.Id, target) }))
+    val called = leadingTo(a.States.Size(), along.AppendAll(into), hits)
+    val past = a.States.Filter(_.IsRuleStop()).FlatMap((s) => a.Callers(s.Rule).Map((c) => (s.Id, c.Follow)))
+    leadingTo(a.States.Size(), along.AppendAll(past), ArrayTabulate(a.States.Size(), (s) => s).Filter((s) => called.Get(s)))
+}
 
-// HitsPrecedencePredicate reports whether ANTLR's LL1Analyzer, collecting the
-// tokens a path from state from can begin with, meets a precedence predicate
-// before a token (its HIT_PRED). It enters rule calls, except into a rule it
-// is already inside, and at the end of a rule entered from elsewhere goes on
-// after every call of the rule. ANTLR's code generator makes no LL(1) switch
-// of a decision with such an alternative: it predicts adaptively.
-func HitsPrecedencePredicate(a atn.ATN, from int) bool =
-    hitsPredicate(a, ListOf(lookStep(from, EmptyList[int](), EmptyList[int]())), m.EmptyHashSet[string](), false)
-
-// HitsPredicate is HitsPrecedencePredicate for any predicate, semantic or
-// precedence: the LL1Analyzer's HIT_PRED is for both.
-func HitsPredicate(a atn.ATN, from int) bool =
-    hitsPredicate(a, ListOf(lookStep(from, EmptyList[int](), EmptyList[int]())), m.EmptyHashSet[string](), true)
-
-// hitsPredicate goes on with HitsPrecedencePredicate's work list; seen holds
-// the steps already visited, and semantic says semantic predicates count.
-func hitsPredicate(a atn.ATN, work List[lookStep], seen Ptr[m.HashSet[string]], semantic bool) bool = work match {
-    case Cons(step, rest) => {
-        val st = a.State(step.State)
-        if (!seen.Add(s"${step.State}/${step.Returns.MkString(",")}")) hitsPredicate(a, rest, seen, semantic)
-        else if (st.IsRuleStop()) hitsPredicate(a, step.Returns match {
-            case Cons(ret, outer) => rest.Prepend(lookStep(ret, outer, step.Called.Filter(_ != st.Rule)))
-            case _ => a.Callers(st.Rule).FoldLeft(rest, (w, c) => w.Prepend(lookStep(c.Follow, step.Returns, step.Called)))
-        }, seen, semantic)
-        else if (st.Out.Exists((t) => t match {
-            case atn.PrecedencePredicate(_, _, _) => true
-            case atn.Predicate(_, _, _) => semantic
-            case _ => false
-        })) true
-        else hitsPredicate(a, st.Out.FoldLeft(rest, (w, t) => t match {
-            case atn.RuleCall(target, rule, follow) =>
-                if (step.Called.Contains(rule)) w
-                else w.Prepend(lookStep(target, step.Returns.Prepend(follow), step.Called.Prepend(rule)))
-            case _ if t.IsEpsilon() => w.Prepend(lookStep(t.Target(), step.Returns, step.Called))
-            case _ => w
-        }), seen, semantic)
+// leadingTo says, for each of n states, whether edges (from, to) lead from it
+// to one of goals, itself included.
+func leadingTo(n int, edges Array[Tuple[int, int]], goals Array[int]) Array[bool] {
+    val before = m.ArrayTabulate(n, (_) => m.EmptyArray[int]())
+    edges.ForEach((e) => before.Get(e.V2).Append(e.V1))
+    val leads = m.ArrayFill(n, false)
+    val work = m.EmptyArray[int]()
+    val visit = (s int) => {
+        if !leads.Get(s) {
+            leads.Set(s, true)
+            work.Append(s)
+        }
     }
-    case _ => false
+    goals.ForEach(visit)
+    // A worklist: each state that leads there queues those that lead to it.
+    for work.NonEmpty() {
+        before.Get(work.RemoveLast()).ForEach(visit)
+    }
+    ArrayFromSlice(leads.ToGoSlice())
 }
 
 // tokensAfter is what a parse can read next from state s, within s's rule,

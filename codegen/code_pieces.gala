@@ -37,6 +37,9 @@ func VisibleIn(p CodePiece, q CodePiece) bool =
 func PathWithin(q Array[int], p Array[int]) bool =
     q.Size() >= p.Size() && q.Take(p.Size()).Zip(p).ForAll((t) => t.V1 == t.V2)
 
+// ParserRules are g's parser rules, by rule index.
+func ParserRules(g g4.Grammar) Array[g4.Rule] = g.Rules.Filter((r) => !r.IsLexer())
+
 // NodePaths is, for each element of r in Nodes order, the alternative
 // blocks around it: its outer alternative's index, then, for each block it
 // is in, the block's node and its alternative's index ((node + 1) * 65536 +
@@ -133,12 +136,19 @@ struct ArgCall(State int, Rule int, Alt int, Node int, Args g4.ArgAction)
 // order, are its rule call states in the order they were built (a binary or
 // suffix alternative of a left-recursive rule drops its leading call).
 // grammarRule is the grammar rule of a rule index.
-func ArgCalls(parser atn.ATN, rules Array[atn.RuleIR], grammarRule func(int) g4.Rule) Array[ArgCall] = rules.FlatMap((ir) => {
-    val r = grammarRule(ir.Index)
-    val calls = parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
+func ArgCalls(parser atn.ATN, rules Array[atn.RuleIR], grammarRule func(int) g4.Rule) Array[ArgCall] {
+    // The states that call a rule, by the rule they are in.
+    val callStates = parser.States.Filter((st) => st.Out.Exists((t) => t match {
         case atn.RuleCall(_, _, _) => true
         case _ => false
-    }))
+    })).FoldLeft(EmptyHashMap[int, Array[atn.State]](), (acc, st) =>
+        acc.Put(st.Rule, acc.GetOrElse(st.Rule, EmptyArray[atn.State]()).Append(st)))
+    rules.FlatMap((ir) => argCallsIn(parser, ir, grammarRule(ir.Index), callStates.GetOrElse(ir.Index, EmptyArray[atn.State]())))
+}
+
+// argCallsIn are the ArgCalls in rule ir, written r in the grammar, whose
+// rule call states are calls.
+func argCallsIn(parser atn.ATN, ir atn.RuleIR, r g4.Rule, calls Array[atn.State]) Array[ArgCall] {
     val located = r.Located()
     val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
     val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
@@ -155,7 +165,7 @@ func ArgCalls(parser atn.ATN, rules Array[atn.RuleIR], grammarRule func(int) g4.
         val states = calls.Filter((st) => parser.OuterAlts.Get(st.Id) == ai.V2)
         refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => ArgCall(st.Id, ir.Index, ai.V2, n, r.ArgsOf(n).Get()) })
     })
-})
+}
 
 // PieceCode translates the code of a rule's pieces to the target's language:
 // a rule action's body (@init, @after), code at a site, and a call's

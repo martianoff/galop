@@ -42,7 +42,7 @@ func HasCode(g g4.Grammar, a atn.ATN) bool = a.Codes.NonEmpty() || g.Rules.Exist
 func (e penv) hasCode() bool = e.code.IsDefined()
 
 // grammarRule is the grammar's parser rule of rule index i.
-func (e penv) grammarRule(i int) g4.Rule = e.code.Get().Rules.Filter((r) => !r.IsLexer()).Get(i)
+func (e penv) grammarRule(i int) g4.Rule = e.parserRules.Get(i)
 
 // ParserClass is the name of a code grammar's parser class, ANTLR's: the
 // grammar's name, with `Parser` added to a combined grammar's.
@@ -377,7 +377,7 @@ struct codeCase(Key int, Body string)
 // code, or None for a rule without code: its body is ANTLR's rule method's
 // code, @init first, then each piece of code the walk asks for by key,
 // until the invocation ends. Its parameters are those of ANTLR's rule method.
-func ruleGenerator(e penv, rule int, preds Array[predInfo], calls Array[callSite]) Option[string] {
+func ruleGenerator(e penv, rule int, preds Array[predInfo], calls Array[codegen.ArgCall]) Option[string] {
     val ind = "                "
     val r = e.grammarRule(rule)
     val actions = e.parser.Codes.Filter((c) => c.Rule == rule && !c.Predicate).Map((c) => codeCase(c.State, pyBlock(e.siteCode(c, c.Body), ind)))
@@ -552,37 +552,8 @@ def parse_@RULE@_with_recovery(tokens, *args, **kw):
 func codeEntries(e penv) string = e.rules.Map((r) => fill(codeEntryTemplate, "@RULE@", r.Name,
     "@CLASS@", codegen.NodeClass(r.Name), "@PARSER@", ParserClass(e.code.Get()))).MkString("\n")
 
-// callSite is a rule call written with arguments: the state its transition
-// leaves, the calling rule and outer alternative, and the arguments.
-struct callSite(State int, Rule int, Alt int, Args g4.ArgAction)
-
-// callSites pairs each call written with arguments with its state, as the Go
-// target's callSites does: the calls of each outer alternative, in source
-// order, are its rule call states in the order they were built (a binary or
-// suffix alternative of a left-recursive rule drops its leading call).
-func callSites(e penv) Array[callSite] = e.rules.FlatMap((ir) => {
-    val r = e.grammarRule(ir.Index)
-    val calls = e.parser.States.Filter((st) => st.Rule == ir.Index && st.Out.Exists((t) => t match {
-        case atn.RuleCall(_, _, _) => true
-        case _ => false
-    }))
-    val located = r.Located()
-    val sizes = r.Alts.Map((a) => a.Elements.FlatMap(g4.ElementNodes).Size())
-    val starts = sizes.FoldLeft(ArrayOf(0), (acc, n) => acc.Append(acc.Last() + n))
-    r.Alts.ZipWithIndex().FlatMap((ai) => {
-        val nodes = ArrayTabulate(sizes.Get(ai.V2), (k) => starts.Get(ai.V2) + k)
-        val dropped = e.recursive(ir.Index) && ai.V1.Elements.HeadOption().Exists((h) => g4.ElementNodes(h).Exists((n) => n match {
-            case g4.RuleRef(name) => name == r.Name
-            case _ => false
-        }))
-        val refs = nodes.Filter((n) => located.Get(n).Element match {
-            case g4.RuleRef(_) => true
-            case _ => false
-        }).Drop(if (dropped) 1 else 0)
-        val states = calls.Filter((st) => e.parser.OuterAlts.Get(st.Id) == ai.V2)
-        refs.Zip(states).Collect({ case (n, st) if r.ArgsOf(n).IsDefined() => callSite(st.Id, ir.Index, ai.V2, r.ArgsOf(n).Get()) })
-    })
-})
+// callSites are the calls written with arguments (see codegen.ArgCalls).
+func callSites(e penv) Array[codegen.ArgCall] = codegen.ArgCalls(e.parser, e.rules, (i) => e.grammarRule(i))
 
 // variant keeps the lines of template for a code grammar's parser (code) or
 // another's: a line marked /*P*/ is only in the first, one marked /*p*/ only

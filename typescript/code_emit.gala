@@ -57,14 +57,14 @@ func (e penv) sllCode(rule int) int {
 }
 
 // codeEnv is what translating a code grammar's code reads: the grammar, its
-// parser network and its rules.
-struct codeEnv(g g4.Grammar, parser atn.ATN, rules Array[atn.RuleIR])
+// parser network, its rules and its parser rules as written, by rule index.
+struct codeEnv(g g4.Grammar, parser atn.ATN, rules Array[atn.RuleIR], parserRules Array[g4.Rule])
 
 // ce is e's codeEnv.
-func (e penv) ce() codeEnv = codeEnv(e.code.Get(), e.parser, e.rules)
+func (e penv) ce() codeEnv = codeEnv(e.code.Get(), e.parser, e.rules, e.parserRules)
 
 // grammarRule is the grammar's parser rule of rule index i.
-func (c codeEnv) grammarRule(i int) g4.Rule = c.g.Rules.Filter((r) => !r.IsLexer()).Get(i)
+func (c codeEnv) grammarRule(i int) g4.Rule = c.parserRules.Get(i)
 
 func (e penv) grammarRule(i int) g4.Rule = e.ce().grammarRule(i)
 
@@ -119,19 +119,19 @@ func codeProblems(g g4.Grammar, a atn.ATN, rules Array[atn.RuleIR]) Array[string
         When(options.NonEmpty(), s"the ${options.MkString(", ")} option${if (options.Size() > 1) "s are" else " is"} not supported: the classes it names extend ANTLR's runtime"),
         When(clashes.NonEmpty(), s"context classes named like a class of the runtime: ${clashes.Map(ContextClass).MkString(", ")}"),
         When(members.NonEmpty(), s"rule attributes named like a member of a rule context: ${members.MkString(", ")}"),
-    ).Collect((o) => o).AppendAll(rulesLocals(codeEnv(g, a, rules)).FlatMap(_.Problems))
+    ).Collect((o) => o).AppendAll(rulesLocals(codeEnv(g, a, rules, codegen.ParserRules(g))).FlatMap(_.Problems))
 }
 
 // pieces are rule's pieces of code, as ANTLR's rule method runs them (see
 // keepTsLocals and codegen.RulePieces), with whether each may run more than
 // once in one invocation of the rule (in a loop, or in a left-recursive
 // rule). It is None where galop cannot place the rule's actions or
-// predicates.
-func (c codeEnv) pieces(rule int) Option[Tuple[Array[codegen.CodePiece], Array[bool]]] {
+// predicates. calls are the grammar's callSites.
+func (c codeEnv) pieces(rule int, calls Array[codegen.ArgCall]) Option[Tuple[Array[codegen.CodePiece], Array[bool]]] {
     val r = c.grammarRule(rule)
     val cls = ContextClass(c.rules.Get(rule).Name)
     val loops = codegen.NodeLoops(r)
-    codegen.RulePieces(r, rule, c.parser, callSites(c), codegen.PieceCode(
+    codegen.RulePieces(r, rule, c.parser, calls, codegen.PieceCode(
         (body) => c.tsCode(rule, g4.RuleScope(r), cls, body),
         (site, text) => c.siteCode(site, text),
         (k) => c.tsCode(rule, c.codeScope(rule, k.Alt), c.altClass(rule, k.Alt), k.Args.Text),
@@ -140,11 +140,14 @@ func (c codeEnv) pieces(rule int) Option[Tuple[Array[codegen.CodePiece], Array[b
 
 // rulesLocals is each rule's tsLocals (see keepTsLocals), or the problem of
 // a rule whose code galop cannot place.
-func rulesLocals(c codeEnv) Array[tsLocals] = c.rules.Map((ir) => c.pieces(ir.Index) match {
-    case Some(pr) => keepTsLocals(ir.Name, pr.V1, pr.V2, c.ruleArgs(ir.Index).Map((d) => (antlrName(d.Name), attrType(d))))
-    case None() => tsLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
-        ArrayOf(s"galop cannot place the code of rule ${ir.Name} in its alternatives"))
-})
+func rulesLocals(c codeEnv) Array[tsLocals] {
+    val calls = callSites(c)
+    c.rules.Map((ir) => c.pieces(ir.Index, calls) match {
+        case Some(pr) => keepTsLocals(ir.Name, pr.V1, pr.V2, c.ruleArgs(ir.Index).Map((d) => (antlrName(d.Name), attrType(d))))
+        case None() => tsLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
+            ArrayOf(s"galop cannot place the code of rule ${ir.Name} in its alternatives"))
+    })
+}
 
 // codeScope is the scope code at a site of rule index rule, in outer
 // alternative alt, resolves against: a left-recursive rule's whole rewrite,

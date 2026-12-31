@@ -1103,28 +1103,37 @@ var genTargets = [][]string{
 	{"-Dlanguage=Python3", "-Dflavor=antlr"},
 }
 
+// extraTargets are the options some guard grammars are also timed with: the
+// targets that took far longer than genTargets' to generate them.
+var extraTargets = map[string][][]string{
+	"Arguments.g4":  {{"-Dlanguage=TypeScript", "-Dflavor=native"}, {"-Dlanguage=Java", "-Dflavor=native"}},
+	"Statements.g4": {{"-Dlanguage=TypeScript", "-Dflavor=native"}},
+}
+
 // guards are the guard grammars (differential/perf/grammars): each reproduces
 // a generation time galop once regressed on, and the baseline holds it to a
 // fixed bar. The others are the corpus grammars, also judged by their total
 // ("generate/corpus/w1/seconds"): most take a fraction of a second, too
 // short to judge one by one against a baseline.
-var guards = map[string]bool{"Keywords.g4": true, "Letters.g4": true, "Nested.g4": true, "PostgreSQLLexer.g4": true, "PostgreSQLParser.g4": true, "Shell.g4": true, "Stacks.g4": true}
+var guards = map[string]bool{"Arguments.g4": true, "Keywords.g4": true, "Letters.g4": true, "Nested.g4": true, "PostgreSQLLexer.g4": true, "PostgreSQLParser.g4": true, "Shell.g4": true, "Stacks.g4": true, "Statements.g4": true}
 
 // timedOnce are the guard grammars timed by one run per target, not the best
 // of -gen_runs: PostgreSQL's take about a minute each, and their baselines
 // are judged within twice the time, so the best of three would only add
-// minutes to the gate.
-var timedOnce = map[string]bool{"PostgreSQLLexer.g4": true, "PostgreSQLParser.g4": true}
+// minutes to the gate. Arguments.g4 and Statements.g4 take seconds for each of
+// more targets, far from their bars.
+var timedOnce = map[string]bool{"Arguments.g4": true, "PostgreSQLLexer.g4": true, "PostgreSQLParser.g4": true, "Statements.g4": true}
 
 // tokenVocab finds the tokenVocab option of a parser grammar.
 var tokenVocab = regexp.MustCompile(`tokenVocab\s*=\s*(\w+)`)
 
 // measureGeneration times galop generating each of grammars for every target
-// and flavor, keeping the best of -gen_runs runs of each (one run for the
-// timedOnce grammars) and summing them per grammar. The grammars are copied into one directory, which is also -lib (for
-// the grammars one imports) and the output directory. A parser grammar whose
-// tokenVocab names one of them is generated with that lexer grammar on the
-// same command line, as galop takes it.
+// and flavor, and for the grammar's extraTargets, keeping the best of
+// -gen_runs runs of each (one run for the timedOnce grammars) and summing
+// them per grammar. The grammars are copied into one directory, which is also
+// -lib (for the grammars one imports) and the output directory. A parser
+// grammar whose tokenVocab names one of them is generated with that lexer
+// grammar on the same command line, as galop takes it.
 func measureGeneration(r perf.Report, grammars []string) {
 	dir, err := os.MkdirTemp("", "perfgate-gen-")
 	check(err)
@@ -1147,7 +1156,7 @@ func measureGeneration(r perf.Report, grammars []string) {
 			}
 		}
 		total := 0.0
-		for _, opts := range genTargets {
+		for _, opts := range slices.Concat(genTargets, extraTargets[name]) {
 			best := 0.0
 			runs := *genRuns
 			if timedOnce[name] {
