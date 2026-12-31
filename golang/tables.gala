@@ -27,14 +27,14 @@ val kindPred = 5
 // flatTransition is one transition in table form.
 struct flatTransition(Kind int, Target int, Arg int)
 
-// flatten turns a transition into table form; sets has their
+// flatten turns a transition of a into table form; sets has their
 // numbers, and pred is the number of the predicate the
 // transition is, if it is one.
-func flatten(t atn.Transition, sets atn.SetTable, pred Option[int]) flatTransition = t match {
+func flatten(a atn.ATN, t atn.Transition, sets atn.SetTable, pred Option[int]) flatTransition = t match {
     case atn.Epsilon(target) => flatTransition(kindEpsilon, target, 0)
     case atn.RuleCall(target, _, follow) => flatTransition(kindRule, target, follow)
-    case atn.Atom(target, label) => flatTransition(kindAtom, target, label)
-    case atn.SetMatch(target, set) => flatTransition(kindSet, target, sets.IndexOf(set))
+    case atn.Atom(target, label) => flatTransition(kindAtom, a.PredictionState(target), label)
+    case atn.SetMatch(target, set) => flatTransition(kindSet, a.PredictionState(target), sets.IndexOf(set))
     case atn.LexerActions(target, _) => flatTransition(kindEpsilon, target, 0)
     case atn.Predicate(target, _, _) => flatTransition(kindPred, target, pred.GetOrElse(-1))
     case atn.Action(target, _, _) => flatTransition(kindEpsilon, target, 0)
@@ -46,7 +46,7 @@ func tables(e env) string {
     val states = e.parser.States
     val sets = atn.NewSetTable(states.FlatMap((s) => s.Out.Collect({ case atn.SetMatch(_, set) => set })))
     val preds = codegen.PredicateNumbers(e.parser)
-    val flat = states.Map((s) => s.Out.Map((t) => flatten(t, sets, preds.Get(s.Id))))
+    val flat = states.Map((s) => s.Out.Map((t) => flatten(e.parser, t, sets, preds.Get(s.Id))))
     val starts = codegen.Offsets(flat.Map(_.Size()))
     val all = flat.FlatMap((out) => out)
     val isStop = states.Map(_.IsRuleStop())
@@ -193,7 +193,7 @@ func bracketTables(e env, transitions int, starts Array[int]) Array[string] {
     // The guessing automata (guess.Alphabet) number group symbols the same way.
     val index = guess.AlphabetOf(e.vocab.MaxType(), e.brackets).OpenerIndex
     val closers = families.Map(_.Closer)
-    val sites = HashMapFromSlice(e.brackets.Sites.Map((s) => (starts.Get(s.State) + s.Index, s.After)).ToGoSlice())
+    val sites = HashMapFromSlice(e.brackets.Sites.Map((s) => (starts.Get(s.State) + s.Index, s.After.Map(e.parser.PredictionState))).ToGoSlice())
     val after = if (families.IsEmpty()) EmptyArray[Array[int]]()
         else ArrayTabulate(transitions, (i) => sites.Get(i).GetOrElse(EmptyArray[int]()))
     ArrayOf(

@@ -173,7 +173,21 @@ runtime prediction and the speed ratios from regressing (see
   `List '(' assignmentList ')' Eq expression` and `leftArrayCreation Eq
   expression` both match `list($a) = $d`, and with `$d $e` full-context
   prediction reads to `$e` and finds no viable alternative
-  (`differential/tails`). galop's network otherwise keeps its own states, numbered
+  (`differential/tails`).
+  The remover also points the last token of an alternative at the block's end.
+  galop's network keeps a state of its own there, which the static lookahead
+  relies on, and gives the transition tables of runtime prediction ANTLR's
+  target (`ATN.PredictionState`). It matters where paths of one alternative of a
+  decision reach the block's end by the same token through different
+  alternatives of the block, with different contexts, as with the input
+  `a a` in `e : e '*' e | 'a' | 'a' 'a'`. In ANTLR's network they are one
+  configuration, whose contexts are merged before the closure goes on, and
+  `canDropLoopEntryEdgeInLeftRecursiveRule` drops the way into `e`'s loop only
+  if all the merged contexts allow it. With an end state each, the closure
+  asked for each context alone and dropped it for some, and full-context
+  prediction could settle on an alternative where ANTLR's finds none viable
+  (`differential/tails`, entry `s4`).
+  galop's network otherwise keeps its own states, numbered
   differently from ANTLR's; `ANTLRStates` gives ANTLR's number for the ones
   the antlr flavor needs (see [ANTLR's state numbers](#antlrs-state-numbers)).
 - `Lexer`: the lexer ATN, rules in ANTLR's lexer order (implicit `T__n` rules first),

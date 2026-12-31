@@ -331,6 +331,23 @@ func TestTailCallsReturnToTheirBlockEnd(t T) T {
     Eq(t1, follows.Sorted(), networkFollows)
 }
 
+func TestPredictionGoesOnAtTheBlockEnd(t T) T {
+    // As ANTLR's TailEpsilonRemover makes them, checked against ANTLR
+    // 4.13.1's network: the last token or set of an alternative leads to the
+    // block's end, unless every path to it calls a rule. `('w' | .)`, which
+    // ANTLR keeps as a block, has an end of its own. A token before `()` leads
+    // there only from inside a second block, which the remover walks again.
+    val net = compiled(t, "grammar T;\nr : ('x' | 'x' 'y' | a 'y' | ('x' | 'y') | 'x' ('w' | .) | 'y' {act} | 'z' () | ('z' () | 'x' 'x')) 'x' ;\na : 'w' ;\n").Parser.Get()
+    val ends = net.States.Filter(_.Rule == 0).FlatMap((s) => s.Out.Collect({
+        case Atom(target, label) => s"${net.Vocab.Display(label)}:${kindName(net.State(net.PredictionState(target)).Kind)}"
+        case SetMatch(target, _) => s"set:${kindName(net.State(net.PredictionState(target)).Kind)}"
+    }))
+    Eq(t, ends, ArrayOf(
+        "'x':blockEnd", "'x':basic", "'y':blockEnd", "'y':basic", "set:blockEnd", "'x':basic", "set:basic",
+        "'y':basic", "'z':basic", "'z':blockEnd", "'x':basic", "'x':blockEnd", "'x':basic",
+    ))
+}
+
 // kindName names a state's kind for TestTailCallsReturnToTheirBlockEnd.
 func kindName(k StateKind) string = k match {
     case BlockEndState() => "blockEnd"

@@ -25,7 +25,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `mutate/` | The token-level mutants the tests and the fuzz runs use |
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
-| `tails/` | `Tails.g4`, a grammar whose alternatives end in a call, after another call or with no call before, and a left-recursive rule that recovers at the input's start: both flavors against ANTLR's Go parser (below) |
+| `tails/` | `Tails.g4`, a grammar whose alternatives end in a call, after another call or with no call before, or in a token, and a left-recursive rule that recovers at the input's start: both flavors against ANTLR's Go parser (below) |
 | `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: both flavors against ANTLR's Go parser (below), and `workload/`, the performance gate's `attrs` input |
 | `preds/` | `Preds.g4`, a grammar with semantic predicates, `Gate.g4`, one with side-effect-free predicates, and `Flip.g4`, whose predicates change value under the same call stack: the antlr and native flavors against ANTLR's Go parser (below) |
 | `codereads/` | `Reads.g4`, a grammar whose code reads tokens ahead of the parse: where both Go flavors report the lexer's errors among the parser's, against ANTLR's Go parser |
@@ -155,7 +155,9 @@ Parsers, selected by name with `-a`, `-b` and `-parser`:
   [`tails/Tails.g4`](tails/Tails.g4), whose alternatives end in calls that
   ANTLR's ATN factory returns to the block's end, or, after another call, not:
   full-context prediction must stop where ANTLR's does, with the same errors
-  and trees, on fixed inputs and on mutants. Its entry `s3` checks the antlr
+  and trees, on fixed inputs and on mutants. Its entry `s4` has alternatives
+  that end in a token, which lead to the block's end as well; the other
+  targets check it on `tails/ends_inputs.txt`. Its entry `s3` checks the antlr
   flavor's recovery when a left-recursive rule's loop goes on before any
   token was read.
 - `generated_test` and `generated_deep_test` run `TestGeneratedMatchesANTLR`, `TestMutations` and
