@@ -19,9 +19,10 @@ lists every merged pull request.
   and Hibernate's `HqlParser.g4` needs twice the bound: its Java native parser
   took 1.5 s for a warm pass over 1,141 queries, where 1.0.0's took 26 ms. One
   query with a few nested subqueries was enough on a large MySQL grammar. The
-  cache now keeps a configuration in 10 to 24 bytes instead of several objects, holds
+  cache now keeps a configuration in 12 to 24 bytes instead of several objects, holds
   2^21 of them, and when full goes on answering from what it has instead of
-  starting over at once. Parse results are unchanged.
+  starting over at once. Inputs that together need more than that still parse
+  more slowly than with 1.0.0's unbounded cache. Parse results are unchanged.
 
 ## 1.0.1
 

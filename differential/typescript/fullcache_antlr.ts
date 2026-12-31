@@ -72,7 +72,7 @@ const set = Map.prototype.set;
 Map.prototype.set = function (this: Map<unknown, unknown>, key: unknown, value: any) {
   if (typeof key === "string" && value?.key === key && value.edges instanceof Map) {
     states++;
-    configs += (key.length - 1) / 5;
+    configs += (key.split(",").length - 1) / 3;
   }
   return set.call(this, key, value);
 };

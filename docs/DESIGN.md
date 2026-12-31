@@ -959,7 +959,7 @@ precedence filter is suppressed for it are set where the closure follows a
 rule's end into the outer context, which full-context closure does not do: it
 stops at the end of the call stack; and it evaluates semantic predicates where
 it meets them instead of collecting them. A configuration is then 12 bytes in
-Java and Rust, 10 in TypeScript and three references in Python, and only a
+Java and Rust, some 15 in TypeScript and three references in Python, and only a
 prediction past the cached edges reads them, into the objects the closure works
 on. In 1.0.1 a state kept those objects, an index of them and a key besides,
 and the bound was 2^19 configurations. A grammar can need more: Hibernate's
