@@ -17,6 +17,7 @@ import (
 	aa "github.com/martianoff/galop/differential/actions/antlr"
 	ag "github.com/martianoff/galop/differential/actions/galop"
 	an "github.com/martianoff/galop/differential/actions/native"
+	"github.com/martianoff/galop/differential/streams"
 )
 
 var inputsFile = flag.String("inputs", "actions_inputs.txt", "the inputs file: one per line, with Python's backslash escapes (see unescape)")
@@ -140,6 +141,22 @@ func native(src string) (tokens, errors, log []string, stopped bool) {
 		errors = append(errors, fmt.Sprintf("%d:%d %s", e.Line, e.Column, e.Msg))
 	}
 	return tokens, errors, l.Log, ts.Stopped
+}
+
+// TestLexerReadsStreamsAsANTLR checks the antlr flavor's lexer on streams
+// that change what LA returns or the tokens' texts.
+func TestLexerReadsStreamsAsANTLR(t *testing.T) {
+	for _, src := range inputs(t) {
+		for _, s := range streams.All {
+			ref := aa.NewActions(s.New(src))
+			want, wantErrs, wantPanic := lex(ref, true)
+			gal := ag.NewActionsGalopLexer(s.New(src))
+			got, gotErrs, gotPanic := lex(gal, true)
+			if fmt.Sprint(got, gotErrs, gotPanic, gal.Log) != fmt.Sprint(want, wantErrs, wantPanic, ref.Log) {
+				t.Errorf("%s, %q:\n galop %q %q %q\n       log %q\n ANTLR %q %q %q\n       log %q", s.Name, src, got, gotErrs, gotPanic, gal.Log, want, wantErrs, wantPanic, ref.Log)
+			}
+		}
+	}
 }
 
 func TestLexersMatchANTLR(t *testing.T) {

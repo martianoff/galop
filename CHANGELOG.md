@@ -3,6 +3,17 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** the antlr flavor's Python lexer matches what the input stream's
+  `LA` returns for every stream, as ANTLR's does. An `InputStream` whose
+  `data` was changed, by a subclass or by assignment, was lexed from its
+  `strdata`, and an `LA` assigned to a stream object was not called, so a
+  stream that upper-cases its input that way, to lex case insensitively, gave
+  token recognition errors or other tokens. Streams of a class that defines
+  its own `LA`, such as ANTLR's documented `CaseChangingStream`, already
+  worked, as every such stream does in Go, Java and TypeScript.
+
 ## 1.0.1
 
 - **Fixed:** the antlr flavor's Java, Python and TypeScript lexers honour a

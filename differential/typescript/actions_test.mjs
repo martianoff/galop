@@ -15,7 +15,8 @@
 // a LexerModeError after the same log. With an antlr-flavor module, its
 // lexer must give ANTLR's tokens, errors and log too, and throw where ANTLR's
 // throws, also with its _interp replaced by a CrLines simulator, on the
-// input and on the input with its line feeds turned into carriage returns.
+// input and on the input with its line feeds turned into carriage returns,
+// and read through the streams of streams.mjs.
 //
 // It exits 1 on any mismatch.
 
@@ -23,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CharStreams, ErrorListener, LexerATNSimulator } from "antlr4";
+import { namesFor, STREAMS } from "./streams.mjs";
 
 const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, flavorModule] = process.argv.slice(2);
 
@@ -50,9 +52,9 @@ class CrLines extends LexerATNSimulator {
 // antlrTokens are the tokens of text of ANTLR's lexer, or another class like
 // it, through EOF, as [type, channel, text, line, column], its errors and its
 // actions' log; thrown is set when it throws. With cr, the lexer's _interp is
-// a CrLines simulator.
-function antlrTokens(text, cls = Lexer, cr = false) {
-  const lexer = new cls(CharStreams.fromString(text));
+// a CrLines simulator; stream makes the stream it reads.
+function antlrTokens(text, cls = Lexer, cr = false, stream = CharStreams.fromString) {
+  const lexer = new cls(stream(text));
   if (cr) {
     const old = lexer._interp;
     lexer._interp = new CrLines(lexer, old.atn, old.decisionToDFA, old.sharedContextCache);
@@ -166,7 +168,7 @@ const show = (x) => JSON.stringify(x);
 let failures = 0;
 let withErrors = 0;
 let withLogs = 0;
-for (const text of inputs) {
+for (const [i, text] of inputs.entries()) {
   const want = antlrTokens(text);
   const got = galopTokens(text);
   if (show(got) !== show(want)) {
@@ -185,6 +187,14 @@ for (const text of inputs) {
       if (show(gotCr) !== show(wantCr)) {
         failures++;
         console.log("%s, antlr flavor with CrLines:\n galop %s\n ANTLR %s", show(t), show(gotCr), show(wantCr));
+      }
+    }
+    for (const name of namesFor(i, inputs.length)) {
+      const wantOther = antlrTokens(text, Lexer, false, STREAMS[name]);
+      const gotOther = antlrTokens(text, FlavorLexer, false, STREAMS[name]);
+      if (show(gotOther) !== show(wantOther)) {
+        failures++;
+        console.log("%s, antlr flavor through %s:\n galop %s\n ANTLR %s", show(text), name, show(gotOther), show(wantOther));
       }
     }
   }

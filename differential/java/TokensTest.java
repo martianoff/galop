@@ -42,7 +42,9 @@ import org.antlr.v4.runtime.atn.LexerATNSimulator;
  * instance of it lexes every input, reset with setInputStream, as one of
  * ANTLR's lexer does. With its interpreter replaced by CrLines, it must give
  * ANTLR's tokens, lines and columns too, on each input and on the input with
- * its line feeds turned into carriage returns.
+ * its line feeds turned into carriage returns. Read through the streams of
+ * Streams, which change what LA returns or getText gives, it must give
+ * ANTLR's tokens for every input but the files and the joined ones.
  *
  * <p>It exits 1 on any mismatch.
  */
@@ -65,7 +67,12 @@ public final class TokensTest {
    * with each token's start and stop index when indices is set.
    */
   static String lexerTokens(Lexer lexer, String text, boolean indices) {
-    lexer.setInputStream(CharStreams.fromString(text));
+    return lexerTokens(lexer, CharStreams.fromString(text), indices);
+  }
+
+  /** lexerTokens are the tokens lexer gives for input, as for a text. */
+  static String lexerTokens(Lexer lexer, CharStream input, boolean indices) {
+    lexer.setInputStream(input);
     lexer.removeErrorListeners();
     StringBuilder tokens = new StringBuilder();
     StringBuilder errors = new StringBuilder();
@@ -285,6 +292,7 @@ public final class TokensTest {
     for (int i = 0; i + 1 < sentences.size(); i += 2) {
       inputs.add(new String[] {"pair " + i / 2, sentences.get(i) + "\n" + sentences.get(i + 1)});
     }
+    int single = inputs.size();
     inputs.add(new String[] {"joined", String.join("\n", sentences)});
     inputs.add(new String[] {"empty", ""});
     inputs.add(new String[] {"newline", "\n"});
@@ -300,6 +308,8 @@ public final class TokensTest {
     Lexer antlrCr = crLexer(antlr);
     Lexer flavorCr = crLexer(galopAntlr);
     int crMismatches = 0;
+    int streamMismatches = 0;
+    int seen = 0;
     for (String[] in : inputs) {
       String want = antlrTokens(antlr, in[1]);
       String got = galopTokens(lex, in[1]);
@@ -318,6 +328,20 @@ public final class TokensTest {
               + Debug.diff(wantIndexed, gotIndexed));
         }
       }
+      int i = seen++;
+      if (i < single) {
+        for (String name : Streams.namesFor(i, single)) {
+          String wantOther = lexerTokens(antlrLexer, Streams.STREAMS.get(name).apply(in[1]), true);
+          String gotOther = lexerTokens(flavorLexer, Streams.STREAMS.get(name).apply(in[1]), true);
+          if (!wantOther.equals(gotOther)) {
+            streamMismatches++;
+            if (streamMismatches <= 5) {
+              problems.add("antlr flavor through " + name + ": " + in[0] + " " + Debug.quote(Debug.cut(in[1], 80)) + ":\n"
+                  + Debug.diff(wantOther, gotOther));
+            }
+          }
+        }
+      }
       for (String text : new String[] {in[1], in[1].replace('\n', '\r')}) {
         String wantCr = lexerTokens(antlrCr, text, true);
         String gotCr = lexerTokens(flavorCr, text, true);
@@ -331,7 +355,10 @@ public final class TokensTest {
       }
     }
     System.out.println(inputs.size() + " inputs, " + mismatches + " mismatches, " + flavorMismatches
-        + " in the antlr flavor, " + crMismatches + " with CrLines");
+        + " in the antlr flavor, " + crMismatches + " with CrLines, " + streamMismatches + " through other streams");
+    if (streamMismatches > 5) {
+      problems.add("... " + streamMismatches + " inputs differ in all in the antlr flavor through other streams");
+    }
     if (crMismatches > 5) {
       problems.add("... " + crMismatches + " inputs differ in all in the antlr flavor with CrLines");
     }

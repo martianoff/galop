@@ -20,6 +20,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CharStreams, ErrorListener } from "antlr4";
+import { namesFor, STREAMS } from "./streams.mjs";
 
 const [antlrDir, galopDir, antlrModule, galopModule, inputsPath, alphabetName] = process.argv.slice(2);
 
@@ -33,9 +34,9 @@ const Lexer = (await import(pathToFileURL(join(antlrDir, antlrModule + ".js")).h
 const FlavorLexer = (await import(pathToFileURL(join(galopDir, galopModule + ".js")).href)).default;
 
 // lex is cls's lexer's tokens of text, through EOF, its errors, what it
-// recorded, and what it threw.
-function lex(cls, text) {
-  const lexer = new cls(CharStreams.fromString(text));
+// recorded, and what it threw; stream makes the stream it reads.
+function lex(cls, text, stream = CharStreams.fromString) {
+  const lexer = new cls(stream(text));
   lexer.removeErrorListeners();
   const tokens = [];
   const errors = [];
@@ -122,13 +123,23 @@ for (let k = 0; k < 40; k++) {
 const show = (x) => JSON.stringify(x);
 let failures = 0;
 let inserted = 0;
-for (const text of inputs) {
+for (const [i, text] of inputs.entries()) {
   const want = lex(Lexer, text);
   const got = lex(FlavorLexer, text);
   if (show(got) !== show(want)) {
     failures++;
     if (failures <= 10) {
       console.log("%s:\n galop %s\n ANTLR %s", show(text), show(got), show(want));
+    }
+  }
+  for (const name of namesFor(i, inputs.length)) {
+    const wantOther = lex(Lexer, text, STREAMS[name]);
+    const gotOther = lex(FlavorLexer, text, STREAMS[name]);
+    if (show(gotOther) !== show(wantOther)) {
+      failures++;
+      if (failures <= 10) {
+        console.log("%s through %s:\n galop %s\n ANTLR %s", show(text), name, show(gotOther), show(wantOther));
+      }
     }
   }
   if (want.tokens.some((t) => t[4] === ";")) {

@@ -113,6 +113,7 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         data = data,
         deps = [
             ":" + name + "_lexers",
+            ":streams",
             runtime_lib,
             "@rules_python//python/runfiles",
         ],
