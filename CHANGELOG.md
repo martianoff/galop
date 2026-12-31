@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## 1.0.2
+## Unreleased
 
 - **Faster:** generating a parser no longer takes minutes and gigabytes for
   some large grammars. A T-SQL grammar (609 parser rules), whose generation
@@ -19,6 +19,9 @@ lists every merged pull request.
   settled it, with the same trees and errors. No grammar galop is tested
   with reaches the bound but two written for it, and the parsers of the
   others are unchanged.
+
+## 1.0.2
+
 - **Faster:** a parser rule whose alternatives are all single tokens, such as
   a list of the keywords usable as names, is matched as one set, as in
   ANTLR's parsers, where galop decided between its alternatives. Prediction
