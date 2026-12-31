@@ -471,8 +471,9 @@ ANTLR's recovered one where it does not). It is only reported.
 A grammar galop takes minutes to generate is a regression too, so the gate times galop
 generating every corpus grammar and the guard grammars, for both targets and both
 flavors (`-Dflavor=native` and `-Dflavor=antlr`, in Go and in Python): the best of
-three runs of each (one run of each for PostgreSQL's two files: the parser takes
-tens of seconds per target), summed per grammar as `generate/<grammar>/w1/seconds` and over
+three runs of each (one run of each for PostgreSQL's two files, whose parser takes
+tens of seconds per target, and for `Arguments.g4` and `Statements.g4`, which are
+also generated in TypeScript, and the first in Java), summed per grammar as `generate/<grammar>/w1/seconds` and over
 the corpus grammars as `generate/corpus/w1/seconds`. A parser grammar with a
 `tokenVocab` is generated with its lexer grammar, as galop takes them.
 
@@ -485,16 +486,18 @@ judge one by one against a baseline, so the baseline's rules judge:
 - every other grammar by a fixed bar of 40 seconds.
 
 The guard grammars in [`differential/perf/grammars`](../differential/perf/grammars)
-reproduce six generation times galop once regressed on:
+reproduce eight generation times galop once regressed on:
 
 | Grammar | Shape | Before the fix | Now (all four targets) | Bar |
 |---|---|---:|---:|---:|
+| `Arguments.g4` | 300 rules that take arguments and call each other: the TypeScript and Java native emitters looked for every call written with arguments, in every rule, again for each rule | 44 s for one target (Java native), over a minute for another (TypeScript native) | about 2 to 4 s per target, six targets | 40 s |
 | `Keywords.g4` | statements whose optional clauses hold statement lists, and a word that is any of 800 keywords, like COBOL's: after each word the lookahead meets as many configuration sets as there are keywords, though they all decide alike | 22 s for one target | about 4 s | 30 s |
 | `Letters.g4` | rules made of hundreds of single-range alternatives (Unicode letters and digits, written by `letters.py`) | 13 s for one target | under 1 s | 5 s |
 | `Nested.g4` | a recursive fragment that several tokens reach through another fragment | 36 s for one target | about 3 to 4 s | 20 s |
 | `PostgreSQLParser.g4` (with `PostgreSQLLexer.g4`) | PostgreSQL's grammar with its code in Go and a parser superclass, a copy (see the directory's [README](../differential/perf/grammars/README.md)): 719 parser rules, 619 lexer rules. The native flavor's code-grammar emitter worked out the rule calls with arguments and the implicit labels again for every context type, each time over every ATN state | 22 to 30 minutes for one target (Go native) | about 70 to 115 s on the CI runner (lexer alone about 3 to 5 s) | twice the baseline: 175 s (lexer 7.5 s) |
 | `Shell.g4` | shell words of strings and substitutions that nest in each other, and line continuations that may hold comments, like earthly's: the lexer DFA keeps every reading of `$(`, `\` and `#` open, and its states multiply with each character at any rule-call depth | never finished (stopped at 60 s for one target) | about 3 s | 20 s |
 | `Stacks.g4` | an expression of many precedence levels whose factors start with chunks, chunks that hold whole expressions and follow each other: lookahead meets each rule under a great many call stacks, like HyperTalk's | 25 s and 7 GB of memory for one target | about 10 s | 40 s |
+| `Statements.g4` | a hundred kinds of statement with no separator between them, some ending in optional clauses, and names that may be any of 400 keywords, like T-SQL's: each clause's decisions build a tree over the first three tokens of every statement | 55 s and 2.4 GB of memory for one target | about 5 s per target, five targets | 120 s |
 
 `-times=false` skips them with the other times.
 
@@ -587,11 +590,13 @@ How each number is judged is policy, kept in the baseline file rather than in co
   {"pattern": "plsql/w1/*/antlrflavor-vs-antlr", "tolerance": 0, "max": 1},
   {"pattern": "*/w32/*/*", "tolerance": 0, "report_only": true},
   {"pattern": "generate/corpus/w1/seconds", "tolerance": 1},
+  {"pattern": "generate/Arguments/w1/seconds", "tolerance": 0, "max": 40},
   {"pattern": "generate/Keywords/w1/seconds", "tolerance": 0, "max": 30},
   {"pattern": "generate/Letters/w1/seconds", "tolerance": 0, "max": 5},
   {"pattern": "generate/Nested/w1/seconds", "tolerance": 0, "max": 20},
   {"pattern": "generate/Shell/w1/seconds", "tolerance": 0, "max": 20},
   {"pattern": "generate/Stacks/w1/seconds", "tolerance": 0, "max": 40},
+  {"pattern": "generate/Statements/w1/seconds", "tolerance": 0, "max": 120},
   {"pattern": "generate/*/w1/seconds", "tolerance": 0, "max": 40},
   {"pattern": "*/*/*/*", "tolerance": 0.4}
 ]

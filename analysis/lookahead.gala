@@ -1,6 +1,8 @@
 package analysis
 
 import (
+    "slices"
+
     . "martianoff/gala/collection_immutable"
     m "martianoff/gala/collection_mutable"
     "martianoff/gala/stream"
@@ -239,7 +241,8 @@ struct closureResult(Moves Ptr[m.Array[move]], Predicated bool, Overflow bool)
 // thousands of closures. walked, seen and taken are closure's sets (settle
 // takes walked and seen too), moves the moves it returns, and queues the
 // spare queues of walks (a walk may build follows, which walk in turn, so
-// each walk takes a queue of its own).
+// each walk takes a queue of its own). spent counts the steps taken (see
+// analysisBudget).
 //
 // A decider keeps its working memory until its decision is planned, and the
 // decisions are planned in parallel, so what one use grew past keptSize
@@ -249,6 +252,7 @@ type closureWork struct {
     var seen Ptr[m.HashSet[int64]]
     var taken Ptr[m.HashSet[int64]]
     var moves Ptr[m.Array[move]]
+    var spent int
     queues Ptr[m.Array[Ptr[m.Array[config]]]]
 }
 
@@ -257,6 +261,7 @@ func newClosureWork() Ptr[closureWork] = &closureWork(
     seen = m.EmptyHashSet[int64](),
     taken = m.EmptyHashSet[int64](),
     moves = m.EmptyArray[move](),
+    spent = 0,
     queues = m.EmptyArray[Ptr[m.Array[config]]](),
 )
 
@@ -342,7 +347,8 @@ struct follows(Moves Array[move], Groups Array[int64], Inner Array[int], Predica
 
 // grammarInfo is what every decision's analysis shares: the ATN and, per rule,
 // the return states of its call sites, whether it is a start rule, and its
-// FIRST set, nullability and global FOLLOW set.
+// FIRST set, nullability and global FOLLOW set; budget is the analysisBudget
+// of each decision.
 struct grammarInfo(
     a atn.ATN,
     callerFollows Array[Array[int]],
@@ -350,6 +356,7 @@ struct grammarInfo(
     first Array[atn.IntervalSet] = EmptyArray[atn.IntervalSet](),
     nullable Array[bool] = EmptyArray[bool](),
     follow Array[atn.IntervalSet] = EmptyArray[atn.IntervalSet](),
+    budget int = analysisBudget,
 )
 
 func newGrammarInfo(
@@ -359,6 +366,7 @@ func newGrammarInfo(
     first Array[atn.IntervalSet] = EmptyArray[atn.IntervalSet](),
     nullable Array[bool] = EmptyArray[bool](),
     follow Array[atn.IntervalSet] = EmptyArray[atn.IntervalSet](),
+    budget int = analysisBudget,
 ) grammarInfo =
     grammarInfo(
         a,
@@ -367,6 +375,7 @@ func newGrammarInfo(
         first,
         nullable,
         follow,
+        budget,
     )
 
 val eofSet = atn.SetOf(atn.TokenEOF)
@@ -550,6 +559,7 @@ func (d decider) walkOne(
     if !enter(c, t) {
         return walkedAll()
     }
+    d.spend(t.Steps.Size())
     var end walkEnd = walkedAll()
     t.Steps.ForAll((st) => {
         end = st match {
@@ -641,6 +651,7 @@ func (d decider) eachFollows(id int, fresh func(int) bool, each func(follows) wa
         todo.RemoveLast()
         if fresh(f) {
             val body = d.followsBody(f)
+            d.spend(body.Moves.Size())
             end = if (body.Overflow) overflowed() else each(body)
             if end != walkedAll() {
                 break
@@ -831,15 +842,39 @@ func sameMembers(a Ptr[m.Array[int]], b Ptr[m.Array[int]]) bool =
 // decision state.
 func transitionOf(mv move) int64 = if (mv.Group < 0) mv.Group else mv.Group % stateSpan
 
+// analysisBudget bounds the static analysis of one decision, in steps of its
+// closures (closureWork's spent). A lookahead tree branches on every class of
+// tokens at each depth, so in a grammar with many statements and no separator
+// between them, like T-SQL's, a tree of three tokens takes tens of millions
+// of steps, for hundreds of decisions. A decision past the budget is planned
+// with a shallower tree (lookaheadTree) and without its automaton
+// (buildAutomaton): runtime prediction decides more of it, with the same
+// result. The budget counts steps rather than time, so a grammar's parser is
+// the same on every machine. The grammars galop is tested with stay within it
+// (PostgreSQL's takes the most, 5.7 million steps for one decision), but for
+// Stacks.g4 and Statements.g4, which guard the generation time of such trees.
+val analysisBudget = 6000000
+
+// overBudget says whether the decider has spent the budget (see
+// analysisBudget).
+func (d decider) overBudget() bool = d.work.spent > d.g.budget
+
+// spend counts n steps of the decider's work.
+func (d decider) spend(n int) {
+    d.work.spent = d.work.spent + n
+}
+
 // decide picks among the alternatives of moves at token LA(depth).
 func (d decider) decide(moves Ptr[m.Array[move]], depth int) Lookahead {
     val alts = altsOf(moves)
     if alts.Size() == 1 {
         return Predict(alts.Head())
     }
+    d.spend(moves.Size())
     resolved(moves) match {
         case Some(alt) => Predict(alt)
         case None() => Switch(depth, mergeCases(tokenClasses(moves).Map((cls) => {
+            d.spend(cls.Next.Size())
             val clsAlts = sortedAlts(cls.Next.Map(_.Alt))
             val then Lookahead =
                 if (clsAlts.Size() == 1) Predict(clsAlts.Head())
@@ -861,6 +896,14 @@ val fnvPrime = int64(1099511628211)
 func memoHash(keys Array[int64], depth int, atEOF bool) int64 =
     keys.FoldLeft(int64(depth) * 2 + (if (atEOF) int64(1) else int64(0)), (h, k) => (h ^ k) * fnvPrime)
 
+// sortedKeys lists keys in increasing order, each once. It sorts a plain
+// slice: a hard decision keys thousands of configurations thousands of times.
+func sortedKeys(keys Ptr[m.Array[int64]]) Array[int64] {
+    val ks = keys.ToGoSlice()
+    slices.Sort(ks)
+    ArrayFromSlice(slices.Compact(ks))
+}
+
 // sameKeys says whether two sorted key lists are equal.
 func sameKeys(a Array[int64], b Array[int64]) bool =
     a.Size() == b.Size() && a.ZipWithIndex().ForAll((p) => p.V1 == b.Get(p.V2))
@@ -870,14 +913,15 @@ func sameKeys(a Array[int64], b Array[int64]) bool =
 // ones before the first token.
 // Past EOF there are no more tokens to look at: every alternative sees EOF again.
 func (d decider) after(next Ptr[m.Array[config]], depth int, atEOF bool) Lookahead {
-    val keys = frozen(next.Map((c) => d.canonical(c).key()).Distinct().Sorted())
+    val keys = sortedKeys(next.Map((c) => d.canonical(c).key()))
     val bucket = d.memo.GetOrElseUpdate(memoHash(keys, depth, atEOF), () => m.EmptyArray[memoEntry]())
     bucket.Find((e) => e.Depth == depth && e.AtEOF == atEOF && sameKeys(e.Keys, keys)).Map(_.Result) match {
         case Some(known) => known
         case None() => {
             val alts = sortedAlts(next.Map(_.Alt))
             val result =
-                if (atEOF || depth >= d.maxK) d.settle(next, depth, alts)
+                if (d.maxK > 1 && d.overBudget()) Adaptive(alts)
+                else if (atEOF || depth >= d.maxK) d.settle(next, depth, alts)
                 else {
                     val r = d.closure(next, depth)
                     if (r.Overflow) Adaptive(alts) else d.decide(r.Moves, depth + 1)
@@ -992,11 +1036,15 @@ func lowered[K comparable](recorded Ptr[m.HashMap[K, int]], k K, alt int) bool {
 // mergeCases joins the cases that continue the same way and orders them by
 // their smallest token.
 func mergeCases(cases Array[LookaheadCase]) Array[LookaheadCase] {
-    val keyed = cases.Map((c) => (render(c.Then), c))
-    unique(keyed.Map(_.V1)).Map((k) => {
-        val group = keyed.Collect({ case (key, c) if key == k => c })
-        LookaheadCase(atn.UnionAll(group.Map(_.Tokens)), group.Head().Then)
-    }).SortWith((x, y) => x.Tokens.Min().Get() < y.Tokens.Min().Get())
+    // The cases by how they continue, and those groups in order of first case.
+    val groups = m.EmptyHashMap[string, Ptr[m.Array[LookaheadCase]]]()
+    val order = m.EmptyArray[Ptr[m.Array[LookaheadCase]]]()
+    cases.ForEach((c) => groups.GetOrElseUpdate(render(c.Then), () => {
+        val group = m.EmptyArray[LookaheadCase]()
+        order.Append(group)
+        group
+    }).Append(c))
+    frozen(order).Map((group) => LookaheadCase(atn.UnionAll(frozen(group).Map(_.Tokens)), group.Get(0).Then)).SortWith((x, y) => x.Tokens.Min().Get() < y.Tokens.Min().Get())
 }
 
 // render is a canonical text form of a lookahead tree, with token types as numbers.
@@ -1033,6 +1081,7 @@ func (g grammarInfo) planPlain(dec atn.Decision, maxK int) DecisionPlan {
 // lookaheadTree is the static lookahead tree of dec, and whether static
 // lookahead applies at all (no predicate before the first token, no runaway
 // call stack); when it does not, the tree is Adaptive over every alternative.
+// It looks maxK tokens deep, or as deep as analysisBudget lets it.
 func (g grammarInfo) lookaheadTree(
     dec atn.Decision,
     maxK int,
@@ -1041,8 +1090,13 @@ func (g grammarInfo) lookaheadTree(
     val d = newDecider(g, maxK, true, precedence)
     val start = decisionSeed(g, dec, d)
     val r = d.closure(start.Starts, 0)
-    if (start.Predicated || r.Predicated || r.Overflow) (allAdaptive(dec), false)
-    else (d.decide(withSeed(start.Moves, r.Moves), 1), true)
+    if (start.Predicated || r.Predicated || r.Overflow) {
+        return (allAdaptive(dec), false)
+    }
+    val tree = d.decide(withSeed(start.Moves, r.Moves), 1)
+    // Past the budget the rest of the tree was cut short: a shallower tree
+    // takes its place. One token deep, a tree is built whatever it takes.
+    if (maxK > 1 && d.overBudget()) g.lookaheadTree(dec, maxK - 1, precedence) else (tree, true)
 }
 
 // withSeed is the moves of a decision's seed followed by moves.

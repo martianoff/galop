@@ -32,14 +32,14 @@ func HasCode(g g4.Grammar, a atn.ATN) bool = a.Codes.NonEmpty() || g.Rules.Exist
 func (e penv) hasCode() bool = e.code.IsDefined()
 
 // codeEnv is what translating a code grammar's code reads: the grammar, its
-// parser network and its rules.
-struct codeEnv(g g4.Grammar, parser atn.ATN, rules Array[atn.RuleIR])
+// parser network, its rules and its parser rules as written, by rule index.
+struct codeEnv(g g4.Grammar, parser atn.ATN, rules Array[atn.RuleIR], parserRules Array[g4.Rule])
 
 // ce is e's codeEnv.
-func (e penv) ce() codeEnv = codeEnv(e.code.Get(), e.parser, e.rules)
+func (e penv) ce() codeEnv = codeEnv(e.code.Get(), e.parser, e.rules, e.parserRules)
 
 // grammarRule is the grammar's parser rule of rule index i.
-func (c codeEnv) grammarRule(i int) g4.Rule = c.g.Rules.Filter((r) => !r.IsLexer()).Get(i)
+func (c codeEnv) grammarRule(i int) g4.Rule = c.parserRules.Get(i)
 
 func (e penv) grammarRule(i int) g4.Rule = e.ce().grammarRule(i)
 
@@ -78,7 +78,7 @@ func codeProblems(g g4.Grammar, parser atn.ATN, vocab atn.Vocabulary, rules Arra
         When(options.NonEmpty(), s"Java target: the ${options.MkString(", ")} option${if (options.Size() > 1) "s are" else " is"} not supported in the native parser of a grammar with code: the classes it names extend ANTLR's runtime"),
         When(clashes.NonEmpty(), s"Java target: classes named like a class of the native parser's runtime: ${clashes.MkString(", ")}"),
         When(renamed.NonEmpty(), s"Java target: token names the native parser of a grammar with code declares under another name: ${renamed.MkString(", ")}"),
-    ).Collect((o) => o).AppendAll(rulesLocals(codeEnv(g, parser, rules)).FlatMap(_.Problems))
+    ).Collect((o) => o).AppendAll(rulesLocals(codeEnv(g, parser, rules, codegen.ParserRules(g))).FlatMap(_.Problems))
 }
 
 // codeScope is the scope code at a site of rule index rule, in outer
@@ -384,11 +384,11 @@ func caseBlock(key string, v string, cls string, body string) string =
 
 // pieces are rule's pieces of code, as ANTLR's rule method runs them (see
 // keepLocals and codegen.RulePieces). It is None where galop cannot place
-// the rule's actions or predicates.
-func (c codeEnv) pieces(rule int) Option[Array[codegen.CodePiece]] {
+// the rule's actions or predicates. calls are the grammar's callSites.
+func (c codeEnv) pieces(rule int, calls Array[codegen.ArgCall]) Option[Array[codegen.CodePiece]] {
     val r = c.grammarRule(rule)
     val cls = contextName(c.rules.Get(rule).Name)
-    codegen.RulePieces(r, rule, c.parser, callSites(c), codegen.PieceCode(
+    codegen.RulePieces(r, rule, c.parser, calls, codegen.PieceCode(
         (body) => c.javaCode(rule, g4.RuleScope(r), cls, body),
         (site, text) => c.siteCode(site, text),
         (k) => c.javaCode(rule, c.codeScope(rule, k.Alt), c.altClass(rule, k.Alt), k.Args.Text),
@@ -397,11 +397,14 @@ func (c codeEnv) pieces(rule int) Option[Array[codegen.CodePiece]] {
 
 // rulesLocals is each rule's ruleLocals (see keepLocals), or the problem of
 // a rule whose code galop cannot place.
-func rulesLocals(c codeEnv) Array[ruleLocals] = c.rules.Map((ir) => c.pieces(ir.Index) match {
-    case Some(ps) => keepLocals(ir.Name, ps, c.ruleArgs(ir.Index).Map((d) => (d.Name, attrType(d))))
-    case None() => ruleLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
-        ArrayOf(s"Java target: galop cannot place the code of rule ${ir.Name} in its alternatives"))
-})
+func rulesLocals(c codeEnv) Array[ruleLocals] {
+    val calls = callSites(c)
+    c.rules.Map((ir) => c.pieces(ir.Index, calls) match {
+        case Some(ps) => keepLocals(ir.Name, ps, c.ruleArgs(ir.Index).Map((d) => (d.Name, attrType(d))))
+        case None() => ruleLocals(EmptyArray[Tuple[string, string]](), EmptyArray[Tuple[string, string]](), EmptyHashMap[string, string](),
+            ArrayOf(s"Java target: galop cannot place the code of rule ${ir.Name} in its alternatives"))
+    })
+}
 
 // parserMembers are the code grammar's parser class members beyond the
 // runtime's: ANTLR's names, the @members, the entry methods, the frames of

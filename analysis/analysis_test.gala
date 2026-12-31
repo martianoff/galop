@@ -375,3 +375,37 @@ w : X # x | Y # y | Z # z ;
     val t1 = Eq(t, unique(ends).Size(), 3)
     Eq(t1, unique(ends.Map((s) => d.canonicalState(s))).Size(), 1)
 }
+
+// budgeted describes the lookahead tree of the decision text in rule s of src
+// under an analysis budget of budget steps.
+func budgeted(src string, text string, budget int) string {
+    val a = grammartest.ParserATN(src)
+    val sites = callSites(a)
+    val g = newGrammarInfo(a, sites, startRules(a, sites), budget = budget)
+    show(a, g.lookaheadTree(a.Decisions.Find((d) => d.Text == text).Get(), MaxK).V1)
+}
+
+// TestAnalysisBudget checks that a decision past the budget gets the tree of
+// a smaller depth, down to one token, whose ambiguous tokens runtime
+// prediction decides, and that the tree depends on nothing but the budget.
+func TestAnalysisBudget(t T) T {
+    val src = `grammar B;
+s : X Y Z | X Y W | Q ;
+` + tokensXYZ
+    val text = "s : X Y Z | X Y W | Q"
+    val t1 = Eq(t, budgeted(src, text, analysisBudget), "{X:{Y:{Z:1 W:2}} Q:3}")
+    val t2 = Eq(t1, budgeted(src, text, 0), "{X:?1,2 Q:3}")
+    Eq(t2, budgeted(src, text, 0), budgeted(src, text, 0))
+}
+
+// TestAutomatonBudget checks that an automaton past the budget is given up,
+// which leaves the decision to runtime prediction.
+func TestAutomatonBudget(t T) T {
+    val a = grammartest.ParserATN(`grammar B;
+s : X* Y | X* Z ;
+` + tokensXYZ)
+    val sites = callSites(a)
+    val dec = a.Decisions.Find((d) => d.Text == "s : X* Y | X* Z").Get()
+    val built = (budget int) => newGrammarInfo(a, sites, startRules(a, sites), budget = budget).buildAutomaton(dec).IsDefined()
+    Eq(t, (built(analysisBudget), built(0)), (true, false))
+}

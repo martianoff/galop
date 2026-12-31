@@ -507,6 +507,16 @@ decision whose clause and enclosing statement list both start with any of
 hundreds of such words built hundreds squared subtrees at the third token
 before (`differential/perf/grammars/Keywords.g4` guards it).
 
+What a decision's analysis may cost is bounded (`analysisBudget`): in a grammar
+like T-SQL's, whose statements have no separator and whose names may be any
+keyword, a decision at the end of a statement would build a tree over the first
+three tokens of every statement, and hundreds of decisions are like it. The
+budget counts the steps of the walks, not time, so a grammar's parser is the
+same on every machine. A decision past it gets the tree one token shallower
+(down to one token, which has no budget) and no automaton; runtime prediction
+decides what those leave open, as it does past three tokens, with the same
+result. No corpus grammar reaches the budget.
+
 On input it parses, ANTLR's LL prediction picks the smallest alternative that can
 parse the rest of the input; it stops as soon as every group of configurations
 with the same state and full stack has the same smallest alternative. The

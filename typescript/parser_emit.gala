@@ -43,6 +43,7 @@ struct penv(
     visitor bool = false,
     antlr bool = false,
     code Option[g4.Grammar] = None[g4.Grammar](),
+    parserRules Array[g4.Rule] = EmptyArray[g4.Rule](),
 )
 
 // recursive says whether rule index is a rewritten left-recursive rule, whose
@@ -108,15 +109,13 @@ struct ruleFuncs(Tables string, Parser string, Items string)
 // ruleFunctions is e's rule functions: a parse of each rule as a method of
 // _Parser, with a method per decision.
 func ruleFunctions(e penv) ruleFuncs {
-    val setDefs = e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps))))
-        .FoldLeft(EmptyArray[atn.IntervalSet](), (acc, s) => if (acc.Exists(_.String() == s.String())) acc else acc.Append(s))
-    val setKeys = setDefs.Map(_.String())
-    val setNames = (s atn.IntervalSet) => s"_SET${setKeys.IndexOf(s.String())}"
+    val setTable = atn.NewSetTable(e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps)))))
+    val setNames = (s atn.IntervalSet) => s"_SET${setTable.IndexOf(s)}"
     val items = e.rules.Exists((r) => itemsIn(e, r))
     val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) itemMethod else "") +
         (if (e.antlr) treeFinishers(e) else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
-    val setCode = setDefs.ZipWithIndex().Map((si) => s"const _SET${si.V2} = _tset([${si.V1.Values().MkString(", ")}]);").MkString("\n")
+    val setCode = setTable.Sets.ZipWithIndex().Map((si) => s"const _SET${si.V2} = _tset([${si.V1.Values().MkString(", ")}]);").MkString("\n")
     val funcs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) =>
         if (e.recursive(r.Index)) s"  (p) => p._r${r.Index}(0)," else s"  (p) => p._r${r.Index}(),"
     ).MkString("\n") + "\n];\n"
@@ -443,9 +442,7 @@ func tsSets(name string, sets Array[atn.IntervalSet]) string =
 func atnTables(e penv) string {
     val a = e.parser
     val states = a.States
-    val sets = states.FlatMap((st) => st.Out.Collect({ case atn.SetMatch(_, set) => set })).FoldLeft(EmptyArray[atn.IntervalSet](), (acc, set) =>
-        if (acc.Exists(_.String() == set.String())) acc else acc.Append(set))
-    val setKeys = sets.Map(_.String())
+    val setTable = atn.NewSetTable(states.FlatMap((st) => st.Out.Collect({ case atn.SetMatch(_, set) => set })))
     val callers = ArrayTabulate(a.RuleNames.Size(), (r) => a.Callers(r))
     val preds = codegen.PredicateNumbers(a)
     val actions = actionIndex(a)
@@ -453,7 +450,7 @@ func atnTables(e penv) string {
         case atn.Epsilon(target) => ArrayOf(0, target, 0)
         case atn.RuleCall(target, _, follow) => ArrayOf(1, target, follow)
         case atn.Atom(target, label) => ArrayOf(2, target, label)
-        case atn.SetMatch(target, set) => ArrayOf(3, target, setKeys.IndexOf(set.String()))
+        case atn.SetMatch(target, set) => ArrayOf(3, target, setTable.IndexOf(set))
         case atn.PrecedencePredicate(target, _, level) => ArrayOf(4, target, level)
         case atn.LexerActions(target, _) => ArrayOf(0, target, 0)
         case atn.Predicate(target, _, _) => ArrayOf(5, target, preds.GetOrElse(st.Id, -1))
@@ -477,7 +474,7 @@ func atnTables(e penv) string {
         tsInts("_TRANS", trans.FlatMap((t) => t.FlatMap((x) => x))),
         tsInts("_CLOS_START", codegen.Offsets(closures.Map(_.Size() / 3))),
         tsInts("_CLOS", closures.FlatMap((c) => c)),
-        tsSets("_TSETS", sets),
+        tsSets("_TSETS", setTable.Sets),
         tsInts("_FOLLOW_START", codegen.Offsets(follows.Map(_.Size() / 2))),
         tsInts("_FOLLOW", follows.FlatMap((f) => f)),
         tsInts("_DEC_STATE", a.Decisions.Map(_.State)),

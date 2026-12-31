@@ -77,15 +77,16 @@ func ErrorTables(a atn.ATN, an Analysis, rules Array[atn.RuleIR]) ErrorModel {
     // ANTLR's code generator never makes a non-greedy decision a switch.
     // Nor one whose lookahead meets a predicate.
     val predicated = a.Decisions.Exists(_.Precedence) || a.Codes.Exists(_.Predicate)
+    val hits = if (predicated) PredicateHits(a, an.Nullable, true) else EmptyArray[bool]()
     val ll1 = a.Decisions.Map((d) => d.Greedy && GeneratesSwitch(looks.Get(d.Id)) &&
-        !(predicated && a.State(d.State).Out.Exists((t) => HitsPredicate(a, t.Target()))))
-    val sets = next.Map(_.Tokens).AppendAll(looks.FlatMap((l) => l)).Distinct()
+        !(predicated && a.State(d.State).Out.Exists((t) => hits.Get(t.Target()))))
+    val sets = atn.NewSetTable(next.Map(_.Tokens).AppendAll(looks.FlatMap((l) => l)))
     // The first state of every `+` loop's body: ANTLR syncs there before the
     // first iteration.
     val plusStarts = HashSetFromSlice(a.States.Filter((s) => s.Kind == atn.PlusLoopBackState())
         .FlatMap((s) => s.Out.Map(_.Target()).Filter((t) => a.State(t).Kind != atn.LoopEndState())).ToGoSlice())
     ErrorModel(
-        Sets = sets,
+        Sets = sets.Sets,
         StateNext = next.Map((l) => sets.IndexOf(l.Tokens)),
         StateReachesEnd = next.Map(_.ReachesEnd),
         StateSync = a.States.Map((s) => s.Kind match {
