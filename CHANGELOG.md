@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 1.0.1
 
 - **Fixed:** the antlr flavor's Java, Python and TypeScript lexers honour a
   lexer interpreter put in place of their own (`setInterpreter` in Java,
