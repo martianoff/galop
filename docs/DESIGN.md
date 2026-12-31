@@ -1410,8 +1410,12 @@ ANTLR's LL parse with a warm DFA, with a twentieth of the memory.
 
 ### Where the antlr flavors leave the token stream
 
-The antlr flavors' parsers (Java, TypeScript, Python and Go) read the token
-stream to EOF before they parse, and ANTLR's parser reads only as far as its
+The antlr flavors' parsers (Java, TypeScript, Python and Go) read nothing
+before a rule's method is called, as ANTLR's, so what a program sets on the
+lexer, the stream or the parser after making the parser counts
+(`differential/listen`'s `late_test.go`, and each target's API test). A
+rule's method then reads the token
+stream to EOF before it parses, and ANTLR's parser reads only as far as its
 parse and its prediction look ahead. After a parse that stops before EOF (an
 entry rule without EOF on input that goes on after it, such as graphql-java's
 `document : definition+ ;`, or a parse `BailErrorStrategy` cancels), the
@@ -3031,12 +3035,15 @@ syntax errors reports them all if they come before the token after it, which
 every parse reads, and otherwise runs the recovering replay for how far
 ANTLR's parse read. `Parse<Rule>` reports them all first. Another token source
 (GALA's line-break rule wraps the lexer) reports its errors as it lexes, while
-the parser reads the tokens.
+a rule's method reads the tokens: before the parser's errors, and also those
+past where the parse stops.
 
 After a parse that stops before EOF (an entry rule without EOF that stops
 early, or a syntax error), the stream holds what ANTLR's holds, and reading on
-reports the errors held back after it; a token source that panics while
-`New<Grammar>GalopParser` reads the tokens panics where ANTLR's parse would
+reports the errors held back after it; the next call of a rule's method puts
+back the tokens lexed already and goes on from the stream's position, in
+ANTLR's error recovery mode if the last parse ended in it. A token source that
+panics while a rule's method reads the tokens panics where ANTLR's parse would
 meet it (see
 [Where the antlr flavors leave the token stream](#where-the-antlr-flavors-leave-the-token-stream)).
 

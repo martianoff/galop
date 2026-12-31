@@ -309,6 +309,42 @@ class ANTLRFlavorDifferencesTest(unittest.TestCase):
                 parser.prog()
             self.assertEqual(errors.msgs, [], parser_cls.__name__)
 
+    def test_set_up_after_the_parser(self):
+        # Making a parser reads nothing: listeners put on the lexer after it,
+        # and a stream set later, count, whatever the lexer.
+        class Super(CalcGalopLexer):
+            def nextToken(self):
+                return super().nextToken()
+
+        def heard(parser_cls, lexer_cls):
+            errors = Errors()
+
+            def stream_of(src):
+                lexer = lexer_cls(antlr4.InputStream(src))
+                return lexer, antlr4.CommonTokenStream(lexer)
+
+            def listen(recognizer):
+                recognizer.removeErrorListeners()
+                recognizer.addErrorListener(errors)
+
+            lexer, stream = stream_of("x = # ; print 1 #;")
+            parser = parser_cls(stream)
+            self.assertEqual((len(stream.tokens), lexer.inputStream.index), (0, 0), parser_cls.__name__)
+            listen(lexer)
+            listen(parser)
+            trees = [parser.prog().getText()]
+            lexer, stream = stream_of("y = # 2; z")
+            parser.setTokenStream(stream)
+            self.assertEqual(len(stream.tokens), 0, parser_cls.__name__)
+            listen(lexer)
+            trees.append(parser.prog().getText())
+            return trees, errors.msgs
+
+        want = heard(CalcParser, CalcLexer)
+        self.assertEqual(len(want[1]), 5)
+        for lexer_cls in (CalcGalopLexer, CalcLexer, Super):
+            self.assertEqual(heard(CalcGalopParser, lexer_cls), want, lexer_cls.__name__)
+
     def test_interpreter_counts_lines(self):
         # An interpreter that counts a lone CR as a line break: both lexers
         # count lines through its consume.

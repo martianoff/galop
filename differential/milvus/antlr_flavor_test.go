@@ -79,6 +79,22 @@ func TestListenersSeeANTLRsAnswers(t *testing.T) {
 	}
 }
 
+// firstReport measures the heap when the lexer's first error is reported: the
+// parser has read all the tokens then, and holds all the errors.
+type firstReport struct {
+	*antlr.DefaultErrorListener
+	seen bool
+	mem  runtime.MemStats
+}
+
+func (f *firstReport) SyntaxError(antlr.Recognizer, any, int, int, string, antlr.RecognitionException) {
+	if !f.seen {
+		f.seen = true
+		runtime.GC()
+		runtime.ReadMemStats(&f.mem)
+	}
+}
+
 // TestHeldLexErrorsTakeNoMemoryEach checks galop#119: the antlr flavor parser
 // reads all the tokens first and holds the lexer's errors back until ANTLR's
 // parse would reach them; holding them must not cost memory per invalid
@@ -86,26 +102,23 @@ func TestListenersSeeANTLRsAnswers(t *testing.T) {
 func TestHeldLexErrorsTakeNoMemoryEach(t *testing.T) {
 	const n = 200_000
 	input := "id == 1 " + strings.Repeat("#", n/2) + " " + strings.Repeat("# ", n/4)
-	var before, after runtime.MemStats
+	var before runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	r := &probe{}
+	first := &firstReport{DefaultErrorListener: antlr.NewDefaultErrorListener()}
 	lexer := plan.NewPlanGalopLexer(antlr.NewInputStream(input))
 	lexer.RemoveErrorListeners()
+	lexer.AddErrorListener(first)
 	lexer.AddErrorListener(r)
 	p := plan.NewPlanGalopParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
-	runtime.GC()
-	runtime.ReadMemStats(&after)
-	// The input itself is held three ways (the stream's runes, the lexer's
-	// text, the parser's): about 6 bytes per character.
-	if held := int64(after.HeapAlloc) - int64(before.HeapAlloc); held > 10*int64(len(input)) {
-		t.Errorf("the parser holds %d bytes before parsing %d bytes of input", held, len(input))
-	}
-	if len(r.reports) != 0 {
-		t.Errorf("%d errors reported before the parse", len(r.reports))
-	}
 	p.RemoveErrorListeners()
 	p.Expr()
+	// The input itself is held three ways (the stream's runes, the lexer's
+	// text, the parser's): about 6 bytes per character.
+	if held := int64(first.mem.HeapAlloc) - int64(before.HeapAlloc); held > 10*int64(len(input)) {
+		t.Errorf("the parser holds %d bytes of %d bytes of input when it reports the first error", held, len(input))
+	}
 	if want := n/2 + n/4; len(r.reports) != want {
 		t.Errorf("%d token recognition errors reported, want %d", len(r.reports), want)
 	}

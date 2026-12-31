@@ -338,6 +338,19 @@ public final class ApiTest {
         same(deepProg(false, deep, 9), "too deep", "ANTLR's listener first");
         same(deepProg(false, deep, 2), "token limit 2", "ANTLR's limit first");
 
+        // Making a parser reads nothing: listeners put on the lexer after it,
+        // and a stream set later, count, whatever the lexer.
+        List<String> want = setUpAfter(false, antlrflavor.CalcLexer::new);
+        same(want.size(), 7, "ANTLR's parser, set up after it was made");
+        same(setUpAfter(true, antlrflavor.CalcGalopLexer::new), want, "galop's lexer, set up after the parser");
+        same(setUpAfter(true, antlrflavor.CalcLexer::new), want, "ANTLR's lexer, set up after galop's parser");
+        same(setUpAfter(true, (in) -> new antlrflavor.CalcGalopLexer(in) {
+            @Override
+            public Token nextToken() {
+                return super.nextToken();
+            }
+        }), want, "a lexer's subclass, set up after the parser");
+
         // An interpreter that counts a lone CR as a line break: both lexers
         // count lines through its consume.
         Lexer antlrLexer = new antlrflavor.CalcLexer(CharStreams.fromString("x\ry"));
@@ -346,6 +359,30 @@ public final class ApiTest {
         Lexer galopLexer = new antlrflavor.CalcGalopLexer(CharStreams.fromString("x\ry"));
         galopLexer.setInterpreter(new CrLines(galopLexer));
         same(galopLexer.getAllTokens().get(1).getLine(), 2, "galop's lexer with CrLines");
+    }
+
+    // setUpAfter is what a program that sets the lexer and the stream up after
+    // it makes the parser gets of two inputs: the errors, in order, and the
+    // trees' text.
+    private static List<String> setUpAfter(boolean galop, java.util.function.Function<org.antlr.v4.runtime.CharStream, Lexer> lexers) {
+        Errors errors = new Errors();
+        Parser parser = null;
+        for (String src : Arrays.asList("x = # ; print 1 #;", "y = # 2; z")) {
+            Lexer lexer = lexers.apply(CharStreams.fromString(src));
+            CommonTokenStream stream = new CommonTokenStream(lexer);
+            if (parser == null) {
+                parser = galop ? new antlrflavor.CalcGalopParser(stream) : new antlrflavor.CalcParser(stream);
+                parser.removeErrorListeners();
+                parser.addErrorListener(errors);
+            } else {
+                parser.setTokenStream(stream);
+            }
+            same(Arrays.asList(stream.size(), lexer.getInputStream().index()), Arrays.asList(0, 0), "tokens read before a rule's method");
+            lexer.removeErrorListeners();
+            lexer.addErrorListener(errors);
+            errors.msgs.add((galop ? ((antlrflavor.CalcGalopParser) parser).prog() : ((antlrflavor.CalcParser) parser).prog()).getText());
+        }
+        return errors.msgs;
     }
 
     // Recording is a DefaultErrorStrategy that records which of its methods

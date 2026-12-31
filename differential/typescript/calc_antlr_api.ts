@@ -160,6 +160,40 @@ function differences(): void {
     same([thrown(() => parser.prog()), errors.length], ["token limit 3", 0], name + " prog()");
   }
 
+  // Making a parser reads nothing: listeners put on the lexer after it, and a
+  // stream set later, count, whatever the lexer.
+  class Super extends CalcGalopLexer {
+    nextToken(): Token {
+      return super.nextToken();
+    }
+  }
+  const setUpAfter = (make: (s: CommonTokenStream) => CalcParser | CalcGalopParser, lexers: (s: CharStream) => Lexer): string[] => {
+    const out: string[] = [];
+    let parser: CalcParser | CalcGalopParser | null = null;
+    for (const src of ["x = # ; print 1 #;", "y = # 2; z"]) {
+      const lexer = lexers(CharStreams.fromString(src));
+      const stream = new CommonTokenStream(lexer);
+      if (parser === null) {
+        parser = make(stream);
+        parser.removeErrorListeners();
+        parser.addErrorListener(new Errors<Token>(out, "parser"));
+      } else {
+        (parser as unknown as { setTokenStream(s: CommonTokenStream): void }).setTokenStream(stream);
+      }
+      same(stream.tokens.length, 0, "tokens read before a rule's method");
+      lexer.removeErrorListeners();
+      lexer.addErrorListener(new Errors<number>(out, "lexer"));
+      out.push(parser.prog().getText());
+    }
+    return out;
+  };
+  const want = setUpAfter((s) => new CalcParser(s), (s) => new CalcLexer(s));
+  same(want.length, 7, "ANTLR's parser, set up after it was made");
+  const galop = (s: CommonTokenStream): CalcGalopParser => new CalcGalopParser(s);
+  same(setUpAfter(galop, (s) => new CalcGalopLexer(s)), want, "galop's lexer, set up after the parser");
+  same(setUpAfter(galop, (s) => new CalcLexer(s)), want, "ANTLR's lexer, set up after galop's parser");
+  same(setUpAfter(galop, (s) => new Super(s)), want, "a lexer's subclass, set up after the parser");
+
   // An interpreter that counts a lone CR as a line break: both lexers count
   // lines through its consume.
   class CrLines extends LexerATNSimulator {

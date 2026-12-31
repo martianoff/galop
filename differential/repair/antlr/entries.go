@@ -51,6 +51,7 @@ func galop[C antlr.Tree](parse func(*RepairGalopParser) (C, error)) func(*Repair
 
 func rerun(rule func(*RepairGalopParser, antlr.ParserRuleContext, int) antlr.ParserRuleContext, index int) func(*RepairGalopParser) (antlr.Tree, error) {
 	return func(p *RepairGalopParser) (antlr.Tree, error) {
+		p.read()
 		return p.parse(func(parent antlr.ParserRuleContext, state int) antlr.ParserRuleContext {
 			return rule(p, parent, state)
 		}, RepairGalopRuleStartState[index], false)

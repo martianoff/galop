@@ -59,6 +59,7 @@ func GalopWithStats(q string) (Stats, bool) {
 	lexer.RemoveErrorListeners()
 	p := NewCypherGalopParser(antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel))
 	p.RemoveErrorListeners()
+	p.read()
 	rule := CypherParserRULE_oC_Cypher
 	_, err := p.parse(p.ruleOC_Cypher, CypherGalopRuleStartState[rule], CypherGalopRuleRepairs[rule])
 	return p.stats, err == nil
