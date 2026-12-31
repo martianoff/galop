@@ -226,8 +226,13 @@ element that ends an alternative of a block with a start state, through
 blocks of one alternative, when the `TailEpsilonRemover`'s walk from the
 alternative's start reaches it: the walk follows a rule call into the called
 rule and never to the state after the call, so an element after one that
-cannot be passed without calling a rule keeps its right state. The builder
-follows both (`antlrSize` and `dropsRight` in `atn/build.gala`), on ANTLR's view of the grammar:
+cannot be passed without calling a rule keeps its right state. A walk starts
+at each alternative of every block as the block is made, so several can reach
+an element, and an empty alternative, `()`, that ends a block's alternative
+after a simple element loses its right state to the first and its left state
+to the second: where blocks are nested, or where a later rule's block starts
+with a call of the rule. The builder
+follows both (`antlrSize` and `spot` in `atn/build.gala`), on ANTLR's view of the grammar:
 a block of single tokens is one set, a rule of them one set match, and a
 left-recursive rule's rewrite starts its primary block with the empty action
 `{}` and each op alternative with its predicate. Where galop's network has
@@ -238,7 +243,7 @@ are too.
 `//differential/python`'s antlr flavor tests first check every state the
 walk can be at against ANTLR's ATN (a call of the same rule, a match, a
 precedence predicate of the same precedence, a decision of the same kind, a
-loop back), then compare the numbers through the parsers (below).
+loop back), as its `states_test` does for the other corpus grammars, then compare the numbers through the parsers (below).
 
 ### Left-recursive rules
 

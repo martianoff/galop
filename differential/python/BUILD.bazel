@@ -2,6 +2,22 @@ load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load(":defs.bzl", "py_code_test", "py_lexer_test", "py_parser_test")
 
+# The corpus grammars states_test checks, and the parsers they make.
+STATES_GRAMMARS = [
+    "Cypher",
+    "FilterQuery",
+    "SQLiteLexer",
+    "SQLiteParser",
+    "lolcode",
+]
+
+STATES_PARSERS = [
+    "CypherParser",
+    "FilterQueryParser",
+    "SQLiteParser",
+    "lolcodeParser",
+]
+
 # Commands.g4 is the TypeScript target's lexer test grammar too, Code.g4
 # one of //targets:targets_test's API reference grammars, and Names.g4 one
 # of its grammars.
@@ -245,6 +261,7 @@ py_lexer_test(
     ("shapes", "//differential/convert:grammars/Shapes.g4", "Shapes", "prog", "-n 300 -seed 1 -nesting 4 -tokens 200"),
     ("text", "//differential/convert:grammars/Text.g4", "Text", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
     ("stops", "//differential/convert:grammars/Stops.g4", "Stops", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
+    ("empties", "//differential/convert:grammars/Empties.g4", "Empties", "prog", "-n 300 -seed 1 -nesting 4 -tokens 60"),
     ("errors", "//differential/errors:Errors.g4", "Errors", "prog", "-n 300 -seed 1 -nesting 3 -tokens 300"),
     ("repair", "//differential/repair:Repair.g4", "Repair", "s3", "-n 300 -seed 1 -nesting 4 -tokens 200"),
     ("tails", "//differential/tails:Tails.g4", "Tails", "s1", "-n 300 -seed 1 -nesting 4 -tokens 60"),
@@ -287,6 +304,64 @@ py_parser_test(
     imports = ["//testdata/grammars:SemverGrammar.g4"],
     sample_flags = "-n 300 -seed 1 -nesting 4 -tokens 200 -separator ''",
     start = "query",
+)
+
+# The numbers galop gives ANTLR's parser states, which every target's antlr
+# flavor carries, against ANTLR's ATN (see states_test.py), for the corpus
+# grammars no parser test here does that for.
+genrule(
+    name = "states_antlr_py",
+    srcs = ["//testdata/grammars:%s.g4" % g for g in STATES_GRAMMARS],
+    outs = ["states/%s.py" % p for p in STATES_PARSERS],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/states_antlr_out
+        "$(JAVA)" -jar $(location @antlr4_tool//jar) -Dlanguage=Python3 -encoding UTF-8 -no-listener \
+            -Xexact-output-dir -o "$$out" $(SRCS)
+        for o in $(OUTS); do cp "$$out/$$(basename "$$o")" "$$o"; done
+        rm -rf "$$out"
+    """,
+    toolchains = ["@bazel_tools//tools/jdk:current_host_java_runtime"],
+    tools = ["@antlr4_tool//jar"],
+)
+
+genrule(
+    name = "states_galop_py",
+    srcs = ["//cmd/galop"] + ["//testdata/grammars:%s.g4" % g for g in STATES_GRAMMARS],
+    outs = ["states/%sGalopParser.py" % p.removesuffix("Parser") for p in STATES_PARSERS],
+    cmd = """
+        set -e
+        out=$(RULEDIR)/states_galop_out
+        $(location //cmd/galop) -Dlanguage=Python3 -Xexact-output-dir -o "$$out" {grammars}
+        for o in $(OUTS); do cp "$$out/$$(basename "$$o")" "$$o"; done
+        rm -rf "$$out"
+    """.format(grammars = " ".join(["$(location //testdata/grammars:%s.g4)" % g for g in STATES_GRAMMARS])),
+)
+
+py_library(
+    name = "states_parsers",
+    srcs = [
+        ":states_antlr_py",
+        ":states_galop_py",
+    ],
+    imports = ["states"],
+)
+
+py_test(
+    name = "states_test",
+    size = "small",
+    srcs = [
+        "antlr_parser_test.py",
+        "parser_test.py",
+        "states_test.py",
+    ],
+    args = STATES_PARSERS,
+    main = "states_test.py",
+    deps = [
+        ":states_parsers",
+        "@pypi//antlr4_python3_runtime",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # gala.g4 on the GALA corpus too: 723 files, 1.8 MB, with the tokens of the

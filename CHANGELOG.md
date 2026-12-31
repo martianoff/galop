@@ -5,6 +5,17 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** the antlr flavor of every target that has one (Go, Python,
+  TypeScript, Java) gave contexts and errors wrong ANTLR state numbers
+  (`invokingState`, the parser's `state`, `offendingState`) in some grammars
+  with empty alternatives: a second one among the alternatives of a
+  left-recursive rule that do not start with the rule (`e : A | | e '+' e`),
+  or `()` after a token, a set, a rule call, an action or a predicate at the
+  end of an alternative. Trees and error messages were right, but not what
+  reads ANTLR's ATN at those states, such as `getExpectedTokens()`; in the
+  Python parser error recovery does, and could end in `AttributeError: ...
+  has no attribute 'followState'` on input with a syntax error. Affected are
+  0.16.0 to 1.0.2. Native parsers were not.
 - **Faster:** generating a parser no longer takes minutes and gigabytes for
   some large grammars. A T-SQL grammar (609 parser rules), whose generation
   ran past 55 GB of memory, takes under a minute and about 1.5 GB; a MySQL
