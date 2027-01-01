@@ -101,8 +101,8 @@ checks on its sample set, for both flavors:
   whole-input LL rerun.
 - **`TestSyntaxErrors`** checks that rejected mutants report ANTLR's first error.
 
-These are the same checks the corpus mutation tests run (`diff_test`, `heldout_test`
-and the large runs), pointed at the generated input with `-samples` instead of
+These are the same checks the corpus mutation tests run (`diff_test`, `heldout_test`,
+`heldout_errors_test` and the large runs), pointed at the generated input with `-samples` instead of
 `-manifest`.
 
 The converter from ANTLR's trees to the native tree (see
@@ -151,7 +151,7 @@ ANTLR's LL parse with its default error strategy, over a DFA that starts empty:
   (`mutate.Mutate`) and editor-style edits (the file cut off at a token, an
   opening bracket added, a closing one removed, or the rest of a line removed).
   `-recovery_mutants` and `-recovery_edits` set how many; 300 each on pull
-  requests (`diff_test`, `heldout_test`, `generated_test`, `generated_deep_test`)
+  requests (`diff_test`, `heldout_recovery_test`, `generated_test`, `generated_deep_test`)
   and thousands in the large runs (`recovery_large_test` and
   `heldout_recovery_large_test` for the corpora). For each it requires every syntax error
   ANTLR reports, in order, the error-recovered tree converted by galop's
