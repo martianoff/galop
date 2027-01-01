@@ -1445,6 +1445,13 @@ decision's rule on the way. A DFA state keeps which ones did from the first
 input that reached it, and an input that reaches the same configurations along
 other tokens takes that over.
 
+Valid input can be hit as well, a known issue of these four targets: from an
+entry rule without EOF, after other parses in the same process, it can fail with
+`galop: no syntax error found where the parse failed`. On random grammars, 11 of
+about 337,000 such parses failed this way in Python, and none of about 147,000
+from a rule that ends with EOF. The Go parsers keep no such flags between
+parses.
+
 Valid input can also get another tree from ANTLR the second time it is parsed
 in one process, where galop builds the second tree each time. An example is
 `bbbababb` from `r0` in this grammar:
