@@ -97,7 +97,7 @@ func antlrParser(e env, pkg string, version string, grammarFile string) string {
     // rules and decisions get no functions of their own (the walk decides
     // with the ATN tables).
     val rulesF = Traverse(if (e.hasCode()) EmptyArray[atn.RuleIR]() else e.rules, (r) => Future(emitRule(e, r)))
-    val decisionsF = Traverse(if (e.hasCode()) EmptyArray[analysis.DecisionPlan]() else e.plans, (plan) => Future(emitDecision(e, plan)))
+    val decisionsF = Traverse(if (emitsDecisions(e)) e.plans else EmptyArray[analysis.DecisionPlan](), (plan) => Future(emitDecision(e, plan)))
     val ruleCode = rulesF.Get()
     val decisionCode = decisionsF.Get()
     val runtime = ArrayOf(tables(e), errorTables(e), predictor(e), antlrRecoveryCode(e))
@@ -136,7 +136,7 @@ func predictor(e env) string {
         case NativeFlavor(x) => (nativeErrorHelpers, x + "EOF")
         case ANTLRFlavor() => (antlrErrorHelpers, "antlr.TokenEOF")
     }
-    val code = fill(predictorSource + repairSource + guessSource + (if (guessesGoOn(e)) guessOrSource else "") + (if (readsAutomata(e)) scanSource else "") + (if (e.rules.Exists(_.Rewrite.IsDefined())) predictAtSource else "") + fullCacheSource + errorsSource + (if (choosesLate(e)) chooseSource else "") + (if (e.hasCode()) "" else earlyTables(e)) + helpers,
+    val code = fill(predictorSource + repairSource + guessSource + (if (guessesGoOn(e)) guessOrSource else "") + (if (readsAutomata(e)) scanSource else "") + (if (e.rules.Exists(_.Rewrite.IsDefined())) predictAtSource else "") + fullCacheSource + errorsSource + (if (choosesLate(e)) chooseSource else "") + (if (emitsDecisions(e)) earlyTables(e) else "") + helpers,
         "@CHOICE@", if (choosesLate(e)) fill(choiceNote, "PFX", e.pfx) else "",
         "@RULE@", ruleFuncType(e), "@ROOT@", root, "@ZERO@", zero, "@SYNTAXERROR@", syntaxError, "@EOF@", eof,
         "PARSER", e.parserType, "PFX", e.pfx,
@@ -1206,6 +1206,13 @@ func earlyTest(e env, d int) Option[string] = e.analysis.Early.Tests.Get(d) matc
     case analysis.NeverEarly() => None()
     case analysis.AlwaysEarly() => Some("p.early != 0")
     case analysis.EarlyIn(set) => Some(s"p.early != 0 && ${e.pfx}EarlyEnds(${e.pfx}EarlySets[$set], p.early)")
+}
+
+// emitsDecisions says whether e's parser has functions for its decisions: the
+// antlr flavor parses a grammar with code by the walk alone, which needs none.
+func emitsDecisions(e env) bool = e.flavor match {
+    case NativeFlavor(_) => true
+    case ANTLRFlavor() => !e.hasCode()
 }
 
 // earlyTables are the sets of entry rules earlyTest refers to.
