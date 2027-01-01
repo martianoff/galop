@@ -32,7 +32,18 @@ package python
 // the first error the replay meets is the one ANTLR reports.
 val errorsTemplate = `
 class _Stop(Exception):
-    """The native parse stopped at a syntax error; _parse reports ANTLR's."""
+    """The native parse stopped at a syntax error; _parse reports ANTLR's,
+    which is error, if the parse found it. fulls are the full-context
+    predictions of a parse that fell back (see _Replay._recall)."""
+
+    error = None
+    fulls = None
+
+
+class _Fallback(_Stop):
+    """Prediction found no viable alternative. Which one ANTLR falls back on
+    depends on every prediction the parse made before, static lookahead's too,
+    so a walk parses again (see _first_pass)."""
 
 
 class _Report(Exception):
@@ -74,7 +85,7 @@ class _Replay(_Predictor):
     follow states of the rule calls being parsed, as the parser's does, and
     precs the precedences they were called with."""
 
-    __slots__ = ("ts", "types", "pos", "stack", "precs", "peek", "polluted", "dfas"@CALLSLOT@)
+    __slots__ = ("ts", "types", "pos", "stack", "precs", "peek", "polluted", "dfas", "full", "read_to", "known"@CALLSLOT@)
 
     def __init__(self, ts):
         self.ts = ts
@@ -89,9 +100,34 @@ class _Replay(_Predictor):
         # ANTLR's prediction falls back on an alternative by flags its cached
         # DFA states keep from when they were built, so what it reports can
         # depend on what the process parsed before. The replay predicts over
-        # DFAs of its own, built from this parse alone, and so reports what
+        # ANTLR's states as this parse alone builds them, and so reports what
         # ANTLR reports parsing the tokens in a fresh process.
-        self.dfas = [_DFA() for _ in _DEC_STATE]@CALLINIT@
+        self.dfas = _WalkDFAs()
+        self.known = None@CALLINIT@
+
+    def _recall(self, stop):
+        """Takes over the full-context predictions of the parser that ended
+        with stop. The walk makes the same ones up to there, and they are what
+        takes time in a large grammar. Such a prediction is a function of the
+        decision, the precedence, the call stack and the tokens from the
+        current one (see _FULL), and known has all of them in its keys, so it
+        gives what the walk would compute, whatever it did before."""
+        self.known = {}
+        fulls = stop.fulls
+        stop.fulls = None
+        while fulls is not None:
+            key, pos, alt, read_to, fulls = fulls
+            self.known[key, pos] = alt, read_to
+
+    def _predict_full(self, pr):
+        if self.known:
+            known = self.known.get(((pr.decision, pr.prec, tuple(self.stack)), self.pos))
+            if known is not None:
+                alt, read_to = known
+                if read_to > self.peek:
+                    self.peek = read_to
+                return alt
+        return super()._predict_full(pr)
 
     def _dead_end(self, decision, at):
         raise _NoViable(at)
@@ -253,11 +289,16 @@ class _Replay(_Predictor):
             s = target
 
 
-def _syntax_error(tokens, rule):
-    """The ParseError of ANTLR's first syntax error parsing tokens as rule."""
-    try:
-        _Replay(tokens).run(_RULE_START[rule])
-    except _Report as e:
+def _syntax_error(tokens, rule, stop=None):
+    """The ParseError of ANTLR's first syntax error parsing tokens as rule;
+    stop is the _Stop that ended the native parse."""
+    e = stop.error if stop is not None else None
+    if e is None:
+        try:
+            _Replay(tokens).run(_RULE_START[rule])
+        except _Report as err:
+            e = err
+    if e is not None:
         return ParseError(tokens.lines[e.at], tokens.columns[e.at], e.msg, token=e.at, start=e.start)
     # The replay found no error where the native parse found one: a bug.
     return ParseError(1, 0, "galop: no syntax error found where the parse failed")

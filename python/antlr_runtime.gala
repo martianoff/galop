@@ -815,15 +815,25 @@ def _galop_parse(parser, rule, first=False):
     if first:
         for call in ts.errors:
             _report_call(call)
+    stopped = None
     try:
-        np = _first_pass(ts, rule)
-    except _Stop:
+        # Without first, the recovering walk below parses in a walk's place.
+        np = _first_pass(ts, rule, first)
+    except _Stop as stop:
+        stopped = stop
         if first:
-            e = _syntax_error(ts, rule)
+            e = _syntax_error(ts, rule, stop)
             raise _SyntaxError(ts.antlr[max(e.token, 0)], e.msg) from None
         np = None
-    if np is None and isinstance(parser._errHandler, _Bail):
-        raise _bail(parser, ts, rule) from None
+        if isinstance(parser._errHandler, _Bail):
+            # The input may be valid where prediction fell back.
+            if isinstance(stop, _Fallback):
+                try:
+                    np = _first_walk(ts, rule, stop)
+                except _Stop:
+                    pass
+            if np is None:
+                raise _bail(parser, ts, rule) from None
     events = []
     exc_states = ()
     # A parse without errors to report.
@@ -838,6 +848,8 @@ def _galop_parse(parser, rule, first=False):
         # The recovering walk, also for a valid parse with lexer errors: it
         # finds where ANTLR reads the token after each.
         r = _Walk(ts)
+        if stopped is not None:
+            r._recall(stopped)
         root = r.recover(rule)
         tree = r.tree()
         read = r.read()

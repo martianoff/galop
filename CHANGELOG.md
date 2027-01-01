@@ -5,6 +5,19 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** what a Python or TypeScript parser, of either flavor, makes of an
+  input no longer depends on what the process parsed before. From an entry rule
+  that does not end with EOF, after other parses in the same process, **valid
+  input could get a wrong tree without any error**, or fail with `galop: no
+  syntax error found where the parse failed`, and input ANTLR reports an error on
+  could be accepted. Now each parse gives what it gives in a fresh process. A
+  parse that starts at a rule ending with EOF was not affected in any of our
+  tests. Affected are Python since 0.8.0 and TypeScript since 0.14.0, the first
+  releases with these parsers, up to 1.0.3. Go was not. Java and Rust get the
+  same fix in this release. From an entry rule without EOF in a large grammar,
+  input can take longer the first times it is parsed: sets of Snowflake, Spark
+  SQL and PL/SQL inputs took up to 17% longer in Python, and up to 16% in
+  TypeScript, in a new process.
 - **Fixed:** a parse that starts at a rule that only calls itself now ends where
   ANTLR's does. **galop rejects some input it accepted before.** ANTLR lets the
   end of the input follow only a rule that nothing calls, so it reports `no

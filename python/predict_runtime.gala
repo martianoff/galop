@@ -40,6 +40,7 @@ _EMPTY_RET = 0x7FFFFFFF
 # answers: two threads that race to fill one store equal values, so they need
 # no lock.
 import threading as _threading
+from itertools import count as _count
 
 _CTX = [((_EMPTY_RET, -1),)]
 _CTX_ID = {_CTX[0]: 0}
@@ -573,8 +574,8 @@ class _DFAState:
     SLL first pass takes, see _Predictor). With semantic predicates, preds
     are the predicates that decide such a state (see _pred_alts)."""
 
-/*p*/    __slots__ = ("configs", "edges", "alt", "full", "min_alt")
-/*P*/    __slots__ = ("configs", "edges", "alt", "full", "min_alt", "preds")
+/*p*/    __slots__ = ("configs", "edges", "alt", "full", "min_alt", "cls", "left")
+/*P*/    __slots__ = ("configs", "edges", "alt", "full", "min_alt", "cls", "left", "preds")
 
     def __init__(self, configs):
         self.configs = configs
@@ -582,26 +583,78 @@ class _DFAState:
         self.alt = 0
         self.full = False
         self.min_alt = 0
+        # cls numbers the sets ANTLR takes for one state, and left is the
+        # configurations that left the decision's rule (see _DFA.classify).
+        self.cls = None
+        self.left = None
 /*P*/        self.preds = None
 
 
 _ERROR = _DFAState(None)
+_CLASSES = _count()
 
 
 class _DFA:
-    """A decision's SLL DFA, cached across parses as ANTLR caches it: its
-    start states (one per precedence for a left-recursive rule's decision)
-    and its states by configurations."""
+    """A decision's SLL DFA, cached across parses: its start states (one per
+    precedence for a left-recursive rule's decision) and its states by
+    configurations.
 
-    __slots__ = ("starts", "states")
+    Two sets are one state only where the same configurations left the
+    decision's rule. ANTLR's states differ in less, so an ANTLR state keeps
+    which ones did from the input that built it, and answers a later input by
+    it. Here a state follows from the decision, the precedence and the tokens
+    read, whatever was parsed before. _WalkDFA makes ANTLR's states of these
+    (see galop's docs/DESIGN.md, "Prediction does not depend on earlier
+    parses")."""
+
+    __slots__ = ("starts", "states", "classes", "twins", "precs", "first")
 
     def __init__(self):
         self.starts = {}
         self.states = {}
+        # classes are the numbers of ANTLR's states by what ANTLR compares,
+        # each with the left of a state of it; twins says that one has states
+        # with another (see classify).
+        self.classes = {}
+        self.twins = False
+        # See _Parser._settled.
+        self.precs = None
+        self.first = {}
 
-    def state(self, configs):
-/*p*/        key = tuple(sorted((c[0], c[1], c[2], c[4]) for c in configs.items))
-/*P*/        key = tuple(sorted((c[0], c[1], c[2], c[4], c[5]) for c in configs.items))
+    def classify(self, st):
+        """Sets cls and left of state st. ANTLR takes two sets for one state
+        where they have the same configurations and both, or neither, have one
+        that left the decision's rule; where prediction ends follows from the
+        configurations, but a start state never ends one. Most states are
+        never asked for this."""
+        items = st.configs.items
+        st.left = left = frozenset([i for i, c in enumerate(sorted(items)) if c[3] > 0])
+/*p*/        key = (st.alt, st.full, not left, tuple(sorted([(c[0], c[1], c[2], c[4]) for c in items])))
+/*P*/        key = (st.alt, st.full, not left, tuple(sorted([(c[0], c[1], c[2], c[4], c[5]) for c in items])))
+        cls, other = self.classes.setdefault(key, (next(_CLASSES), left))
+        if other != left:
+            self.twins = True
+        st.cls = cls
+        return cls
+
+    def start(self, pr):
+        """The start state of prediction pr, made when it is first asked for.
+        It only gives the configurations to move from: as in ANTLR, it is
+        never an answer itself."""
+        s = self.starts.get(pr.prec)
+        if s is None:
+            s = self.starts[pr.prec] = _DFAState(_start(pr, 0, False))
+        return s
+
+    def edge(self, pr, s, t):
+        """The state token t leads to from state s, which has no edge for it
+        yet, or _ERROR."""
+        configs = _reach(pr, s.configs, t, False)
+        if configs is None:
+            s.edges[t] = _ERROR
+            return _ERROR
+/*p*/        key = tuple(sorted([(c[0], c[1], c[2], c[4], c[3] > 0) for c in configs.items]))
+/*P*/        key = tuple(sorted([(c[0], c[1], c[2], c[4], c[5], c[3] > 0) for c in configs.items]))
         st = self.states.get(key)
         if st is None:
             st = _DFAState(configs)
@@ -615,10 +668,74 @@ class _DFA:
 /*P*/            if st.alt or st.full:
 /*P*/                st.preds = _pred_alts(items)
             self.states[key] = st
+        s.edges[t] = st
         return st
 
 
 _DFAS = [_DFA() for _ in _DEC_STATE]
+
+
+class _WalkState(_DFAState):
+    """A state of a _WalkDFA: of is the state of the shared DFA it stands for,
+    the first of its class the walk met."""
+
+    __slots__ = ("of",)
+
+    def __init__(self, of):
+        self.configs = of.configs
+        self.edges = {}
+        self.alt = of.alt
+        self.full = of.full
+        self.min_alt = of.min_alt
+/*P*/        self.preds = of.preds
+        self.of = of
+
+
+class _WalkDFA:
+    """ANTLR's SLL DFA of decision d as one parse builds it in a fresh
+    process, made of the states of the shared one. An ANTLR state keeps the
+    configurations of the set that came first in the parse, and everything
+    reached from it follows from those. That is what prediction falls back by
+    where no alternative is viable. A start state is a state like the
+    others."""
+
+    __slots__ = ("of", "starts", "states")
+
+    def __init__(self, d):
+        self.of = _DFAS[d]
+        self.starts = {}
+        self.states = {}
+
+    def start(self, pr):
+        s = self.starts.get(pr.prec)
+        if s is None:
+            s = self.starts[pr.prec] = self._state(self.of.start(pr))
+        return s
+
+    def edge(self, pr, s, t):
+        of = s.of.edges.get(t)
+        if of is None:
+            of = self.of.edge(pr, s.of, t)
+        st = s.edges[t] = of if of is _ERROR else self._state(of)
+        return st
+
+    def _state(self, of):
+        """ANTLR's state for the shared state of."""
+        cls = of.cls
+        if cls is None:
+            cls = self.of.classify(of)
+        st = self.states.get(cls)
+        if st is None:
+            st = self.states[cls] = _WalkState(of)
+        return st
+
+
+class _WalkDFAs(dict):
+    """A walk's DFAs by decision, each made when it is first asked for."""
+
+    def __missing__(self, d):
+        dfa = self[d] = _WalkDFA(d)
+        return dfa
 
 
 class _FullState:
@@ -733,8 +850,8 @@ def _full_clear():
 class _Predictor:
     """Runtime prediction for a parser: the methods _Parser gets when the
     grammar has decisions the analysis leaves to it. dfas are the decisions'
-    SLL DFAs it predicts over: _DFAS, shared by every parse, or a set of its
-    own (see _Replay).
+    SLL DFAs it predicts over: _DFAS, shared by every parse, or a walk's own
+    (see _WalkDFA).
 
     With sll set (a first pass, see _parse), an SLL conflict takes the
     smallest alternative left instead of predicting with full context, as
@@ -749,6 +866,9 @@ class _Predictor:
 
     __slots__ = ()
     sll = False
+    # How many more full-context predictions fulls keeps before _keep_on is
+    # asked, 0 where it keeps none (see _Parser).
+    keeps = 0
 
     def _outer_ctx(self):
         ctx = 0
@@ -795,27 +915,29 @@ class _Predictor:
         dfa = self.dfas[d]
         s = dfa.starts.get(prec)
         if s is None:
-            # A start state only gives the configurations to move from: as in
-            # ANTLR, it is never an answer itself.
-            s = _DFAState(_start(pr, 0, False))
-            dfa.starts[prec] = s
+            s = dfa.start(pr)
         types = self.types
         i = self.pos
         while True:
             t = types[i]
             nxt = s.edges.get(t)
             if nxt is None:
-                reach = _reach(pr, s.configs, t, False)
-                nxt = _ERROR if reach is None else dfa.state(reach)
-                s.edges[t] = nxt
+                nxt = dfa.edge(pr, s, t)
             if i > self.peek:
                 self.peek = i
             if nxt is _ERROR:
-/*p*/                alt = _finished_entry_rule(s.configs.items)
-/*P*/                alt = self._finished(s.configs.items)
-                return alt if alt else self._dead_end(d, i)
+                return self._fall_back(d, s, i)
             if nxt.full:
-/*p*/                return nxt.min_alt if self.sll else self._predict_full(pr)
+/*p*/                if self.sll:
+/*p*/                    return nxt.min_alt
+/*p*/                alt = self._predict_full(pr)
+/*p*/                if self.keeps:
+/*p*/                    # A walk may ask again (see _Replay._recall).
+/*p*/                    self.fulls = (self.full, self.pos, alt, self.read_to, self.fulls)
+/*p*/                    self.keeps -= 1
+/*p*/                    if not self.keeps:
+/*p*/                        self._keep_on()
+/*p*/                return alt
 /*P*/                # Predicates that let one alternative through settle the
 /*P*/                # conflict.
 /*P*/                if nxt.preds is not None:
@@ -834,11 +956,22 @@ class _Predictor:
             if t != EOF:
                 i += 1
 
+    def _fall_back(self, d, s, i):
+        """Prediction of decision d from state s, where token i leaves no
+        alternative viable: ANTLR takes the lowest that left the decision's
+        rule."""
+/*p*/        alt = _finished_entry_rule(s.configs.items)
+/*P*/        alt = self._finished(s.configs.items)
+        return alt if alt else self._dead_end(d, i)
+
     def _predict_full(self, pr):
         """ANTLR's execATNWithFullContext, from the parser's call stack,
         through the automaton _FULL caches."""
         global _full_credit
         key = (pr.decision, pr.prec, tuple(self.stack))
+/*p*/        # What the answer depends on, with the tokens from here, and below,
+/*p*/        # the last token it read.
+/*p*/        self.full = key
 /*P*/        if key in _FULL_PRED:
 /*P*/            return self._predict_full_stack(pr)
         st = _FULL.get(key)
@@ -878,6 +1011,7 @@ class _Predictor:
             if i > self.peek:
                 self.peek = i
             if nxt.__class__ is int:
+/*p*/                self.read_to = i
                 if _full_credit < _FULL_CREDIT:
                     _full_credit += 1
                 return nxt if nxt else self._dead_end(pr.decision, i)
@@ -899,6 +1033,7 @@ class _Predictor:
             reach = _reach(pr, prev, t, True)
             if i > self.peek:
                 self.peek = i
+/*p*/            self.read_to = i
             if reach is None:
                 alt = _finished_entry_rule(prev.items)
                 return alt if alt else self._dead_end(pr.decision, i)

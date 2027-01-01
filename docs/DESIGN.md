@@ -1493,11 +1493,9 @@ predicted what the replay predicts before the error. That holds unless the SLL
 pass took another alternative at a conflict before the error.
 
 From an entry rule that does not end with EOF, earlier parses can also decide
-whether ANTLR reports an error at all. In Python, TypeScript, Java and Rust,
-galop's DFA outlives a parse as well (in Rust, within its thread), and there it
-can answer as ANTLR does after the same parses. With this grammar, both report a syntax error on `aac`
-from `r0` in a fresh process, and after a parse of `ac` both return an empty
-`r0` without an error:
+whether ANTLR reports an error at all. With this grammar ANTLR reports a syntax
+error on `aac` from `r0` in a fresh process, and after a parse of `ac` it
+returns an empty `r0` without an error:
 
 ```antlr
 top : (r0 A)* r0 EOF ;
@@ -1506,17 +1504,101 @@ r1 : B r2 r1* ;
 r2 : r1+ | C (r2 | (r1* r1 r1* | C+ r2??) r2)? A ;
 ```
 
-Where prediction fails, ANTLR falls back on an alternative that left the
-decision's rule on the way. A DFA state keeps which ones did from the first
-input that reached it, and an input that reaches the same configurations along
-other tokens takes that over.
+galop's Go, Python and TypeScript parsers report the error both times. The Go
+parsers keep no flags between parses; how the other two targets' do it is next.
 
-Valid input can be hit as well, a known issue of these four targets: from an
-entry rule without EOF, after other parses in the same process, it can fail with
-`galop: no syntax error found where the parse failed`. On random grammars, 11 of
-about 337,000 such parses failed this way in Python, and none of about 147,000
-from a rule that ends with EOF. The Go parsers keep no such flags between
-parses.
+The Java and Rust parsers still answer as ANTLR does after the same parses (in
+Rust, of the same thread), a known issue. Valid input can be hit as well: from an
+entry rule without EOF, after other parses in the same process, it can get
+another tree than ANTLR's, or fail with `galop: no syntax error found where the
+parse failed`. On random grammars, 11 of about 337,000 such parses failed this
+way in Python before it was fixed there, and none of about 147,000 from a rule
+that ends with EOF.
+
+#### Prediction does not depend on earlier parses
+
+The Python and TypeScript parsers keep their SLL DFAs across parses, as ANTLR
+does, and answer each input as ANTLR does in a fresh process.
+
+**What could depend on them.** Of all a DFA state answers, one thing does. Where
+no configuration survives a token, prediction falls back on the lowest
+alternative that left the decision's rule on the way, and ANTLR's states do not
+tell apart which configurations did: two sets are one state where they have the
+same configurations and both, or neither, have one that left
+(`dipsIntoOuterContext`). The state keeps the flags of the set that came first,
+and so does everything reached from it. A state's edges, where prediction stops
+and how far it reads follow from the configurations alone.
+
+**Shared states are pure.** In galop's DFA, which configurations left the rule is
+part of a state's key. So a state follows from the decision, the precedence its
+rule was called with and the tokens read: the start state from the first two, and
+each step from the configurations, flags included, and the token. Sharing such
+states between parses is a cache and nothing else.
+
+**ANTLR's states from pure ones.** That is not ANTLR yet, which shares states
+within a parse. For one parse, map each class of sets ANTLR takes for one state
+to the first pure state met of it, and walk every prediction through that map, in
+ANTLR's order. By induction over the predictions, each state then has the
+configurations and flags of ANTLR's: ANTLR returns the first state of a class and
+computes its edges from that one's configurations. Start states are in the map,
+as ANTLR adds them like the others.
+
+The map needs every prediction ANTLR made for the decision so far. The parser
+cannot give them: where galop answers with static lookahead, ANTLR predicts, and
+builds states. The walk that replays ANTLR's parser can. It predicts at every
+decision that is not LL(1) for ANTLR, which is where ANTLR's code calls
+`adaptivePredict`.
+
+**What a fallback does.** So where prediction falls back, the parser stops, and the
+walk parses the tokens from the start. Its first error is the parse's error, and
+where it finds none, its tree is the result: on valid input it is the parser's.
+Nothing has to be detected, and a fallback that would have gone on with the wrong
+alternative is caught like one that would have failed. Before the first fallback
+the parser is right already, as its static answers are ANTLR's.
+
+**Most fallbacks need no walk.** A small parse followed by a token that fits
+nowhere, as where a program parses one statement after another, falls back every
+time, and a walk each time made it eight to ten times slower. So the parser looks first
+whether the map is the identity. ANTLR predicted the decision only from tokens up
+to the current one, with a precedence its rule can be called with: 0, or that of
+one of the grammar's calls. The states that the decision's predictions from all
+of these tokens, with all of these precedences, go through contain every state
+ANTLR can have built for it. Where no two of them are one state to ANTLR, its DFA
+consists of the pure states, and the parser's own fallback is ANTLR's. This asks
+about the input alone: that earlier parses met two such states only makes the
+parser look closer. Where there are two, the walk decides. Within a parse the
+scan goes on from where it stopped.
+
+The scan also gives up after 16 steps a token, and after building states of
+5,000 configurations together in one parse. Steps along edges the DFA has cost
+next to nothing, but a state of a large grammar takes milliseconds to build. That
+limit decides only how the answer is found. What the scan built stays, so parsing
+the like again gets further until no walk is needed.
+
+A walk repeats the parser's full-context predictions, which are most of a cold
+parse in a large grammar. So the parser remembers them, if its entry rule does not
+end with EOF, and the walk takes the answers over. It stops remembering once
+the call stacks in their keys hold two million entries, some 16 MB, and the walk
+computes the rest. Such a prediction is a function
+of the decision, the precedence, the call stack and the tokens from the current
+one, and all of these are the key, so an answer holds wherever the walk asks, also
+past an error it repaired. Parsers of grammars with code remember none: there the
+walk is the whole parse, and predicates can answer differently the next time. The
+answers go when the parse does.
+
+On 2,357 random grammars, 608 of 390,856 fallbacks needed the walk. Without it, 15
+of 891,974 parses would have had another result. Scanning from precedence 0 alone
+would have changed none; the others are scanned because the argument needs them.
+
+**Measured, not proven.** ANTLR also keeps two sets apart where they have the same
+configurations in another order, and the map does not. In ANTLR's Python runtime,
+ignoring the order changed no tree and no error in 134,772 parses of 2,007 random
+grammars, although 689 sets met one that differed in the order alone. Leaving the
+start states out changed none either; not mapping the states at all changed 8.
+
+`differential/reuse` has five of the grammars this was found on, and inputs that
+went wrong after one another (`Fallback.g4`). The tests parse them in random
+orders and compare with ANTLR in a fresh process.
 
 Valid input can also get another tree from ANTLR the second time it is parsed in
 one process (see [ANTLR's merge cache](#antlrs-merge-cache)).
@@ -4062,18 +4144,15 @@ flowchart LR
   the Python parser (see [the native Python
   parser](#the-native-python-parser)). JavaScript runs one parse at a time
   in a thread, so the caches shared across parses take no lock.
-- The first-error replay and the recovering parse predict over the SLL DFAs
-  every parse shares, where the Python parser's build DFAs of their own for
-  each parse. They still report what ANTLR reports in a fresh process: of
-  everything a DFA state answers, only the alternative prediction falls back
-  on where no alternative is viable depends on what built the state (how far
-  each configuration reached into the outer context). The replay notes the
-  state and token it first reached each state from, and at such a fallback
-  builds that state's configurations again along that path, as a DFA built by
-  this parse alone would hold them. A parse with a syntax error so no longer
-  builds its decisions' DFAs from nothing, and the `ParseError`s
-  `parse<Rule>WithRecovery` returns carry no stack trace: together they made
-  recovering from an error several times slower than ANTLR's SLL parse.
+- Prediction does not depend on earlier parses, as in the Python parser (see
+  [Prediction does not depend on earlier
+  parses](#prediction-does-not-depend-on-earlier-parses)): the replay and the
+  recovering parse make ANTLR's states of the shared DFAs', so a parse with a
+  syntax error does not build its decisions' DFAs from nothing. A state's key
+  marks the configurations that left the decision's rule, and its class is the
+  key without the marks. The `ParseError`s `parse<Rule>WithRecovery` returns
+  carry no stack trace, which made recovering from an error several times slower
+  than ANTLR's SLL parse.
 - A grammar with code in its parser rules gets ANTLR's parser and context
   classes, and its code runs as in ANTLR (see [code in parser
   rules](#code-in-parser-rules)); one with what that rejects gets a parser
