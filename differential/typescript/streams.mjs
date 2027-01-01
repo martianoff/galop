@@ -60,6 +60,23 @@ class CaseChangingStream {
   }
 }
 
+// InTurn gives LA(1) only once the characters before it are consumed, as ANTLR's
+// lexer reads them: one LA(1) and one consume each. A predicate may look further
+// ahead.
+class InTurn extends CaseChangingStream {
+  constructor(stream) {
+    super(stream, true);
+    this.consumed = 0;
+  }
+  LA(offset) {
+    return offset === 1 && this.index > this.consumed ? -1 : super.LA(offset);
+  }
+  consume() {
+    super.consume();
+    this.consumed = Math.max(this.consumed, this.index);
+  }
+}
+
 // proxied is stream behind a Proxy that changes only LA.
 function proxied(stream) {
   return new Proxy(stream, {
@@ -99,6 +116,20 @@ class UpperData extends CharStream {
   }
 }
 
+// UpperConsume overrides consume, to upper-case the next character in data,
+// which the runtime's LA reads.
+class UpperConsume extends CharStream {
+  constructor(text) {
+    super(text, true);
+  }
+  consume() {
+    super.consume();
+    if (this.index < this.size) {
+      this.data[this.index] = changed(this.data[this.index]);
+    }
+  }
+}
+
 // SwappedText is UpperLA with a getText of its own.
 class SwappedText extends UpperLA {
   getText(start, stop) {
@@ -119,6 +150,8 @@ export const STREAMS = {
   "proxy": (text) => proxied(CharStreams.fromString(text)),
   "subclass overriding LA": (text) => new UpperLA(text),
   "LA assigned": (text) => assigned(text, "LA", (s) => (i) => changed(CharStream.prototype.LA.call(s, i))),
+  "wrapper with its own consume": (text) => new InTurn(CharStreams.fromString(text)),
+  "subclass overriding consume": (text) => new UpperConsume(text),
   "data assigned": (text) => assigned(text, "data", (s) => s.data.map((c) => changed(c))),
   "data assigned, a typed array": (text) => assigned(text, "data", (s) => Uint32Array.from(s.data, (c) => changed(c))),
   "subclass changing data": (text) => new UpperData(text),

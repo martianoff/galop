@@ -58,6 +58,35 @@ class UpperLA(InputStream):
         return changed(super().LA(offset))
 
 
+class InTurn(CaseChangingStream):
+    """A wrapper that gives LA(1) only once the characters before it are
+    consumed, as ANTLR's lexer reads them: one LA(1) and one consume each. A
+    predicate may look further ahead."""
+
+    def __init__(self, stream):
+        super().__init__(stream, True)
+        self._consumed = 0
+
+    def LA(self, offset):
+        if offset == 1 and self._stream.index > self._consumed:
+            return -1
+        return super().LA(offset)
+
+    def consume(self):
+        self._stream.consume()
+        self._consumed = max(self._consumed, self._stream.index)
+
+
+class UpperConsume(InputStream):
+    """A subclass that overrides consume, to upper-case the next character in
+    data, which the runtime's LA reads."""
+
+    def consume(self):
+        super().consume()
+        if self.index < self.size:
+            self.data[self.index] = changed(self.data[self.index])
+
+
 class OwnText:
     """A mixin whose getText is its own: the text with its case swapped."""
 
@@ -115,6 +144,8 @@ STREAMS = {
     "data assigned": _assigned_data,
     "subclass overriding LA": UpperLA,
     "LA assigned": _assigned_la,
+    "wrapper with its own consume": lambda text: InTurn(InputStream(text)),
+    "subclass overriding consume": UpperConsume,
     "subclass changing data, own getText": UpperDataOwnText,
     "subclass overriding LA, own getText": UpperLAOwnText,
     "subclass with its own getText": PlainOwnText,

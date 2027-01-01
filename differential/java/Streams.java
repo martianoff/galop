@@ -9,6 +9,7 @@ import java.util.function.Function;
 import org.antlr.v4.runtime.ANTLRInputStream;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.IntStream;
 import org.antlr.v4.runtime.misc.Interval;
 
 /**
@@ -89,6 +90,30 @@ final class Streams {
     }
   }
 
+  /**
+   * InTurn gives LA(1) only once the characters before it are consumed, as
+   * ANTLR's lexer reads them: one LA(1) and one consume each. A predicate may
+   * look further ahead.
+   */
+  private static final class InTurn extends CaseChanging {
+    private int consumed = 0;
+
+    InTurn(CharStream stream) {
+      super(stream, true);
+    }
+
+    @Override
+    public int LA(int i) {
+      return i == 1 && index() > consumed ? IntStream.EOF : super.LA(i);
+    }
+
+    @Override
+    public void consume() {
+      super.consume();
+      consumed = Math.max(consumed, index());
+    }
+  }
+
   /** OwnText is CaseChanging with a getText of its own. */
   private static final class OwnText extends CaseChanging {
     OwnText(CharStream stream) {
@@ -143,6 +168,7 @@ final class Streams {
     STREAMS.put(WRAPPERS.get(0), text -> new CaseChanging(CharStreams.fromString(text), true));
     STREAMS.put(WRAPPERS.get(1), text -> new CaseChanging(CharStreams.fromString(text), false));
     STREAMS.put("wrapper with its own getText", text -> new OwnText(CharStreams.fromString(text)));
+    STREAMS.put("wrapper with its own consume", text -> new InTurn(CharStreams.fromString(text)));
     STREAMS.put("subclass overriding LA", UpperLA::new);
     STREAMS.put("subclass changing data", UpperData::new);
     OTHERS = new ArrayList<>(STREAMS.keySet());

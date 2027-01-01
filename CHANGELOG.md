@@ -60,6 +60,12 @@ lists every merged pull request.
   B | A B` with predicates in `p1` to `p4`. Only predicates with side effects can
   show it; the trees and errors were not affected. ANTLR's Go runtime has no
   fixed order here: it takes the predicates from a Go map.
+- **Fixed:** the antlr flavor's lexers of every target that has one (Go, Python,
+  TypeScript, Java) call a character stream's `consume` for each character, as
+  ANTLR's do. They read a stream that is not the runtime's own through `seek` and
+  `LA` alone, so one that overrides `consume`, to stop lexing when a caller
+  cancels, for example, was never asked. They still read the whole stream before
+  the first token. ANTLR's own streams are read as before.
 
 ## 1.0.3
 

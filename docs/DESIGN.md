@@ -2983,8 +2983,8 @@ ignored inside a called rule), and the longest accepted prefix wins.
     which only the runtime's own classes extend, it takes the text in one
     `getText` call when the text has one char per code point (always, unless
     the stream holds a code point past U+FFFF), and counts each token's
-    lines from it; any other stream is read through `LA`, as ANTLR's lexer
-    reads it, with tables of where its lines are.
+    lines from it; any other stream is read through `LA` and `consume`, as
+    ANTLR's lexer reads it, with tables of where its lines are.
 
   Three others did not pay. A comb-compressed static table (a template row
   and each state's exceptions, 12,000 entries in place of 300,000) was
@@ -3466,7 +3466,13 @@ The lexer matches the input as the stream's `LA` gives it, as ANTLR's lexer does
 so a stream that overrides `LA` (ANTLR's documented `CaseChangingStream`, for
 case-insensitive grammars) is honored. It reads the stream once, when it is set:
 ANTLR's own `*antlr.InputStream` and `*antlr.FileStream` through their text, any
-other `antlr.CharStream` one code point at a time through `Seek` and `LA(1)`.
+other `antlr.CharStream` as ANTLR's lexer reads it, with one `LA(1)` and one
+`Consume` for each code point, so a stream that overrides `Consume`, to stop a
+lexer when its caller gives up, say, works too. **Difference:** the whole stream is
+read when it is set, in `NewXLexer` or `SetInputStream`, so that is where a panic
+of the stream comes out, not in `NextToken`; and each code point is consumed once,
+where ANTLR's lexer goes back after the longest match and consumes what it read
+past it again.
 Token texts come from the stream's `GetTextFromInterval`, in the input's own case,
 as with ANTLR (`//differential/caseless` checks both against ANTLR's lexer and
 parser).
@@ -3685,13 +3691,14 @@ point:
 
 The lexer matches the code points the stream's `LA` gives, as ANTLR's lexer
 does, and reads them once per stream. The runtime's
-`InputStream` and its subclasses that keep its `LA` (`FileStream`,
+`InputStream` and its subclasses that keep its `LA` and `consume` (`FileStream`,
 `StdinStream`) it reads through the list of code points that `LA` reads
 (`data`), not through the text `getText` reads (`strdata`): a subclass may
 upper-case the one and leave the other, to lex case insensitively and keep the
 tokens' texts. Any other stream, such as ANTLR's documented
-`CaseChangingStream`, which overrides `LA`, it reads through `seek` and
-`LA(1)`. Token texts come from the stream's `getText` either way.
+`CaseChangingStream`, which overrides `LA`, or one that overrides `consume`, it
+reads as ANTLR's lexer does, with one `LA(1)` and one `consume` for each code
+point, but all of it before the first token. Token texts come from the stream's `getText` either way.
 `differential/python/streams.py` has each kind of stream, which the lexer tests
 read their inputs through, as `differential/streams` (Go), `Streams.java` and
 `streams.mjs` do for the other targets.
@@ -4241,8 +4248,9 @@ flowchart LR
   nulls left out), `modeNames` and `ruleNames`, and their getters. It runs
   the native TypeScript lexer's DFA. It reads the stream's code points
   directly when the stream is the runtime's own `CharStream`, and through
-  `LA` otherwise, so a stream that overrides `LA` (ANTLR's documented
-  `CaseChangingStream`) works unchanged. Lines and columns live in
+  `LA` and `consume` otherwise, all of it before the first token, so a stream that
+  overrides either (ANTLR's documented `CaseChangingStream` overrides `LA`) works
+  unchanged. Lines and columns live in
   `_interp`, a `LexerATNSimulator` with no ATN that only counts, at `\n` as
   ANTLR's simulator does. A simulator put in `_interp` in place of it (one
   whose constructor is not `LexerATNSimulator`), such as a subclass whose
@@ -4665,9 +4673,9 @@ flowchart LR
   ANTLR's simulator does (see
   [a lexer's superclass](#a-lexers-superclass)). The lexer without code
   keeps its own `nextToken`, and its speed.
-- It reads the stream's code points through `LA`, as ANTLR's lexer does, so
-  a stream that overrides `LA` (to match case insensitively, say) works
-  unchanged. It reads them once per stream, when the stream or its size
+- It reads the stream's code points through `LA` and `consume`, as ANTLR's
+  lexer does, so a stream that overrides `LA` (to match case insensitively, say)
+  or `consume` works unchanged. It reads them once per stream, when the stream or its size
   changes, so the stream must support `seek` and `size`, as the runtime's
   `CharStreams` do; an `UnbufferedCharStream` does not.
 - Lines and columns live in `_interp`, a `LexerATNSimulator` with no ATN
