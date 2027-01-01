@@ -7,6 +7,7 @@ import (
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/test"
 
+    "github.com/martianoff/galop/targets/agreement"
     "github.com/martianoff/galop/targets/corpustest"
     "github.com/martianoff/galop/tool"
 )
@@ -22,38 +23,25 @@ func runWith(files tool.Files, args Array[string]) tool.Outcome =
 
 // configurations are the -D options that pick each target and flavor galop
 // ships.
-func configurations() Array[Array[string]] = All("9.9.9").FlatMap((t) => {
-    val language = "-Dlanguage=" + t.Language()
-    t.Flavors() match {
-        case Array() => ArrayOf(ArrayOf(language))
-        case flavors => flavors.Map((f) => ArrayOf(language, "-Dflavor=" + f))
-    }
-})
+func configurations() Array[Array[string]] = agreement.Configurations(All("9.9.9")).Map(_.Options)
 
 // TestCheckAgreesWithGenerationOnTheCorpus checks, for every target and
 // flavor, that `-check` and generation report the same on every grammar of
-// the corpus and of the differential tests, and that `-check` says something
-// about each: "ok" or a diagnostic. Bazel runs it with the grammars as data
+// the corpus, and that `-check` says something about each: "ok" or a
+// diagnostic. Bazel runs it with the grammars as data
 // (`bazel test //targets:targets_test`), in shards that each take some of the
 // targets and flavors; `gala test` runs tests in a build workspace without the
-// grammars, so there it is skipped.
+// grammars, so there it is skipped. The differential tests' grammars are
+// checked in //targets/agreement:agreement_test.
 func TestCheckAgreesWithGenerationOnTheCorpus(t T) T {
-    val grammars = corpustest.Grammars()
-    val underBazel = os.Getenv("TEST_SRCDIR") != ""
-    if grammars.IsEmpty() && !underBazel {
+    val grammars = corpustest.Corpus()
+    if grammars.IsEmpty() && os.Getenv("TEST_SRCDIR") == "" {
         return t.Skip()
     }
-    val t1 = EqMsg(t, grammars.Size() >= 40, true, s"grammars found: ${grammars.Size()}")
-    corpustest.InShard(configurations()).FoldLeft(t1, (acc, cfg) => {
-        val name = cfg.MkString(" ")
-        val common = cfg.Append("-message-format").Append("gnu")
-        val checked = runWith(corpustest.DropWrites(tool.OSFiles()), common.Append("-check").AppendAll(grammars))
-        val generated = runWith(corpustest.DropWrites(tool.OSFiles()), common.Append("-o").Append("agreement-out").AppendAll(grammars))
-        val a1 = EqMsg(acc, checked.Stderr, generated.Stderr, name)
-        val a2 = EqMsg(a1, checked.ExitCode, generated.ExitCode, name)
-        grammars.FoldLeft(a2, (a, path) => EqMsg(a,
-            strings.Contains(checked.Stdout, path + ": ok") || strings.Contains(checked.Stderr, path + ":"), true, name + ": " + path))
-    })
+    val t1 = EqMsg(t, grammars.Size() >= 16, true, s"grammars found: ${grammars.Size()}")
+    val all = All("9.9.9")
+    corpustest.InShard(agreement.Configurations(all)).FoldLeft(t1, (acc, cfg) =>
+        Eq(acc, agreement.Disagreements(all, cfg, grammars).MkString("\n"), ""))
 }
 
 // RejectCase is a grammar file and the options of one run.

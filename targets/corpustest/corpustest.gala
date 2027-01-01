@@ -30,20 +30,51 @@ func OneFile(path string, text string) tool.Files = tool.Files(
     Kind = (p) => if (p == path) tool.RegularFile() else tool.Missing(),
 )
 
-// targetCodeGrammars are the grammars with code in Python, TypeScript, Java
-// or Rust that the tests have as data for the API reference (api_test.gala in
-// targets): the Go target's generation, which parses the Go it writes, rejects them
-// where `-check` cannot, so the corpus leaves them out.
-val targetCodeGrammars = ArrayOf("differential/python/Code.g4", "differential/typescript/Code.g4", "differential/java/Code.g4", "differential/rust/RsAttrs.g4")
+// otherCode are the differential grammars whose code, in Python, TypeScript, Java
+// or Rust, is not valid Go. The Go target parses the Go it writes, so generating
+// rejects them, which `-check` cannot see.
+val otherCode = ArrayOf(
+    "graphql/Graphql",
+    "java/Code",
+    "java/Header",
+    "java/JavaActions",
+    "java/JavaCodeLexer",
+    "python/Code",
+    "python/PyActions",
+    "python/PySeek",
+    "quint/Quint",
+    "readme/Sum",
+    "rust/RsActions",
+    "rust/RsAttrs",
+    "rust/RsCodeApi",
+    "rust/RsPreds",
+    "typescript/Code",
+    "typescript/TsActions",
+    "typescript/TsPreds",
+    "typescript/TsSeek",
+).Map((g) => s"differential/$g.g4")
 
-// Grammars is every grammar of the corpus and of the differential tests, but
-// targetCodeGrammars.
-func Grammars() Array[string] {
+// Corpus is every grammar of the corpus.
+func Corpus() Array[string] = found(ArrayOf("testdata/grammars/*.g4"))
+
+// Differential is every differential grammar the test has as data that the
+// target for language can generate: for Go, those without otherCode.
+func Differential(language string) Array[string] {
+    val all = found(ArrayOf("differential/*/*.g4", "differential/*/*/*.g4"))
+    val rejected = OtherCode()
+    if (language == "Go") all.Filter((g) => !rejected.Contains(filepath.Clean(g))) else all
+}
+
+// OtherCode is every grammar the Go target rejects for its code (otherCode).
+func OtherCode() Array[string] {
     val root = RepositoryRoot(".", 4)
-    val excluded = targetCodeGrammars.Map((g) => filepath.Clean(root + "/" + g))
-    return ArrayOf("testdata/grammars/*.g4", "differential/*/*.g4", "differential/*/*/*.g4")
-        .FlatMap((pattern) => fs.Glob(root + "/" + pattern).GetOrElse(EmptyArray[string]()))
-        .Filter((g) => !excluded.Contains(filepath.Clean(g)))
+    return otherCode.Map((g) => filepath.Clean(root + "/" + g))
+}
+
+// found are the files that patterns, relative to the repository, match.
+func found(patterns Array[string]) Array[string] {
+    val root = RepositoryRoot(".", 4)
+    return patterns.FlatMap((pattern) => fs.Glob(root + "/" + pattern).GetOrElse(EmptyArray[string]()))
 }
 
 // InShard are the items this process checks: all of them, or, when Bazel

@@ -1,0 +1,40 @@
+package agreement
+
+import (
+    "os"
+
+    . "martianoff/gala/collection_immutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/targets"
+    "github.com/martianoff/galop/targets/corpustest"
+)
+
+// TestCheckAgreesWithGenerationOnDifferentialGrammars checks, for every target
+// and flavor, that `-check` and generation report the same on every differential
+// grammar, and that `-check` says something about each. Bazel runs it with the
+// grammars as data, in shards that each take some of the targets and flavors;
+// `gala test` runs tests in a build workspace without the grammars, so there it
+// is skipped.
+func TestCheckAgreesWithGenerationOnDifferentialGrammars(t T) T {
+    val all = targets.All("9.9.9")
+    val found = corpustest.Differential("")
+    if found.IsEmpty() && os.Getenv("TEST_SRCDIR") == "" {
+        return t.Skip()
+    }
+    val t1 = EqMsg(t, found.Size() >= 88, true, s"grammars found: ${found.Size()}")
+    corpustest.InShard(Configurations(all)).FoldLeft(t1, (acc, cfg) =>
+        Eq(acc, Disagreements(all, cfg, corpustest.Differential(cfg.Language)).MkString("\n"), ""))
+}
+
+// TestGoRejectsOtherCode checks that each grammar left out for Go is one the Go
+// target's generation rejects and `-check` does not: for it, they disagree.
+func TestGoRejectsOtherCode(t T) T {
+    val all = targets.All("9.9.9")
+    if corpustest.Differential("").IsEmpty() && os.Getenv("TEST_SRCDIR") == "" {
+        return t.Skip()
+    }
+    val cases = Configurations(all).Filter(_.Language == "Go").FlatMap((cfg) => corpustest.OtherCode().Map((g) => (cfg, g)))
+    val t1 = EqMsg(t, cases.Size() >= 36, true, s"grammars and flavors: ${cases.Size()}")
+    cases.FoldLeft(t1, (acc, c) => EqMsg(acc, Disagreements(all, c.V1, ArrayOf(c.V2)).IsEmpty(), false, s"${c.V1.Options.MkString(" ")}: ${c.V2}"))
+}
