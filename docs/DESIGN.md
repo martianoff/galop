@@ -1613,11 +1613,30 @@ TypeScript tests, records the order prediction evaluates predicates in, and
 Valid input can also get another tree from ANTLR the second time it is parsed in
 one process (see [ANTLR's merge cache](#antlrs-merge-cache)).
 
-One known exception: ANTLR 4.13.1's Go runtime computes the complement of a
-`~` set wrongly when one of the set's ranges starts at the first token type
-(`IntervalSet.removeRange`), so its parser rejects input that matches such a
-set and reports a different first error. galop keeps the correct set. gala.g4
-has no such set.
+#### Known exceptions: token sets in ANTLR's Go runtime
+
+ANTLR 4.13.1's Go runtime computes some token sets wrongly (`interval_set.go`).
+galop's Go parsers keep the right sets, as ANTLR's Java runtime does, so their
+answers differ there. `//differential/gosets` pins ANTLR's answer and galop's for
+the last two.
+
+- **`~` of a range that starts at the first token type.** `removeRange` drops the
+  whole complement, so ANTLR's parser rejects input that matches such a set and
+  reports a different first error. gala.g4 has no such set.
+- **`~` of a token between the first and the last type.** `removeOne` takes the
+  token out of a copy, so the complement still holds it. ANTLR removes an excluded
+  token this way unless the token with the next lower or higher number is excluded
+  too, as the two are then removed as a range: `~(DOT | LPAREN)` goes wrong with
+  another token defined between `DOT` and `LPAREN`, and not with one defined right
+  after the other. Recovery then takes the excluded token for one the set matches:
+  it stops before it where it should skip it, which gives another tree, and an
+  error at the token itself is reported as a mismatch with what comes after the
+  set.
+- **A token named twice.** `addInterval` merges a range it adds with the next one
+  only. A range that covers more of those already in the set leaves the others
+  behind, and ANTLR lists their tokens again: `mismatched input 'x' expecting {'a',
+  'b', 'c', 'd', 'e', 'f', 'g', 'f'}`. The set is the same, the message's text is
+  not.
 
 ### Recovering from syntax errors as ANTLR does
 

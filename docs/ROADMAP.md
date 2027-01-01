@@ -280,6 +280,12 @@ gate's 27 scripts, ANTLR's 61 ms), at the cost of bigger static DFAs (2,672
 states against 141) and longer generation for every lexer over the budget. It
 is left open, to revisit.
 
+**Predicates that read the parser, open.** A native Go grammar whose predicates use
+the parser, if only to look ahead (`{p.GetTokenStream().LA(1) != ExprParserID}?`),
+is parsed as a grammar with actions is: by the recovering walk, with full-context
+prediction, not by the rule functions. Running predicates that only read the parser
+in the rule functions would give such a grammar their first pass.
+
 **Adoption.** galop is offered only to projects whose parsers are all in languages it
 supports, and whose grammars use only what it supports. Its speed is compared with
 ANTLR on the same grammar after the cheap fixes: a grammar that sends valid input to
