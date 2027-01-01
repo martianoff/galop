@@ -3,6 +3,15 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Fixed:** Go parsers of both flavors could report a syntax error at the end
+  of valid input when a rule that ends with `EOF` is called by a rule that reads
+  another `EOF` after it, as in `file : items EOF ; items : (plain | closed)*
+  EOF ;`. It took alternatives that start with the same tokens, any number of
+  them, so that only what follows tells them apart (`plain : A N* ; closed : A
+  N* B ;`). Affected is every release up to 1.0.3.
+
 ## 1.0.3
 
 - **Fixed:** the antlr flavor of every target that has one (Go, Python,
