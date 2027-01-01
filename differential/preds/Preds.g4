@@ -64,7 +64,6 @@ stmt
     | 'd4' cd 'e' ';'                                                            # DFour
     | 'c5' ce ';'                                                                # CFive
     | 'd6' ce 'e' ';'                                                            # DSix
-    | 'h7' held[1] held[0] ';'                                                   # HeldTwo
     ;
 
 // cc's decision is an SLL conflict that full-context prediction settles,
@@ -83,16 +82,6 @@ tag[int k]
     | ID INT
     | INT
     ;
-
-// held's predicate reads an attribute after a call: ANTLR's Go runtime counts
-// the call after its return too, and so does not evaluate the predicate in
-// prediction. It takes the first alternative, where the predicate then fails.
-held[int k]
-    : nothing {$k > 0}? ID
-    | ID
-    ;
-
-nothing : ;
 
 list : ID (',' ID)* ;
 

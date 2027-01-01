@@ -84,6 +84,7 @@ func TestFirstPathOut(t *testing.T) {
 		"off; late a !;":  "no viable alternative",
 		"off; early a !;": "failed predicate",
 		"off; in a !;":    "failed predicate",
+		"held a b;":       "failed predicate",
 	} {
 		if want := check(t, src); !strings.Contains(want, says) {
 			t.Errorf("ANTLR's parse of %q does not say %q:\n %s", src, says, want)
@@ -98,8 +99,8 @@ func TestFirstPathOut(t *testing.T) {
 // TestMutants checks random programs and mutants of them.
 func TestMutants(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
-	stmts := []string{"on ;", "off ;", "plain a b ! ;", "late a ! ;", "early a b ! ;", "late a ? ;", "early ? ;", "sum a * b + c ! ;", "sum ( a + b ) * c ? ;", "mul a + b * c ! ;", "mul a * b ! ;", "in a ! ;", "in a ? ;"}
-	words := strings.Fields("on off plain late early in sum mul a b * + ( ) ! ? ; ;")
+	stmts := []string{"on ;", "off ;", "plain a b ! ;", "late a ! ;", "early a b ! ;", "late a ? ;", "early ? ;", "sum a * b + c ! ;", "sum ( a + b ) * c ? ;", "mul a + b * c ! ;", "mul a * b ! ;", "held a b ;", "in a ! ;", "in a ? ;"}
+	words := strings.Fields("on off plain late early in sum mul held a b * + ( ) ! ? ; ;")
 	failed := 0
 	for i := 0; i < 6000 && !t.Failed(); i++ {
 		var w []string

@@ -389,7 +389,9 @@ return:
   ```
 
   ANTLR's Go parser reports an error on `dcdc`, which its other parsers accept as
-  `(prog (e (e e d c e) d c e) <EOF>)`. galop's Go target takes one off, as its other
+  `(prog (e (e e d c e) d c e) <EOF>)`. Plainer rules do it too: with
+  `e : e 'like' e | e 'like' e 'escape' e | ID`, it is an error on
+  `x like x escape x like x escape x`. galop's Go target takes one off, as its other
   targets do, and builds that tree (`differential/returns`); 0.17.0 to 1.0.2 did as
   the Go runtime does, while their static lookahead did not, and could reject such
   input or build a tree no ANTLR parser builds. Semantic predicates that refer to

@@ -380,7 +380,7 @@ def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = 
     )
     return parser_module
 
-def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_name = None, parser_grammar = False, samples = None, sample_flags = None, corpus = None, imports = []):
+def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_name = None, parser_grammar = False, samples = None, sample_flags = None, corpus = None, imports = [], trees = None):
     """Checks galop's Rust parser of a grammar against ANTLR's Go parser.
 
     It generates the parsers (rust_parsers), sentences from galop-sample (or
@@ -401,8 +401,12 @@ def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_nam
       sample_flags: galop-sample's flags (count, seed, nesting, length).
       corpus: a corpus_manifest target whose files are parsed too.
       imports: see rust_parsers.
+      trees: a file of inputs and their trees, checked instead of ANTLR's Go
+        parser (rustparse.CheckTrees), where that parser is no reference.
     """
     parser_module = rust_parsers(name, grammar, grammar_name, start, lexer, lexer_name, parser_grammar, imports)
+    if trees:
+        samples = trees
     if not samples:
         native.genrule(
             name = name + "_samples",
@@ -421,7 +425,7 @@ def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_nam
         "-dump=$(rlocationpath :" + name + "_dump)",
         "-source=$(rlocationpath " + source + ")",
         "-rustfmt=$(rlocationpath " + _RUSTFMT + ")",
-        "-samples=$(rlocationpath " + samples + ")",
+        ("-trees=" if trees else "-samples=") + "$(rlocationpath " + samples + ")",
         "-start=" + start,
     ] + (["-manifest=$(rlocationpath " + corpus + ")"] if corpus else [])
     native.genrule(
@@ -433,14 +437,17 @@ def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_nam
             'import (' \
             '	"testing"' \
             '' \
-            '	reference "{prefix}{name}/antlr"' \
-            '	"github.com/martianoff/galop/differential/rust/rustparse"' \
+            {reference}'	"github.com/martianoff/galop/differential/rust/rustparse"' \
             ')' \
             '' \
             'func TestParse(t *testing.T) {{' \
-            '	rustparse.Check(t, rustparse.Reference{{NewLexer: reference.NewLexer, NewParser: reference.NewParser}})' \
+            '	rustparse.{check}' \
             '}}' \
-            > $@""".format(pkg = name, prefix = _PREFIX, name = name),
+            > $@""".format(
+            pkg = name,
+            reference = "" if trees else "'	reference \"" + _PREFIX + name + "/antlr\"' ",
+            check = "CheckTrees(t)" if trees else "Check(t, rustparse.Reference{NewLexer: reference.NewLexer, NewParser: reference.NewParser})",
+        ),
     )
     go_test(
         name = name + "_test",

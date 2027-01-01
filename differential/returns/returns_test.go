@@ -2,11 +2,15 @@
 // where a path returns from a call of a left-recursive rule into an outer call
 // of it. ANTLR's Go runtime reports an error on some of these inputs, or builds
 // another tree than ANTLR's Java runtime: galop's follow the Java runtime there
-// (docs/DESIGN.md, "Left-recursive rules"), so its trees are written here. The
-// other targets' tests compare with ANTLR's on returns_inputs.txt.
+// (docs/DESIGN.md, "Left-recursive rules"), so its trees are in
+// returns_trees.txt, for the Rust target too, whose tests have ANTLR's Go parser
+// for a reference. The other targets' tests compare with their own ANTLR
+// parsers on returns_inputs.txt.
 package returns
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/antlr4-go/antlr/v4"
@@ -54,23 +58,18 @@ func galop(src string) *ra.ReturnsGalopParser {
 	return ra.NewReturnsGalopParser(antlr.NewCommonTokenStream(ra.NewReturnsGalopLexer(antlr.NewInputStream(src)), antlr.TokenDefaultChannel))
 }
 
-// TestTreesAreANTLRJavas pins the trees ANTLR 4.13.1's Java parser builds.
+// TestTreesAreANTLRJavas checks the trees of returns_trees.txt, an input and
+// its tree on a line each, which ANTLR 4.13.1's Java parser built.
 func TestTreesAreANTLRJavas(t *testing.T) {
-	for _, c := range []struct{ src, tree string }{
-		{"1dcdc", "(prog 1 (e (e e d c e) d c e) <EOF>)"},
-		{"1bdcdc", "(prog 1 (e (e (e b) d c e) d c e) <EOF>)"},
-		{"1dcbdc", "(prog 1 (e (e e d c (e b)) d c e) <EOF>)"},
-		{"1dcdcd", "(prog 1 (e (e e d c e) d c (e e d)) <EOF>)"},
-		{"1dcddc", "(prog 1 (e (e e d c (e e d)) d c e) <EOF>)"},
-		{"2dabd", "(prog 2 (f (f (f d f a) b f) d) <EOF>)"},
-		{"2bbbda", "(prog 2 (f (f (f b) b f) b (f d f a)) <EOF>)"},
-		{"2bdabd", "(prog 2 (f (f (f f b (f d f a)) b f) d) <EOF>)"},
-		{"2dabdb", "(prog 2 (f (f (f (f d f a) b f) d) b f) <EOF>)"},
-		{"2dabdd", "(prog 2 (f (f (f (f d f a) b f) d) d) <EOF>)"},
-	} {
+	data, err := os.ReadFile("returns_trees.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n")), "\n")
+	for i := 0; i+1 < len(lines); i += 2 {
 		for _, p := range parsers {
-			if got := p.parse(c.src); got != c.tree {
-				t.Errorf("%s, %s:\n galop %s\n want  %s", c.src, p.name, got, c.tree)
+			if got := p.parse(lines[i]); got != lines[i+1] {
+				t.Errorf("%s, %s:\n galop %s\n want  %s", lines[i], p.name, got, lines[i+1])
 			}
 		}
 	}

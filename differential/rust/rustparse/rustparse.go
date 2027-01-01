@@ -57,6 +57,7 @@ var (
 	rustfmt  = flag.String("rustfmt", "", "rustfmt (runfiles location)")
 	source   = flag.String("source", "", "the generated Rust parser (runfiles location)")
 	start    = flag.String("start", "", "the rule inputs are parsed as")
+	trees    = flag.String("trees", "", "CheckTrees: inputs and their trees, a line each (runfiles location)")
 )
 
 // Reference is ANTLR's lexer and parser of the grammar.
@@ -164,6 +165,40 @@ func Check(t *testing.T, ref Reference) {
 	}
 	if valid == 0 {
 		t.Error("no input is valid")
+	}
+	checkFormatted(t)
+}
+
+// CheckTrees checks the Rust parser's trees of the inputs in -trees, valid ones
+// that ANTLR's Go parser is no reference for: the file has each input and the
+// tree ANTLR's Java parser builds for it, on a line each.
+func CheckTrees(t *testing.T) {
+	data, err := os.ReadFile(corpus.Locate(*trees))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n")), "\n")
+	var texts, want []string
+	for i := 0; i+1 < len(lines); i += 2 {
+		texts, want = append(texts, lines[i]), append(want, lines[i+1])
+	}
+	out, err := runDump(texts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseDump(out, len(texts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, text := range texts {
+		for _, p := range []struct {
+			name   string
+			parsed Parsed
+		}{{"parse", got[i]}, {"with error recovery", *got[i].Recovered}} {
+			if p.parsed.Err != nil || len(p.parsed.Errors) > 0 || p.parsed.Tree != want[i] {
+				t.Errorf("input %q, %s: %v %v\n galop %s\n want  %s", text, p.name, p.parsed.Err, p.parsed.Errors, p.parsed.Tree, want[i])
+			}
+		}
 	}
 	checkFormatted(t)
 }
