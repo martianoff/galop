@@ -54,6 +54,12 @@ lists every merged pull request.
   declaring them: Go's did not compile, Python's failed with a `NameError` in a
   grammar without code. The parser's file declares them now, with ANTLR's numbers.
   The antlr flavors and the other targets were not affected.
+- **Fixed:** the order in which Go parsers of both flavors evaluate predicates no
+  longer depends on what the process parsed before. It did where prediction
+  weighs several conjunctions of predicates together, as in `(p1 p2 A | p3 p4 A)
+  B | A B` with predicates in `p1` to `p4`. Only predicates with side effects can
+  show it; the trees and errors were not affected. ANTLR's Go runtime has no
+  fixed order here: it takes the predicates from a Go map.
 
 ## 1.0.3
 
