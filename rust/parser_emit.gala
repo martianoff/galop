@@ -85,6 +85,7 @@ func stepSets(steps Array[atn.Step]) Array[atn.IntervalSet] = steps.FlatMap((s) 
 // lookaheadSets are the token sets of a lookahead tree's cases with more than
 // one token (one token is compared directly).
 func lookaheadSets(l analysis.Lookahead) Array[atn.IntervalSet] = l match {
+    case analysis.Conflicting(then) => lookaheadSets(then)
     case analysis.Switch(_, cases) => cases.FlatMap((c) => (if (c.Tokens.Size() > 1) ArrayOf(c.Tokens) else EmptyArray[atn.IntervalSet]()).AppendAll(lookaheadSets(c.Then)))
     case analysis.ByPrecedence(_, cases) => cases.FlatMap(lookaheadSets)
     case _ => EmptyArray[atn.IntervalSet]()
@@ -102,6 +103,7 @@ func parserTables(e penv, setOf func(atn.IntervalSet) int, sets Array[atn.Interv
     if (e.hasCode()) codeTables(e) else "",
     // A code grammar is parsed by the walk alone, which reads no automaton.
     if (e.hasCode()) "" else automatonTables(e.plans),
+    if (e.hasCode()) "" else earlySets(e),
 ).Filter(_ != "").MkString("\n")
 
 // parserCode renders the parser: its tables, then the imp module with the
@@ -113,17 +115,41 @@ func parserCode(e penv) string {
     val setOf = (s atn.IntervalSet) => index.Get(setKey(s)).GetOrElse(-1)
     val automata = e.plans.Exists((p) => isAutomaton(p.Lookahead))
     val matchesSets = e.rules.Exists((r) => r.Alts.Exists((a) => !stepSets(a.Steps).IsEmpty()))
+    val ends = e.analysis.Early.Any()
     val runRule = "\n    // run parses rule with p, from the rule's start, and returns its node.\n" +
         "    fn run(p: &mut Parser<'_, '_>, rule: usize) -> R {\n        match rule {\n" +
-        e.rules.Map((r) => s"            ${r.Index} => p.r${r.Index}(${if (e.recursive(r.Index)) "0" else ""}),").MkString("\n") +
+        e.rules.Map((r) => {
+            val call = s"p.r${r.Index}(${if (e.recursive(r.Index)) "0" else ""})"
+            if (e.analysis.Early.Entry(r.Index)) s"            ${r.Index} => {\n                p.early = ${r.Index + 1};\n                $call\n            }" else s"            ${r.Index} => $call,"
+        }).MkString("\n") +
         "\n            _ => Err(Stop),\n        }\n    }\n"
     val code = e.hasCode()
-    val imp = fill(impTemplate, "@MATCHSET@", if (matchesSets) matchSetMethod else "", "@AUTOMATON@", if (automata) automatonMethod else "")
+    val imp = fill(impTemplate, "@MATCHSET@", if (matchesSets) matchSetMethod else "", "@AUTOMATON@", if (automata) automatonMethod else "",
+        "@EARLYFIELD@", if (ends) earlyField else "", "@EARLYINIT@", if (ends) "\n                early: 0," else "")
     val runtime = ArrayOf(imp, predictTemplate, errorsTemplate, recoveryTemplate).Map((t) => variant(t, code)).MkString("")
     // A code grammar is parsed by the walk alone (see code_emit.gala).
     val functions = if (code) codeImpTemplate
         else "\n    impl Parser<'_, '_> {\n" + e.rules.Map((r) => emitRule(e, r, setOf)).AppendAll(e.plans.Map((p) => emitDecision(e, p, setOf))).MkString("\n") + "    }\n" + runRule
     parserTables(e, setOf, sets, errors) + runtime + functions + "}\n"
+}
+
+// earlyField is the parser's early.
+val earlyField = "\n        // early is the entry rule's number plus one where the rule may end\n        // before the input does, and 0 where it ends with EOF.\n        early: i32,"
+
+// earlySets are the sets of entry rules earlyTest refers to.
+func earlySets(e penv) string {
+    val sets = e.analysis.Early.Sets
+    if (sets.IsEmpty()) "" else "// EARLY0 and on are sets of rules, as their numbers plus one in increasing order,\n// that an alternative of some decision can end within the tokens the parser\n// looks ahead.\n" +
+        sets.ZipWithIndex().Map((si) => lexgen.RustArray(s"static EARLY${si.V2}: [i32; ${si.V1.Size()}]", si.V1.Map((r) => s"${r + 1}"))).MkString("")
+}
+
+// earlyTest is the condition under which a parse leaves the Conflicting
+// lookahead of decision d to runtime prediction, or None where none does (see
+// analysis.EarlyTests).
+func (e penv) earlyTest(d int) Option[string] = e.analysis.Early.Tests.Get(d) match {
+    case analysis.NeverEarly() => None()
+    case analysis.AlwaysEarly() => Some("self.early != 0")
+    case analysis.EarlyIn(set) => Some(s"self.early != 0 && EARLY$set.binary_search(&self.early).is_ok()")
 }
 
 // constants are the sizes the runtime reads, and which rules may start with
@@ -312,6 +338,11 @@ func lookahead(e penv, d int, la analysis.Lookahead, setOf func(atn.IntervalSet)
     la match {
         case analysis.Predict(alt) => ArrayOf(answer(s"Ok($alt)"))
         case analysis.Automaton(_) => ArrayOf(answer(s"self.automaton($d, &A${d}_TOK, &A${d}_NEXT, &A${d}_TOK_START, ${if (e.precedenceDecision(d)) "p" else "0"})"))
+        // A parse whose entry rule an alternative can have ended leaves the
+        // decision to runtime prediction here.
+        case analysis.Conflicting(then) => e.earlyTest(d).Map((test) =>
+            ArrayOf(s"${ind}if $test {", s"$ind    return ${e.runtimeCall(d)};", s"$ind}")
+        ).GetOrElse(EmptyArray[string]()).AppendAll(lookahead(e, d, then, setOf, ind, ret))
         case analysis.Adaptive(_) => ArrayOf(answer(e.runtimeCall(d)))
         case analysis.Otherwise() => ArrayOf(answer(e.runtimeCall(d)))
         case analysis.Switch(depth, cases) => {

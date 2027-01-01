@@ -22,12 +22,14 @@ func analyzed(src string, maxK int = MaxK) Tuple[atn.ATN, Analysis] {
 // tokens names a token set: `EOF X Y`.
 func tokens(a atn.ATN, s atn.IntervalSet) string = s.Values().Map((t) => a.Vocab.Name(t)).MkString(" ")
 
-// show renders a lookahead tree with token names: `{X:{Y:1 Z:2} W:?1,2}`.
+// show renders a lookahead tree with token names: `{X:{Y:1 Z:2} W:?1,2}`, and
+// `!` before a part past an SLL conflict.
 func show(a atn.ATN, l Lookahead) string = l match {
     case Predict(alt) => s"$alt"
     case Adaptive(alts) => s"?${alts.MkString(",")}"
     case Automaton(states) => s"dfa(${states.Size()})"
     case Otherwise() => "?"
+    case Conflicting(then) => "!" + show(a, then)
     case Switch(_, cases) => "{" + cases.Map((c) => tokens(a, c.Tokens) + ":" + show(a, c.Then)).MkString(" ") + "}"
     case ByPrecedence(bounds, cases) => "[" + cases.ZipWithIndex().Map((ci) => bounds.GetOption(ci.V2).Map((b) => s"<=$b").GetOrElse("else") + ":" + show(a, ci.V1)).MkString(" ") + "]"
 }
@@ -185,7 +187,46 @@ q : X (Y X)* ;
     // After X both alternatives can end a at once and then reach the same
     // configuration, where ANTLR resolves the ambiguity to alternative 1;
     // only Y (the loop in q) needs alternative 2.
-    Eq(t, decision(src, "a", "a : X | q"), "LL(2) {X:{EOF:1 Y:2}}")
+    Eq(t, decision(src, "a", "a : X | q"), "LL(2) {X:{EOF:!1 Y:2}}")
+}
+
+// TestConflictsLeaveTheRule checks where a parse whose entry rule may end
+// before the input does leaves a decision to runtime prediction (`!`), and
+// that only a rule without EOF is such an entry.
+func TestConflictsLeaveTheRule(t T) T {
+    val src = `grammar E;
+s : list X list EOF ;
+list : none Y | Y X* ;
+none : ;
+in : (X | q) Z Y ;
+q : X W? ;
+` + tokensXYZ
+    // Y and Y X Y leave both alternatives, and ANTLR's full-context prediction
+    // picks the one that ends an entry rule further on.
+    val t1 = Eq(t, decision(src, "list", "list : none Y | Y X*"), "LL(3) {Y:{EOF:!1 X:{EOF X:2 Y:!1}}}")
+    // The alternatives meet again before the rule ends: neither ends an entry
+    // rule.
+    val t2 = Eq(t1, decision(src, "in", "(X | q)"), "LL(2) {X:{Z:1 W:2}}")
+    // list's alternatives end list, and s only past its EOF: a parse from
+    // another rule takes the static answer.
+    val (_, an) = analyzed(src)
+    val t3 = Eq(t2, ArrayTabulate(5, (r) => an.Early.Entry(r)), ArrayOf(false, true, true, true, true))
+    Eq(t3, an.Early.Sets, ArrayOf(ArrayOf(1)))
+}
+
+// TestEndsOnTheLastToken checks that a rule an alternative ends exactly on the
+// last token the lookahead reads is one of the decision's Ends: triple ends on
+// the third token, and the lookahead reads no more than three.
+func TestEndsOnTheLastToken(t T) T {
+    val (a, an) = analyzed(`grammar E;
+triple : X X X | X X X Y | Z again ;
+again : Y triple ;
+other : Z ;
+` + tokensXYZ)
+    val p = an.Plans.Head()
+    val t1 = Eq(t, show(a, p.Lookahead), "{X:{X:{X:!2}} Z:3}")
+    val t2 = Eq(t1, p.Ends, ArrayOf(0, 1))
+    Eq(t2, an.Early.Sets, ArrayOf(ArrayOf(0, 1)))
 }
 
 func TestPredicatesMakeADecisionAdaptive(t T) T {

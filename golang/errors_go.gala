@@ -617,7 +617,7 @@ func (e *PFXEmu) predict(d int) (int, *PFXEmuError) {
 		}
 		alt = fallback
 		e.fallbacks = append(e.fallbacks, PFXFallback{int32(d), int32(pos), e.prec(), int32(alt)})
-	}
+	}@CHOICE@
 	e.pending = nil
 	return alt, nil
 }
@@ -1181,6 +1181,52 @@ func (p *PARSER) inputText(start, stop int) string {
 func (p *PARSER) syntaxErrorAt(i int, msg string) error {
 	t := p.ts.Tokens[i]
 	return &@SYNTAXERROR@{Line: int(t.Line), Column: int(t.Column), Msg: msg}
+}
+`
+
+// choiceNote records, in choose's replay, the alternative ANTLR predicts.
+val choiceNote = `
+	if p.unsure {
+		p.choices = append(p.choices, PFXFallback{int32(d), int32(pos), e.prec(), int32(alt)})
+	}`
+
+// chooseSource is how the parser of a grammar without runtime prediction
+// decides past an SLL conflict in a parse whose entry rule may end before the
+// input does (see analysis.Conflicting). It keeps no call stack to predict
+// with, so that other parses need not. The parse goes on with what static
+// lookahead says, noting that it did (p.unsure), and then choose replays
+// ANTLR's parse (see errorsSource) and the parse runs again with its choices.
+val chooseSource = `
+// chosen is the alternative ANTLR predicts for decision d at the current
+// token, or 0 when choose has not replayed ANTLR's parse yet.
+func (p *PARSER) chosen(d int) int {
+	if !p.replayed {
+		p.unsure = true
+		return 0
+	}
+	for i := p.next; i < len(p.choices); i++ {
+		c := p.choices[i]
+		if int(c.d) == d && int(c.pos) == p.pos && (!PFXDecisionPrecedence[d] || c.prec == p.prec) {
+			p.next = i + 1
+			return int(c.alt)
+		}
+	}
+	return 0
+}
+
+// choose replays ANTLR's parse of the tokens from rule's start state for
+// chosen. It returns the first syntax error ANTLR reports, if any.
+func (p *PARSER) choose(start int32) error {
+	pos, ll := p.pos, p.ll
+	defer func() { p.pos, p.ll = pos, ll }()
+	p.ll = true
+	e := p.newEmu()
+	defer e.release()
+	if found := e.run(start); found != nil {
+		return p.syntaxErrorAt(found.at, found.msg)
+	}
+	p.replayed, p.fallbacks = true, e.fallbacks
+	return nil
 }
 `
 

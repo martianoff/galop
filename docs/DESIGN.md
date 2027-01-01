@@ -521,7 +521,8 @@ warm throughput on 32 goroutines is under 10 times either one (see
 
 - `First`, `Follow`, `Nullable` per rule.
 - One `DecisionPlan` per decision: its `Lookahead` tree (`Predict`, `Switch` on
-  `LA(depth)`, `Adaptive` for the residue), its class (`LL1`, `LLk`,
+  `LA(depth)`, `Adaptive` for the residue, `Conflicting` for entry rules
+  without EOF), its class (`LL1`, `LLk`,
   `NeedsAdaptive`) and, for the report, example conflicting lookahead prefixes.
 
 Lookahead sets are computed by walking the ATN from each alternative with an
@@ -572,6 +573,68 @@ the rule's end with the caller's stack). So a true ambiguity such as
 `typeAlias : identifier | type` resolves statically to alternative 1 after the
 identifier, as ANTLR resolves it. A decision whose alternatives start with a
 predicate is always adaptive: ANTLR evaluates those predicates while predicting.
+
+That argument needs an entry rule that ends with EOF. Any rule can be an entry,
+and where it does not end with EOF, full-context prediction knows that nothing
+called it: an alternative that ends the entry rule stays possible whatever token
+comes next, until another alternative ends it further on. Static lookahead
+follows the rule's end into every call of it instead. ANTLR's SLL prediction
+does too, so the two only part where SLL prediction meets a conflict and full
+context takes over. The tree marks those places: a node is `Conflicting` where
+more than one alternative is left after a token and either the configurations
+are an SLL conflict or the stopping rule picks the smallest. A decision whose
+alternatives never leave its rule has none, as none of them can end the entry
+rule, and the SLL automata below have none, as a conflict stops their
+construction.
+
+A parse leaves the decision to runtime prediction at a `Conflicting` node when
+its entry rule does not end with EOF and an alternative can have ended that rule
+by the last token the lookahead reads (`EarlyTests`; `early` in the generated
+parsers holds the entry rule). The plan keeps the rules its closures left with an
+empty stack (`Ends`): if the parse started at such a rule, it can have ended
+there. Every other parse takes the static answer; one whose entry rule ends with
+EOF tests one field. A node that leaves every token to runtime prediction anyway
+gets no test.
+
+That the static answer is ANTLR's otherwise, where the entry rule can end
+later, takes an argument. Let the answer be Y, after n tokens, and say no
+alternative has ended the entry rule by then. "By then" includes ending it
+exactly on the n-th token: the closure after that token counts.
+
+1. The analysis follows every call of every rule, so its configurations cover
+   the ones ANTLR's full-context prediction has after these tokens. None of
+   those has ended the entry rule, so ANTLR holds no alternative that ended and
+   stays possible whatever comes next.
+2. Y is the only alternative left, or every configuration of another
+   alternative has one of Y beside it with the same state, stack and Exit. The
+   second is what static lookahead relies on everywhere. Two such
+   configurations left the decision's rule after the same token, so they
+   returned to the same caller. Whatever one does from there, the other does at
+   the same token, and that includes ending the entry rule later. So ANTLR's
+   stopping rule holds after n tokens, with Y as its answer, and it does not read
+   on.
+3. ANTLR may have stopped earlier. Its answer then is the smallest alternative
+   of every group, which has to be left after n tokens as well, so it is Y.
+4. If ANTLR has no configuration left after n tokens, no alternative can read
+   them, and none ended before. The input is a syntax error with either answer,
+   though the two alternatives may differ.
+
+No input is known on which the closure after the n-th token makes a difference to
+a parse; the argument needs it, and `TestEndsOnTheLastToken` keeps it. A
+parse that used the static answer wherever this allows, on random grammars, gave
+the tree and verdict of one that predicted at every `Conflicting` node.
+
+Without the restriction, Chain.g4's entry rule, `prog : stat* ;`, made every
+`a::b` in an expression a full-context prediction, though a statement goes on
+after it: 13% more of them on the performance gate's input.
+
+The Go parser of a grammar
+without runtime prediction keeps no call stack to predict with. It reads on in
+such a parse as well, notes that it did, and afterwards replays ANTLR's parse
+(as it does for a syntax error) and parses again with the alternatives ANTLR
+chose (`chooseSource` in `golang/errors_go.gala`), so that other parses need not
+keep the stack. `Early.g4`, in the parser tests of every target, has three
+shapes that need this.
 
 The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an
