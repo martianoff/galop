@@ -22,6 +22,14 @@ lists every merged pull request.
   EOF ;`. It took alternatives that start with the same tokens, any number of
   them, so that only what follows tells them apart (`plain : A N* ; closed : A
   N* B ;`). Affected is every release up to 1.0.3.
+- **Fixed:** the native Go parser of a grammar whose only code is semantic
+  predicates without `$` attributes did not compile if one used ANTLR's parser,
+  as in `{p.GetTokenStream().LA(1) != ExprParserID}?`, called a method of the
+  parser type (`{p.ok()}?`) or named a token by ANTLR's constant. It now has
+  ANTLR's parser type, `ExprParser`, as a grammar with other code does. If you
+  made such a grammar compile with methods on galop's internal parser type
+  (`exprGalopParser`), put them on `ExprParser` instead. The antlr flavor and the
+  other targets were not affected.
 
 ## 1.0.3
 
