@@ -649,6 +649,21 @@ prediction does, and an entry rule without EOF would then end there without the
 error ANTLR reports (`either` in `Early.g4`). The Go parsers take that fallback
 only where their replay of ANTLR's parse did.
 
+ANTLR's tool lets EOF follow only a rule that nothing calls, not even itself.
+galop also lets it follow a rule that only calls itself, which a parse can
+start at too. Where ANTLR writes a block as a switch, galop's parsers leave EOF
+out as ANTLR's do (`endsAsANTLR`, `alone` in `Early.g4`). Where ANTLR predicts,
+a known difference remains: galop accepts input that ANTLR reports `no viable
+alternative at input '<EOF>'` on, at its end.
+
+| Entry rule | Input | ANTLR | galop |
+|---|---|---|---|
+| `li : X li \| ;` | empty, `x`, `x x` | error | accepts |
+| `lo : X lo? ;` | `x`, `x x` | error | accepts |
+
+An entry rule that ends with EOF, `whole : li EOF ;`, takes these inputs in
+ANTLR as well.
+
 The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an
 example lookahead. It is the grammar lint the roadmap describes.

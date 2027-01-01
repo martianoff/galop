@@ -44,6 +44,40 @@ func GeneratesSwitch(looks Array[atn.IntervalSet]) bool =
     looks.ForAll(_.NonEmpty()) &&
         looks.FoldLeft(Tuple(atn.EmptySet(), true), (acc, l) => (acc.V1.Union(l), acc.V2 && acc.V1.Intersect(l).IsEmpty())).V2
 
+// generatedSwitches says of every decision of a whether ANTLR's code generator
+// makes it an LL(1) switch; looks is its DecisionLookahead. It never does for a
+// non-greedy decision, nor for one whose lookahead meets a predicate.
+func generatedSwitches(a atn.ATN, an Analysis, looks Array[Array[atn.IntervalSet]]) Array[bool] {
+    val predicated = a.Decisions.Exists(_.Precedence) || a.Codes.Exists(_.Predicate)
+    val hits = if (predicated) PredicateHits(a, an.Nullable, true) else EmptyArray[bool]()
+    a.Decisions.Map((d) => d.Greedy && GeneratesSwitch(looks.Get(d.Id)) &&
+        !(predicated && a.State(d.State).Out.Exists((t) => hits.Get(t.Target()))))
+}
+
+// endsAsANTLR is an's plans where a block that ANTLR writes as a switch takes
+// EOF only where ANTLR's does. The two differ in and after a rule that only
+// calls itself: EOF can end a parse that starts there (see startRules), but
+// ANTLR's tool lets EOF follow only a rule nothing calls.
+func endsAsANTLR(a atn.ATN, an Analysis) Array[DecisionPlan] {
+    val looks = DecisionLookahead(a, an)
+    val switches = generatedSwitches(a, an, looks)
+    an.Plans.Map((p) => p.Decision.Kind match {
+        case atn.AltBlock() if switches.Get(p.Decision.Id) && !looks.Get(p.Decision.Id).Exists(_.Contains(atn.TokenEOF)) =>
+            p.Copy(Lookahead = withoutEnd(p.Lookahead))
+        case _ => p
+    })
+}
+
+// withoutEnd is l with no case for EOF as its first token.
+func withoutEnd(l Lookahead) Lookahead = l match {
+    case Switch(1, cases) => Switch(1, cases.Collect({
+        case c if c.Tokens.Contains(atn.TokenEOF) && c.Tokens.Subtract(eofSet).NonEmpty() => LookaheadCase(c.Tokens.Subtract(eofSet), c.Then)
+        case c if !c.Tokens.Contains(atn.TokenEOF) => c
+    }))
+    case Conflicting(then) => Conflicting(withoutEnd(then))
+    case _ => l
+}
+
 // Sync kinds: where ANTLR's generated code calls its error strategy's sync at
 // a state that is not a decision, and as which kind of state.
 val SyncNone = 0
@@ -74,12 +108,7 @@ func ErrorTables(a atn.ATN, an Analysis, rules Array[atn.RuleIR]) ErrorModel {
     val next = NextTokens(a, an)
     val looks = DecisionLookahead(a, an)
     val loopAlts = HashMapFromSlice(rules.FlatMap((r) => r.Alts.FlatMap((alt) => loopsIn(alt.Steps))).ToGoSlice())
-    // ANTLR's code generator never makes a non-greedy decision a switch.
-    // Nor one whose lookahead meets a predicate.
-    val predicated = a.Decisions.Exists(_.Precedence) || a.Codes.Exists(_.Predicate)
-    val hits = if (predicated) PredicateHits(a, an.Nullable, true) else EmptyArray[bool]()
-    val ll1 = a.Decisions.Map((d) => d.Greedy && GeneratesSwitch(looks.Get(d.Id)) &&
-        !(predicated && a.State(d.State).Out.Exists((t) => hits.Get(t.Target()))))
+    val ll1 = generatedSwitches(a, an, looks)
     val sets = atn.NewSetTable(next.Map(_.Tokens).AppendAll(looks.FlatMap((l) => l)))
     // The first state of every `+` loop's body: ANTLR syncs there before the
     // first iteration.

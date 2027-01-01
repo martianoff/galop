@@ -28,6 +28,10 @@ either : A? | B ;
 some : word? word ;
 word : ( C B )? ;
 
+// Entered on its own, on no input: only alone calls alone, and ANTLR lets EOF
+// follow only a rule nothing calls. Its code then finds no alternative for it.
+alone : A alone B | C? ;
+
 A : 'a' ;
 B : 'b' ;
 C : 'c' ;

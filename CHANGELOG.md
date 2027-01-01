@@ -35,8 +35,10 @@ lists every merged pull request.
   there: `r : A? | B` accepted `c`. The same happened where no token tells the
   alternatives apart, as both can match nothing: ANTLR's prediction still reads
   one, and reports it if neither goes on with it. Affected were the Python,
-  TypeScript, Java and Rust parsers, in both flavors where there are two; the
-  Go parsers were not. A parse whose entry rule ends with EOF was right, and
+  TypeScript, Java and Rust parsers, in both flavors where there are two. The
+  parsers of all targets, Go's as well, also accepted no input at all from a
+  rule that only calls itself and has an alternative that can match nothing:
+  `s : '(' s ')' | X?`. A parse whose entry rule ends with EOF was right, and
   gives the same result as before.
 - **Faster:** generating a parser no longer takes minutes and gigabytes for
   some large grammars. A T-SQL grammar (609 parser rules), whose generation
