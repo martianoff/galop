@@ -1,0 +1,57 @@
+// Package agreement compares what `-check` reports for grammars with what
+// generating them reports. The corpus's grammars are checked in the targets
+// package's tests, the differential tests' in this one's, a test target of its
+// own.
+package agreement
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/codegen"
+    "github.com/martianoff/galop/targets/corpustest"
+    "github.com/martianoff/galop/tool"
+)
+
+// Configuration is a target and flavor: its language, and the -D options that
+// pick it.
+struct Configuration(Language string, Options Array[string])
+
+// Configurations are the targets' flavors, and the targets that have none.
+func Configurations(targets Array[codegen.Target]) Array[Configuration] = targets.FlatMap((t) => {
+    val language = "-Dlanguage=" + t.Language()
+    t.Flavors() match {
+        case Array() => ArrayOf(Configuration(t.Language(), ArrayOf(language)))
+        case flavors => flavors.Map((f) => Configuration(t.Language(), ArrayOf(language, "-Dflavor=" + f)))
+    }
+})
+
+// Disagreements says where `-check` and generation report different things for
+// the grammars of a configuration's language, and which grammars `-check` says
+// nothing about, neither "ok" nor a diagnostic.
+func Disagreements(targets Array[codegen.Target], cfg Configuration, grammars Array[string]) Array[string] {
+    val name = cfg.Options.MkString(" ")
+    val run = (args Array[string]) => tool.Run(
+        cfg.Options.AppendAll(ArrayOf("-message-format", "gnu")).AppendAll(args).AppendAll(grammars),
+        tool.Toolkit(Targets = targets, Files = corpustest.DropWrites(tool.OSFiles()), Version = "9.9.9"),
+    )
+    val checked = run(ArrayOf("-check"))
+    val generated = run(ArrayOf("-o", "agreement-out"))
+    val messages =
+        if (checked.Stderr == generated.Stderr) EmptyArray[string]()
+        else ArrayOf(s"$name: only -check reports: ${missing(checked.Stderr, generated.Stderr)}\nonly generation reports: ${missing(generated.Stderr, checked.Stderr)}")
+    val exits =
+        if (checked.ExitCode == generated.ExitCode) EmptyArray[string]()
+        else ArrayOf(s"$name: -check exits with ${checked.ExitCode}, generation with ${generated.ExitCode}")
+    val silent = grammars.Collect({
+        case g if !strings.Contains(checked.Stdout, g + ": ok") && !strings.Contains(checked.Stderr, g + ":") => s"$name: -check says nothing about $g"
+    })
+    messages.AppendAll(exits).AppendAll(silent)
+}
+
+// missing are the lines of text that other does not have.
+func missing(text string, other string) string {
+    val others = ArrayOf(strings.Split(other, "\n")...)
+    return ArrayOf(strings.Split(text, "\n")...).Filter((l) => !others.Contains(l)).MkString("\n")
+}
