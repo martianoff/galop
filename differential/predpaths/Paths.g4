@@ -34,7 +34,14 @@ stmt
     | 'sum' e {On}? '!' ';' { tr("sum") }
     | 'sum' e '?' ';'
     | 'mul' m {On}? '!' ';' { tr("mul") }
+    | 'held' held[1] held[0] ';' { tr("held") }
     ;
+
+// The predicate reads an attribute after a call. ANTLR's Go runtime counts the
+// call after its return too, and does not evaluate the predicate in
+// prediction: it takes the first alternative, where the predicate then fails.
+held[int k] : nothing {$k > 0}? ID | ID ;
+nothing : ;
 
 plain : ID* ;
 late : ID* ( | { tr("in late") } ) ;

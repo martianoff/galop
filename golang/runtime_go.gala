@@ -765,6 +765,11 @@ type PFXPredictor struct {
 	// and collect says a start state is being computed (see closure).
 	prec    int32
 	collect bool
+	// called says the path followed has entered or left a rule since the
+	// decision, where ANTLR's Go runtime collects no predicate that refers
+	// to attributes, not even back in the decision's own rule (see
+	// predicate). Kept in a grammar with semantic predicates only.
+	called bool
 	// starting says a start state is computed, past an action too, where
 	// collect is unset (see PFXLeaves).
 	starting bool
@@ -802,11 +807,12 @@ type PFXPredictor struct {
 // PFXBusySem is a key of the busy set in a grammar with semantic
 // predicates: what a configuration reaches depends on its semantic context
 // too, and on whether the closure collects predicates on its path (see
-// pastAction).
+// pastAction), and with called, those that refer to attributes.
 type PFXBusySem struct {
 	key     uint64
 	sem     int32
 	collect bool
+	called  bool
 	// left marks a key of ANTLR's own busy set (see leaves).
 	left bool
 }
@@ -838,7 +844,7 @@ func (pr *PFXPredictor) visit(c PFXConfig, depth int32, loop bool) bool {
 		key |= 1 << 62
 	}
 	if PFXHasPreds && (c.sem != 0 || pr.collect) {
-		k := PFXBusySem{key: key, sem: c.sem, collect: pr.collect}
+		k := PFXBusySem{key: key, sem: c.sem, collect: pr.collect, called: pr.collect && pr.called}
 		if _, seen := pr.busySem[k]; seen {
 			return false
 		}
@@ -925,10 +931,11 @@ func PFXInSet(set []int32, t int32) bool {
 // cover, so that case walks the ATN.
 //
 // depth is ANTLR's closure depth: rules entered since the decision, less
-// rules left past their end with no caller known (it stays negative once the
-// decision's rule is left that way). Returning to a caller the context holds
-// leaves it as it is, as in the Go runtime's closureCheckingStopState, which
-// pushes the return states on a stack at the same depth. While a
+// rules left (it stays negative once the decision's rule is left). Returning
+// to a caller the context holds leaves a rule too, as in ANTLR's Java
+// runtime; its Go runtime keeps the depth there, and so checks precedence
+// predicates of an outer invocation against the precedence of the decision's
+// (see DESIGN.md, "Left-recursive rules"). While a
 // start state is computed (pr.collect), a precedence predicate met at depth 0,
 // in the decision's own rule invocation, passes when its level is at least
 // pr.prec, the precedence that invocation was called with, and the path
@@ -955,7 +962,7 @@ func (pr *PFXPredictor) closure(c PFXConfig, out *PFXConfigSet, eofAsEpsilon boo
 		case 0:
 			pr.added(out, PFXConfig{s, c.alt, c.ctx, c.sem})
 		case 1:
-			pr.closure(PFXConfig{s, c.alt, cp.singleton(c.ctx, PFXClosArg[i]), c.sem}, out, false, PFXDeeper(depth))
+			pr.enter(PFXConfig{s, c.alt, cp.singleton(c.ctx, PFXClosArg[i]), c.sem}, out, false, depth)
 		case 3:
 			if !pr.passes(PFXClosArg[i], depth) {
 				continue
@@ -973,16 +980,29 @@ func (pr *PFXPredictor) closure(c PFXConfig, out *PFXConfigSet, eofAsEpsilon boo
 	}
 }
 
+// enter continues the closure with c, at the start of a rule called at depth.
+func (pr *PFXPredictor) enter(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool, depth int32) {
+	if !PFXHasPreds {
+		pr.closure(c, out, eofAsEpsilon, PFXDeeper(depth))
+		return
+	}
+	called := pr.called
+	pr.called = true
+	pr.closure(c, out, eofAsEpsilon, PFXDeeper(depth))
+	pr.called = called
+}
+
 // predicate continues the closure with c, just past semantic predicate k
 // (ANTLR's predTransition). While a start state is computed, a predicate
-// that does not refer to attributes, or one met at depth 0 (in the
-// decision's own rule invocation, whose context it reads), is collected:
+// that does not refer to attributes, or one met before the path enters or
+// leaves a rule (in the decision's own rule invocation, whose context it
+// reads), is collected:
 // full-context prediction evaluates it at once, with the input at the
 // decision's first token, and stops the path where it fails; SLL
 // prediction conjoins it to c's semantic context, to be evaluated where the
 // prediction ends (see PFXPredAlts). Elsewhere it is epsilon.
 func (pr *PFXPredictor) predicate(c PFXConfig, k int32, out *PFXConfigSet, eofAsEpsilon bool, depth int32) {
-	if pr.collect && (!PFXPredCtxDep[k] || depth == 0) {
+	if pr.collect && (!PFXPredCtxDep[k] || !pr.called) {
 		if pr.full {
 			if pr.parser == nil {
 				if !pr.answer(k) {
@@ -1119,7 +1139,7 @@ func (pr *PFXPredictor) walk(c PFXConfig, out *PFXConfigSet, depth int32) {
 		case PFXKindPred:
 			pr.predicate(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, PFXTransArg[i], out, true, depth)
 		case PFXKindRule:
-			pr.closure(PFXConfig{PFXTransTarget[i], c.alt, cp.singleton(c.ctx, PFXTransArg[i]), c.sem}, out, true, PFXDeeper(depth))
+			pr.enter(PFXConfig{PFXTransTarget[i], c.alt, cp.singleton(c.ctx, PFXTransArg[i]), c.sem}, out, true, depth)
 		default:
 			if PFXMatches(i, -1) {
 				pr.closure(PFXConfig{PFXTransTarget[i], c.alt, c.ctx, c.sem}, out, true, depth)
@@ -1145,7 +1165,7 @@ func (pr *PFXPredictor) ruleEnd(c PFXConfig, out *PFXConfigSet, eofAsEpsilon boo
 					}
 					continue
 				}
-				pr.closure(PFXConfig{ret, c.alt, parent, c.sem}, out, eofAsEpsilon, depth)
+				pr.closure(PFXConfig{ret, c.alt, parent, c.sem}, out, eofAsEpsilon, depth-1)
 			}
 			return
 		}
@@ -1167,6 +1187,8 @@ func (pr *PFXPredictor) follow(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool
 		pr.added(out, c)
 		return
 	}
+	called := pr.called
+	pr.called = true
 	for i := PFXFollowStart[rule]; i < PFXFollowStart[rule+1]; i++ {
 		f := PFXConfig{PFXFollowState[i], c.alt, c.ctx, c.sem}
 		// Past an outermost call of the decision's rule, the precedence
@@ -1182,6 +1204,7 @@ func (pr *PFXPredictor) follow(c PFXConfig, out *PFXConfigSet, eofAsEpsilon bool
 			pr.suppress = false
 		}
 	}
+	pr.called = called
 }
 
 func PFXUniqueAlt(list []PFXConfig) int32 {
@@ -1514,7 +1537,7 @@ func (pr *PFXPredictor) startSLL(d int, cur *PFXConfigSet) {
 	cur.reset()
 	pr.resetBusy()
 	s := PFXDecisionState[d]
-	pr.collect, pr.starting = true, true@DECISION@
+	pr.collect, pr.starting, pr.called = true, true, false@DECISION@
 	pr.filter, pr.rule = PFXDecisionLoopEntry[d], PFXStateRule[s]
 	if pr.filter {
 		pr.suppressed.reset()

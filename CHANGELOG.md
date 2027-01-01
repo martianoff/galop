@@ -75,6 +75,18 @@ lists every merged pull request.
   their contexts on apart from the end of the block, where ANTLR's merges them,
   and could settle on an alternative where ANTLR reports `no viable
   alternative`. The trees of valid input do not change.
+- **Fixed:** Go parsers, in both flavors, could reject valid input in grammars
+  with left-recursive rules, and in rare ones build a wrong tree for it. Most
+  likely to be affected is a rule with an operator written as two alternatives,
+  one with a further part and one without: with
+  `e : e 'like' e | e 'like' e 'escape' e | ID`, the input
+  `x like x escape x like x escape x` was a syntax error. Written as one
+  alternative, `e 'like' e ('escape' e)?`, the operator worked. In general it
+  took an ambiguous rule that calls itself inside an alternative, before its end.
+  ANTLR's Go parser reports an error on such input too, where its
+  Java, Python and JavaScript parsers do not; galop's Go parsers now build their
+  tree, as they did up to 0.16.0. Affected are 0.17.0 to 1.0.2: generate the
+  parser again.
 
 ## 1.0.2
 
