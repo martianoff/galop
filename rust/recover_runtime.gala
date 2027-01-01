@@ -107,6 +107,8 @@ val recoveryTemplate = `
 /*p*/        // it reported each (see read).
 /*p*/        errors: Vec<Report>,
 /*p*/        reads: Option<Vec<usize>>,
+/*p*/        // first says that the walk ends with the first error.
+/*p*/        first: bool,
     }
 
     impl<'a, 'src> Recovery<'a, 'src> {
@@ -130,6 +132,7 @@ val recoveryTemplate = `
                 last_states: Vec::new(),
 /*p*/                errors: Vec::new(),
 /*p*/                reads: None,
+/*p*/                first: false,
             }
         }
 
@@ -167,6 +170,9 @@ val recoveryTemplate = `
                         None => return self.root,
                     },
                 };
+/*p*/                if self.first && !self.errors.is_empty() {
+/*p*/                    return self.root;
+/*p*/                }
             }
         }
 
@@ -950,6 +956,31 @@ val recoveryTemplate = `
     }
 /*}*/
 
+/*p{*/
+    // first_walk parses tokens as rule where the parser's prediction fell back,
+    // with a walk that builds the tree the parser builds where the input is
+    // valid. It makes every prediction ANTLR makes, also those static lookahead
+    // answers in the parser, so it has ANTLR's states when a prediction falls
+    // back. It stops at the first error ANTLR reports. fulls are the parser's
+    // full-context predictions.
+    fn first_walk(
+        cache: &mut Cache,
+        tokens: &Tokens<'_>,
+        rule: usize,
+        fulls: Vec<Full>,
+    ) -> Result<(Nodes, u32), ParseError> {
+        let mut pr = Predictor::walk(cache, tokens);
+        pr.recall(fulls);
+        let mut r = Recovery::new(pr);
+        r.first = true;
+        let root = r.parse(rule);
+        match r.errors.into_iter().next() {
+            Some(err) => Err(to_error(tokens, err)),
+            None => Ok((r.nodes, root)),
+        }
+    }
+/*}*/
+
     // parse_with_recovery parses tokens as rule, recovering from syntax
     // errors as ANTLR's parser does (see Recovery). Input without errors
     // takes parse's path.
@@ -995,7 +1026,7 @@ val recoveryTemplate = `
             .unwrap_or_else(Cache::new);
         let ts = Rc::clone(&p.galop.ts);
         let mut pr = Predictor::new(&mut cache, &ts, p);
-        pr.fresh = Some(HashMap::default());
+        pr.reps = Some(Reps::default());
         let mut r = Recovery::new(pr);
         let root = r.parse(rule);
         let read = r.read();
@@ -1007,11 +1038,12 @@ val recoveryTemplate = `
         let (nodes, root, errors) = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let cache = cache.get_or_insert_with(Cache::new);
-            if let Some((nodes, root)) = fast(cache, &tokens, rule) {
-                return (nodes, root, Vec::new());
-            }
-            let mut pr = Predictor::new(cache, &tokens, false);
-            pr.fresh = Some(HashMap::default());
+            let fulls = match fast(cache, &tokens, rule) {
+                Ok((nodes, root)) => return (nodes, root, Vec::new()),
+                Err(fulls) => fulls.unwrap_or_default(),
+            };
+            let mut pr = Predictor::walk(cache, &tokens);
+            pr.recall(fulls);
             let mut r = Recovery::new(pr);
             let root = r.parse(rule);
             let errors = r.errors.into_iter().map(|e| to_error(&tokens, e)).collect();
@@ -1047,8 +1079,7 @@ val recoveryTemplate = `
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let cache = cache.get_or_insert_with(Cache::new);
-            let mut pr = Predictor::new(cache, tokens, false);
-            pr.fresh = Some(HashMap::default());
+            let pr = Predictor::walk(cache, tokens);
             let mut r = Recovery::new(pr);
             r.reads = Some(Vec::new());
             r.parse(usize::from(data.rule[data.root as usize]));

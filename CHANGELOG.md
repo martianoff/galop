@@ -6,22 +6,24 @@ lists every merged pull request.
 ## Unreleased
 
 - **Fixed:** what a parser makes of an input no longer depends on what the process
-  parsed before, in Python, TypeScript and Java, in both flavors. From an entry
-  rule that does not end with EOF, after other parses in the same process, **valid
-  input could get a wrong tree without any error**, or fail with `galop: no
-  syntax error found where the parse failed`, and input ANTLR reports an error on
-  could be accepted. Now each parse gives what it gives in a fresh process. A
-  parse that starts at a rule ending with EOF was not affected in any of our
-  tests. Affected are Python since 0.8.0, TypeScript since 0.14.0 and Java since
-  0.17.0, the first releases with these parsers, up to 1.0.3. Go was not. From an
-  entry rule without EOF in a large grammar, input can take longer the first times
-  it is parsed: sets of Snowflake, Spark SQL and PL/SQL inputs took up to 17%
-  longer in Python and up to 16% in TypeScript in a new process, and the first
-  pass over the PL/SQL set took about 20% longer in Java.
+  parsed before, in Python, TypeScript, Java and Rust, in both flavors where there
+  are two. From an entry rule that does not end with EOF, after other parses in
+  the same process (in Rust, the same thread), **valid input could get a wrong
+  tree without any error**, or fail with `galop: no syntax error found where the
+  parse failed`, and input ANTLR reports an error on could be accepted. Now each
+  parse gives what it gives in a fresh process. A parse that starts at a rule
+  ending with EOF was not affected in any of our tests. Affected are Python since
+  0.8.0, TypeScript since 0.14.0, Java since 0.17.0 and Rust since 0.19.0, the
+  first releases with these parsers, up to 1.0.3. Go was not. From an entry rule
+  without EOF in a large grammar, input can take longer the first times it is
+  parsed: sets of Snowflake, Spark SQL and PL/SQL inputs took up to 17% longer in
+  Python and up to 16% in TypeScript in a new process, and the first pass over the
+  PL/SQL set took about 20% longer in Java and 17% in Rust.
 - **Fixed:** in a Python, TypeScript or Java parser of a grammar with semantic
   predicates, prediction could evaluate them in another order than ANTLR does,
-  depending on the input before. It shows only where a predicate has side
-  effects or throws. Affected are releases up to 1.0.3.
+  depending on the input before, and in a Rust parser the order could depend on
+  what the thread parsed before. It shows only where a predicate has side effects
+  or throws (in Rust, panics). Affected are releases up to 1.0.3.
 - **Fixed:** a `ParseError` of a native Python parser that a program keeps no
   longer keeps the whole parse in memory.
 - **Fixed:** a parse that starts at a rule that only calls itself now ends where

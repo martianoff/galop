@@ -1504,21 +1504,14 @@ r1 : B r2 r1* ;
 r2 : r1+ | C (r2 | (r1* r1 r1* | C+ r2??) r2)? A ;
 ```
 
-galop's Go, Python, TypeScript and Java parsers report the error both times. The
-Go parsers keep no flags between parses; how the other three targets' do it is
-next.
-
-The Rust parsers still answer as ANTLR does after the same parses of the thread,
-a known issue. Valid input can be hit as well: from an entry rule without EOF,
-after other parses in the same thread, it can get another tree than ANTLR's, or
-fail with `galop: no syntax error found where the parse failed`. On random
-grammars, 11 of about 337,000 such parses failed this way in Python before it was
-fixed there, and none of about 147,000 from a rule that ends with EOF.
+galop's parsers report the error both times. The Go parsers keep no flags
+between parses; how the other targets' do it is next.
 
 #### Prediction does not depend on earlier parses
 
-The Python, TypeScript and Java parsers keep their SLL DFAs across parses, as
-ANTLR does, and answer each input as ANTLR does in a fresh process.
+The Python, TypeScript, Java and Rust parsers keep their SLL DFAs across parses
+(Rust's within a thread), as ANTLR does, and answer each input as ANTLR does in a
+fresh process.
 
 **What could depend on them.** Of all a DFA state answers, one thing does. Where
 no configuration survives a token, prediction falls back on the lowest
@@ -1608,7 +1601,9 @@ start states out changed none either; not mapping the states at all changed 8.
 went wrong after one another (`Fallback.g4`). The tests parse them in random
 orders and compare with ANTLR in a fresh process. `PredOrder.g4`, in the
 Python, TypeScript and Java tests, records the order prediction evaluates
-predicates in, and `PredAnd.g4` that of conjunctions.
+predicates in, and `PredAnd.g4` that of conjunctions. In Rust, `RsPredOrder.g4`
+only checks that the order does not depend on earlier parses, as ANTLR's Go
+runtime, which the target is checked against, evaluates them in a random one.
 
 Valid input can also get another tree from ANTLR the second time it is parsed in
 one process (see [ANTLR's merge cache](#antlrs-merge-cache)).
@@ -5332,15 +5327,12 @@ or a failed sync at an optional block holds the error, which the next
 error check reports, a later failure replaces and a successful prediction
 clears; and when full-context prediction fails, the error names only the
 decision's first token and is reported there, where ANTLR's Java runtime
-reports it at the token where prediction failed. The replay predicts over
-the DFAs every parse shares; where no alternative is viable, the
-alternative prediction falls back on depends on what built the DFA state,
-so the replay builds that state's configurations again along the path it
-first reached the state by, as a DFA built by this parse alone holds them
-(as the TypeScript parser does, above). That fallback is a function of the
-decision, the start state and the tokens and precedences along the path,
-and the thread's cache keeps it by those, so a later parse that falls back
-along the same path reads it instead of building the configurations again.
+reports it at the token where prediction failed. Prediction does not depend on
+earlier parses, as in the other targets (see [Prediction does not depend on
+earlier parses](#prediction-does-not-depend-on-earlier-parses)): the replay and
+the recovering parse go through ANTLR's states, made of those of the thread's
+DFAs, and a parse whose prediction falls back may be parsed again by the
+recovering walk, which then stops at the first error.
 Tokens that do not end with EOF are `NoEof`; `Internal` is a failed parse
 where the replay found no error, a bug in galop.
 
