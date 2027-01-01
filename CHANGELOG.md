@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 1.0.3
 
 - **Fixed:** the antlr flavor of every target that has one (Go, Python,
   TypeScript, Java) gave contexts and errors wrong ANTLR state numbers
