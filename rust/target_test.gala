@@ -518,6 +518,19 @@ func TestPrivateModuleAttrLints(t T) T {
     IsFalse(t2, strings.Contains(code, allow + "    pub fn to_x_attrs"))
 }
 
+// TestLabelNamedLikeRule checks the names of a labeled alternative whose names in
+// Rust would be a rule's: its type, variant and methods end with an underscore, and
+// the rule's and the other alternative's do not.
+func TestLabelNamedLikeRule(t T) T {
+    val src = parserOf("grammar G;\ns : line_cond EOF ;\nline_cond : ID # lineCond | ID ID # lineOnceCond ;\nID : [a-z]+ ;\n", codegen.Options(Listener = true, Visitor = true))
+    ArrayOf(
+        "pub struct LineCondNode<'t>(", "pub struct LineCondNode_<'t>(", "pub struct LineOnceCondNode<'t>(",
+        "LineCond_(LineCondNode_<'t>),", "LineOnceCond(LineOnceCondNode<'t>),", "LineCond(LineCondNode<'t>),",
+        "1 => LineCond::LineCond_(LineCondNode_(self.0)),", "fn enter_line_cond_(&mut self, _node: LineCondNode_<'t>)",
+        "fn visit_line_cond_(&mut self, node: LineCondNode_<'t>)", "fn visit_line_once_cond(&mut self,",
+    ).FoldLeft(t, (acc, want) => EqMsg(acc, strings.Contains(src, want), true, want))
+}
+
 // TestAPIClashes checks the names the parser module would declare twice.
 func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
@@ -539,6 +552,17 @@ func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
             "Rust target: labeled alternative Mul of rule s and rule mul both get the name exit_mul; rename one of them",
             "Rust target: labeled alternative Mul of rule s and rule mul both get the name visit_mul; rename one of them",
         ),
+    ),
+    // ANTLR accepts these, and galop names the alternative apart from the rule.
+    Case[string, Array[string]](
+        Name = "a labeled alternative named like its rule but for the underscore",
+        Input = "grammar G;\ns : line_cond EOF ;\nline_cond : ID # lineCond | ID ID # lineOnceCond ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "a labeled alternative named like another rule in snake case",
+        Input = "grammar G;\ns : http_server EOF # HTTPServer ;\nhttp_server : ID ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "rules whose snake case names meet",
