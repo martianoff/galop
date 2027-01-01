@@ -119,7 +119,7 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         ],
     )
 
-def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None, runtime = "4.13.1"):
+def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None, runtime = "4.13.1", none_valid = False):
     """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
 
     It generates ANTLR's Python lexer and parser (by default 4.13.1's), galop's
@@ -152,6 +152,8 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         test that would otherwise come near its size's timeout.
       runtime: the version of the ANTLR tool that generates ANTLR's lexer
         and parser and of the runtime the tests run on, "4.13.1" or "4.7.2".
+      none_valid: for a start rule ANTLR accepts nothing from: ANTLR must accept
+        none of the inputs, at least 50, where it must accept one otherwise.
     """
     tool, runtime_lib, _ = _RUNTIMES[runtime]
     grammars = [grammar] + ([lexer] if lexer else [])
@@ -207,7 +209,7 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     else:
         _sample(name, grammar, imports, start, sample_flags)
 
-    _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib)
+    _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib, none_valid)
 
 def py_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000):
     """Checks galop's native Python parser of a grammar with code against ANTLR's.
@@ -288,7 +290,7 @@ def _sample(name, grammar, imports, start, sample_flags):
         ),
     )
 
-def _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib):
+def _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib, none_valid):
     """Declares the parsers' library and the test, <name>_test."""
     py_library(
         name = name + "_parsers",
@@ -297,7 +299,7 @@ def _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib):
     )
 
     samples = "$(rlocationpath :" + name + "_samples)"
-    extra = ["$(rlocationpath " + corpus + ")"] if corpus else []
+    extra = (["$(rlocationpath " + corpus + ")"] if corpus else []) + (["--none-valid"] if none_valid else [])
     data = [":" + name + "_samples"] + ([corpus] if corpus else [])
     deps = [
         ":" + name + "_parsers",

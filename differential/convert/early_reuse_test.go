@@ -3,6 +3,7 @@ package convert
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/antlr4-go/antlr/v4"
@@ -161,47 +162,95 @@ func earlyFirst(tree string, err error) earlyResult {
 	return earlyResult{tree: tree}
 }
 
-// TestAloneNeedsInput checks a rule that only calls itself as the entry: ANTLR
-// lets EOF follow only a rule nothing calls, so its code finds no alternative
-// for no input, though alone can match it.
-func TestAloneNeedsInput(t *testing.T) {
-	for _, src := range []string{"", "c", "a b", "a c b", "a a b b", "a", "b"} {
-		errs := &earlyErrors{}
-		p := ga.NewEarlyParser(earlyStream(src))
-		p.RemoveErrorListeners()
-		p.AddErrorListener(errs)
-		tree := antlr.TreesStringTree(p.Alone(), p.GetRuleNames(), nil)
-		want := earlyResult{tree, errs.msgs}
-		if src == "" && !slices.Equal(errs.msgs, []string{"line 1:0 no viable alternative at input '<EOF>'"}) {
-			t.Errorf("ANTLR reports %q on no input", errs.msgs)
-		}
+// TestOnlyItselfCalls checks rules that only call themselves as the entry. ANTLR
+// lets EOF follow only a rule nothing calls, so at the end of the input it finds
+// no alternative, though the rule can end there: its code has no case for EOF
+// (alone), or its prediction has nowhere to go (run, tail, ops, ranges). Where some other
+// token can follow a nested call (group, again), prediction falls back on an
+// alternative that ended the rule.
+func TestOnlyItselfCalls(t *testing.T) {
+	for _, e := range []struct {
+		name    string
+		sources []string
+		// fails is a source with no alternative at its end, if there is one.
+		fails  string
+		antlr  func(*ga.EarlyParser) antlr.Tree
+		galop  func(*ga.EarlyGalopParser) antlr.Tree
+		first  func(*ga.EarlyGalopParser) (antlr.Tree, error)
+		native func(*gn.EarlyTokens) (interface{ ToStringTree() string }, error)
+	}{
+		{"alone", []string{"", "c", "a b", "a c b", "a a b b", "a", "b"}, "",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Alone() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Alone() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseAlone() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseAlone(ts) }},
+		{"run", []string{"", "a", "a a", "b", "a b", "a a c", "b a", "a b a"}, "a a",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Run() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Run() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseRun() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseRun(ts) }},
+		{"tail", []string{"", "a", "a a", "b", "a b", "a a c", "b a", "a b a"}, "a",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Tail() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Tail() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseTail() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseTail(ts) }},
+		{"ops", []string{"", "a", "a b a", "a b", "a c"}, "a",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Ops() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Ops() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseOps() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseOps(ts) }},
+		{"group", []string{"", "a", "a b a", "c a c", "a b c a c", "c a"}, "-",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Group() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Group() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseGroup() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseGroup(ts) }},
+		{"ranges", []string{"", "a", "a b c", "a b c b a", "a b a b a", "a b c b a b a", "c b", "a c"}, "a",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Ranges() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Ranges() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseRanges() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseRanges(ts) }},
+		{"again", []string{"", "b", "a b b", "a b b a", "b a b a", "b b"}, "-",
+			func(p *ga.EarlyParser) antlr.Tree { return p.Again() },
+			func(p *ga.EarlyGalopParser) antlr.Tree { return p.Again() },
+			func(p *ga.EarlyGalopParser) (antlr.Tree, error) { return p.ParseAgain() },
+			func(ts *gn.EarlyTokens) (interface{ ToStringTree() string }, error) { return gn.ParseAgain(ts) }},
+	} {
+		for _, src := range e.sources {
+			errs := &earlyErrors{}
+			p := ga.NewEarlyParser(earlyStream(src))
+			p.RemoveErrorListeners()
+			p.AddErrorListener(errs)
+			want := earlyResult{antlr.TreesStringTree(e.antlr(p), p.GetRuleNames(), nil), errs.msgs}
+			if src == e.fails && (len(errs.msgs) != 1 || !strings.HasSuffix(errs.msgs[0], "no viable alternative at input '<EOF>'")) {
+				t.Errorf("%s: ANTLR reports %q on %q", e.name, errs.msgs, src)
+			}
 
-		errs = &earlyErrors{}
-		g := ga.NewEarlyGalopParser(earlyStream(src))
-		g.RemoveErrorListeners()
-		g.AddErrorListener(errs)
-		tree = antlr.TreesStringTree(g.Alone(), g.GetRuleNames(), nil)
-		if got := (earlyResult{tree, errs.msgs}); !got.equal(want) {
-			t.Errorf("antlr flavor's rule method, %q: %v, want %v", src, got, want)
-		}
+			errs = &earlyErrors{}
+			g := ga.NewEarlyGalopParser(earlyStream(src))
+			g.RemoveErrorListeners()
+			g.AddErrorListener(errs)
+			if got := (earlyResult{antlr.TreesStringTree(e.galop(g), g.GetRuleNames(), nil), errs.msgs}); !got.equal(want) {
+				t.Errorf("%s, antlr flavor's rule method, %q: %v, want %v", e.name, src, got, want)
+			}
 
-		g = ga.NewEarlyGalopParser(earlyStream(src))
-		ctx, err := g.ParseAlone()
-		tree = ""
-		if err == nil {
-			tree = antlr.TreesStringTree(ctx, g.GetRuleNames(), nil)
-		}
-		if got := earlyFirst(tree, err); !got.equal(want.first()) {
-			t.Errorf("antlr flavor, %q: %v, want %v", src, got, want.first())
-		}
+			g = ga.NewEarlyGalopParser(earlyStream(src))
+			ctx, err := e.first(g)
+			tree := ""
+			if err == nil {
+				tree = antlr.TreesStringTree(ctx, g.GetRuleNames(), nil)
+			}
+			if got := earlyFirst(tree, err); !got.equal(want.first()) {
+				t.Errorf("%s, antlr flavor, %q: %v, want %v", e.name, src, got, want.first())
+			}
 
-		n, err := gn.ParseAlone(gn.EarlyLex(src))
-		tree = ""
-		if err == nil {
-			tree = n.ToStringTree()
-		}
-		if got := earlyFirst(tree, err); !got.equal(want.first()) {
-			t.Errorf("native, %q: %v, want %v", src, got, want.first())
+			n, err := e.native(gn.EarlyLex(src))
+			tree = ""
+			if err == nil {
+				tree = n.ToStringTree()
+			}
+			if got := earlyFirst(tree, err); !got.equal(want.first()) {
+				t.Errorf("%s, native, %q: %v, want %v", e.name, src, got, want.first())
+			}
 		}
 	}
 }

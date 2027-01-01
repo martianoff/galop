@@ -32,6 +32,26 @@ word : ( C B )? ;
 // follow only a rule nothing calls. Its code then finds no alternative for it.
 alone : A alone B | C? ;
 
+// The same where ANTLR predicts: nothing follows run but the end of run, so
+// prediction finds no alternative at the end of the input. `a a` is an error,
+// `a b a` is not.
+run : A run | B A | ;
+tail : A tail? | B A ;
+
+// A left-recursive rule: at the end of the input ANTLR leaves ops's loop only for
+// a token other than its operators that can follow a nested call, and ops has
+// none. group has one.
+ops : ops B ops | A ;
+group : group B group | C group C | A ;
+// An operator that is the start of another. ANTLR rejects `a` from ranges too, and
+// at the end of `a b c b a` leaves the inner loop, though `b a` could go on there.
+ranges : ranges B A B ranges | ranges B ranges | A | C ;
+
+// `a b b a` from again: the parse ends at the last `a`, and with EOF after again it
+// would end before the last `b`.
+again : B one? again* | A* B B? ;
+one : A B? one* ;
+
 A : 'a' ;
 B : 'b' ;
 C : 'c' ;

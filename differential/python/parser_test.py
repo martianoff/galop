@@ -326,6 +326,11 @@ def shard(inputs):
 
 
 def main(argv):
+    # The test fails if ANTLR accepts no input. With --none-valid, for a start
+    # rule ANTLR accepts nothing from, it fails if ANTLR accepts one, or if fewer
+    # than 50 inputs were compared.
+    none_valid = "--none-valid" in argv
+    argv = [a for a in argv if a != "--none-valid"]
     r = runfiles.Create()
     grammar, base, start, sample_path = argv[:4]
     lexer_cls = getattr(importlib.import_module(grammar + "Lexer"), grammar + "Lexer")
@@ -437,7 +442,8 @@ def main(argv):
         print(p)
     if len(problems) > 10:
         print("... %d in all" % len(problems))
-    return 1 if problems or valid == 0 else 0
+    missed = valid > 0 or len(inputs) < 50 if none_valid else valid == 0
+    return 1 if problems or missed else 0
 
 
 if __name__ == "__main__":

@@ -54,6 +54,11 @@ struct config(State int, Stack int, Exit int, Alt int)
 
 val endOfInput = -1
 
+// aloneStack is the Stack of an endOfInput past the end of a rule that only
+// calls itself. A parse can start at such a rule, but ANTLR lets no EOF follow
+// it, so decide sets these configurations apart (see fallbackAtEnd).
+val aloneStack = 1 << 20
+
 // inside is the Exit of a configuration that has not left the decision's rule.
 val inside = -1
 
@@ -353,6 +358,8 @@ struct grammarInfo(
     a atn.ATN,
     callerFollows Array[Array[int]],
     startRule Array[bool],
+    // alone marks the rules that are called, and only by themselves.
+    alone Array[bool],
     first Array[atn.IntervalSet] = EmptyArray[atn.IntervalSet](),
     nullable Array[bool] = EmptyArray[bool](),
     follow Array[atn.IntervalSet] = EmptyArray[atn.IntervalSet](),
@@ -372,6 +379,7 @@ func newGrammarInfo(
         a,
         ArrayTabulate(a.RuleNames.Size(), (r) => sites.Collect({ case cs if cs.Callee == r => cs.Follow })),
         starts,
+        ArrayTabulate(a.RuleNames.Size(), (r) => !starts.Get(r) && !sites.Exists((cs) => cs.Callee == r && cs.Caller != r)),
         first,
         nullable,
         follow,
@@ -412,6 +420,8 @@ struct decider(
     // trackExit records Exit on configurations leaving the decision's rule;
     // the SLL automaton does not need it.
     trackExit bool,
+    // endsFrom is the least depth at which fallbackAtEnd answers.
+    endsFrom int,
     // precedence, when set, is the precedence of the decision's rule
     // invocation: a precedence predicate met in that invocation (no rule
     // entered, the rule not left) passes when its level is at least this,
@@ -425,6 +435,7 @@ func newDecider(
     maxK int,
     trackExit bool = true,
     precedence Option[int] = None(),
+    endsFrom int = 1,
 ) decider =
     decider(
         g,
@@ -441,6 +452,7 @@ func newDecider(
         newClosureWork(),
         newFrontierWork(),
         trackExit,
+        endsFrom,
         precedence,
     )
 
@@ -632,7 +644,10 @@ func (d decider) newFollows(rule int, exit int) follows {
         walkedAll()
     }
     val starts = d.g.callerFollows.Get(rule).Map((ret) => config(ret, emptyStack, exit, 0))
-    val all = if (d.g.startRule.Get(rule)) starts.Append(config(endOfInput, emptyStack, exit, 0)) else starts
+    val all =
+        if (d.g.startRule.Get(rule)) starts.Append(config(endOfInput, emptyStack, exit, 0))
+        else if (d.trackExit && d.g.alone.Get(rule)) starts.Append(config(endOfInput, aloneStack, exit, 0))
+        else starts
     val complete = all.ForAll((c) => d.walk(c, 0, enter, visit, follow) == walkedAll())
     follows(
         ArrayFromSlice(moves.ToGoSlice()),
@@ -867,8 +882,28 @@ func (d decider) spend(n int) {
     d.work.spent = d.work.spent + n
 }
 
-// decide picks among the alternatives of moves at token LA(depth).
-func (d decider) decide(moves Ptr[m.Array[move]], depth int) Lookahead {
+// endsAlone says whether mv ends the input past a rule that only calls itself
+// (see aloneStack).
+func endsAlone(mv move) bool = mv.Next.State == endOfInput && mv.Next.Stack == aloneStack
+
+// fallbackAtEnd is the alternative ANTLR's prediction takes on EOF where a rule
+// that only calls itself can end, and moves are the other ways on. If none of them
+// reads EOF, its simulation is stuck, and takes the first alternative with a
+// configuration that has left the decision's rule
+// (getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule), if there is one.
+func fallbackAtEnd(moves Ptr[m.Array[move]]) Option[int] =
+    if (moves.Exists(_.Symbols.Contains(atn.TokenEOF))) None()
+    else altsOf(moves.Filter(hasLeft)).HeadOption()
+
+// hasLeft says whether the configuration mv starts from has left the decision's
+// rule.
+func hasLeft(mv move) bool = mv.Group >= 0 && mv.Group / (stateSpan * altSpan) % exitSpan != int64(inside + 1)
+
+// decide picks among the alternatives of reached at token LA(depth).
+func (d decider) decide(reached Ptr[m.Array[move]], depth int) Lookahead {
+    val alone = reached.Exists(endsAlone)
+    val moves = if (alone) reached.Filter((mv) => !endsAlone(mv)) else reached
+    val atEnd = if (alone && depth >= d.endsFrom) fallbackAtEnd(moves) else None[int]()
     val alts = altsOf(moves)
     if alts.Size() == 1 {
         return Predict(alts.Head())
@@ -881,14 +916,19 @@ func (d decider) decide(moves Ptr[m.Array[move]], depth int) Lookahead {
         case None() => {
             // The closures of the subtrees overwrite moves.
             val conflict = depth > 1 && d.sharesStates(moves) && d.sllConflict(d.merged(moves))
-            val cases = Switch(depth, mergeCases(tokenClasses(moves).Map((cls) => {
+            // After a conflict ANTLR predicts again, from the callers' real state.
+            val end = atEnd match {
+                case Some(alt) => ArrayOf(LookaheadCase(eofSet, if (conflict) Adaptive(alts) else Predict(alt)))
+                case None() => EmptyArray[LookaheadCase]()
+            }
+            val cases = Switch(depth, mergeCases(end.AppendAll(tokenClasses(moves).Map((cls) => {
                 d.spend(cls.Next.Size())
                 val clsAlts = sortedAlts(cls.Next.Map(_.Alt))
                 val then Lookahead =
                     if (clsAlts.Size() == 1) Predict(clsAlts.Head())
                     else d.after(cls.Next, depth, cls.Tokens.Contains(atn.TokenEOF))
                 LookaheadCase(cls.Tokens, then)
-            })))
+            }))))
             // Past the first conflict of a path, the others change nothing.
             if (conflict) Conflicting(withoutConflicts(cases)) else cases
         }
@@ -1118,7 +1158,7 @@ func (g grammarInfo) lookaheadTree(
     maxK int,
     precedence Option[int] = None(),
 ) Tuple3[Lookahead, bool, Array[int]] {
-    val d = newDecider(g, maxK, true, precedence)
+    val d = newDecider(g, maxK, true, precedence, g.endsFrom(dec))
     val start = decisionSeed(g, dec, d)
     val r = d.closure(start.Starts, 0)
     if (start.Predicated || r.Predicated || r.Overflow) {
@@ -1135,6 +1175,24 @@ func (g grammarInfo) lookaheadTree(
     // takes its place. One token deep, a tree is built whatever it takes.
     if (maxK > 1 && d.overBudget()) g.lookaheadTree(dec, maxK - 1, precedence) else (settled, true, ends)
 }
+
+// endsFrom is the least depth at which dec's tree holds what ANTLR's prediction
+// falls back on at the end of the input (fallbackAtEnd). A block that ANTLR
+// writes as a switch on the first token has no case for EOF. At the loop entry of
+// a left-recursive rule ANTLR first drops the configurations of leaving that are
+// ones of going on too (applyPrecedenceFilter), so leaveAtEnd settles the first
+// token. Further on that changes nothing: where a dropped one can end the rule,
+// so can its equal of going on, which is the first alternative.
+func (g grammarInfo) endsFrom(dec atn.Decision) int = dec.Kind match {
+    case _ if dec.Precedence => 2
+    case atn.AltBlock() if g.follow.IsEmpty() || g.isSwitch(dec) => 2
+    case _ => 1
+}
+
+// isSwitch says whether the lookahead sets of dec's alternatives make it an
+// LL(1) switch for ANTLR's code generator, predicates aside.
+func (g grammarInfo) isSwitch(dec atn.Decision) bool =
+    GeneratesSwitch(altLooks(g.a, dec, g.first, g.nullable, g.follow))
 
 // withoutConflicts is l without its Conflicting nodes.
 func withoutConflicts(l Lookahead) Lookahead = l match {

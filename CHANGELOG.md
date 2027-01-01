@@ -5,6 +5,17 @@ lists every merged pull request.
 
 ## Unreleased
 
+- **Fixed:** a parse that starts at a rule that only calls itself now ends where
+  ANTLR's does. **galop rejects some input it accepted before.** ANTLR lets the
+  end of the input follow only a rule that nothing calls, so it reports `no
+  viable alternative at input '<EOF>'` at the end of `x` for an entry rule like
+  `li : X li | ;` or `bi : bi Y bi | X ;`, where no other token can follow a
+  nested call either. galop let the input end there. To parse such input, in
+  ANTLR too, start at a rule that ends with EOF: `whole : bi EOF ;`. An
+  expression rule with an alternative like `'(' e ')'` still takes it. In some
+  grammars with such a rule, valid input also got another tree than ANTLR's,
+  when the parse started at any rule without EOF. All targets and both flavors
+  were affected, in every release up to 1.0.3.
 - **Fixed:** Go parsers of both flavors could report a syntax error at the end
   of valid input when a rule that ends with `EOF` is called by a rule that reads
   another `EOF` after it, as in `file : items EOF ; items : (plain | closed)*

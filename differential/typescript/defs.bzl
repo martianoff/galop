@@ -263,7 +263,7 @@ def ts_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
       samples: a file of sentences in galop-sample's format, used instead of
         sampling.
       flags: parser_test.mjs's and antlr_parser_test.mjs's flags
-        (--negated-sets; parser_test.mjs's --mutant-rounds=A-B;
+        (--negated-sets; --none-valid; parser_test.mjs's --mutant-rounds=A-B;
         antlr_parser_test.mjs's --args=<the start rule's arguments>).
       size: the test's size, by default large with a corpus and medium
         without.

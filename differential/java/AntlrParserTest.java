@@ -583,6 +583,7 @@ public final class AntlrParserTest {
     AntlrParserTest t = new AntlrParserTest(args[0], args[1], args[2], args[3]);
     List<String> sentences = new ArrayList<>();
     List<String[]> files = new ArrayList<>();
+    boolean noneValid = false;
     for (int i = 4; i < args.length; i++) {
       String a = args[i];
       String rloc = a.substring(a.indexOf(':') + 1);
@@ -590,6 +591,8 @@ public final class AntlrParserTest {
         sentences.addAll(Inputs.samples(rloc));
       } else if (a.startsWith("manifest:")) {
         files.addAll(Inputs.manifest(rloc));
+      } else if (a.equals("none-valid")) {
+        noneValid = true;
       } else {
         throw new IllegalArgumentException("unknown inputs " + a);
       }
@@ -692,6 +695,7 @@ public final class AntlrParserTest {
     if (problems.size() > 10) {
       System.out.println("... " + problems.size() + " in all");
     }
-    System.exit(problems.isEmpty() && valid > 0 ? 0 : 1);
+    boolean enough = noneValid ? valid == 0 && inputs.size() >= 50 : valid > 0;
+    System.exit(problems.isEmpty() && enough ? 0 : 1);
   }
 }

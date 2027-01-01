@@ -4,6 +4,7 @@ import (
     . "martianoff/gala/collection_immutable"
     . "martianoff/gala/test"
 
+    "github.com/martianoff/galop/atn"
     "github.com/martianoff/galop/grammartest"
 )
 
@@ -82,13 +83,40 @@ func TestUnexpectedTokensPastTheFirstGoToRuntime(t T) T {
     // so the loop entry leaves some inputs to runtime prediction. A token no
     // case expects past the first goes there too, not to a syntax error:
     // ANTLR's prediction can settle before it (`x > y z` parses `x > y`).
+    // So does the end of the input as the first token: only operators can
+    // follow a nested e, and up to 3, where every operator can go on, ANTLR
+    // reports `no viable alternative` there, on a plain `x` too. At 4 ANTLR
+    // leaves the loop, which runtime prediction finds out (`ranges` in
+    // differential/convert/grammars/Early.g4 compares both with ANTLR).
     val (a, an) = analyzed("grammar A;\ne : e '>' X '>' e | e '>' e | X | Y ;\nX : 'x' ; Y : 'y' ;\n")
     Eq(
         t,
         show(a, planFor(a, an, "e", "('>' X '>' e | '>' e)*").Lookahead),
-        "[<=3:{EOF:2 T__0:{X Y:{EOF T__0:?1,2 :?} :?}} <=4:{EOF:2 T__0:{X:{EOF:2 T__0:?1,2 :?} Y:2 :?}} else:2]",
+        "[<=3:{T__0:{X Y:{EOF T__0:?1,2 :?} :?}} <=4:{T__0:{X:{EOF:2 T__0:?1,2 :?} Y:2 :?}} else:2]",
     )
 }
+
+// TestLoopEndsWithTheInput checks what the loop of a left-recursive rule does at
+// the end of the input (leaveAtEnd): it ends where a token other than its
+// operators can follow a nested call, and prediction finds out where none can.
+func TestLoopEndsWithTheInput(t T) T = RunCases(t, (sub, rules, want) => {
+        val (_, an) = analyzed("grammar L;\n" + rules + "\nX : 'x' ; Y : 'y' ; Z : 'z' ;\n")
+        val loop = an.Plans.Find(_.Decision.Precedence).Get()
+        // Called from outside, every operator can go on.
+        val outermost = loop.Lookahead match {
+            case ByPrecedence(_, cases) => cases.Head()
+            case l => l
+        }
+        Eq(sub, outermost match {
+            case Switch(1, cases) => cases.Exists((c) => c.Tokens.Contains(atn.TokenEOF))
+            case _ => false
+        }, want)
+    },
+    Case[string, bool](Name = "a closing token", Input = "e : e Y e | Z e Z | X ;", Expected = true),
+    Case[string, bool](Name = "only operators", Input = "e : e Y e | X ;", Expected = false),
+    Case[string, bool](Name = "a prefix operator", Input = "e : Y e | e Z e | X ;", Expected = false),
+    Case[string, bool](Name = "another rule calls it", Input = "r : e Z ;\ne : e Y e | Y e Y | X ;", Expected = false),
+)
 
 // predHitsPerAlt is hitsPerAlt for predicates of either kind.
 func predHitsPerAlt(src string, rule string, text string) string {

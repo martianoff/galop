@@ -47,7 +47,7 @@ func (g grammarInfo) planByPrecedence(dec atn.Decision, maxK int, levels Array[i
 // Ends.
 func (g grammarInfo) treeAtPrecedence(dec atn.Decision, maxK int, p int) Tuple[Lookahead, Array[int]] {
     val (tree, _, ends) = g.lookaheadTree(dec, maxK, Some(p))
-    val resolved = if (dec.Precedence) g.continueOnOperators(dec, tree) else tree
+    val resolved = if (dec.Precedence) g.leaveAtEnd(dec, g.continueOnOperators(dec, tree)) else tree
     (if (NeedsRuntime(resolved)) deferUnexpected(resolved) else resolved, ends)
 }
 
@@ -84,6 +84,31 @@ func (g grammarInfo) continueOnOperators(dec atn.Decision, tree Lookahead) Looka
                 if (shared.IsEmpty()) ArrayOf(resolved) else ArrayOf(resolved, LookaheadCase(shared, c.Then))
             }
         }).SortWith((x, y) => x.Tokens.Min().GetOrElse(0) < y.Tokens.Min().GetOrElse(0)))
+    }
+    case _ => tree
+}
+
+// leaveAtEnd adds, at a left-recursive rule's loop entry, that the loop ends at
+// the end of the input, where the rule only calls itself: a parse that starts at
+// such a rule ends there. EOF follows no such rule (startRules), so ANTLR's
+// prediction finds nothing that goes on, and falls back on an alternative that
+// ended the rule (getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule).
+// Leaving is one if a configuration of it is left, waiting for what follows a
+// call of the rule. applyPrecedenceFilter drops those that wait for an operator
+// of the loop, so this takes a token that starts none of them, as in `'(' e ')'`.
+// Without one, prediction finds out at runtime.
+func (g grammarInfo) leaveAtEnd(dec atn.Decision, tree Lookahead) Lookahead = tree match {
+    case Switch(1, cases) if !cases.Exists(_.Tokens.Contains(atn.TokenEOF)) && g.alone.Get(dec.Rule) => {
+        val going = lookFrom(g.a, g.a.State(dec.State).Out.Head().Target(), g.first, g.nullable)
+        val waiting = g.externalFollow(dec.Rule, dec.State).Subtract(going.Tokens)
+        if (going.ReachesEnd || waiting.IsEmpty()) tree
+        else {
+            val (leaving, others) = cases.Partition((c) => c.Then match {
+                case Predict(2) => true
+                case _ => false
+            })
+            Switch(1, others.Prepend(LookaheadCase(atn.UnionAll(leaving.Map(_.Tokens).Append(eofSet)), Predict(2))))
+        }
     }
     case _ => tree
 }

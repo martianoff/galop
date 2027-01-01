@@ -44,6 +44,10 @@
 // (the known difference in docs/DESIGN.md, "The TypeScript target"). The test
 // then also parses every input with the runtime as it is, and fails unless
 // some input shows the difference, so that it stays covered.
+//
+// The test fails if ANTLR accepts no input. With --none-valid, for a start rule
+// ANTLR accepts nothing from, it fails if ANTLR accepts one, or if fewer than 50
+// inputs were compared.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -592,4 +596,4 @@ for (const p of problems.slice(0, 10)) {
 if (problems.length > 10) {
   console.log("... " + problems.length + " in all");
 }
-process.exit(problems.length > 0 || valid === 0 ? 1 : 0);
+process.exit(problems.length > 0 || (argv.includes("--none-valid") ? valid > 0 || inputs.length < 50 : valid === 0) ? 1 : 0);
