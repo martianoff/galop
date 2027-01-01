@@ -497,6 +497,13 @@ function _tset(vals: readonly number[]): _TSet {
 // parserTemplate is the parser's state and the helpers every rule uses; the
 // rules' and decisions' methods follow, and close the class.
 val parserTemplate = `
+// _SCAN_STEPS bounds the steps of _Parser._settled, per token, and _SCAN_BUILD
+// what it builds for one parse, in configurations: a step along an edge the DFA
+// has costs next to nothing, and one that builds a state of a large grammar a
+// lot more. What is built stays, so parsing the like again gets further.
+const _SCAN_STEPS = 16;
+const _SCAN_BUILD = 5000;
+
 // _Parser is the state of one parse. stack holds the follow states of the
 // rule calls being parsed, for full-context prediction.
 class _Parser extends _Predictor {
@@ -513,7 +520,11 @@ class _Parser extends _Predictor {
   kidList: number[] = [];
   nodeLabel: number[] = [];
   tokenLabels: [number, number, number][] = [];
-  root = -1;@CALLFIELD@
+  root = -1;
+  // scans are, by decision, how far _settled has looked, and built is the size
+  // of the states it built for that.
+  scans: Map<number, _Scan> | null = null;
+  built = 0;@CALLFIELD@
 
   constructor(ts: Tokens) {
     super(ts);
@@ -587,6 +598,116 @@ class _Parser extends _Predictor {
   // at token at): the parse stops, and _parse reports ANTLR's error.
   _deadEnd(_decision: number, _at: number): number {
     throw _STOP;
+  }
+
+  // _fallBack falls back as ANTLR's prediction does where _settled says that
+  // the state is the one ANTLR has; elsewhere the parse stops for a walk to
+  // find out (see _firstPass).
+  _fallBack(d: number, s: _DFAState, i: number): number {
+    if (this.sll) {
+      throw _STOP;
+    }
+    if (!this._settled(d)) {
+      throw new _Fallback(this.fulls);
+    }
+    return super._fallBack(d, s, i);
+  }
+
+  // _settled says whether ANTLR's DFA of decision d holds the states of the
+  // shared one. ANTLR predicted d only from tokens up to the current one, with
+  // a precedence its rule is called with. So every state it can have built is
+  // among those predictions from all of these tokens, with all of these
+  // precedences, go through; where no two of them are one state in ANTLR, its
+  // DFA is made of the same states. Predictions that static lookahead answered
+  // in this parse are among them too.
+  //
+  // It goes on from where the parse's last call for d stopped, and gives up
+  // after so many steps or so much built, which only means that a walk has to
+  // tell.
+  _settled(d: number): boolean {
+    const dfa = _DFAS[d];
+    const precs = dfa.precs ?? _scanStarts(dfa, d);
+    this.scans ??= new Map();
+    let scan = this.scans.get(d);
+    if (scan === undefined) {
+      scan = { at: 0, steps: 0, met: null };
+      this.scans.set(d, scan);
+    }
+    const types = this.types;
+    const limit = _SCAN_STEPS * (this.pos + 16);
+    for (;;) {
+      if (scan.met === null && dfa.twins) {
+        // From the start again: this input's states alone count.
+        scan.at = 0;
+        scan.met = new Map();
+        for (const prec of precs) {
+          if (!_meet(scan.met, dfa.starts.get(prec)!)) {
+            return false;
+          }
+        }
+      }
+      if (scan.at > this.pos) {
+        return true;
+      }
+      const t = types[scan.at];
+      const states = dfa.first.get(t) ?? this._scanFirst(dfa, precs, d, t);
+      if (this.built > _SCAN_BUILD) {
+        return false;
+      }
+      for (let st of states) {
+        for (let j = scan.at; ; ) {
+          scan.steps++;
+          if (scan.met !== null && !_meet(scan.met, st)) {
+            return false;
+          }
+          if (types[j] !== EOF) {
+            j++;
+          }
+          const nxt = st.edges[types[j] + 1] ?? this._scanEdge(dfa, new _Prediction(d, 0), st, types[j]);
+          if (this.built > _SCAN_BUILD) {
+            return false;
+          }
+          if (nxt === _ERROR || nxt.alt !== 0 || nxt.full) {
+            break;
+          }
+          if (nxt.cls === 0) {
+            dfa.classify(nxt);
+          }
+          st = nxt;
+          if (scan.steps > limit) {
+            return false;
+          }
+        }
+      }
+      scan.at++;
+    }
+  }
+
+  // _scanFirst is the states that predictions of decision d, with any of precs,
+  // go on from after their first token, t. Most end at it.
+  _scanFirst(dfa: _DFA, precs: readonly number[], d: number, t: number): _DFAState[] {
+    const states: _DFAState[] = [];
+    for (const prec of precs) {
+      const pr = new _Prediction(d, prec);
+      const start = dfa.start(pr);
+      const st = start.edges[t + 1] ?? this._scanEdge(dfa, pr, start, t);
+      if (st === _ERROR || st.alt !== 0 || st.full || states.includes(st)) {
+        continue;
+      }
+      if (st.cls === 0) {
+        dfa.classify(st);
+      }
+      states.push(st);
+    }
+    dfa.first.set(t, states);
+    return states;
+  }
+
+  // _scanEdge is dfa.edge, counted in built.
+  _scanEdge(dfa: _DFA, pr: _Prediction, s: _DFAState, t: number): _DFAState {
+    const st = dfa.edge(pr, s, t);
+    this.built += st === _ERROR ? 1 : st.configs.items.length;
+    return st;
   }
 
   // _automaton runs a lookahead automaton: each state maps a token type to
@@ -665,14 +786,14 @@ function _tokens(tokens: Tokens | string): Tokens {
 val parseFirstTemplate = `
 function _parse(tokens: Tokens | string, rule: number): Node {
   const ts = _tokens(tokens);
-  let p: _Parser;
+  let p: _Parser | _FirstWalk;
   try {
-    p = _firstPass(ts, rule);
+    p = _firstPass(ts, rule, true);
   } catch (e) {
-    if (e !== _STOP) {
+    if (!(e instanceof _Stop)) {
       throw e;
     }
-    throw _syntaxError(ts, rule);
+    throw _syntaxError(ts, rule, e);
   }
   return _node(p._tree(), p.root);
 }
@@ -710,14 +831,15 @@ export function mergeErrors(tokens: Tokens, root: Node, errors: readonly ParseEr
 val parseRecoveryTemplate = `
 function _parseWithRecovery(tokens: Tokens | string, rule: number): [Node, ParseError[]] {
   const ts = _tokens(tokens);
-  let p: _Parser;
+  let p: _Parser | _FirstWalk;
   try {
-    p = _firstPass(ts, rule);
+    p = _firstPass(ts, rule, false);
   } catch (e) {
-    if (e !== _STOP) {
+    if (!(e instanceof _Stop)) {
       throw e;
     }
     const r = new _Recovery(ts);
+    r._recall(e);
     const root = r.recover(rule);
     return [_node(r.tree(), root), r.errors()];
   }
@@ -742,8 +864,13 @@ function _parseWithRecovery(tokens: Tokens | string, rule: number): [Node, Parse
 val firstPassTemplate = `
 // _firstPass parses tokens as rule: an SLL first pass where _SLL_FIRST allows
 // it (see _Predictor), then, if that fails, in LL mode. It returns the
-// parser, its root in root; it throws _STOP where LL fails.
-function _firstPass(tokens: Tokens, rule: number): _Parser {
+// parser, its root in root; it throws a _Stop where LL fails.
+//
+// Where prediction falls back in LL mode, a walk parses the tokens instead and
+// is returned in the parser's place (see _FirstWalk), or its first error thrown
+// with the _Stop. Without walk the _Fallback is thrown at once, for a caller
+// that walks anyway.
+function _firstPass(tokens: Tokens, rule: number, walk: boolean): _Parser | _FirstWalk {
   let p = new _Parser(tokens);
   if (_SLL_FIRST[rule] !== 0) {
     p.sll = true;
@@ -756,8 +883,97 @@ function _firstPass(tokens: Tokens, rule: number): _Parser {
       }
       p = new _Parser(tokens);
     }
+  } else {
+    // Only a parse whose entry rule does not end with EOF can fall back on
+    // valid input.
+    p.keeps = true;
   }
-  p.root = _RULE_FUNCS[rule](p);
-  return p;
+  return _llPass(p, rule, walk);
+}
+
+// _llPass runs rule with parser p in LL mode (see _firstPass).
+function _llPass(p: _Parser, rule: number, walk: boolean): _Parser | _FirstWalk {
+  try {
+    p.root = _RULE_FUNCS[rule](p);
+    return p;
+  } catch (e) {
+    if (!walk || !(e instanceof _Fallback)) {
+      throw e;
+    }
+    return _firstWalk(p.ts, rule, e);
+  }
+}
+`
+
+// scanTemplate is what _Parser._settled keeps and the start states it scans
+// from.
+val scanTemplate = `
+// _Scan is how far _settled has looked for a decision: the next token to predict
+// from, the steps taken, and the key of the state met of each class, null while
+// the decision has no class with two.
+interface _Scan {
+  at: number;
+  steps: number;
+  met: Map<number, string> | null;
+}
+
+// _meet notes that state st was met, and says whether it is the only one of its
+// class in met.
+function _meet(met: Map<number, string>, st: _DFAState): boolean {
+  const key = met.get(st.cls);
+  if (key === undefined) {
+    met.set(st.cls, st.key);
+    return true;
+  }
+  return key === st.key;
+}
+
+// _scanStarts sets dfa.precs, the precedences the rule of decision d can be
+// called with, and makes the start state of each.
+function _scanStarts(dfa: _DFA, d: number): number[] {
+  const rule = _S_RULE[_DEC_STATE[d]];
+  const precs = new Set([0]);
+  for (let s = 0; s < _S_RULE.length; s++) {
+    const at = 3 * _TRANS_START[s];
+    if (_TRANS_START[s + 1] > _TRANS_START[s] && _TRANS[at] === 1 && _S_RULE[_TRANS[at + 1]] === rule) {
+      precs.add(_S_CALL_PREC[s]);
+    }
+  }
+  for (const prec of precs) {
+    const st = dfa.start(new _Prediction(d, prec));
+    if (st.cls === 0) {
+      dfa.classify(st);
+    }
+  }
+  dfa.precs = [...precs];
+  return dfa.precs;
+}
+`
+
+// firstWalkTemplate is the walk _firstPass runs where the parse's prediction
+// falls back; @WALK@ is the recovering walk it is made of.
+val firstWalkTemplate = `
+// _FirstWalk is a walk of an input that may be valid, which builds the tree the
+// parser builds. It makes every prediction ANTLR makes, also those static
+// lookahead answers in the parser, so it has ANTLR's states when a prediction
+// falls back. It stops at the first error ANTLR reports.
+class _FirstWalk extends @WALK@ {
+  _reportErr(err: _Report): void {
+    throw new _Stop(err);
+  }
+
+  _tree(): Tree {
+    return this.tree();
+  }
+}
+
+// _firstWalk parses tokens as rule with a _FirstWalk, where the parser stopped
+// with stop, and returns it; it throws a _Stop with the first error ANTLR
+// reports, if any.
+function _firstWalk(tokens: Tokens, rule: number, stop: _Fallback): _FirstWalk {
+  const w = new _FirstWalk(tokens);
+  w._recall(stop);
+  w.root = w.recover(rule);
+  return w;
 }
 `

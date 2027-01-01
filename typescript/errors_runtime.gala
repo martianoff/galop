@@ -18,9 +18,22 @@ package typescript
 val errorsTemplate = `
 // _Stop says the native parse stopped at a syntax error; _parse reports
 // ANTLR's.
-class _Stop {}
+// That is error, if the parse found it.
+class _Stop {
+  constructor(readonly error: _Report | null = null) {}
+}
 
 const _STOP = new _Stop();
+
+// _Fallback is a _Stop where prediction found no viable alternative. Which one
+// ANTLR falls back on depends on every prediction the parse made before, static
+// lookahead's too, so a walk parses again (see _firstPass). fulls are the
+// parser's full-context predictions (see _Replay._recall).
+class _Fallback extends _Stop {
+  constructor(public fulls: _Full | null) {
+    super();
+  }
+}
 
 // _Report is the error ANTLR reports: its message, at token at. fills says
 // that building the message makes ANTLR's token stream lex the whole input;
@@ -68,13 +81,44 @@ function _setStr(types: Iterable<number>): string {
 // see errorsTemplate in galop's typescript/errors_runtime.gala. stack holds
 // the follow states of the rule calls being parsed, as the parser's does,
 // and precs the precedences they were called with. It predicts as ANTLR does
-// in a fresh process (see _Predictor's fresh).
+// in a fresh process (see _Predictor's reps).
 class _Replay extends _Predictor {
   precs: number[] = [];@CALLFIELD@
 
   constructor(ts: Tokens) {
     super(ts);
-    this.fresh = new Map();
+    this.reps = new Map();
+  }
+
+  // known are the full-context predictions _recall took over, by what they were
+  // asked and at which token.
+  known: Map<string, _Full> | null = null;
+
+  // _recall takes over the full-context predictions of the parser that ended
+  // with stop. The walk makes the same ones up to there, and they are what takes
+  // time in a large grammar. Such a prediction is a function of the decision,
+  // the precedence, the call stack and the tokens from the current one, and
+  // known has all of them in its keys, so it gives what the walk would compute,
+  // whatever it did before.
+  _recall(stop: _Stop): void {
+    if (stop instanceof _Fallback) {
+      this.known = new Map();
+      for (let f = stop.fulls; f !== null; f = f.prev) {
+        this.known.set(f.pos + "@" + f.key, f);
+      }
+      stop.fulls = null;
+    }
+  }
+
+  _predictFull(pr: _Prediction): number {
+    const f = this.known?.get(this.pos + "@" + this._fullKeyOf(pr));
+    if (f === undefined) {
+      return super._predictFull(pr);
+    }
+    if (f.readTo > this.peek) {
+      this.peek = f.readTo;
+    }
+    return f.alt;
   }
 
   _deadEnd(_decision: number, at: number): number {
@@ -286,15 +330,21 @@ class _Replay extends _Predictor {
 }
 
 // _syntaxError is the ParseError of ANTLR's first syntax error parsing tokens
-// as rule.
-function _syntaxError(tokens: Tokens, rule: number): ParseError {
-  try {
-    new _Replay(tokens).run(_RULE_START[rule]);
-  } catch (e) {
-    if (e instanceof _Report) {
-      return new ParseError(tokens.lines[e.at], tokens.columns[e.at], e.msg, e.at, -1, 0, -1, [], e.start);
+// as rule; stop is what ended the native parse.
+function _syntaxError(tokens: Tokens, rule: number, stop: _Stop = _STOP): ParseError {
+  let err = stop.error;
+  if (err === null) {
+    try {
+      new _Replay(tokens).run(_RULE_START[rule]);
+    } catch (e) {
+      if (!(e instanceof _Report)) {
+        throw e;
+      }
+      err = e;
     }
-    throw e;
+  }
+  if (err !== null) {
+    return new ParseError(tokens.lines[err.at], tokens.columns[err.at], err.msg, err.at, -1, 0, -1, [], err.start);
   }
   // The replay found no error where the native parse found one: a bug.
   return new ParseError(1, 0, "galop: no syntax error found where the parse failed");

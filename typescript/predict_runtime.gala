@@ -802,6 +802,11 @@ class _DFAState {
   full = false;
   minAlt = 0;
 /*P*/  preds: [number, number[][] | null][] | null = null;
+  // key is the state's configurations (see _configsKey), and cls numbers the
+  // sets ANTLR takes for one state, 0 until it is asked for (see
+  // _DFA.classify).
+  key = "";
+  cls = 0;
 
   constructor(configs: _Configs) {
     this.configs = configs;
@@ -810,18 +815,95 @@ class _DFAState {
 
 const _ERROR = new _DFAState(new _Configs(false));
 
-// _DFA is a decision's SLL DFA, cached across parses as ANTLR caches it: its
-// start states (one per precedence for a left-recursive rule's decision) and
-// its states by configurations.
+let _classes = 0;
+
+// _DFA is a decision's SLL DFA, cached across parses: its start states (one
+// per precedence for a left-recursive rule's decision) and its states by
+// configurations.
+//
+// Two sets are one state only where the same configurations left the
+// decision's rule. ANTLR's states differ in less, so an ANTLR state keeps which
+// ones did from the input that built it, and answers a later input by it. Here
+// a state follows from the decision, the precedence and the tokens read,
+// whatever was parsed before (see galop's docs/DESIGN.md, "Prediction does not
+// depend on earlier parses").
 class _DFA {
   readonly starts = new Map<number, _DFAState>();
   readonly states = new Map<string, _DFAState>();
+  // classes are the numbers of ANTLR's states by what ANTLR compares, each
+  // with the key of a state of it; twins says that one has states with
+  // another.
+  readonly classes = new Map<string, [number, string]>();
+  twins = false;
+  // See _Parser._settled.
+  precs: number[] | null = null;
+  readonly first = new Map<number, _DFAState[]>();
+
+  // start is the start state of prediction pr, made when it is first asked
+  // for. It only gives the configurations to move from: as in ANTLR, it is
+  // never an answer itself.
+  start(pr: _Prediction): _DFAState {
+    let s = this.starts.get(pr.prec);
+    if (s === undefined) {
+      s = new _DFAState(_start(pr, 0, false));
+      this.starts.set(pr.prec, s);
+    }
+    return s;
+  }
+
+  // edge is the state token t leads to from state s, which has no edge for it
+  // yet, or _ERROR.
+  edge(pr: _Prediction, s: _DFAState, t: number): _DFAState {
+    const reach = _reach(pr, s.configs, t, false);
+    const nxt = reach === null ? _ERROR : this.state(reach);
+    s.edges[t + 1] = nxt;
+    return nxt;
+  }
+
+  // rep is ANTLR's state for state s as one parse builds ANTLR's DFA in a fresh
+  // process: the first of its class that parse met, which reps keeps. An ANTLR
+  // state keeps the configurations of the set that came first in the parse, and
+  // everything reached from it follows from those. That is what prediction falls
+  // back by where no alternative is viable. A start state is a state like the
+  // others.
+  rep(reps: Map<number, _DFAState>, s: _DFAState): _DFAState {
+    const cls = s.cls !== 0 ? s.cls : this.classify(s);
+    const first = reps.get(cls);
+    if (first !== undefined) {
+      return first;
+    }
+    reps.set(cls, s);
+    return s;
+  }
+
+  // classify sets cls of state st. ANTLR takes two sets for one state where
+  // they have the same configurations and both, or neither, have one that left
+  // the decision's rule; where prediction ends follows from the configurations,
+  // but a start state never ends one. That is st's key without the marks of
+  // which ones left. Most states are never asked for this.
+  classify(st: _DFAState): number {
+    if (st.key === "") {
+      st.key = _configsKey(st.configs.items);
+    }
+    const left = st.key.includes("+");
+    const key = st.alt + (st.full ? "f" : "") + (left ? "+" + st.key.replaceAll("+", "") : ":" + st.key);
+    let cls = this.classes.get(key);
+    if (cls === undefined) {
+      cls = [++_classes, st.key];
+      this.classes.set(key, cls);
+    } else if (cls[1] !== st.key) {
+      this.twins = true;
+    }
+    st.cls = cls[0];
+    return st.cls;
+  }
 
   state(configs: _Configs): _DFAState {
     const key = _configsKey(configs.items);
     let st = this.states.get(key);
     if (st === undefined) {
       st = new _DFAState(configs);
+      st.key = key;
       const items = configs.items;
       const alt = _uniqueAlt(items);
       if (alt !== 0) {
@@ -842,11 +924,14 @@ class _DFA {
 const _DFAS: _DFA[] = Array.from(_DEC_STATE, () => new _DFA());
 
 // _configsKey is the key of a set of configurations in an SLL DFA: theirs,
-// sorted.
+/*p*/// sorted, each marked with a + if it left the decision's rule.
+/*P*/// each marked with a + if it left the decision's rule. They are not sorted: a
+/*P*/// state's predicates are evaluated in the order of its configurations (see
+/*P*/// _predAlts), and ANTLR's states differ by it too.
 function _configsKey(items: _Config[]): string {
-/*p*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0));
-/*P*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem);
-  keys.sort();
+/*p*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + (c.outer > 0 ? "+" : ""));
+/*P*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem + (c.outer > 0 ? "+" : ""));
+/*p*/  keys.sort();
   return keys.join(";");
 }
 
@@ -964,20 +1049,27 @@ function _fullClear(): void {
 /*P*/// emptied when it is full.
 /*P*/const _FULL_PRED = new Set<string>();
 
+// _KEEP_MAX bounds what a parse remembers of its full-context predictions (see
+// _Parser.fulls), in characters of their keys, some 16 MB. Each counts
+// _KEEP_ONE more for the rest of it. A parse past the bound remembers no more,
+// and a walk computes the others.
+const _KEEP_MAX = 1 << 24;
+const _KEEP_ONE = 64;
+
+// _Full is a full-context prediction: what it was asked (see _fullKeyOf), at
+// which token, its answer, the last token it read, and the one before it.
+interface _Full {
+  readonly key: string;
+  readonly pos: number;
+  readonly alt: number;
+  readonly readTo: number;
+  readonly prev: _Full | null;
+}
+
 // _Predictor is runtime prediction for a parser: what _Parser, _Replay and
 // _Recovery share. It predicts over _DFAS, the decisions' SLL DFAs every
-// parse shares.
-//
-// ANTLR's prediction falls back on an alternative, where no alternative is
-// viable, by flags the configurations of its cached DFA state keep from when
-// the state was built (how far each reached into the outer context), so what
-// it reports can depend on what the process parsed before. A replay reports
-// what ANTLR reports parsing the tokens in a fresh process: it notes, in
-// fresh, the state and token it first reached each DFA state from, and at a
-// fallback builds the configurations again along those edges, as a DFA built
-// by this parse alone holds them (see _freshConfigs). Every other answer of
-// a DFA state is a function of its configurations' states, alternatives and
-// contexts, which do not depend on the path that built it.
+// parse shares, a replay through ANTLR's states as this parse alone builds them
+// (reps, see _DFA.rep).
 //
 // With sll set (a first pass, see _parse), an SLL conflict takes the smallest
 // alternative left instead of predicting with full context, as ANTLR's SLL
@@ -991,9 +1083,16 @@ abstract class _Predictor {
   // peek is the furthest token prediction read.
   peek = 0;
   sll = false;
-  // fresh, in a replay, maps each DFA state the replay reached to the state,
-  // token and precedence it first reached it from; null in a first pass.
-  fresh: Map<_DFAState, [_DFAState, number, number]> | null = null;
+  // reps are a replay's states by class (see _DFA.rep); null in a first pass.
+  reps: Map<number, _DFAState> | null = null;
+  // keeps says whether fulls keeps the full-context predictions (see _Parser).
+  keeps = false;
+  kept = 0;
+  fulls: _Full | null = null;
+  // full is what the last full-context prediction was asked, and readTo the
+  // last token it read.
+  full = "";
+  readTo = 0;
 /*P*/  // skipped, in an SLL walk that runs the grammar's code, lists the SLL
 /*P*/  // conflicts it took the smallest alternative at, as [decision,
 /*P*/  // precedence, call stack, token], for how far LL mode reads (see
@@ -1059,14 +1158,11 @@ abstract class _Predictor {
   // rule was called with precedence prec.
   _adaptive(d: number, prec: number): number {
     const dfa = _DFAS[d];
-    let start = dfa.starts.get(prec);
-    if (start === undefined) {
-      // A start state only gives the configurations to move from: as in
-      // ANTLR, it is never an answer itself.
-      start = new _DFAState(_start(new _Prediction(d, prec), 0, false));
-      dfa.starts.set(prec, start);
+    const reps = this.reps;
+    let s: _DFAState = dfa.starts.get(prec) ?? dfa.start(new _Prediction(d, prec));
+    if (reps !== null) {
+      s = dfa.rep(reps, s);
     }
-    let s: _DFAState = start;
     const types = this.types;
     let i = this.pos;
     let pr: _Prediction | null = null;
@@ -1077,24 +1173,28 @@ abstract class _Predictor {
         if (pr === null) {
           pr = new _Prediction(d, prec);
         }
-        const reach = _reach(pr, s.configs, t, false);
-        nxt = reach === null ? _ERROR : dfa.state(reach);
-        s.edges[t + 1] = nxt;
+        nxt = dfa.edge(pr, s, t);
       }
       if (i > this.peek) {
         this.peek = i;
       }
       if (nxt === _ERROR) {
-        const configs = this.fresh === null ? s.configs : this._freshConfigs(d, s);
-/*p*/        const alt = _finishedEntryRule(configs.items);
-/*P*/        const alt = this._finished(configs.items);
-        return alt !== 0 ? alt : this._deadEnd(d, i);
+        return this._fallBack(d, s, i);
       }
-      if (this.fresh !== null && !this.fresh.has(nxt)) {
-        this.fresh.set(nxt, [s, t, prec]);
+      if (reps !== null) {
+        nxt = dfa.rep(reps, nxt);
       }
       if (nxt.full) {
-/*p*/        return this.sll ? nxt.minAlt : this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
+/*p*/        if (this.sll) {
+/*p*/          return nxt.minAlt;
+/*p*/        }
+/*p*/        const alt = this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
+/*p*/        if (this.keeps) {
+/*p*/          this.fulls = { key: this.full, pos: this.pos, alt, readTo: this.readTo, prev: this.fulls };
+/*p*/          this.kept += this.full.length + _KEEP_ONE;
+/*p*/          this.keeps = this.kept < _KEEP_MAX;
+/*p*/        }
+/*p*/        return alt;
 /*P*/        // Predicates that let one alternative through settle the conflict.
 /*P*/        if (nxt.preds !== null) {
 /*P*/          const [n, low] = this._evalPreds(nxt.preds);
@@ -1129,26 +1229,20 @@ abstract class _Predictor {
     }
   }
 
-  // _freshConfigs is the configurations of DFA state s of decision d as a
-  // DFA built by this replay alone holds them: a start state's, which depend
-  // on nothing else, or those of the state the replay first reached s from,
-  // built again, moved over the token it read.
-  _freshConfigs(d: number, s: _DFAState): _Configs {
-    const path: [_DFAState, number, number][] = [];
-    for (let from = this.fresh!.get(s); from !== undefined; from = this.fresh!.get(from[0])) {
-      path.push(from);
-    }
-    let configs = path.length === 0 ? s.configs : path[path.length - 1][0].configs;
-    for (let k = path.length - 1; k >= 0; k--) {
-      configs = _reach(new _Prediction(d, path[k][2]), configs, path[k][1], false)!;
-    }
-    return configs;
+  // _fallBack is the prediction of decision d from state s, where token i
+  // leaves no alternative viable: ANTLR takes the lowest that left the
+  // decision's rule.
+  _fallBack(d: number, s: _DFAState, i: number): number {
+/*p*/    const alt = _finishedEntryRule(s.configs.items);
+/*P*/    const alt = this._finished(s.configs.items);
+    return alt !== 0 ? alt : this._deadEnd(d, i);
   }
 
   // _predictFull is ANTLR's execATNWithFullContext, from the parser's call
   // stack, through the automaton _FULL caches.
   _predictFull(pr: _Prediction): number {
-    const key = pr.decision + "," + pr.prec + ":" + this.stack.join(",");
+    const key = this._fullKeyOf(pr);
+    this.full = key;
 /*P*/    if (_FULL_PRED.has(key)) {
 /*P*/      return this._predictFullStack(pr);
 /*P*/    }
@@ -1201,6 +1295,7 @@ abstract class _Predictor {
         this.peek = i;
       }
       if (typeof nxt === "number") {
+        this.readTo = i;
         if (_fullCredit < _FULL_CREDIT) {
           _fullCredit++;
         }
@@ -1211,6 +1306,13 @@ abstract class _Predictor {
         i++;
       }
     }
+  }
+
+  // _fullKeyOf is what a full-context prediction depends on, besides the
+  // tokens from the current one: the decision, the precedence and the call
+  // stack.
+  _fullKeyOf(pr: _Prediction): string {
+    return pr.decision + "," + pr.prec + ":" + this.stack.join(",");
   }
 
   // _predictFullStack is execATNWithFullContext from the call stack,
@@ -1230,6 +1332,7 @@ abstract class _Predictor {
       if (i > this.peek) {
         this.peek = i;
       }
+      this.readTo = i;
       if (reach === null) {
         const alt = _finishedEntryRule(prev.items);
         return alt !== 0 ? alt : this._deadEnd(pr.decision, i);

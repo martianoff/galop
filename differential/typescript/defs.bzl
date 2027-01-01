@@ -460,7 +460,41 @@ def ts_antlr_api_test(name, parsers, grammar, grammar_name, test):
         deps = ["@rules_python//python/runfiles"],
     )
 
-def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None):
+def ts_order_test(name, grammar, grammar_name, answers):
+    """Checks that galop's TypeScript parsers answer alike whatever was parsed before.
+
+    It generates the parsers of ts_parsers and ts_antlr_flavor and runs
+    reuse_order_test.mjs over them as `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: see ts_parsers.
+      grammar_name: see ts_parsers.
+      answers: a file of rules, inputs and ANTLR's answers.
+    """
+    ts_parsers(name, grammar, grammar_name)
+    ts_antlr_flavor(name, grammar, grammar_name)
+    native, native_data = _files(name, grammar_name, False, "n/")
+    flavor, flavor_data = _antlr_flavor_files(name, grammar_name, "a/", grammar)
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + native + flavor + _package("antlr4", "@npm_antlr4") +
+               ["--file", "reuse_order_test.mjs=$(rlocationpath :reuse_order_test.mjs)", "--",
+                "reuse_order_test.mjs", "dir:n/galop", "dir:a", "rloc:$(rlocationpath " + answers + ")"],
+        data = native_data + flavor_data + [
+            _NODE,
+            ":reuse_order_test.mjs",
+            answers,
+            "@npm_antlr4//:files",
+            "@npm_antlr4//:package.json",
+        ],
+        deps = ["@rules_python//python/runfiles"],
+    )
+
+def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None, script = "code_test.mjs"):
     """Checks galop's native TypeScript parser of a grammar with code against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
@@ -486,6 +520,7 @@ def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
       size: the test's size.
       parsers: the prefix of a ts_parsers of the grammar to use, made by
         another ts_code_test, rather than making one.
+      script: the test script, which gets code_test.mjs's arguments.
     """
     if parsers == None:
         ts_parsers(name, grammar, grammar_name, decls = decls)
@@ -499,12 +534,12 @@ def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
         srcs = ["node_run.py"],
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
-               ["--file", "code_test.mjs=$(rlocationpath :code_test.mjs)", "--",
-                "code_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start, "'" + args + "'",
+               ["--file", script + "=$(rlocationpath :" + script + ")", "--",
+                script, "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start, "'" + args + "'",
                 ("samples:" if samples else "") + "rloc:$(rlocationpath " + programs + ")", str(mutants)],
         data = data + [
             _NODE,
-            ":code_test.mjs",
+            ":" + script,
             programs,
             "@npm_antlr4//:files",
             "@npm_antlr4//:package.json",

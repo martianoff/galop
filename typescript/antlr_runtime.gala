@@ -945,12 +945,13 @@ class _CtxParser extends _Parser {
 // _ctxFirstPass is _firstPass with a _CtxParser for both passes. Where SLL
 // fails on valid input (in a grammar like Quint's, one input in ten), the LL
 // pass makes the contexts as directly as the SLL pass would have; where it
-// fails, they are dropped as the SLL pass's are.
-function _ctxFirstPass(tokens: Tokens, rule: number, parser: _Any, tables: _Tables): _Parser {
+// fails, they are dropped as the SLL pass's are, also where a walk parses in its
+// place, whose tree the contexts are built from.
+function _ctxFirstPass(tokens: Tokens, rule: number, parser: _Any, tables: _Tables, walk: boolean): _Parser | _FirstWalk {
   const p = new _CtxParser(tokens, parser, tables);
   if (_SLL_FIRST[rule] === 0) {
-    p.root = _RULE_FUNCS[rule](p);
-    return p;
+    p.keeps = true;
+    return _llPass(p, rule, walk);
   }
   p.sll = true;
   try {
@@ -961,9 +962,7 @@ function _ctxFirstPass(tokens: Tokens, rule: number, parser: _Any, tables: _Tabl
       throw e;
     }
   }
-  const ll = new _CtxParser(tokens, parser, tables);
-  ll.root = _RULE_FUNCS[rule](ll);
-  return ll;
+  return _llPass(new _CtxParser(tokens, parser, tables), rule, walk);
 }
 
 // _galopParse parses parser's token stream as rule and returns rule's
@@ -984,19 +983,24 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
   // Where nothing can observe how the contexts are made, the parse makes them
   // as it goes (_CtxParser); otherwise it builds a tree the replay walks.
   const direct = ts.errors.length === 0 && tables.direct && parser._parseListeners === null && parser.buildParseTrees;
-  let np: _Parser | null = null;
+  const bails = parser._errHandler instanceof BailErrorStrategy;
+  let np: _Parser | _FirstWalk | null = null;
+  let stop: _Stop = _STOP;
   try {
-    np = direct ? _ctxFirstPass(ts, rule, parser, tables) : _firstPass(ts, rule);
+    // Without first or a bail strategy, the recovering walk below parses in a
+    // walk's place.
+    np = direct ? _ctxFirstPass(ts, rule, parser, tables, first || bails) : _firstPass(ts, rule, first || bails);
   } catch (e) {
-    if (e !== _STOP) {
+    if (!(e instanceof _Stop)) {
       throw e;
     }
+    stop = e;
   }
   if (np === null && first) {
-    const pe = _syntaxError(ts, rule);
+    const pe = _syntaxError(ts, rule, stop);
     throw new @SYNTAXERROR@(ts.antlr[Math.max(pe.token, 0)], pe.msg);
   }
-  if (np === null && parser._errHandler instanceof BailErrorStrategy) {
+  if (np === null && bails) {
     throw _bail(parser, ts, rule);
   }
   if (np instanceof _CtxParser) {
@@ -1036,6 +1040,7 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
     // The recovering walk, also for a valid parse with lexer errors: it finds
     // where ANTLR reads the token after each.
     const r = new _Walk(ts);
+    r._recall(stop);
     root = r.recover(rule);
     tree = r.tree();
     read = r.read();

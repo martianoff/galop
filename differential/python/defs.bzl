@@ -184,6 +184,34 @@ def py_parsers(name, grammar, grammar_name, imports = [], lexer = None, runtime 
         imports = [name],
     )
 
+def py_order_test(name, grammar, grammar_name, answers):
+    """Checks that galop's Python parsers answer alike whatever was parsed before.
+
+    It generates the parsers of py_parsers and runs reuse_order_test.py over
+    them as `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the combined grammar's label.
+      grammar_name: the name the grammar declares.
+      answers: a file of rules, inputs and ANTLR's answers.
+    """
+    _, runtime_lib, _ = _RUNTIMES["4.13.1"]
+    py_parsers(name, grammar, grammar_name)
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["reuse_order_test.py"],
+        main = "reuse_order_test.py",
+        args = ["$(rlocationpath " + answers + ")"],
+        data = [answers],
+        deps = [
+            ":" + name + "_parsers",
+            runtime_lib,
+            "@rules_python//python/runfiles",
+        ],
+    )
+
 def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None, runtime = "4.13.1", none_valid = False):
     """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
 
