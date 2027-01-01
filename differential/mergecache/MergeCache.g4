@@ -1,7 +1,7 @@
 // Rules ANTLR can parse in two ways from, depending on whether the process has
 // parsed the input before: its full-context prediction finds contexts its SLL
 // prediction merged in the same call, but only while the DFA does not hold the
-// SLL prediction's states yet. galop parses as ANTLR does the second time (see
+// SLL prediction's states yet. galop parses as ANTLR does in a later parse (see
 // "ANTLR's merge cache" in docs/DESIGN.md). Each block is the part of a random
 // grammar that showed it.
 grammar MergeCache;

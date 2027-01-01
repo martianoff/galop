@@ -424,10 +424,22 @@ return:
   block end that leads to the entry); galop's network puts plain epsilon states
   between elements, so it follows the return state's chain of single epsilon
   transitions instead and accepts it when the chain reaches the loop entry
-  (`StateLoopReturn` in the tables). The two differ only for a call wrapped in
-  more than two nested one-alternative blocks at the end of an alternative,
-  which ANTLR does not accept and galop does; dropping the edge only removes
-  configurations another invocation duplicates, so predictions do not change.
+  (`StateLoopReturn` in the tables). The two differ for a call at the end of an
+  alternative inside two or more nested blocks that are a choice, as the last
+  `e` of `e : e '*' ('b' | 'c' ('b' | e)) | 'a'`: galop drops the edge there and
+  ANTLR keeps it (parentheses around one alternative do not count). The edge
+  leads to configurations another invocation mostly duplicates, but without it
+  full-context prediction can settle on an alternative where ANTLR's finds none
+  viable. So galop can report another syntax error, and recover to another tree.
+  An example is `abcb` from `r` in this grammar:
+
+  ```antlr
+  r : r C ( | (B | r)) | B | A r D ;
+  ```
+
+  ANTLR reports `no viable alternative at input 'b'`, and galop `missing 'd' at
+  '<EOF>'`. Of the 5,461 inputs of up to six tokens, 70 differ in their errors,
+  36 of those also in the tree recovery builds; valid input parses the same.
 - **Code generation.** ANTLR's LL(1) analysis stops at a predicate (`HIT_PRED`),
   so it never makes a decision whose lookahead meets a precedence predicate an
   LL(1) switch, and such a decision is predicted adaptively, Sync included. That
@@ -1187,9 +1199,10 @@ not grow the memory a process keeps (`fullcache_memory_*` tests).
 
 From an entry rule that does not end with EOF, ANTLR can parse the same input in
 two ways, depending on whether the process has parsed it before. galop always
-parses it as ANTLR does once it has, nearly always from the second time on: on 8
-of some 330,000 inputs of random grammars, it took ANTLR's Python runtime three
-or four parses.
+parses it as ANTLR does in a later parse, nearly always the second. Of some
+330,000 inputs of random grammars, 135 got galop's answer from the second parse
+of ANTLR's Python runtime and not from the first, and 8 only from the third or
+fourth.
 
 An example is `ababbb` from `r1`. ANTLR's first parse gives `(r1 a b (r1 a b b))`,
 and its second, like galop's, `(r1 a b (r1 a b b) b)`:
