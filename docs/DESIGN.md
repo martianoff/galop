@@ -1183,6 +1183,39 @@ does. `differential/fullcache/FullCache.g4` reproduces it, and each of the
 four targets' harnesses checks with it that thousands of distinct inputs do
 not grow the memory a process keeps (`fullcache_memory_*` tests).
 
+### ANTLR's merge cache
+
+From an entry rule that does not end with EOF, ANTLR can parse the same input in
+two ways, depending on whether the process has parsed it before. galop always
+parses it as ANTLR does the second time.
+
+An example is `ababbb` from `r1`. ANTLR's first parse gives `(r1 a b (r1 a b b))`,
+and its second, like galop's, `(r1 a b (r1 a b b) b)`:
+
+```antlr
+r1 : (A+ B (r1 | B A A? | A? r1?? B))* ;
+```
+
+Both are derivations of what they read. Rarely, one of the two parses reports a
+syntax error and the other does not.
+
+The cause is ANTLR's cache of merged contexts (`mergeCache`). It lasts for one
+prediction, and its keys do not say whether a merge was made for the SLL stage or
+for the full-context stage, which merge the empty context differently. In the
+first parse the full-context stage finds the SLL stage's merges there. Once the
+DFA holds the SLL stage's states, nothing is merged for them, and it finds none.
+Emptying the cache between the two stages, in ANTLR's Python runtime, gives the
+second tree the first time. galop keeps the two stages apart in every target.
+
+We have seen this only in random grammars with rules that call themselves. On
+every input of up to 6 or 9 tokens of three such grammars, galop differed from
+the first parse of ANTLR's Java runtime on 76 of 3,136, and from its second on
+none. To avoid it, start at a rule that ends with EOF: there all three parses
+agreed on every input we tried, 3,136 as well. ANTLR's Java, Python, JavaScript
+and Go runtimes do it, though Go's not always on the same input.
+`differential/mergecache` pins both answers of each runtime, and galop's in every
+target.
+
 ### Why the first pass is exact
 
 Reading groups rests on the property the repair uses: on input it parses,
@@ -1470,23 +1503,8 @@ about 337,000 such parses failed this way in Python, and none of about 147,000
 from a rule that ends with EOF. The Go parsers keep no such flags between
 parses.
 
-Valid input can also get another tree from ANTLR the second time it is parsed
-in one process, where galop builds the second tree each time. An example is
-`bbbababb` from `r0` in this grammar:
-
-```antlr
-r0 : (r1+ (r1 r1 r0+ | r1 A+ r1+ | r0 A A??))* B ;
-r1 : B B | B ;
-```
-
-The cause is ANTLR's cache of merged contexts. It lasts for one prediction, and
-its keys do not say whether a merge was made for the SLL stage or for the
-full-context stage, which merge the empty context differently. In a fresh
-process the full-context stage finds the SLL stage's merges there; once the DFA
-holds the SLL stage's states, nothing is merged for them, and it finds none.
-Emptying that cache between the two stages, in ANTLR's Python runtime, gives
-the second tree the first time. galop keeps the two apart. Only random grammars
-whose rules call themselves again have shown this.
+Valid input can also get another tree from ANTLR the second time it is parsed in
+one process (see [ANTLR's merge cache](#antlrs-merge-cache)).
 
 One known exception: ANTLR 4.13.1's Go runtime computes the complement of a
 `~` set wrongly when one of the set's ranges starts at the first token type

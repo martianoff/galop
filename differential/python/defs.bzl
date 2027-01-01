@@ -119,43 +119,22 @@ def py_lexer_test(name, grammar, grammar_name, sample_flags = None, inputs = Non
         ],
     )
 
-def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None, runtime = "4.13.1", none_valid = False):
-    """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
+def py_parsers(name, grammar, grammar_name, imports = [], lexer = None, runtime = "4.13.1"):
+    """Generates a grammar's Python parsers, the library <name>_parsers.
 
-    It generates ANTLR's Python lexer and parser (by default 4.13.1's), galop's
-    native lexer and parser (with the typed API's listener and visitor,
-    -visitor), galop's antlr-flavor parser, and sentences from galop-sample,
-    and runs parser_test.py over them as `<name>_test`: where ANTLR parses an
-    input without a syntax error, galop must build the same tree; where ANTLR
-    reports one, galop must raise ParseError. `<name>_antlr_test` runs
-    antlr_parser_test.py: the antlr flavor must build ANTLR's contexts and
-    tell listeners what ANTLR's parser tells them.
+    It has ANTLR's Python lexer and parser, galop's native lexer and parser
+    (with the typed API's listener and visitor, -visitor) and galop's
+    antlr-flavor parser.
 
     Args:
-      name: the test's name, also the prefix of the generated targets.
-      grammar: the combined grammar's label, or with lexer, the parser
-        grammar's.
-      grammar_name: the name the grammar declares (`grammar Expr;`), or with
-        lexer, the name both grammars' names start with (`Expr` for
-        `ExprLexer` and `ExprParser`).
-      start: the entry rule the sentences start from.
-      sample_flags: galop-sample's flags (count, seed, nesting, length).
-      imports: the grammars the grammar imports, next to it.
-      corpus: a corpus_manifest target whose files are parsed too.
-      lexer: the lexer grammar a parser grammar's tokenVocab option names,
-        generated with it.
-      samples: a file of sentences in galop-sample's format, used instead of
-        sampling, for a grammar galop-sample cannot sample (a parser grammar
-        whose lexer has modes).
-      shard_count: how many shards each of the two tests runs in, each
-        checking a share of the inputs (see parser_test.py's shard), for a
-        test that would otherwise come near its size's timeout.
-      runtime: the version of the ANTLR tool that generates ANTLR's lexer
-        and parser and of the runtime the tests run on, "4.13.1" or "4.7.2".
-      none_valid: for a start rule ANTLR accepts nothing from: ANTLR must accept
-        none of the inputs, at least 50, where it must accept one otherwise.
+      name: the prefix of the generated targets.
+      grammar: see py_parser_test, as the other arguments.
+      grammar_name: see py_parser_test.
+      imports: see py_parser_test.
+      lexer: see py_parser_test.
+      runtime: see py_parser_test.
     """
-    tool, runtime_lib, _ = _RUNTIMES[runtime]
+    tool, _, _ = _RUNTIMES[runtime]
     grammars = [grammar] + ([lexer] if lexer else [])
     locations = " ".join(["$(location " + g + ")" for g in grammars])
     base = grammar_name.lower()
@@ -199,6 +178,51 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
         """.format(name = name, grammars = locations, g = grammar_name),
     )
 
+    py_library(
+        name = name + "_parsers",
+        srcs = [":" + name + "_antlr_py", ":" + name + "_native_py", ":" + name + "_galop_py"],
+        imports = [name],
+    )
+
+def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, shard_count = None, runtime = "4.13.1", none_valid = False):
+    """Generates ANTLR's Python parser and galop's, in both flavors, and compares them.
+
+    It generates ANTLR's Python lexer and parser (by default 4.13.1's), galop's
+    native lexer and parser (with the typed API's listener and visitor,
+    -visitor), galop's antlr-flavor parser, and sentences from galop-sample,
+    and runs parser_test.py over them as `<name>_test`: where ANTLR parses an
+    input without a syntax error, galop must build the same tree; where ANTLR
+    reports one, galop must raise ParseError. `<name>_antlr_test` runs
+    antlr_parser_test.py: the antlr flavor must build ANTLR's contexts and
+    tell listeners what ANTLR's parser tells them.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: the combined grammar's label, or with lexer, the parser
+        grammar's.
+      grammar_name: the name the grammar declares (`grammar Expr;`), or with
+        lexer, the name both grammars' names start with (`Expr` for
+        `ExprLexer` and `ExprParser`).
+      start: the entry rule the sentences start from.
+      sample_flags: galop-sample's flags (count, seed, nesting, length).
+      imports: the grammars the grammar imports, next to it.
+      corpus: a corpus_manifest target whose files are parsed too.
+      lexer: the lexer grammar a parser grammar's tokenVocab option names,
+        generated with it.
+      samples: a file of sentences in galop-sample's format, used instead of
+        sampling, for a grammar galop-sample cannot sample (a parser grammar
+        whose lexer has modes).
+      shard_count: how many shards each of the two tests runs in, each
+        checking a share of the inputs (see parser_test.py's shard), for a
+        test that would otherwise come near its size's timeout.
+      runtime: the version of the ANTLR tool that generates ANTLR's lexer
+        and parser and of the runtime the tests run on, "4.13.1" or "4.7.2".
+      none_valid: for a start rule ANTLR accepts nothing from: ANTLR must accept
+        none of the inputs, at least 50, where it must accept one otherwise.
+    """
+    _, runtime_lib, _ = _RUNTIMES[runtime]
+    py_parsers(name, grammar, grammar_name, imports, lexer, runtime)
+
     if samples:
         native.genrule(
             name = name + "_samples",
@@ -209,7 +233,7 @@ def py_parser_test(name, grammar, grammar_name, start, sample_flags = None, impo
     else:
         _sample(name, grammar, imports, start, sample_flags)
 
-    _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib, none_valid)
+    _test(name, grammar_name, grammar_name.lower(), start, corpus, shard_count, runtime_lib, none_valid)
 
 def py_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000):
     """Checks galop's native Python parser of a grammar with code against ANTLR's.
@@ -291,13 +315,7 @@ def _sample(name, grammar, imports, start, sample_flags):
     )
 
 def _test(name, grammar_name, base, start, corpus, shard_count, runtime_lib, none_valid):
-    """Declares the parsers' library and the test, <name>_test."""
-    py_library(
-        name = name + "_parsers",
-        srcs = [":" + name + "_antlr_py", ":" + name + "_native_py", ":" + name + "_galop_py"],
-        imports = [name],
-    )
-
+    """Declares the tests, <name>_test and <name>_antlr_test."""
     samples = "$(rlocationpath :" + name + "_samples)"
     extra = (["$(rlocationpath " + corpus + ")"] if corpus else []) + (["--none-valid"] if none_valid else [])
     data = [":" + name + "_samples"] + ([corpus] if corpus else [])
