@@ -75,6 +75,14 @@ lists every merged pull request.
   their contexts on apart from the end of the block, where ANTLR's merges them,
   and could settle on an alternative where ANTLR reports `no viable
   alternative`. The trees of valid input do not change.
+- **Fixed:** Go parsers, in both flavors, could reject valid input or build a
+  wrong tree for it in some grammars with left-recursive rules. It took an
+  ambiguous rule that calls itself inside an alternative, before its end, as
+  `e : B? | D e n C | e D | e D C e ; n : C* ;` does, on `dcdc`. Prediction compared
+  an outer call of the rule with the precedence of the inner one. ANTLR's Go
+  parser does the same and reports an error on such input; its Java, Python and
+  JavaScript parsers do not, and galop's Go parsers now build their tree, as
+  they did up to 0.16.0. Affected are 0.17.0 to 1.0.2.
 
 ## 1.0.2
 

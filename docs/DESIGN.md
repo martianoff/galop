@@ -368,11 +368,34 @@ what that rewrite means:
   {precpred(_ctx, 2)}?".
 
 What ANTLR 4.13.1's Go runtime does with precedence predicates in prediction
-(`parser_atn_simulator.go`), which phase 2 reproduces:
+(`parser_atn_simulator.go`), which phase 2 reproduces but for the depth after a
+return:
 
-- **Which predicates count.** Only those met at closure depth 0, the decision's own
-  rule before any call or return (`inContext`), and only while computing a start
-  state (`collectPredicates`); a closure after a token treats them as epsilon.
+- **Which predicates count.** Only those met at closure depth 0, in the decision's own
+  invocation of its rule (`inContext`), and only while computing a start
+  state (`collectPredicates`); a closure after a token treats them as epsilon. A
+  rule call adds one to the depth. A return to a caller on the stack takes one off in
+  ANTLR's Java, Python and JavaScript runtimes, and nothing in its Go runtime
+  (`closureCheckingStopState` pushes the return states with the depth they were
+  reached at). There, a path that has left the decision's invocation for an outer
+  one of the same rule is still at depth 0, and the outer invocation's predicates
+  are checked against the inner one's precedence, which drops ways on that the
+  grammar allows. With
+
+  ```antlr
+  prog : e EOF ;
+  e : B? | D e n C | e D | e D C e ;
+  n : C* ;
+  ```
+
+  ANTLR's Go parser reports an error on `dcdc`, which its other parsers accept as
+  `(prog (e (e e d c e) d c e) <EOF>)`. galop's Go target takes one off, as its other
+  targets do, and builds that tree (`differential/returns`); 0.17.0 to 1.0.2 did as
+  the Go runtime does, while their static lookahead did not, and could reject such
+  input or build a tree no ANTLR parser builds. Semantic predicates that refer to
+  attributes keep the Go runtime's rule (see "Semantic predicates"): none is
+  evaluated in prediction once a path has called a rule, not even after the
+  return.
 - **Full context** evaluates such a predicate at once against the parser's current
   precedence (`precedenceTransition`): a failing path is dropped.
 - **SLL** attaches it to the configuration (`SemanticContextandContext`).
@@ -960,9 +983,9 @@ one that collects predicates) evaluates a predicate where it reaches it, in
 `evaluate(parser, outerContext)`, which passes `outerContext`, the context of
 the rule invocation the decision is in, to `Sempred` when the predicate
 refers to the rule's attributes or `$ctx` (it is context-dependent), and
-nil otherwise. A context-dependent predicate is collected only at depth 0,
-in the decision's own rule invocation; one met in a rule the closure entered
-or returned to is passed as true, without evaluation. A predicate that fails
+nil otherwise. A context-dependent predicate is collected only before the
+path has called or left a rule (depth 0 in the Go runtime, which a return does
+not restore); one met later is passed as true, without evaluation. A predicate that fails
 ends its path, and one that holds continues it. So the closure is a function
 of the key (decision, precedence, call stack) and of the values of the
 predicates it reaches, and of nothing else: what a predicate reads, the
@@ -2344,9 +2367,10 @@ evaluates it (`parser_atn_simulator.go`):
 - **Which predicates count.** Prediction collects predicates only while it
   computes a start state, and a closure path collects none past an action
   (`continueCollecting`). A predicate that reads `$` attributes
-  (`isCtxDependent`) counts only at depth 0, in the decision's own rule
-  invocation, whose context it would read; any other counts at any depth,
-  through calls and through returns into the caller. ANTLR's rewrite of a
+  (`isCtxDependent`) counts only until the path calls or leaves a rule, in the
+  decision's own rule invocation, whose context it would read (the Go runtime
+  does not count a return, so not after it either); any other counts at any
+  depth, through calls and through returns into the caller. ANTLR's rewrite of a
   left-recursive rule puts an empty action before its first primary
   alternative, so prediction collects no predicate there; galop keeps that
   action, with no code, in grammars with predicates.
