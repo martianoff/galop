@@ -27,6 +27,7 @@ func (r *recorder) SyntaxError(_ antlr.Recognizer, _ any, line, column int, msg 
 
 type parser interface {
 	antlr.Parser
+	SetTokenStream(antlr.TokenStream)
 	Prog() aa.IProgContext
 }
 
