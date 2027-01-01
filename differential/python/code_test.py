@@ -34,6 +34,7 @@ which the test undoes after each input).
 It exits 1 on any mismatch, or when no input is valid.
 """
 
+import gc
 import importlib
 import json
 import random
@@ -278,6 +279,20 @@ def main(argv):
             problems.append("%s: different first errors:\n  ANTLR %r\n  galop %r" % (brief, want["first"], first))
         elif first_trace != want_trace:
             problems.append("%s: different traces up to the first error:\n  ANTLR %r\n  galop %r" % (brief, want_trace, first_trace))
+    # A ParseError a program keeps does not keep the walk that found it: the
+    # parser it was raised by has a new one, which has parsed nothing.
+    kept = []
+    for _, text in inputs[:200]:
+        try:
+            getattr(galop_cls(native_lexer.lex(text)), entry)(*args)
+        except native.ParseError as e:
+            kept.append(e)
+        except Exception:  # what the code raises
+            pass
+    gc.collect()
+    alive = [o for o in gc.get_objects() if type(o) in (native._Found, native._Report) or type(o) is native._Recovery and o.frames]
+    if alive:
+        problems.append("%d kept ParseErrors keep %s" % (len(kept), sorted({type(o).__name__ for o in alive})))
     print("%d inputs (%d without errors, %d with), %d trace lines, %d problems" % (len(inputs), valid, invalid, traced, len(problems)))
     for p in problems[:10]:
         print(p)

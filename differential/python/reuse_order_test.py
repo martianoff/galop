@@ -15,6 +15,8 @@ import unittest
 
 from antlr4 import CommonTokenStream, InputStream
 from antlr4.error.ErrorListener import ErrorListener
+from antlr4.error.Errors import ParseCancellationException
+from antlr4.error.ErrorStrategy import BailErrorStrategy
 from python.runfiles import runfiles
 
 import fallback_lexer
@@ -212,8 +214,8 @@ class ReuseOrderTest(unittest.TestCase):
             gc.enable()
 
     def test_a_kept_error_keeps_no_parse(self):
-        """A ParseError a program keeps does not keep the parse that raised
-        it."""
+        """A ParseError, or the antlr flavor's ParseCancellationException, a
+        program keeps does not keep the parse that raised it."""
         limit = fallback_parser._SCAN_BUILD
         errors = []
         try:
@@ -224,11 +226,27 @@ class ReuseOrderTest(unittest.TestCase):
                             getattr(fallback_parser, "parse_" + rule)(fallback_lexer.lex(text))
                         except fallback_parser.ParseError as e:
                             errors.append(e)
+                        p = FallbackGalopParser(CommonTokenStream(FallbackLexer(InputStream(text))))
+                        p.removeErrorListeners()
+                        p._errHandler = BailErrorStrategy()
+                        try:
+                            getattr(p, rule)()
+                        except ParseCancellationException as e:
+                            errors.append(e)
+                        del p
         finally:
             fallback_parser._SCAN_BUILD = limit
         gc.collect()
-        self.assertGreater(len(errors), 1000)
+        self.assertGreater(len(errors), 2000)
         self.assertEqual(parses_alive(), [])
+        # Nor the full-context predictions it remembered.
+        held = 0
+        for e in errors:
+            tb = e.__traceback__
+            while tb is not None:
+                held += tb.tb_frame.f_locals.get("fulls") is not None
+                tb = tb.tb_next
+        self.assertEqual(held, 0)
         self.assertEqual([e for e in errors if e.__context__ is not None], [])
 
 
