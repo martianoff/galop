@@ -649,6 +649,79 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
         ],
     )
 
+# The bounds java_order_test tries besides the ones galop writes, by package.
+# They decide only how an answer is found, so none may change one.
+_ORDER_BOUNDS = {
+    "build0": {"_SCAN_BUILD": "0"},
+    "build1": {"_SCAN_BUILD": "1"},
+    "unbounded": {"_SCAN_BUILD": "1 << 30"},
+    # A walk computes every full-context prediction but the first again.
+    "keep0": {"_SCAN_BUILD": "0", "_KEEP_MAX": "0"},
+}
+
+def java_order_test(name, grammar, grammar_name, answers):
+    """Checks that galop's Java parsers answer alike whatever was parsed before.
+
+    It generates the parsers of java_parsers and java_antlr_flavor, copies of
+    the native one with the bounds of _ORDER_BOUNDS, and runs
+    ReuseOrderTest.java over them as `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: see java_parsers.
+      grammar_name: see java_parsers.
+      answers: a file of rules, inputs and ANTLR's answers.
+    """
+    java_parsers(name, grammar, grammar_name)
+    java_antlr_flavor(name, grammar, grammar_name)
+    libs = []
+    for package, bounds in _ORDER_BOUNDS.items():
+        classes = [grammar_name + "Lexer.java", grammar_name + "Parser.java"]
+        native.genrule(
+            name = name + "_" + package + "_java",
+            srcs = [":" + name + "_galop_java"],
+            outs = [name + "/" + package + "/" + c for c in classes],
+            cmd = """
+                set -e
+                for f in $(SRCS); do
+                    sed -e 's/^package {galop};/package {package};/' {edits} "$$f" > $(RULEDIR)/{name}/{package}/$$(basename "$$f")
+                done
+                {checks}
+            """.format(
+                name = name,
+                package = package,
+                galop = GALOP_PACKAGE,
+                edits = " ".join(["-e 's/ int {} = .*;/ int {} = {};/'".format(k, k, v) for k, v in bounds.items()]),
+                # A bound the parser no longer declares would leave it as it is.
+                checks = "\n                ".join([
+                    "grep -q ' int {} = {};' $(RULEDIR)/{}/{}/{}".format(k, v, name, package, classes[1])
+                    for k, v in bounds.items()
+                ]),
+            ),
+        )
+        java_library(
+            name = name + "_" + package + "_lib",
+            srcs = [":" + name + "_" + package + "_java"],
+            javacopts = _GALOP_JAVACOPTS,
+        )
+        libs.append(":" + name + "_" + package + "_lib")
+    java_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["ReuseOrderTest.java"],
+        args = ["$(rlocationpath " + answers + ")", GALOP_PACKAGE] + _ORDER_BOUNDS.keys(),
+        data = [answers],
+        main_class = "galopdiff.ReuseOrderTest",
+        use_testrunner = False,
+        runtime_deps = [":" + name + "_galop_lib"] + libs,
+        deps = [
+            ":" + name + "_flavor_antlr_lib",
+            ":" + name + "_flavor_galop_lib",
+            ":harness",
+            _RUNTIME,
+        ],
+    )
+
 def java_code_test(name, grammar, grammar_name, start, samples, mutants = 3000):
     """Checks galop's native Java parser of a grammar with code against ANTLR's.
 

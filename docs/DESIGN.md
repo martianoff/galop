@@ -1504,21 +1504,21 @@ r1 : B r2 r1* ;
 r2 : r1+ | C (r2 | (r1* r1 r1* | C+ r2??) r2)? A ;
 ```
 
-galop's Go, Python and TypeScript parsers report the error both times. The Go
-parsers keep no flags between parses; how the other two targets' do it is next.
+galop's Go, Python, TypeScript and Java parsers report the error both times. The
+Go parsers keep no flags between parses; how the other three targets' do it is
+next.
 
-The Java and Rust parsers still answer as ANTLR does after the same parses (in
-Rust, of the same thread), a known issue. Valid input can be hit as well: from an
-entry rule without EOF, after other parses in the same process, it can get
-another tree than ANTLR's, or fail with `galop: no syntax error found where the
-parse failed`. On random grammars, 11 of about 337,000 such parses failed this
-way in Python before it was fixed there, and none of about 147,000 from a rule
-that ends with EOF.
+The Rust parsers still answer as ANTLR does after the same parses of the thread,
+a known issue. Valid input can be hit as well: from an entry rule without EOF,
+after other parses in the same thread, it can get another tree than ANTLR's, or
+fail with `galop: no syntax error found where the parse failed`. On random
+grammars, 11 of about 337,000 such parses failed this way in Python before it was
+fixed there, and none of about 147,000 from a rule that ends with EOF.
 
 #### Prediction does not depend on earlier parses
 
-The Python and TypeScript parsers keep their SLL DFAs across parses, as ANTLR
-does, and answer each input as ANTLR does in a fresh process.
+The Python, TypeScript and Java parsers keep their SLL DFAs across parses, as
+ANTLR does, and answer each input as ANTLR does in a fresh process.
 
 **What could depend on them.** Of all a DFA state answers, one thing does. Where
 no configuration survives a token, prediction falls back on the lowest
@@ -1582,11 +1582,11 @@ the like again gets further until no walk is needed.
 A walk repeats the parser's full-context predictions, which are most of a cold
 parse in a large grammar. So the parser remembers them, if its entry rule does not
 end with EOF, and the walk takes the answers over. It stops remembering once
-the call stacks in their keys hold two million entries, some 16 MB, and the walk
-computes the rest. Such a prediction is a function
-of the decision, the precedence, the call stack and the tokens from the current
-one, and all of these are the key, so an answer holds wherever the walk asks, also
-past an error it repaired. Parsers of grammars with code remember none: there the
+they take some 16 MB, nearly all of it the call stacks in their keys, and the walk
+computes the rest. Such a prediction is a function of the decision, the
+precedence, the call stack and the tokens from the current one, and all of these
+are the key, so an answer holds wherever the walk asks, also past an error it
+repaired. Parsers of grammars with code remember none: there the
 walk is the whole parse, and predicates can answer differently the next time. The
 answers go when the parse does, and a syntax error a program keeps does not hold
 them: in Python, whose exceptions hold the frames they pass, the parser raises it
@@ -1606,9 +1606,9 @@ start states out changed none either; not mapping the states at all changed 8.
 
 `differential/reuse` has five of the grammars this was found on, and inputs that
 went wrong after one another (`Fallback.g4`). The tests parse them in random
-orders and compare with ANTLR in a fresh process. `PredOrder.g4`, in the Python and
-TypeScript tests, records the order prediction evaluates predicates in, and
-`PredAnd.g4` that of conjunctions.
+orders and compare with ANTLR in a fresh process. `PredOrder.g4`, in the
+Python, TypeScript and Java tests, records the order prediction evaluates
+predicates in, and `PredAnd.g4` that of conjunctions.
 
 Valid input can also get another tree from ANTLR the second time it is parsed in
 one process (see [ANTLR's merge cache](#antlrs-merge-cache)).
@@ -4561,8 +4561,13 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   thread: what builds or reads their insides holds one lock, and a parse
   reads a DFA state's answer and edges without it. The answer is in final
   fields, set before the state is published, and an edge, once set, never
-  changes, so a warm parse takes no lock. Any number of threads may parse
-  at once.
+  changes, so a warm parse takes no lock except for a fallback or a
+  full-context prediction. Any number of threads may parse at once.
+  Prediction does not depend on earlier parses, as in the Python and
+  TypeScript parsers (see [Prediction does not depend on earlier
+  parses](#prediction-does-not-depend-on-earlier-parses)). A program can
+  catch the `StackOverflowError` of a deeply nested input and go on parsing:
+  what prediction keeps is stored only when it is complete.
 - `parse<Rule>WithRecovery(tokens)` recovers as ANTLR's default error
   strategy does, as the TypeScript parser's does, and returns a
   `Recovered<XNode>`: `root`, the tree ANTLR's recovery builds, and

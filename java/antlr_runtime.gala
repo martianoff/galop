@@ -1192,7 +1192,7 @@ val antlrRuntimeTemplate = `
   // each error reported (errNotes) and each that ends a rule (excNotes), the
   // noted state, in ANTLR's numbers, and the serial of the context noted
   // (-1, -1 for none).
-  private static final class _Walk extends _Recovery {
+  private static class _Walk extends _Recovery {
     final _Ints nodeCalls = new _Ints(64);
     final _Ints errStates = new _Ints(4);
     final _Ints excStates = new _Ints(4);
@@ -1408,15 +1408,28 @@ val antlrRuntimeTemplate = `
         && parser.getBuildParseTree();
     boolean bail = parser.getErrorHandler() instanceof BailErrorStrategy;
     _Parser np = null;
+    // walk is, under BailErrorStrategy, the walk that parsed valid input on
+    // which prediction fell back; it takes the recovering walk's place below.
+    _Walk walk = null;
+    _Stop stop = _STOP;
     try {
       // Where the SLL pass fails, the recovering walk parses as the LL pass
       // would until the first error, so it runs in the LL pass's place.
       np = bail ? _firstPass(ts, rule, fused ? parser : null) : _onePass(ts, rule, fused ? parser : null);
     } catch (_Stop e) {
-      // np stays null: the parse has a syntax error.
+      // np stays null: the parse has a syntax error, or prediction fell back.
+      stop = e;
     }
     if (np == null && bail) {
-      throw _bail(parser, ts, rule);
+      if (stop instanceof _Fallback) {
+        try {
+          walk = _firstWalk(ts, rule, (_Fallback) stop);
+        } catch (ParseError e) {
+          throw _bail(parser, ts, rule);
+        }
+      } else {
+        throw _bail(parser, ts, rule);
+      }
     }
     if (np != null && np.fuse != null) {
       ParserRuleContext ctx = np.fuse.root(np.root, parser.getContext(), parser.getState());
@@ -1459,8 +1472,13 @@ val antlrRuntimeTemplate = `
       if (np != null) {
         np._release();
       }
-      _Walk r = new _Walk(ts);
-      root = r.recover(rule);
+      _Walk r = walk;
+      if (r == null) {
+        r = new _Walk(ts);
+        r._recall(stop);
+        r.recover(rule);
+      }
+      root = r.root;
       tree = r.tree();
       read = r.read();
       r._release();
@@ -1521,6 +1539,7 @@ val antlrRuntimeTemplate = `
     _Parser p = new _Parser(tokens);
     p._fuse(fused);
     p.sll = _SLL_FIRST[rule] != 0;
+    p.keeps = !p.sll;
     try {
       p.root = _runRule(p, rule);
     } catch (_Stop e) {

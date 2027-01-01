@@ -20,7 +20,7 @@ package java
 val errorsTemplate = `
   // _Stop says the native parse stopped at a syntax error; _parse reports
   // ANTLR's.
-  private static final class _Stop extends RuntimeException {
+  private static class _Stop extends RuntimeException {
     private static final long serialVersionUID = 1L;
 
     _Stop() {
@@ -29,6 +29,20 @@ val errorsTemplate = `
   }
 
   private static final _Stop _STOP = new _Stop();
+
+  // _Fallback is a _Stop where prediction found no viable alternative. Which
+  // one ANTLR falls back on depends on every prediction the parse made before,
+  // static lookahead's too, so a walk parses again (see _FirstWalk). fulls are
+  // the parser's full-context predictions (see _Replay._recall).
+  private static final class _Fallback extends _Stop {
+    private static final long serialVersionUID = 1L;
+
+    transient _Full fulls;
+
+    _Fallback(_Full fulls) {
+      this.fulls = fulls;
+    }
+  }
 
   // _Report is the error ANTLR reports: its message, at token at; start is
   // a failed prediction's first token (-1 for another error).
@@ -123,7 +137,7 @@ val errorsTemplate = `
   // parse; see errorsTemplate in galop's java/errors_runtime.gala. stack
   // holds the follow states of the rule calls being parsed, as the parser's
   // does, and precs the precedences they were called with. It predicts as
-  // ANTLR does in a fresh process (see _Predictor's fresh).
+  // ANTLR does in a fresh process (see _Predictor's reps).
   private static class _Replay extends _Predictor {
     final _Ints precs = new _Ints(16);@CALLFIELD@
     // nextState and nextStack are the state and the call stack ANTLR's
@@ -131,10 +145,44 @@ val errorsTemplate = `
     // none is noted.
     int nextState = -1;
     int[] nextStack;
+    // known are the full-context predictions _recall took over.
+    HashMap<_Full, _Full> known;
 
     _Replay(@LEXER@.Tokens ts) {
       super(ts);
-      fresh = new HashMap<>();
+      reps = new HashMap<>();
+    }
+
+    // _recall takes over the full-context predictions of the parser that
+    // ended with stop. The walk makes the same ones up to there, and they are
+    // what takes time in a large grammar. Such a prediction is a function of
+    // the decision, the precedence, the call stack and the tokens from the
+    // current one, and known has all of them in its keys, so it gives what the
+    // walk would compute, whatever it did before.
+    void _recall(_Stop stop) {
+      if (stop instanceof _Fallback) {
+        _Fallback e = (_Fallback) stop;
+        known = new HashMap<>();
+        for (_Full f = e.fulls; f != null;) {
+          known.put(f, f);
+          _Full prev = f.prev;
+          f.prev = null;
+          f = prev;
+        }
+        e.fulls = null;
+      }
+    }
+
+    @Override
+    int _predictFull(_Prediction pr) {
+      _Full f = known == null ? null : known.get(new _Full(_fullKeyOf(pr), pos, 0, 0, null));
+      if (f == null) {
+        return super._predictFull(pr);
+      }
+      if (f.readTo > peek) {
+        peek = f.readTo;
+      }
+      return f.alt;
     }
 
     @Override
