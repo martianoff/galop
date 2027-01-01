@@ -528,7 +528,7 @@ warm throughput on 32 goroutines is under 10 times either one (see
 Lookahead sets are computed by walking the ATN from each alternative with an
 explicit call stack; reaching a rule's stop state with an empty stack continues at
 every caller's follow state (global FOLLOW). EOF is token -1 and is in FOLLOW of
-the start rule(s) (rules no other rule calls). Decisions are independent of each
+the start rule(s) (rules nothing calls, not even themselves, as in ANTLR; see below). Decisions are independent of each
 other and are analyzed concurrently.
 
 Each walk is built from per-state templates: what a state reaches within its own
@@ -649,20 +649,35 @@ prediction does, and an entry rule without EOF would then end there without the
 error ANTLR reports (`either` in `Early.g4`). The Go parsers take that fallback
 only where their replay of ANTLR's parse did.
 
-ANTLR's tool lets EOF follow only a rule that nothing calls, not even itself.
-galop also lets it follow a rule that only calls itself, which a parse can
-start at too. Where ANTLR writes a block as a switch, galop's parsers leave EOF
-out as ANTLR's do (`endsAsANTLR`, `alone` in `Early.g4`). Where ANTLR predicts,
-a known difference remains: galop accepts input that ANTLR reports `no viable
-alternative at input '<EOF>'` on, at its end.
+ANTLR's tool lets EOF follow only a rule that nothing calls, not even itself, and
+so does galop's analysis (`startRules`). A parse can start at a rule that only
+calls itself too. What happens at the end of its input depends on the decision
+there:
 
-| Entry rule | Input | ANTLR | galop |
-|---|---|---|---|
-| `li : X li \| ;` | empty, `x`, `x x` | error | accepts |
-| `lo : X lo? ;` | `x`, `x x` | error | accepts |
+- Where ANTLR's code is a switch, it has no case for EOF: a block reports an
+  error (`alone` in `Early.g4`), an optional block or a loop ends.
+- Where it predicts, prediction finds nothing that goes on, and falls back on the
+  first alternative with a configuration that has ended the rule and waits for a
+  token that follows a nested call. It reports an error if there is none.
 
-An entry rule that ends with EOF, `whole : li EOF ;`, takes these inputs in
-ANTLR as well.
+Input that ends where such an entry rule can end is ordinary, so static lookahead
+takes that fallback itself (`fallbackAtEnd`), unless the configurations there are
+in an SLL conflict, which runtime prediction settles. At the loop entry of a
+left-recursive rule, leaving the loop is the only alternative that can have ended
+the rule before the first token. ANTLR's precedence filter first drops its
+configurations that wait for an operator of the loop, so what is left waits for
+another token, such as the `)` of `'(' e ')'`. Where there is one, the static
+lookahead leaves the loop at EOF (`leaveAtEnd`); where there is none, runtime
+prediction finds out.
+
+| Entry rule | Input | ANTLR and galop |
+|---|---|---|
+| `li : X li \| ;` | empty, `x`, `x x` | `no viable alternative at input '<EOF>'` |
+| `lo : X lo? ;` | `x`, `x x` | the same |
+| `bi : bi Y bi \| X ;` | `x`, `x y x` | the same |
+| `e : e Y e \| '(' e ')' \| X ;` | `x`, `x y x` | parsed |
+
+An entry rule that ends with EOF, `whole : bi EOF ;`, takes all of these inputs.
 
 The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an

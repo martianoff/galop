@@ -27,15 +27,20 @@ func NextTokens(a atn.ATN, an Analysis) Array[StateLook] =
 // the end of the decision's rule continues after every call of the rule. A rule
 // no rule calls, not even itself, is followed by EOF: ANTLR's tool adds an EOF
 // transition to such a rule's end before this analysis.
-func DecisionLookahead(a atn.ATN, an Analysis) Array[Array[atn.IntervalSet]] {
-    val sites = callSites(a)
-    val uncalled = ArrayTabulate(a.RuleNames.Size(), (r) => !sites.Exists(_.Callee == r))
-    val follow = followSets(a, sites, uncalled, an.First, an.Nullable)
-    a.Decisions.Map((d) => a.State(d.State).Out.Map((t) => {
-        val l = lookFrom(a, t.Target(), an.First, an.Nullable)
-        if (l.ReachesEnd) l.Tokens.Union(follow.Get(d.Rule)) else l.Tokens
-    }))
-}
+func DecisionLookahead(a atn.ATN, an Analysis) Array[Array[atn.IntervalSet]] =
+    a.Decisions.Map((d) => altLooks(a, d, an.First, an.Nullable, an.Follow))
+
+// altLooks is the DecisionLookahead of decision d.
+func altLooks(
+    a atn.ATN,
+    d atn.Decision,
+    first Array[atn.IntervalSet],
+    nullable Array[bool],
+    follow Array[atn.IntervalSet],
+) Array[atn.IntervalSet] = a.State(d.State).Out.Map((t) => {
+    val l = lookFrom(a, t.Target(), first, nullable)
+    if (l.ReachesEnd) l.Tokens.Union(follow.Get(d.Rule)) else l.Tokens
+})
 
 // GeneratesSwitch reports whether ANTLR's code generator makes a decision with these
 // alternative lookaheads an LL(1) switch: every set is non-empty and no two
@@ -52,30 +57,6 @@ func generatedSwitches(a atn.ATN, an Analysis, looks Array[Array[atn.IntervalSet
     val hits = if (predicated) PredicateHits(a, an.Nullable, true) else EmptyArray[bool]()
     a.Decisions.Map((d) => d.Greedy && GeneratesSwitch(looks.Get(d.Id)) &&
         !(predicated && a.State(d.State).Out.Exists((t) => hits.Get(t.Target()))))
-}
-
-// endsAsANTLR is an's plans where a block that ANTLR writes as a switch takes
-// EOF only where ANTLR's does. The two differ in and after a rule that only
-// calls itself: EOF can end a parse that starts there (see startRules), but
-// ANTLR's tool lets EOF follow only a rule nothing calls.
-func endsAsANTLR(a atn.ATN, an Analysis) Array[DecisionPlan] {
-    val looks = DecisionLookahead(a, an)
-    val switches = generatedSwitches(a, an, looks)
-    an.Plans.Map((p) => p.Decision.Kind match {
-        case atn.AltBlock() if switches.Get(p.Decision.Id) && !looks.Get(p.Decision.Id).Exists(_.Contains(atn.TokenEOF)) =>
-            p.Copy(Lookahead = withoutEnd(p.Lookahead))
-        case _ => p
-    })
-}
-
-// withoutEnd is l with no case for EOF as its first token.
-func withoutEnd(l Lookahead) Lookahead = l match {
-    case Switch(1, cases) => Switch(1, cases.Collect({
-        case c if c.Tokens.Contains(atn.TokenEOF) && c.Tokens.Subtract(eofSet).NonEmpty() => LookaheadCase(c.Tokens.Subtract(eofSet), c.Then)
-        case c if !c.Tokens.Contains(atn.TokenEOF) => c
-    }))
-    case Conflicting(then) => Conflicting(withoutEnd(then))
-    case _ => l
 }
 
 // Sync kinds: where ANTLR's generated code calls its error strategy's sync at
