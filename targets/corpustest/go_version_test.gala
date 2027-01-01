@@ -1,0 +1,83 @@
+package corpustest
+
+import (
+    goparser "go/parser"
+    "go/token"
+    "go/types"
+    "os"
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    m "martianoff/gala/collection_mutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/tool"
+)
+
+// newerGo is what in the files of one Go package needs a later language
+// version than Go 1.21, the oldest the generated code supports, as Go's type
+// checker reports it. The imports are not read, so it does not know every
+// type: a range with no variable, which ranges over an integer where its type
+// comes from an import (`n := input.Size()`), counts whatever it ranges over.
+func newerGo(files Array[string]) Array[string] {
+    val fset = token.NewFileSet()
+    val parsed = files.ZipWithIndex().Map((fi) => goparser.ParseFile(fset, s"f${fi.V2}.go", fi.V1, 0).Get())
+    val found = m.EmptyArray[string]()
+    var conf = types.Config(
+        GoVersion = "go1.21",
+        // Every other error is a name of an import.
+        Error = (err error) => {
+            val text = err.Error()
+            if (strings.Contains(text, "cannot range over") || strings.Contains(text, "requires go1.")) {
+                found.Append(text)
+            }
+        },
+    )
+    conf.Check("g", fset, parsed.ToGoSlice(), nil)
+    ArrayTabulate(found.Size(), (i) => found.Get(i)).AppendAll(files
+        .FlatMap((f) => ArrayFromSlice(strings.Split(f, "\n"))).Map(strings.TrimSpace).Filter((l) => strings.HasPrefix(l, "for range ")))
+}
+
+// TestNewerGo checks what newerGo finds.
+func TestNewerGo(t T) T {
+    val head = "package g\n\nimport \"x/y\"\n\n"
+    return RunCases[Array[string], int](t,
+        (sub, files, want) => EqMsg(sub, newerGo(files).Size(), want, newerGo(files).MkString("; ")),
+        Case[Array[string], int](
+            Name = "a range over an integer",
+            Input = ArrayOf(head + "func f(n int) {\n\tfor i := range n {\n\t\t_ = i\n\t}\n}\n"),
+            Expected = 1,
+        ),
+        Case[Array[string], int](
+            Name = "one over a result another file declares",
+            Input = ArrayOf(head + "func f() {\n\tfor i := range g() {\n\t\t_ = i\n\t}\n}\n", "package g\n\nfunc g() int { return 1 }\n"),
+            Expected = 1,
+        ),
+        Case[Array[string], int](
+            Name = "one over an integer an import gives",
+            Input = ArrayOf(head + "func f(s y.T) {\n\tn := s.Size()\n\tfor range n {\n\t}\n}\n"),
+            Expected = 1,
+        ),
+        Case[Array[string], int](
+            Name = "ranges over a slice, a map and a string",
+            Input = ArrayOf(head + "func f(s []int, m map[int]int, t string) {\n\tfor i := range s {\n\t\t_ = y.Z(i)\n\t}\n\tfor k := range m {\n\t\t_ = k\n\t}\n\tfor _, c := range t {\n\t\t_ = c\n\t}\n}\n"),
+            Expected = 0,
+        ),
+    )
+}
+
+// TestGoCodeNeedsNoNewerGo checks that the Go code generated for random
+// grammars, and under Bazel for the differential tests', which use every
+// feature, needs no later version of Go than 1.21. CI builds some with Go 1.21
+// too; this runs in `gala test`.
+func TestGoCodeNeedsNoNewerGo(t T) T {
+    val random = ArrayTabulate(10, (i) => i + 1).FlatMap((seed) => flavors(OneFile("G.g4", randomGrammar(seed)), "G.g4"))
+    val packages = random.AppendAll(Differential("Go").FlatMap((p) => flavors(tool.OSFiles(), p))).Filter(_.NonEmpty())
+    val want = if (os.Getenv("TEST_SRCDIR") != "") 120 else 20
+    val t1 = EqMsg(t, packages.Size() >= want, true, s"Go packages generated: ${packages.Size()}")
+    Eq(t1, packages.FlatMap(newerGo).Distinct(), EmptyArray[string]())
+}
+
+// flavors are the files of the grammar at path in files, by flavor.
+func flavors(files tool.Files, path string) Array[Array[string]] =
+    ArrayOf("antlr", "native").Map((flavor) => goPackage(files, path, flavor))
