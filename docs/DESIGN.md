@@ -6221,7 +6221,9 @@ grammar without a lexer of its own (below).
   prefix (`ExprTokens`); a parser grammar `P` reading `L` declares its token
   types as aliases of the lexer's (`type PTokens = LTokens`), so
   `ParseS(LLex(src))` works. Each keeps its own token type constants. In Python, the native flavor writes `expr_parser.py`,
-  which imports `expr_lexer.py`; the `antlr` flavor writes nothing for a parser
+  which imports `expr_lexer.py`. In both, the parser's file declares the tokens
+  only the parser grammar has (`Vocabulary.Added`); a program gives tokens those
+  types before parsing (`differential/addedtokens`). The `antlr` flavor writes nothing for a parser
   grammar, whose parser is ANTLR's. A parser grammar without `tokenVocab` has
   no lexer to read, and the native Python flavor reports it.
 - **`-depend`.** ANTLR lists `P.g4: L.tokens` for a parser grammar that reads

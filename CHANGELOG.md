@@ -30,6 +30,12 @@ lists every merged pull request.
   made such a grammar compile with methods on galop's internal parser type
   (`exprGalopParser`), put them on `ExprParser` instead. The antlr flavor and the
   other targets were not affected.
+- **Fixed:** the native Go and Python parsers of a parser grammar with tokens of
+  its own, in `tokens { CALL }` or only used in its rules, that the lexer grammar
+  its `tokenVocab` option names does not have, used their constants without
+  declaring them: Go's did not compile, Python's failed with a `NameError` in a
+  grammar without code. The parser's file declares them now, with ANTLR's numbers.
+  The antlr flavors and the other targets were not affected.
 
 ## 1.0.3
 
