@@ -5427,8 +5427,11 @@ the rule's own context there, with no `enter`/`exit` method of an
 alternative, and `typed()` gives it as the rule's own variant of the enum
 (`Stat::Stat(StatNode)`), which every labeled rule's enum has. The enum is
 `#[non_exhaustive]`, so that variant broke no match, and no labeled
-alternative can take its name: one named like its rule is a clash (error
-505, above). Tokens that do not end with EOF give the entry rule's node
+alternative can take its name. ANTLR rejects one named like a rule (error 124),
+but accepts `line_condition : ... # lineCondition`, which are one name in Rust: the
+type, variant and methods of such an alternative end with an underscore
+(`LineConditionNode_`, `LineCondition::LineCondition_`,
+`visit_line_condition_`), and the rule's keep their names. Tokens that do not end with EOF give the entry rule's node
 alone, with a `NoEof` error (without tokens, the node starts at a made-up
 EOF, so that `start()` has a token to give).
 

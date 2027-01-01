@@ -6,7 +6,8 @@
 // getters (from_x_attrs). Each occurs once and more than once in a node, and
 // trait methods name labels of a token, a rule and lists of both (a label
 // cannot share a rule's name: ANTLR's error 69); call's alternatives are
-// labeled in upper case (upper_case_acronyms). The generated crate must pass
+// labeled in upper case (upper_case_acronyms), and one of line_cond's is named like
+// the rule but for the underscore. The generated crate must pass
 // Clippy with no warning, as a library and as a binary.
 grammar RsNames;
 
@@ -14,7 +15,7 @@ prog : one many EOF ;
 
 one : new | not | neg | default | add | sub | mul | div | rem | hash | cmp | from_str
     | as_mut | as_ref | borrow | borrow_mut | deref_mut | into_iter | bitand | bitor | bitxor
-    | shr | drop | as_x | into_x | to_x | to_x_mut | is_x | from_x | labels | call ;
+    | shr | drop | as_x | into_x | to_x | to_x_mut | is_x | from_x | labels | call | line_cond ;
 
 many : '[' (new | not | add | from_str | into_iter | as_x | from_x | to_x_mut)* ']' ;
 
@@ -23,6 +24,10 @@ labels : next=ID shl=one from_iter+=ID index_mut+=one ;
 call : '(' ID ')' # CALL
      | '(' ')'    # NONE
      ;
+
+line_cond : 'H' ID # lineCond
+          | 'H'    # lineOnceCond
+          ;
 
 new : 'a' ;
 not : 'b' ;

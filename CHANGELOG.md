@@ -66,6 +66,11 @@ lists every merged pull request.
   `LA` alone, so one that overrides `consume`, to stop lexing when a caller
   cancels, for example, was never asked. They still read the whole stream before
   the first token. ANTLR's own streams are read as before.
+- **Fixed:** the Rust target rejected a grammar with a labeled alternative named
+  like a rule but for case and underscores, as in `line_condition : ... #
+  lineCondition`, which ANTLR accepts: both became `LineConditionNode`. The names
+  of such an alternative end with an underscore now: `LineConditionNode_`,
+  `LineCondition::LineCondition_` and `visit_line_condition_`.
 
 ## 1.0.3
 
