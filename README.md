@@ -240,8 +240,9 @@ the time and 2.5 times the memory.
 On more than 60,000 broken files from both corpora, galop's first syntax error
 has the same message, line and column as ANTLR's when ANTLR parses that input in
 a fresh process. (ANTLR's error text can depend on what the same process parsed
-earlier, because its prediction cache is shared.) ANTLR's own `~set` bug is the
-one known exception (see [design](docs/DESIGN.md#reporting-syntax-errors-as-antlr-does)).
+earlier, because its prediction cache is shared.) Token sets that
+ANTLR's Go runtime computes wrongly are the known exceptions (see
+[design](docs/DESIGN.md#known-exceptions-token-sets-in-antlrs-go-runtime)).
 
 The native flavor also recovers from syntax errors as ANTLR does: on 19,000 broken
 GALA files from both corpora and the generated sentences (mutants, and edits like a
