@@ -23,6 +23,24 @@ DIFF_TEST_DEPS = [
     "@com_github_antlr4_go_antlr_v4//:antlr",
 ]
 
+# The functions of diff_test that are targets of their own.
+DIFF_TEST_PARTS = {
+    # ANTLR's prediction modes against each other, the reference.
+    "diff_reference_test": [
+        "TestSLLMatchesLL",
+        "TestLenientMatchesLL",
+        "TestCorpusParses",
+    ],
+    "diff_errors_test": [
+        "TestSyntaxErrors",
+        "TestLexAndSyntaxErrorOrder",
+    ],
+    "diff_recovery_test": [
+        "TestRecoveryMatchesANTLR",
+        "TestANTLRFlavorRecoversAsANTLR",
+    ],
+}
+
 go_library(
     name = "diff",
     srcs = ["diff.go"],
@@ -37,21 +55,40 @@ go_library(
 
 # Parses the GALA corpus with ANTLR under SLL and under LL prediction and
 # requires identical trees, compares galop's parsers with ANTLR on it and on
-# mutated copies of it; also holds the testing.B benchmarks:
+# mutated copies of it. It runs every function, a new one too, but those of
+# DIFF_TEST_PARTS, as all in one came near the time limit. It also holds the
+# testing.B benchmarks:
 #   bazel run //differential/diff:diff_test -- -test.run='^$' -test.bench=. -test.benchmem
 go_test(
     name = "diff_test",
     size = "medium",
     srcs = DIFF_TEST_SRCS,
-    args = ["-manifest=$(rlocationpath //differential:corpus)"],
+    args = [
+        "-manifest=$(rlocationpath //differential:corpus)",
+        "-test.skip=^(%s)$$" % "|".join([t for tests in DIFF_TEST_PARTS.values() for t in tests]),
+    ],
     data = ["//differential:corpus"],
     embed = [":diff"],
     deps = DIFF_TEST_DEPS,
 )
 
+[go_test(
+    name = name,
+    size = "medium",
+    srcs = DIFF_TEST_SRCS,
+    args = [
+        "-manifest=$(rlocationpath //differential:corpus)",
+        "-test.run=^(%s)$$" % "|".join(tests),
+    ],
+    data = ["//differential:corpus"],
+    embed = [":diff"],
+    deps = DIFF_TEST_DEPS,
+) for name, tests in DIFF_TEST_PARTS.items()]
+
 # The same comparisons on the held-out corpus, code galop was not tuned on
 # (heldout_test, heldout_errors_test and heldout_recovery_test, a function in
-# one of them each, as all in one came near the time limit), and many more mutants on both corpora. The large runs are
+# one of them each, as all in one came near the time limit), and many more
+# mutants on both corpora. The large runs are
 # too slow for the bazel test job; CI runs each on a runner of its own (fuzz):
 #   bazel test //differential/diff:mutations_large_test //differential/diff:heldout_mutations_large_test
 [go_test(
