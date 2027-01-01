@@ -722,13 +722,13 @@ construction (`Automaton` in `analysis/plan.gala`), and keeps it only if it
 settles every input on its own; the decision then needs no runtime prediction
 at all. States are sets of SLL configurations with graph-structured contexts
 and a wildcard root, as in ANTLR's `ATNConfigSet`; a state is final when one
-alternative is left. Construction gives up at the first SLL conflict
+alternative is left. On EOF, a state leads to the alternative that can end a
+start rule, past further EOFs if a rule that ends with EOF is called by one that
+reads another: after the first, ANTLR's closure takes EOF as epsilon
+(`treatEofAsEpsilon`; `TwoEofs.g4`). Construction gives up at the first SLL conflict
 (`hasSLLConflictTerminatingPrediction`), at contexts deeper than 64 frames and
 past 50 states, and the decision is predicted at runtime instead, over
-bracketed groups (next section). On EOF a state leads to the alternative that
-can end a start rule; where a rule that ends with EOF is called by one that reads
-EOF after it, that is past several EOFs, which ANTLR's closure takes as epsilon
-after the first (`treatEofAsEpsilon`; `TwoEofs.g4`). For `gala.g4` that is every adaptive
+bracketed groups (next section). For `gala.g4` that is every adaptive
 decision, and the generated parser shrinks from 577 KB to 506 KB. The static
 lookahead tree stays in front: its unsettled leaves, and any token past the first that it does not
 expect, go to runtime prediction, which finds a syntax error where ANTLR's SLL
