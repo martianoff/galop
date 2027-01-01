@@ -91,8 +91,9 @@ func plainParserBody(e penv) string {
     val setTable = atn.NewSetTable(e.plans.FlatMap((p) => lookaheadSets(p.Lookahead)).AppendAll(e.rules.FlatMap((r) => r.Alts.FlatMap((a) => stepSets(a.Steps)))))
     val setNames = (s atn.IntervalSet) => s"_SET[${setTable.IndexOf(s)}]"
     val items = e.rules.Exists((r) => itemsIn(e, r))
+    val errors = e.errorModel()
     val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) fill(itemMethod, "@ITEMFUSE@", if (e.antlr) itemFuse else "") + itemSwitch(e) else "")
-    val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames)).MkString("\n")
+    val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames, errors.MissOf(p.Decision))).MkString("\n")
     val tokens = ArrayTabulate(e.vocab.MaxType(), (k) => k + 1).Map((t) =>
         s"  public static final int ${lexgen.NativeJavaName(e.vocab.Names.Get(t))} = $t;").MkString("\n")
     val ruleConsts = e.rules.Map((r) => s"  public static final int RULE_${r.Name} = ${r.Index};").MkString("\n")
@@ -107,7 +108,7 @@ func plainParserBody(e penv) string {
     val tables = ArrayOf(
         s"  // _NUM_EDGES is the size of a DFA state's edges: one per token type, EOF\n  // first.\n  private static final int _NUM_EDGES = ${e.vocab.MaxType() + 2};\n",
         atnTables(e),
-        errorTables(e),
+        errorTables(e, errors),
         recoveryTables(e),
         javaSets("_SET", setTable.Sets, "are the token sets the rules and decisions match and test."),
         automatonTables(e.plans),
@@ -430,7 +431,7 @@ func tokenStep(call string, label Option[atn.LabelRef], labels Array[string], in
 }
 
 // emitDecision emits the method that picks an alternative of one decision.
-func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalSet) string) string {
+func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalSet) string, miss analysis.SwitchMiss) string {
     val d = plan.Decision.Id
     val text = commentSafe(strings.ReplaceAll(strings.ReplaceAll(plan.Decision.Text, "\n", " "), "\r", " "))
     val params = if (e.precedenceDecision(d)) "int _p" else ""
@@ -438,9 +439,9 @@ func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalS
         // One lookahead per range of the precedence the rule was called with.
         case analysis.ByPrecedence(bounds, cases) => cases.ZipWithIndex().FlatMap((ci) => {
             val test = bounds.GetOption(ci.V2).Map((b) => (if (ci.V2 == 0) "      if" else "      } else if") + s" (_p <= $b) {").GetOrElse("      } else {")
-            ArrayOf(test).AppendAll(lookahead(e, d, ci.V1, setName, "        "))
+            ArrayOf(test).AppendAll(lookahead(e, d, ci.V1, setName, miss, "        "))
         }).Append("      }").AppendAll(if (bounds.Size() >= cases.Size()) ArrayOf("      " + e.runtimeCall(d)) else EmptyArray[string]())
-        case l => lookahead(e, d, l, setName, "      ")
+        case l => lookahead(e, d, l, setName, miss, "      ")
     }
     // A Java comment cannot hold a line break or a Unicode escape's
     // backslash-u, which Java reads before the comment.
@@ -466,12 +467,26 @@ func (e penv) earlyCall(d int, ind string) Array[string] {
     }
 }
 
+// missCall is what decision d does with a token its lookahead does not expect
+// first. Where ANTLR's code is a switch (analysis.SwitchMiss), so does galop's:
+// runtime prediction would fall back on an alternative that ended the rule, and
+// a parse whose entry rule may end there would not report the token.
+func (e penv) missCall(d int, miss analysis.SwitchMiss) string = miss match {
+    case analysis.SwitchPredicts() => e.runtimeCall(d)
+    case analysis.SwitchFails() => "throw _STOP;"
+    case analysis.SwitchExits(alt) => s"return $alt;"
+}
+
+// errorModel is what ANTLR's generated code and error strategy read of the
+// grammar.
+func (e penv) errorModel() analysis.ErrorModel = analysis.ErrorTables(e.parser, e.analysis, e.rules)
+
 // lookahead emits the code of a lookahead tree. Cases are made disjoint: a
 // token goes to the first case that has it, as in the Go target.
-func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSet) string, ind string) Array[string] = la match {
+func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSet) string, miss analysis.SwitchMiss, ind string) Array[string] = la match {
     case analysis.Predict(alt) => ArrayOf(s"${ind}return $alt;")
     case analysis.Automaton(_) => ArrayOf(s"${ind}return _automaton($d, _A${d}_TOK, _A${d}_NEXT, ${if (e.precedenceDecision(d)) "_p" else "0"});")
-    case analysis.Conflicting(then) => e.earlyCall(d, ind).AppendAll(lookahead(e, d, then, setName, ind))
+    case analysis.Conflicting(then) => e.earlyCall(d, ind).AppendAll(lookahead(e, d, then, setName, miss, ind))
     case analysis.Adaptive(_) => ArrayOf(ind + e.runtimeCall(d))
     case analysis.Otherwise() => ArrayOf(ind + e.runtimeCall(d))
     case analysis.Switch(depth, cases) => {
@@ -481,14 +496,14 @@ func lookahead(e penv, d int, la analysis.Lookahead, setName func(atn.IntervalSe
             Tuple(if (own.IsEmpty()) acc.V1 else acc.V1.Append(analysis.LookaheadCase(own, c.Then)), acc.V2.Union(own))
         }).V1
         // A token no case takes, an Otherwise case's among them, goes to
-        // runtime prediction.
+        // runtime prediction, but for the first one of an ANTLR switch.
         val v = s"t$depth"
         ArrayOf(s"${ind}int $v = $subject;")
             .AppendAll(disjoint.FlatMap((c) => {
                 val test = if (c.Tokens.Size() == 1) s"$v == ${c.Tokens.Min().Get()}" else s"${setName(c.Tokens)}.has($v)"
-                ArrayOf(s"${ind}if ($test) {").AppendAll(lookahead(e, d, c.Then, setName, ind + "  ")).Append(s"$ind}")
+                ArrayOf(s"${ind}if ($test) {").AppendAll(lookahead(e, d, c.Then, setName, miss, ind + "  ")).Append(s"$ind}")
             }))
-            .Append(ind + e.runtimeCall(d))
+            .Append(ind + (if (depth == 1) e.missCall(d, miss) else e.runtimeCall(d)))
     }
     // emitDecision handles a precedence decision; the analysis never nests one.
     case analysis.ByPrecedence(_, _) => ArrayOf(s"${ind}throw new IllegalStateException(\"galop: nested precedence decision $d\");")
@@ -603,9 +618,8 @@ func fill(template string, pairs ...string) string = strings.NewReplacer(pairs..
 // prediction tables, as the TypeScript target's errorTables does. A token
 // type's name in ANTLR's messages (IntervalSet.elementName) is its literal
 // name as ANTLR's Java code holds it, else its symbolic name.
-func errorTables(e penv) string {
+func errorTables(e penv, m analysis.ErrorModel) string {
     val a = e.parser
-    val m = analysis.ErrorTables(a, e.analysis, e.rules)
     val display = ArrayTabulate(e.vocab.MaxType() + 1, (t) => if (t == 0) "<INVALID>" else e.vocab.LiteralNameUTF16(t).GetOrElse(e.vocab.Name(t)))
     ArrayOf(
         "  // How ANTLR's generated parser decides and syncs, and the token sets its\n  // error strategy reads (see errorTables in galop's java/parser_emit.gala).\n",

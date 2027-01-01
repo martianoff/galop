@@ -585,7 +585,10 @@ more than one alternative is left after a token and either the configurations
 are an SLL conflict or the stopping rule picks the smallest. A decision whose
 alternatives never leave its rule has none, as none of them can end the entry
 rule, and the SLL automata below have none, as a conflict stops their
-construction.
+construction. The stopping rule may pick the smallest before any token is read,
+where every way on is common to the alternatives; ANTLR's prediction reads a
+token all the same, and reports one that no way takes, so such a decision is
+`Conflicting` as a whole.
 
 A parse leaves the decision to runtime prediction at a `Conflicting` node when
 its entry rule does not end with EOF and an alternative can have ended that rule
@@ -635,6 +638,31 @@ such a parse as well, notes that it did, and afterwards replays ANTLR's parse
 chose (`chooseSource` in `golang/errors_go.gala`), so that other parses need not
 keep the stack. `Early.g4`, in the parser tests of every target, has three
 shapes that need this.
+
+ANTLR's code generator makes a decision a switch on one token where the
+alternatives' lookahead sets are disjoint. A token in none of the sets is then
+an error in a block, and ends an optional block or a loop, with no prediction
+(`SwitchMiss` in `analysis/errorsets.gala`). The Python, TypeScript, Java and Rust
+parsers do the same. Runtime prediction, where every other decision sends such a
+token, falls back on an alternative that ended the decision's rule, as ANTLR's
+prediction does, and an entry rule without EOF would then end there without the
+error ANTLR reports (`either` in `Early.g4`). The Go parsers take that fallback
+only where their replay of ANTLR's parse did.
+
+ANTLR's tool lets EOF follow only a rule that nothing calls, not even itself.
+galop also lets it follow a rule that only calls itself, which a parse can
+start at too. Where ANTLR writes a block as a switch, galop's parsers leave EOF
+out as ANTLR's do (`endsAsANTLR`, `alone` in `Early.g4`). Where ANTLR predicts,
+a known difference remains: galop accepts input that ANTLR reports `no viable
+alternative at input '<EOF>'` on, at its end.
+
+| Entry rule | Input | ANTLR | galop |
+|---|---|---|---|
+| `li : X li \| ;` | empty, `x`, `x x` | error | accepts |
+| `lo : X lo? ;` | `x`, `x x` | error | accepts |
+
+An entry rule that ends with EOF, `whole : li EOF ;`, takes these inputs in
+ANTLR as well.
 
 The **conflict report** (`galop -report`) lists every decision that is not
 statically decided, with its rule, source text, the alternatives in conflict and an
@@ -1359,6 +1387,43 @@ it is how far ANTLR's parse reads in a fresh process, and after earlier
 parses ANTLR's can read more or fewer tokens. The replay also assumes that ANTLR's SLL pass
 predicted what the replay predicts before the error. That holds unless the SLL
 pass took another alternative at a conflict before the error.
+
+From an entry rule that does not end with EOF, earlier parses can also decide
+whether ANTLR reports an error at all. In Python, TypeScript, Java and Rust,
+galop's DFA outlives a parse as well (in Rust, within its thread), and there it
+can answer as ANTLR does after the same parses. With this grammar, both report a syntax error on `aac`
+from `r0` in a fresh process, and after a parse of `ac` both return an empty
+`r0` without an error:
+
+```antlr
+top : (r0 A)* r0 EOF ;
+r0 : r1 (r2 A r1) | A* ( | r1 B ( | B | ) | r1? r2) ;
+r1 : B r2 r1* ;
+r2 : r1+ | C (r2 | (r1* r1 r1* | C+ r2??) r2)? A ;
+```
+
+Where prediction fails, ANTLR falls back on an alternative that left the
+decision's rule on the way. A DFA state keeps which ones did from the first
+input that reached it, and an input that reaches the same configurations along
+other tokens takes that over.
+
+Valid input can also get another tree from ANTLR the second time it is parsed
+in one process, where galop builds the second tree each time. An example is
+`bbbababb` from `r0` in this grammar:
+
+```antlr
+r0 : (r1+ (r1 r1 r0+ | r1 A+ r1+ | r0 A A??))* B ;
+r1 : B B | B ;
+```
+
+The cause is ANTLR's cache of merged contexts. It lasts for one prediction, and
+its keys do not say whether a merge was made for the SLL stage or for the
+full-context stage, which merge the empty context differently. In a fresh
+process the full-context stage finds the SLL stage's merges there; once the DFA
+holds the SLL stage's states, nothing is merged for them, and it finds none.
+Emptying that cache between the two stages, in ANTLR's Python runtime, gives
+the second tree the first time. galop keeps the two apart. Only random grammars
+whose rules call themselves again have shown this.
 
 One known exception: ANTLR 4.13.1's Go runtime computes the complement of a
 `~` set wrongly when one of the set's ranges starts at the first token type

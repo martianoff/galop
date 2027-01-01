@@ -160,3 +160,48 @@ func earlyFirst(tree string, err error) earlyResult {
 	}
 	return earlyResult{tree: tree}
 }
+
+// TestAloneNeedsInput checks a rule that only calls itself as the entry: ANTLR
+// lets EOF follow only a rule nothing calls, so its code finds no alternative
+// for no input, though alone can match it.
+func TestAloneNeedsInput(t *testing.T) {
+	for _, src := range []string{"", "c", "a b", "a c b", "a a b b", "a", "b"} {
+		errs := &earlyErrors{}
+		p := ga.NewEarlyParser(earlyStream(src))
+		p.RemoveErrorListeners()
+		p.AddErrorListener(errs)
+		tree := antlr.TreesStringTree(p.Alone(), p.GetRuleNames(), nil)
+		want := earlyResult{tree, errs.msgs}
+		if src == "" && !slices.Equal(errs.msgs, []string{"line 1:0 no viable alternative at input '<EOF>'"}) {
+			t.Errorf("ANTLR reports %q on no input", errs.msgs)
+		}
+
+		errs = &earlyErrors{}
+		g := ga.NewEarlyGalopParser(earlyStream(src))
+		g.RemoveErrorListeners()
+		g.AddErrorListener(errs)
+		tree = antlr.TreesStringTree(g.Alone(), g.GetRuleNames(), nil)
+		if got := (earlyResult{tree, errs.msgs}); !got.equal(want) {
+			t.Errorf("antlr flavor's rule method, %q: %v, want %v", src, got, want)
+		}
+
+		g = ga.NewEarlyGalopParser(earlyStream(src))
+		ctx, err := g.ParseAlone()
+		tree = ""
+		if err == nil {
+			tree = antlr.TreesStringTree(ctx, g.GetRuleNames(), nil)
+		}
+		if got := earlyFirst(tree, err); !got.equal(want.first()) {
+			t.Errorf("antlr flavor, %q: %v, want %v", src, got, want.first())
+		}
+
+		n, err := gn.ParseAlone(gn.EarlyLex(src))
+		tree = ""
+		if err == nil {
+			tree = n.ToStringTree()
+		}
+		if got := earlyFirst(tree, err); !got.equal(want.first()) {
+			t.Errorf("native, %q: %v, want %v", src, got, want.first())
+		}
+	}
+}
