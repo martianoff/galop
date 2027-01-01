@@ -100,9 +100,8 @@ func plainParserBody(e penv) string {
     val entries = e.rules.Map((r) =>
         fill(entryTemplate, "@RULE@", r.Name, "@ENTRY@", EntryName(r.Name), "@NODE@", codegen.NodeClass(r.Name), "@INDEX@", s"${r.Index}", "@LEXER@", e.lexerClass)
     ).MkString("\n")
-    val early = e.analysis.EarlyEntries(e.rules)
     val ruleSwitch = "  // _runRule parses rule with p, from the rule's start.\n  private static int _runRule(_Parser p, int rule) {\n    switch (rule) {\n" +
-        e.rules.Map((r) => s"      case ${r.Index}:\n${if (early.Get(r.Index)) "        p.early = true;\n" else ""}        return p._r${r.Index}(${if (e.recursive(r.Index)) "0" else ""});").MkString("\n") +
+        e.rules.Map((r) => s"      case ${r.Index}:\n${if (e.analysis.Early.Entry(r.Index)) s"        p.early = ${r.Index + 1};\n" else ""}        return p._r${r.Index}(${if (e.recursive(r.Index)) "0" else ""});").MkString("\n") +
         "\n      default:\n        throw new IllegalArgumentException(\"no rule \" + rule);\n    }\n  }\n\n" +
         lexgen.JavaInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.SLLFirst(r.Index)) 1 else 0), "says whether a parse of each rule may run an SLL first pass (see\n// _Predictor).")
     val tables = ArrayOf(
@@ -149,14 +148,21 @@ func errorsCode(e penv) string =
 // its _Fuse, which builds ANTLR's contexts as the parse finishes each node, and,
 // where an entry rule may end early, early.
 func parserCode(e penv) string {
-    val early = if (e.analysis.EarlyEntries(e.rules).Contains(true)) earlyField else ""
+    val early = if (e.analysis.Early.Any()) earlyField + earlySets(e) else ""
     if (e.antlr) fill(parserTemplate, "@CALLFIELD@", early + antlrParserFields, "@FINISHHOOK@", antlrFinish,
         "@CONSUMEHOOK@", "\n      if (fuse != null && types[i] == EOF) {\n        fuse.matchedEOF = true;\n      }")
     else fill(parserTemplate, "@CALLFIELD@", early, "@FINISHHOOK@", "", "@CONSUMEHOOK@", "")
 }
 
 // earlyField is the parser's early.
-val earlyField = "\n    // early says that the entry rule may end before the input does: the parse\n    // leaves lookahead with an SLL conflict to _adaptive.\n    boolean early;"
+val earlyField = "\n    // early is the entry rule's number plus one where the rule may end before\n    // the input does, and 0 where it ends with EOF.\n    int early;"
+
+// earlySets are the sets of entry rules earlyCall refers to.
+func earlySets(e penv) string {
+    val sets = e.analysis.Early.Sets
+    if (sets.IsEmpty()) "" else "\n\n    // _EARLY are sets of rules, as their numbers plus one in increasing order,\n    // that an alternative of some decision can end within the tokens the\n    // parser looks ahead.\n    private static final int[][] _EARLY = {\n" +
+        sets.Map((s) => "      {" + s.Map((r) => s"${r + 1}").MkString(", ") + "},\n").MkString("") + "    };"
+}
 
 // antlrFinish is the start of the antlr flavor's _finish: a parse that
 // builds ANTLR's contexts (see _Fuse) keeps only the nodes' rules and labels.
@@ -449,9 +455,16 @@ func emitDecision(e penv, plan analysis.DecisionPlan, setName func(atn.IntervalS
 func (e penv) runtimeCall(d int) string = if (e.precedenceDecision(d)) s"return _adaptive($d, _p);" else s"return _adaptive($d, 0);"
 
 // earlyCall leaves decision d to runtime prediction where lookahead has a
-// conflict and the entry rule may end before the input does (see
-// analysis.Conflicting).
-func (e penv) earlyCall(d int, ind string) Array[string] = ArrayOf(s"${ind}if (early) {", s"$ind  ${e.runtimeCall(d)}", s"$ind}")
+// conflict and an alternative can have ended the entry rule (see
+// analysis.EarlyTests).
+func (e penv) earlyCall(d int, ind string) Array[string] {
+    val call = (test string) => ArrayOf(s"${ind}if ($test) {", s"$ind  ${e.runtimeCall(d)}", s"$ind}")
+    e.analysis.Early.Tests.Get(d) match {
+        case analysis.NeverEarly() => EmptyArray[string]()
+        case analysis.AlwaysEarly() => call("early != 0")
+        case analysis.EarlyIn(set) => call(s"early != 0 && Arrays.binarySearch(_EARLY[$set], early) >= 0")
+    }
+}
 
 // lookahead emits the code of a lookahead tree. Cases are made disjoint: a
 // token goes to the first case that has it, as in the Go target.

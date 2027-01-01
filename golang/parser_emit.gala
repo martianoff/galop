@@ -136,7 +136,7 @@ func predictor(e env) string {
         case NativeFlavor(x) => (nativeErrorHelpers, x + "EOF")
         case ANTLRFlavor() => (antlrErrorHelpers, "antlr.TokenEOF")
     }
-    val code = fill(predictorSource + repairSource + guessSource + (if (guessesGoOn(e)) guessOrSource else "") + (if (readsAutomata(e)) scanSource else "") + (if (e.rules.Exists(_.Rewrite.IsDefined())) predictAtSource else "") + fullCacheSource + errorsSource + (if (choosesLate(e)) chooseSource else "") + helpers,
+    val code = fill(predictorSource + repairSource + guessSource + (if (guessesGoOn(e)) guessOrSource else "") + (if (readsAutomata(e)) scanSource else "") + (if (e.rules.Exists(_.Rewrite.IsDefined())) predictAtSource else "") + fullCacheSource + errorsSource + (if (choosesLate(e)) chooseSource else "") + (if (e.hasCode()) "" else earlyTables(e)) + helpers,
         "@CHOICE@", if (choosesLate(e)) fill(choiceNote, "PFX", e.pfx) else "",
         "@RULE@", ruleFuncType(e), "@ROOT@", root, "@ZERO@", zero, "@SYNTAXERROR@", syntaxError, "@EOF@", eof,
         "PARSER", e.parserType, "PFX", e.pfx,
@@ -173,7 +173,7 @@ func tokenAssertions(e env) string {
 // and stats counts the parse's work for the differential harness.
 func predictorFields(e env) string =
     s"\n\tstack []int32\n\tll    bool\n\tpred  ${e.pfx}Predictor\n\trp    ${e.pfx}Repair\n\tpairs []int32\n\tgroup bool\n\tllBad bool\n\tfirst bool\n\tgs    ${e.pfx}Guesses\n\tstats ${e.pfx}Stats\n\n\t// keepErr skips antlrError: a recovering parse finds ANTLR's errors itself.\n\tkeepErr bool\n\t// peek is the furthest token prediction read (see peekAt).\n\tpeek int\n\t// fallbacks are where ANTLR's prediction falls back on an alternative (see deadEnd).\n\tfallbacks []${e.pfx}Fallback\n\t// prec is the precedence of the left-recursive rule a runtime prediction is for (see predictAt).\n\tprec int32" +
-        (if (endsEarly(e)) "\n\t// early says that the entry rule may end before the input does.\n\tearly bool" else "") +
+        (if (endsEarly(e)) "\n\t// early is the entry rule's number plus one where the rule may end before\n\t// the input does, and 0 where it ends with EOF.\n\tearly int32" else "") +
         (if (choosesLate(e)) s"\n\t// unsure, replayed, choices and next are chosen's.\n\tunsure, replayed bool\n\tchoices []${e.pfx}Fallback\n\tnext int" else "")
 
 // retryCode handles a failed SLL parse, whose result is in variable root.
@@ -958,14 +958,16 @@ func emitDecision(e env, plan analysis.DecisionPlan) string {
 // (a token goes to the first case that has it), as Go requires.
 func emitLookahead(e env, d int, la analysis.Lookahead, ind string) Array[string] = la match {
     case analysis.Predict(alt) => ArrayOf(s"${ind}return $alt")
-    // A parse whose entry rule may end before the input does leaves the
+    // A parse whose entry rule an alternative can have ended leaves the
     // decision to runtime prediction here (see llFirst and chooseSource).
-    case analysis.Conflicting(then) =>
-        ArrayOf(s"${ind}if p.early {")
+    case analysis.Conflicting(then) => earlyTest(e, d) match {
+        case None() => emitLookahead(e, d, then, ind)
+        case Some(test) => ArrayOf(s"${ind}if $test {")
             .AppendAll(if (e.adaptive) ArrayOf(s"$ind\t${runtimeChoice(e, d, allAlts(e, d))}")
                 else ArrayOf(s"$ind\tif alt := p.chosen($d); alt != 0 {", s"$ind\t\treturn alt", s"$ind\t}"))
             .Append(s"$ind}")
             .AppendAll(emitLookahead(e, d, then, ind))
+    }
     case analysis.Adaptive(alts) => ArrayOf(ind + runtimeChoice(e, d, alts))
     case analysis.Otherwise() => ArrayOf(ind + runtimeChoice(e, d, allAlts(e, d)))
     case analysis.Automaton(states) => emitAutomaton(e, d, states)
@@ -1167,7 +1169,7 @@ func reduced(edges Array[Tuple[int, int]]) bool {
 // Without bracket families (none inferred, or none allowed: see repair.Plan)
 // a parse never reads groups.
 func groupsOn(e env) string =
-    if (!e.adaptive) (if (choosesLate(e)) s"\n\tp.early = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]\n\tp.unsure, p.replayed, p.choices, p.next = false, false, p.choices[:0], 0" else "")
+    if (!e.adaptive) (if (choosesLate(e)) setEarly(e) + "\n\tp.unsure, p.replayed, p.choices, p.next = false, false, p.choices[:0], 0" else "")
     else llFirst(e) + "\n\tp.first = repair" + (if (e.brackets.Families.NonEmpty())
         s"\n\tp.group = repair\n\tif p.group {\n\t\tvar balanced bool\n\t\tp.pairs, balanced = ${e.pfx}BracketMatch(p.types, p.pairs)\n\t\tp.first = p.first && balanced\n\t}"
     else "")
@@ -1188,11 +1190,31 @@ func groupsOn(e env) string =
 //
 // Such a parse also leaves lookahead past an SLL conflict to runtime
 // prediction (p.early; see analysis.Conflicting).
-func llFirst(e env) string = s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]" + (if (endsEarly(e)) "\n\tp.early = p.ll" else "")
+func llFirst(e env) string = s"\n\tp.ll = !${e.pfx}RuleEndsWithEOF[${e.pfx}StateRule[start]]" + (if (endsEarly(e)) setEarly(e) else "")
+
+// setEarly sets p.early at the start of a parse.
+func setEarly(e env) string =
+    s"\n\tp.early = 0\n\tif r := ${e.pfx}StateRule[start]; !${e.pfx}RuleEndsWithEOF[r] {\n\t\tp.early = r + 1\n\t}"
 
 // endsEarly says whether a parse of some rule leaves lookahead with a conflict
-// to runtime prediction (see analysis.EarlyEntries).
-func endsEarly(e env) bool = e.analysis.EarlyEntries(e.rules).Contains(true)
+// to runtime prediction (see analysis.EarlyTests).
+func endsEarly(e env) bool = e.analysis.Early.Any()
+
+// earlyTest is the condition under which a parse leaves the Conflicting
+// lookahead of decision d to runtime prediction, or None where none does.
+func earlyTest(e env, d int) Option[string] = e.analysis.Early.Tests.Get(d) match {
+    case analysis.NeverEarly() => None()
+    case analysis.AlwaysEarly() => Some("p.early != 0")
+    case analysis.EarlyIn(set) => Some(s"p.early != 0 && ${e.pfx}EarlyEnds(${e.pfx}EarlySets[$set], p.early)")
+}
+
+// earlyTables are the sets of entry rules earlyTest refers to.
+func earlyTables(e env) string {
+    val sets = e.analysis.Early.Sets
+    if (sets.IsEmpty()) "" else s"\n// ${e.pfx}EarlySets are sets of rules, as their numbers plus one in increasing\n// order, that an alternative of some decision can end within the tokens the\n// parser looks ahead.\nvar ${e.pfx}EarlySets = [][]int32{\n" +
+        sets.Map((s) => "\t{" + s.Map((r) => s"${r + 1}").MkString(", ") + "},\n").MkString("") +
+        s"}\n\n// ${e.pfx}EarlyEnds says whether rule is in set.\nfunc ${e.pfx}EarlyEnds(set []int32, rule int32) bool {\n\t_, ok := slices.BinarySearch(set, rule)\n\treturn ok\n}\n"
+}
 
 // choosesLate says whether such a parse has no runtime prediction to leave
 // it to, and runs again with ANTLR's choices (see chooseSource).

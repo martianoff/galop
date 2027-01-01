@@ -33,16 +33,22 @@ func (g grammarInfo) planByPrecedence(dec atn.Decision, maxK int, levels Array[i
     val ranges = levels.Append(levels.Last() + 1)
     // The ranges are independent, and a rule of many levels makes them many.
     val trees = concurrent.Traverse(ranges, (p) => concurrent.Future(g.treeAtPrecedence(dec, maxK, p))).Get()
-    val l = sameLookahead(trees).GetOrElse(ByPrecedence(levels, trees))
-    DecisionPlan(dec, classify(l), l, conflictsOf(l, EmptyArray[int]()))
+    val l = withoutIdleConflicts(sameLookahead(trees.Map(_.V1)).GetOrElse(ByPrecedence(levels, trees.Map(_.V1))))
+    // continueOnOperators settles tokens by what follows the rule's calls, not
+    // by what its alternatives end: any rule may be one of them.
+    val ends =
+        if (dec.Precedence && g.returnsToLoop(dec)) ArrayTabulate(g.a.RuleNames.Size(), (r) => r)
+        else trees.FlatMap(_.V2).Distinct().Sorted()
+    DecisionPlan(dec, classify(l), l, conflictsOf(l, EmptyArray[int]()), ends)
 }
 
 // treeAtPrecedence is the lookahead of dec, a decision of a rewritten rule,
-// when the rule was called with precedence p (see planByPrecedence).
-func (g grammarInfo) treeAtPrecedence(dec atn.Decision, maxK int, p int) Lookahead {
-    val (tree, _) = g.lookaheadTree(dec, maxK, Some(p))
+// when the rule was called with precedence p (see planByPrecedence), and its
+// Ends.
+func (g grammarInfo) treeAtPrecedence(dec atn.Decision, maxK int, p int) Tuple[Lookahead, Array[int]] {
+    val (tree, _, ends) = g.lookaheadTree(dec, maxK, Some(p))
     val resolved = if (dec.Precedence) g.continueOnOperators(dec, tree) else tree
-    if (NeedsRuntime(resolved)) deferUnexpected(resolved) else resolved
+    (if (NeedsRuntime(resolved)) deferUnexpected(resolved) else resolved, ends)
 }
 
 // continueOnOperators resolves, at a left-recursive rule's loop entry, each

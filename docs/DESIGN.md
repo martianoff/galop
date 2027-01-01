@@ -562,9 +562,48 @@ alternatives never leave its rule has none, as none of them can end the entry
 rule, and the SLL automata below have none, as a conflict stops their
 construction.
 
-A parse that starts at a rule without EOF leaves the decision to runtime
-prediction at a `Conflicting` node (`early` in the generated parsers); every
-other parse tests one field there and reads on. The Go parser of a grammar
+A parse leaves the decision to runtime prediction at a `Conflicting` node when
+its entry rule does not end with EOF and an alternative can have ended that rule
+by the last token the lookahead reads (`EarlyTests`; `early` in the generated
+parsers holds the entry rule). The plan keeps the rules its closures left with an
+empty stack (`Ends`): if the parse started at such a rule, it can have ended
+there. Every other parse takes the static answer; one whose entry rule ends with
+EOF tests one field. A node that leaves every token to runtime prediction anyway
+gets no test.
+
+That the static answer is ANTLR's otherwise, where the entry rule can end
+later, takes an argument. Let the answer be Y, after n tokens, and say no
+alternative has ended the entry rule by then. "By then" includes ending it
+exactly on the n-th token: the closure after that token counts.
+
+1. The analysis follows every call of every rule, so its configurations cover
+   the ones ANTLR's full-context prediction has after these tokens. None of
+   those has ended the entry rule, so ANTLR holds no alternative that ended and
+   stays possible whatever comes next.
+2. Y is the only alternative left, or every configuration of another
+   alternative has one of Y beside it with the same state, stack and Exit. The
+   second is what static lookahead relies on everywhere. Two such
+   configurations left the decision's rule after the same token, so they
+   returned to the same caller. Whatever one does from there, the other does at
+   the same token, and that includes ending the entry rule later. So ANTLR's
+   stopping rule holds after n tokens, with Y as its answer, and it does not read
+   on.
+3. ANTLR may have stopped earlier. Its answer then is the smallest alternative
+   of every group, which has to be left after n tokens as well, so it is Y.
+4. If ANTLR has no configuration left after n tokens, no alternative can read
+   them, and none ended before. The input is a syntax error with either answer,
+   though the two alternatives may differ.
+
+No input is known on which the closure after the n-th token makes a difference to
+a parse; the argument needs it, and `TestEndsOnTheLastToken` keeps it. A
+parse that used the static answer wherever this allows, on random grammars, gave
+the tree and verdict of one that predicted at every `Conflicting` node.
+
+Without the restriction, Chain.g4's entry rule, `prog : stat* ;`, made every
+`a::b` in an expression a full-context prediction, though a statement goes on
+after it: 13% more of them on the performance gate's input.
+
+The Go parser of a grammar
 without runtime prediction keeps no call stack to predict with. It reads on in
 such a parse as well, notes that it did, and afterwards replays ANTLR's parse
 (as it does for a syntax error) and parses again with the alternatives ANTLR
