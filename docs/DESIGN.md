@@ -1187,7 +1187,9 @@ not grow the memory a process keeps (`fullcache_memory_*` tests).
 
 From an entry rule that does not end with EOF, ANTLR can parse the same input in
 two ways, depending on whether the process has parsed it before. galop always
-parses it as ANTLR does the second time.
+parses it as ANTLR does once it has, nearly always from the second time on: on 8
+of some 330,000 inputs of random grammars, it took ANTLR's Python runtime three
+or four parses.
 
 An example is `ababbb` from `r1`. ANTLR's first parse gives `(r1 a b (r1 a b b))`,
 and its second, like galop's, `(r1 a b (r1 a b b) b)`:
