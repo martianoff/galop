@@ -40,6 +40,12 @@ lists every merged pull request.
   rule that only calls itself and has an alternative that can match nothing:
   `s : '(' s ')' | X?`. A parse whose entry rule ends with EOF was right, and
   gives the same result as before.
+- **Fixed:** in a grammar with left-recursive rules, a Go parser could report
+  another first error than ANTLR's, and from a rule that does not end with EOF
+  it could fail on valid input or build another tree: with
+  `e : e A | e C C | B?`, a parse of `e` on `b a a c` reported an error where
+  ANTLR ends `e` after the first `a`. Both flavors were affected, the other
+  targets were not.
 - **Faster:** generating a parser no longer takes minutes and gigabytes for
   some large grammars. A T-SQL grammar (609 parser rules), whose generation
   ran past 55 GB of memory, takes under a minute and about 1.5 GB; a MySQL

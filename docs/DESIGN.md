@@ -1376,6 +1376,44 @@ same, also for grammars without runtime prediction: only runtime prediction
 reads the call stack during a parse, so only those grammars keep one, and the
 replay builds its own.
 
+A state keeps which of its configurations had left the decision's rule from the
+first prediction that reached it, so it matters which two are one state. They
+are where ANTLR's are (`ATNConfigSet.equals`): with the same configurations in
+the same order, each with the same state, alternative, context, semantic context
+and `precedenceFilterSuppressed` (whether a path left the left-recursive rule
+whose loop is predicted), and with the same `dipsIntoOuterContext` (whether any
+path left the decision's rule). `differential/reuse` has an input that depends on
+`precedenceFilterSuppressed`. What else ANTLR compares follows from them, but for the
+alternatives it has settled on, which are not set on a start state; prediction
+stops at such a state.
+
+ANTLR's runtimes do not agree on `precedenceFilterSuppressed`. When a path
+returns from a rule call, the Java runtime keeps the flag on the configuration,
+and the Go, Python and JavaScript runtimes lose it. galop keeps it in every
+target, as Java does, so a Go, Python or TypeScript parser can differ from
+ANTLR's parser for the same language where a left-recursive rule is called
+before the end of an alternative and what follows the call can match nothing.
+With this grammar, from `e` on `ba`, ANTLR's Java parser ends `e` after `b`
+without an error, as galop's Go and Python parsers do, and ANTLR's Go and Python
+parsers go on with `a` and report an error:
+
+```antlr
+e : e A B | e A C | D e n | B ;
+n : ;
+```
+
+Most of the differences found are in parses from a rule that does not end with
+EOF, or in which errors are reported on invalid input. On a few valid inputs
+ANTLR's Go parser reports an error where its Java parser and galop do not.
+
+Every target also differs from ANTLR in the precedence predicates of
+left-recursive rules. ANTLR keeps those a path passed in a configuration's
+semantic context, and galop evaluates them at once. Two configurations that
+differ in them alone stay apart in ANTLR and are one in galop. This can change
+which errors are reported, the tree after an error and, from a rule without EOF,
+whether there is an error at all. It is rare: of 2,355 random grammars, 7 have
+shown it.
+
 ANTLR's DFA also outlives a parse, so after earlier parses in the same process
 its first error for the same input can differ. No parser can reproduce that from
 the input alone. galop matches ANTLR in a fresh process, whose DFA is empty when
