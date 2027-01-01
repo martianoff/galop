@@ -572,7 +572,7 @@ def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], a
     )
     return api
 
-def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, api = None, native_flavor = True, deps = []):
+def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, imports = [], corpus = None, lexer = None, samples = None, api = None, native_flavor = True, deps = [], none_valid = False):
     """Checks galop's Java parsers against ANTLR's Java parser.
 
     It generates them (java_parsers, java_antlr_flavor), sentences from
@@ -595,6 +595,8 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
       native_flavor: whether to test the native flavor too; it rejects
         grammars with code.
       deps: see java_antlr_flavor.
+      none_valid: for a start rule ANTLR accepts nothing from: ANTLR must accept
+        none of the inputs, at least 50, where it must accept one otherwise.
     """
     if native_flavor:
         java_parsers(name, grammar, grammar_name, lexer, imports)
@@ -611,12 +613,13 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
         )
         samples = ":" + name + "_samples"
     data = [samples] + ([corpus] if corpus else [])
+    extra = (["manifest:$(rlocationpath " + corpus + ")"] if corpus else []) + (["none-valid"] if none_valid else [])
     args = [
         ANTLR_PACKAGE + "." + grammar_name,
         GALOP_PACKAGE + "." + grammar_name,
         start,
         "samples:$(rlocationpath " + samples + ")",
-    ] + (["manifest:$(rlocationpath " + corpus + ")"] if corpus else [])
+    ] + extra
     if native_flavor:
         java_test(
             name = name + "_test",
@@ -637,8 +640,7 @@ def java_parser_test(name, grammar, grammar_name, start, sample_flags = None, im
         size = "large" if corpus else "medium",
         main_class = "galopdiff.AntlrParserTest",
         use_testrunner = False,
-        args = [FLAVOR_PACKAGE, grammar_name, api, start, "samples:$(rlocationpath " + samples + ")"] +
-               (["manifest:$(rlocationpath " + corpus + ")"] if corpus else []),
+        args = [FLAVOR_PACKAGE, grammar_name, api, start, "samples:$(rlocationpath " + samples + ")"] + extra,
         data = data,
         runtime_deps = [
             ":harness",

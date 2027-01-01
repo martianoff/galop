@@ -57,6 +57,7 @@ var (
 	rustfmt  = flag.String("rustfmt", "", "rustfmt (runfiles location)")
 	source   = flag.String("source", "", "the generated Rust parser (runfiles location)")
 	start    = flag.String("start", "", "the rule inputs are parsed as")
+	noValid  = flag.Bool("none-valid", false, "Check: ANTLR must accept none of at least 50 inputs, rather than one at least")
 	trees    = flag.String("trees", "", "CheckTrees: inputs and their trees, a line each (runfiles location)")
 )
 
@@ -163,7 +164,10 @@ func Check(t *testing.T, ref Reference) {
 	if bad > 0 {
 		t.Errorf("%d of %d inputs differ", bad, len(texts))
 	}
-	if valid == 0 {
+	switch {
+	case *noValid && (valid > 0 || len(texts) < 50):
+		t.Errorf("-none-valid: %d of %d inputs are valid, want none of at least 50", valid, len(texts))
+	case !*noValid && valid == 0:
 		t.Error("no input is valid")
 	}
 	checkFormatted(t)

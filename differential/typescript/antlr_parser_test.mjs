@@ -51,7 +51,7 @@
 // With --negated-sets, the runtime's IntervalSet.removeRange is corrected, as
 // in parser_test.mjs: galop's parse has the correct `~` sets (the known
 // difference in docs/DESIGN.md), and ANTLR's contexts both parsers build
-// read the runtime's.
+// read the runtime's. --none-valid is as in parser_test.mjs.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -553,4 +553,4 @@ for (const p of problems.slice(0, 10)) {
 if (problems.length > 10) {
   console.log("... " + problems.length + " in all");
 }
-process.exit(problems.length > 0 || valid === 0 ? 1 : 0);
+process.exit(problems.length > 0 || (argv.includes("--none-valid") ? valid > 0 || inputs.length < 50 : valid === 0) ? 1 : 0);

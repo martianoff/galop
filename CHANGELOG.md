@@ -13,9 +13,9 @@ lists every merged pull request.
   nested call either. galop let the input end there. To parse such input, in
   ANTLR too, start at a rule that ends with EOF: `whole : bi EOF ;`. An
   expression rule with an alternative like `'(' e ')'` still takes it. In some
-  grammars with such a rule, the parse of valid input that starts at a rule
-  without EOF, that one or another, also gave another tree than ANTLR's. All
-  targets and both flavors were affected, in every release up to 1.0.3.
+  grammars with such a rule, valid input also got another tree than ANTLR's,
+  when the parse started at any rule without EOF. All targets and both flavors
+  were affected, in every release up to 1.0.3.
 - **Fixed:** Go parsers of both flavors could report a syntax error at the end
   of valid input when a rule that ends with `EOF` is called by a rule that reads
   another `EOF` after it, as in `file : items EOF ; items : (plain | closed)*

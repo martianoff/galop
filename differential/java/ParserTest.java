@@ -47,13 +47,14 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  * lexer and parser for the same grammar, on ANTLR's Java runtime.
  *
  * <p>Usage: ParserTest &lt;ANTLR prefix&gt; &lt;galop prefix&gt; &lt;start
- * rule&gt; [samples:&lt;rloc&gt; | manifest:&lt;rloc&gt;]...
+ * rule&gt; [samples:&lt;rloc&gt; | manifest:&lt;rloc&gt; | none-valid]...
  *
  * <p>The classes are the prefix and Lexer, and the prefix and Parser
  * (antlrgen.CalcLexer, galopgen.CalcParser). The inputs are galop-sample's
  * sentences, mutants of them (a token's text removed, duplicated or swapped
  * with the next one's), the sentences joined in pairs, and the files of
- * corpus manifests.
+ * corpus manifests. ANTLR must accept one at least; with none-valid, for a start
+ * rule ANTLR accepts nothing from, it must accept none of at least 50.
  *
  * <p>For each input:
  *
@@ -602,6 +603,7 @@ public final class ParserTest {
     ParserTest t = new ParserTest(args[0], args[1], args[2]);
     List<String> sentences = new ArrayList<>();
     List<String[]> files = new ArrayList<>();
+    boolean noneValid = false;
     for (int i = 3; i < args.length; i++) {
       String a = args[i];
       String rloc = a.substring(a.indexOf(':') + 1);
@@ -609,6 +611,8 @@ public final class ParserTest {
         sentences.addAll(Inputs.samples(rloc));
       } else if (a.startsWith("manifest:")) {
         files.addAll(Inputs.manifest(rloc));
+      } else if (a.equals("none-valid")) {
+        noneValid = true;
       } else {
         throw new IllegalArgumentException("unknown inputs " + a);
       }
@@ -698,6 +702,7 @@ public final class ParserTest {
     if (problems.size() > 10) {
       System.out.println("... " + problems.size() + " in all");
     }
-    System.exit(problems.isEmpty() && valid > 0 ? 0 : 1);
+    boolean enough = noneValid ? valid == 0 && inputs.size() >= 50 : valid > 0;
+    System.exit(problems.isEmpty() && enough ? 0 : 1);
   }
 }
