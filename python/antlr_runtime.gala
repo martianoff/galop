@@ -759,7 +759,8 @@ def _bail(parser, ts, rule):
         pe = _syntax_error(ts, rule)
         err = _Report(max(pe.token, 0), pe.msg, False, pe.start)
     except _Report as e:
-        err = e
+        # Without its traceback, which holds this frame (see _Stop).
+        err = _Report(e.at, e.msg, e.fills, e.start)
     kind = _exception_kind(err.msg)
     reported = kind != INPUT_MISMATCH
     read = len(ts.types) - 1 if reported and err.fills else min(max(r.pos, r.peek), len(ts.types) - 1)
@@ -815,25 +816,29 @@ def _galop_parse(parser, rule, first=False):
     if first:
         for call in ts.errors:
             _report_call(call)
-    stopped = None
+    # fulls are the full-context predictions of a parse that fell back.
+    fulls = pe = np = None
+    fell = False
     try:
         # Without first, the recovering walk below parses in a walk's place.
         np = _first_pass(ts, rule, first)
     except _Stop as stop:
-        stopped = stop
+        # The errors are raised out here (see _Stop).
         if first:
-            e = _syntax_error(ts, rule, stop)
-            raise _SyntaxError(ts.antlr[max(e.token, 0)], e.msg) from None
-        np = None
-        if isinstance(parser._errHandler, _Bail):
-            # The input may be valid where prediction fell back.
-            if isinstance(stop, _Fallback):
-                try:
-                    np = _first_walk(ts, rule, stop)
-                except _Stop:
-                    pass
-            if np is None:
-                raise _bail(parser, ts, rule) from None
+            pe = _syntax_error(ts, rule, stop)
+        fell = isinstance(stop, _Fallback)
+        fulls = stop.fulls
+    if pe is not None:
+        raise _SyntaxError(ts.antlr[max(pe.token, 0)], pe.msg)
+    if np is None and isinstance(parser._errHandler, _Bail):
+        # The input may be valid where prediction fell back.
+        if fell:
+            try:
+                np = _first_walk(ts, rule, fulls)
+            except _Stop:
+                pass
+        if np is None:
+            raise _bail(parser, ts, rule)
     events = []
     exc_states = ()
     # A parse without errors to report.
@@ -848,8 +853,7 @@ def _galop_parse(parser, rule, first=False):
         # The recovering walk, also for a valid parse with lexer errors: it
         # finds where ANTLR reads the token after each.
         r = _Walk(ts)
-        if stopped is not None:
-            r._recall(stopped)
+        r._recall(fulls)
         root = r.recover(rule)
         tree = r.tree()
         read = r.read()

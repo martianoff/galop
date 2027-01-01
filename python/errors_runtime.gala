@@ -34,7 +34,12 @@ val errorsTemplate = `
 class _Stop(Exception):
     """The native parse stopped at a syntax error; _parse reports ANTLR's,
     which is error, if the parse found it. fulls are the full-context
-    predictions of a parse that fell back (see _Replay._recall)."""
+    predictions of a parse that fell back (see _Replay._recall).
+
+    An exception holds the frames it passed, and they the whole parse. So no
+    frame it passes may keep it in a variable: that is a cycle, which only the
+    cyclic collector frees. And what a caller gets is raised outside the
+    except clause that caught it, as it would hold it as its context."""
 
     error = None
     fulls = None
@@ -44,6 +49,13 @@ class _Fallback(_Stop):
     """Prediction found no viable alternative. Which one ANTLR falls back on
     depends on every prediction the parse made before, static lookahead's too,
     so a walk parses again (see _first_pass)."""
+
+
+class _Found(_Stop):
+    """A _FirstWalk found ANTLR's first error, a _Report."""
+
+    def __init__(self, error):
+        self.error = error
 
 
 class _Report(Exception):
@@ -105,16 +117,14 @@ class _Replay(_Predictor):
         self.dfas = _WalkDFAs()
         self.known = None@CALLINIT@
 
-    def _recall(self, stop):
-        """Takes over the full-context predictions of the parser that ended
-        with stop. The walk makes the same ones up to there, and they are what
-        takes time in a large grammar. Such a prediction is a function of the
+    def _recall(self, fulls):
+        """Takes over fulls, the full-context predictions of a parser that fell
+        back. The walk makes the same ones up to there, and they are what takes
+        time in a large grammar. Such a prediction is a function of the
         decision, the precedence, the call stack and the tokens from the
         current one (see _FULL), and known has all of them in its keys, so it
         gives what the walk would compute, whatever it did before."""
         self.known = {}
-        fulls = stop.fulls
-        stop.fulls = None
         while fulls is not None:
             key, pos, alt, read_to, fulls = fulls
             self.known[key, pos] = alt, read_to
@@ -292,15 +302,18 @@ class _Replay(_Predictor):
 def _syntax_error(tokens, rule, stop=None):
     """The ParseError of ANTLR's first syntax error parsing tokens as rule;
     stop is the _Stop that ended the native parse."""
-    e = stop.error if stop is not None else None
-    if e is None:
-        try:
-            _Replay(tokens).run(_RULE_START[rule])
-        except _Report as err:
-            e = err
-    if e is not None:
-        return ParseError(tokens.lines[e.at], tokens.columns[e.at], e.msg, token=e.at, start=e.start)
+    if stop is not None and stop.error is not None:
+        return _parse_error(tokens, stop.error)
+    try:
+        _Replay(tokens).run(_RULE_START[rule])
+    except _Report as e:
+        return _parse_error(tokens, e)
     # The replay found no error where the native parse found one: a bug.
     return ParseError(1, 0, "galop: no syntax error found where the parse failed")
+
+
+def _parse_error(tokens, e):
+    """The ParseError of _Report e."""
+    return ParseError(tokens.lines[e.at], tokens.columns[e.at], e.msg, token=e.at, start=e.start)
 
 `

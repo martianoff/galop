@@ -8,6 +8,7 @@ once went wrong come first, and then in random orders. Each answer must be
 ANTLR's every time.
 """
 
+import gc
 import random
 import sys
 import unittest
@@ -98,8 +99,8 @@ class ReuseOrderTest(unittest.TestCase):
         recall = p._Replay._recall
         known = []
 
-        def counted(walk, stop):
-            recall(walk, stop)
+        def counted(walk, fulls):
+            recall(walk, fulls)
             known.append(len(walk.known))
 
         p._Replay._recall = counted
@@ -174,6 +175,68 @@ class ReuseOrderTest(unittest.TestCase):
             self.assertEqual(sorted(dfa.precs), [0, 4, 5])
             self.assertEqual(sorted(dfa.starts), [0, 4, 5])
             self.assertGreater(len({st.cls for st in dfa.starts.values()}), 1)
+
+    def test_a_start_state_made_again(self):
+        """Two threads can make a start state at once, and the second replaces
+        one that a fallback's check has sorted into its class. The check has to
+        sort the new one."""
+        p = fallback_parser
+        self.assertNotEqual(native("i", "dadbdd"), "error")
+        parser = p._Parser(fallback_lexer.lex("dadbdd"))
+        checked = 0
+        for d, dfa in enumerate(p._DFAS):
+            if not dfa.precs:
+                continue
+            for prec, st in list(dfa.starts.items()):
+                dfa.starts[prec] = p._DFAState(st.configs)
+            twins, dfa.twins = dfa.twins, True
+            parser._settled(d)
+            dfa.twins = twins
+            checked += 1
+            self.assertEqual([prec for prec in dfa.precs if dfa.starts[prec].cls is None], [])
+        self.assertGreater(checked, 0)
+
+    def test_a_parse_is_freed_when_it_ends(self):
+        """No parse, failed or not, waits for the cyclic collector."""
+        limit = fallback_parser._SCAN_BUILD
+        gc.collect()
+        gc.disable()
+        try:
+            for fallback_parser._SCAN_BUILD in (limit, 0):
+                for parse in (native, recovering, antlr_flavor):
+                    for rule, text, _ in ROWS:
+                        parse(rule, text)
+                    self.assertEqual(parses_alive(), [], parse.__name__)
+        finally:
+            fallback_parser._SCAN_BUILD = limit
+            gc.enable()
+
+    def test_a_kept_error_keeps_no_parse(self):
+        """A ParseError a program keeps does not keep the parse that raised
+        it."""
+        limit = fallback_parser._SCAN_BUILD
+        errors = []
+        try:
+            for fallback_parser._SCAN_BUILD in (limit, 0):
+                for rule, text, want in ROWS:
+                    if want == "error":
+                        try:
+                            getattr(fallback_parser, "parse_" + rule)(fallback_lexer.lex(text))
+                        except fallback_parser.ParseError as e:
+                            errors.append(e)
+        finally:
+            fallback_parser._SCAN_BUILD = limit
+        gc.collect()
+        self.assertGreater(len(errors), 1000)
+        self.assertEqual(parses_alive(), [])
+        self.assertEqual([e for e in errors if e.__context__ is not None], [])
+
+
+def parses_alive():
+    """The names of the parsers, walks and the exceptions between them that
+    are still referenced."""
+    names = {"_Parser", "_Replay", "_Recovery", "_Walk", "_FirstWalk", "_BailReplay", "_Stop", "_Fallback", "_Found", "_Report"}
+    return sorted({type(o).__name__ for o in gc.get_objects()} & names)
 
 
 if __name__ == "__main__":

@@ -544,6 +544,9 @@ class _Parser(_Predictor):
                 met = {}
                 for prec in dfa.precs:
                     st = dfa.starts[prec]
+                    if st.cls is None:
+                        # Another thread made it again (see _DFA.start).
+                        dfa.classify(st)
                     if met.setdefault(st.cls, st.left) != st.left:
                         return False
             if at > pos:
@@ -648,10 +651,18 @@ def _parse(tokens, rule):
         tokens = lex(tokens)
     if not tokens.types or tokens.types[-1] != EOF:
         raise ParseError(1, 0, "the tokens do not end with EOF")
+    err = None
     try:
         p = _first_pass(tokens, rule)
     except _Stop as e:
-        raise _syntax_error(tokens, rule, e) from None
+        err = _syntax_error(tokens, rule, e)
+    if err is not None:
+        # Out here, and not kept in err, it holds nothing of the parse (see
+        # _Stop).
+        try:
+            raise err
+        finally:
+            del err
     tree = p._tree()
     return _NODE_CLASSES[tree.rule[p.root]][tree.alt[p.root]](tree, p.root)
 `
@@ -681,12 +692,12 @@ def _first_pass(tokens, rule, walk=True):
         p.root = _RULE_FUNCS[rule](p)
         return p
     except _Fallback as stop:
-        stop.fulls = p.fulls
-        p.fulls = None
+        fulls = p.fulls
+        p = None
         if not walk:
+            stop.fulls = fulls
             raise
-        fell = stop
-    return _first_walk(tokens, rule, fell)
+    return _first_walk(tokens, rule, fulls)
 `
 
 // firstWalkTemplate is the walk _first_pass runs where the parse's prediction
@@ -702,20 +713,18 @@ class _FirstWalk(@WALK@):
     __slots__ = ()
 
     def _report_err(self, err):
-        stop = _Stop()
-        stop.error = err
-        raise stop
+        raise _Found(err)
 
     def _tree(self):
         return self.tree()
 
 
-def _first_walk(tokens, rule, stop):
-    """Parses tokens as rule with a _FirstWalk, where the parser stopped with
-    the _Fallback stop, and returns it, its root in root; raises a _Stop with
-    the first error ANTLR reports, if any."""
+def _first_walk(tokens, rule, fulls):
+    """Parses tokens as rule with a _FirstWalk, where a parser fell back whose
+    full-context predictions are fulls, and returns it, its root in root;
+    raises a _Found with the first error ANTLR reports, if any."""
     w = _FirstWalk(tokens)
-    w._recall(stop)
+    w._recall(fulls)
     w.recover(rule)
     return w
 `

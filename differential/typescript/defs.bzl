@@ -494,7 +494,7 @@ def ts_order_test(name, grammar, grammar_name, answers):
         deps = ["@rules_python//python/runfiles"],
     )
 
-def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None):
+def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None, script = "code_test.mjs"):
     """Checks galop's native TypeScript parser of a grammar with code against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
@@ -520,6 +520,7 @@ def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
       size: the test's size.
       parsers: the prefix of a ts_parsers of the grammar to use, made by
         another ts_code_test, rather than making one.
+      script: the test script, which gets code_test.mjs's arguments.
     """
     if parsers == None:
         ts_parsers(name, grammar, grammar_name, decls = decls)
@@ -533,12 +534,12 @@ def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
         srcs = ["node_run.py"],
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + files + _package("antlr4", "@npm_antlr4") +
-               ["--file", "code_test.mjs=$(rlocationpath :code_test.mjs)", "--",
-                "code_test.mjs", "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start, "'" + args + "'",
+               ["--file", script + "=$(rlocationpath :" + script + ")", "--",
+                script, "dir:antlr", "dir:galop", grammar_name, grammar_name.lower(), start, "'" + args + "'",
                 ("samples:" if samples else "") + "rloc:$(rlocationpath " + programs + ")", str(mutants)],
         data = data + [
             _NODE,
-            ":code_test.mjs",
+            ":" + script,
             programs,
             "@npm_antlr4//:files",
             "@npm_antlr4//:package.json",

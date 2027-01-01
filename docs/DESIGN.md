@@ -1533,7 +1533,11 @@ and how far it reads follow from the configurations alone.
 part of a state's key. So a state follows from the decision, the precedence its
 rule was called with and the tokens read: the start state from the first two, and
 each step from the configurations, flags included, and the token. Sharing such
-states between parses is a cache and nothing else.
+states between parses is a cache and nothing else. In a grammar with code, the
+order of the configurations is part of the key too: where a prediction ends on
+semantic predicates, they are evaluated in an order that follows from it, and an
+input can reach the same configurations in another order. ANTLR tells such states
+apart in every grammar (see below).
 
 **ANTLR's states from pure ones.** That is not ANTLR yet, which shares states
 within a parse. For one parse, map each class of sets ANTLR takes for one state
@@ -1584,21 +1588,27 @@ of the decision, the precedence, the call stack and the tokens from the current
 one, and all of these are the key, so an answer holds wherever the walk asks, also
 past an error it repaired. Parsers of grammars with code remember none: there the
 walk is the whole parse, and predicates can answer differently the next time. The
-answers go when the parse does.
+answers go when the parse does, and a syntax error a program keeps does not hold
+them: in Python, whose exceptions hold the frames they pass, the parser raises it
+outside the code that caught the failed parse.
 
-On 2,357 random grammars, 608 of 390,856 fallbacks needed the walk. Without it, 15
-of 891,974 parses would have had another result. Scanning from precedence 0 alone
+On every input of 2,357 random grammars, parsed in two orders, 620 of 780,964
+fallbacks needed the walk. In another measurement on them, 15 of 891,974 parses
+would have had another result without it. Scanning from precedence 0 alone
 would have changed none; the others are scanned because the argument needs them.
 
 **Measured, not proven.** ANTLR also keeps two sets apart where they have the same
-configurations in another order, and the map does not. In ANTLR's Python runtime,
+configurations in another order, and in a grammar without code the map does not. In
+ANTLR's Python runtime,
 ignoring the order changed no tree and no error in 134,772 parses of 2,007 random
 grammars, although 689 sets met one that differed in the order alone. Leaving the
 start states out changed none either; not mapping the states at all changed 8.
 
 `differential/reuse` has five of the grammars this was found on, and inputs that
 went wrong after one another (`Fallback.g4`). The tests parse them in random
-orders and compare with ANTLR in a fresh process.
+orders and compare with ANTLR in a fresh process. `PredOrder.g4`, in the Python and
+TypeScript tests, records the order prediction evaluates predicates in, and
+`PredAnd.g4` that of conjunctions.
 
 Valid input can also get another tree from ANTLR the second time it is parsed in
 one process (see [ANTLR's merge cache](#antlrs-merge-cache)).
@@ -3906,7 +3916,9 @@ when imported, so that its lexer module is still written; generation and
   ANTLR's prediction falls back on an alternative by flags its cached DFA
   states keep from when they were built, so what it reports can depend on
   what the same process parsed before. The first-error replay and the
-  recovering parse predict over DFAs of their own, built from the one parse,
+  recovering parse go through ANTLR's states as the one parse builds them, made
+  of those of the shared DFAs (see [Prediction does not depend on earlier
+  parses](#prediction-does-not-depend-on-earlier-parses)),
   so they report what ANTLR reports for the tokens in a fresh process, as the
   Go target's errors do; the differential test compares them with ANTLR
   parsing the input again with its DFAs and caches emptied.
