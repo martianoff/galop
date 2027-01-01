@@ -1,6 +1,8 @@
 package golang
 
 import (
+    goparser "go/parser"
+    "go/token"
     "regexp"
     "strconv"
     "strings"
@@ -13,7 +15,7 @@ import (
 )
 
 // Code grammars in the native flavor. A grammar with code beyond semantic
-// predicates that read no attribute (see nativeRunsCode) is parsed by the
+// predicates that read no attribute and no parser (see nativeRunsCode) is parsed by the
 // recovering walk alone, as the antlr flavor parses one (see
 // code_emit.gala), with the parts of ANTLR's Go target its code reads
 // generated next to the native parser: ANTLR's parser type (`ExprParser`),
@@ -25,13 +27,38 @@ import (
 
 // nativeRunsCode says whether the native flavor parses grammar g, compiled
 // to c, as a code grammar: one with code in its parser rules other than
-// semantic predicates that read no attribute, which the native parser's
-// rule functions evaluate as plain Go (see nativePredicates). With a parser
-// superclass (superClass) any code is a code grammar's: the code may call
+// semantic predicates that read no attribute and no parser, which the native
+// parser's rule functions evaluate as plain Go (see nativePredicates). With a
+// parser superclass (superClass) any code is a code grammar's: the code may call
 // the superclass's methods, which only ANTLR's parser type has.
 func nativeRunsCode(g g4.Grammar, c atn.Compiled, superClass bool) bool =
-    HasCode(g, c) && (superClass || !(c.Parser.Exists(_.Codes.ForAll((s) => s.Predicate && !g4.UsesAttributes(s.Body))) &&
+    HasCode(g, c) && (superClass || !(c.Parser.Exists((p) => p.Codes.ForAll((s) => s.Predicate && !g4.UsesAttributes(s.Body)) && !usesParser(g, p)) &&
         g.Rules.ForAll((r) => r.IsLexer() || r.Attached.IsEmpty())))
+
+// usesParser says whether the code of g, whose parser is a and whose parser
+// rules have no code but predicates, needs ANTLR's parser type: a predicate, or
+// the code of its fail option, uses p or localctx, which are ANTLR's parser and
+// context there (`{p.GetTokenStream().LA(1) != ExprParserID}?`), or a named
+// action or a predicate uses a name that starts with the type's, as its methods'
+// receiver (`func (p *ExprParser) ahead() bool`) and the token constants do.
+func usesParser(g g4.Grammar, a atn.ATN) bool {
+    val parserType = Names(Grammar = g.Name, Combined = isCombined(g)).ParserType()
+    val predicates = predicateInfo(g, a).FlatMap((p) => p.Fail match {
+        case Some(f) if strings.HasPrefix(f, "{") => ArrayOf(p.Site.Body, strings.TrimSuffix(strings.TrimPrefix(f, "{"), "}"))
+        case _ => ArrayOf(p.Site.Body)
+    }).FlatMap((code) => undeclared(s"func _() bool {\n\treturn ${strings.TrimSpace(code)}\n}"))
+    predicates.Exists((w) => w == "p" || w == "localctx") ||
+        predicates.AppendAll(g.Actions.FlatMap((action) => undeclared(action.Body))).Exists((w) => strings.HasPrefix(w, parserType))
+}
+
+// undeclared are the names that Go declarations use and do not declare: not
+// those of fields and methods, nor what is in a literal or a comment. It is empty
+// for text that is not Go, which generation reports.
+func undeclared(declarations string) Array[string] =
+    Try(goparser.ParseFile(token.NewFileSet(), "", "package p\n" + declarations, goparser.Mode(0))) match {
+        case Success(file) => ArrayFromSlice(file.Unresolved).Map(_.Name)
+        case Failure(_) => EmptyArray[string]()
+    }
 
 // parserSuperClass is the superClass option of g's parser, from the grammar
 // or a -D option: a parser or combined grammar's, as in ANTLR (a lexer

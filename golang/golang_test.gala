@@ -1093,13 +1093,39 @@ func TestNativeFlavorParserSuperClass(t T) T {
     // Without it, the type embeds galop's base parser.
     val plainCode = parserOf(generate(action, EmptyArray[g4.OptionEntry]()))
     val plain = IsTrue(embedded, strings.Contains(plainCode, "type AParser struct {\n\t*ABaseParser\n}"))
-    // A predicate that reads no attribute is plain Go to the rule functions,
-    // where p is galop's internal parser; with a superclass it may call the
-    // superclass's methods, so the grammar is a code grammar.
-    val pred = "grammar A;\ns : {p.Ok()}? X EOF ;\nX : 'x' ;\n"
+    // A predicate that reads no attribute and no parser is plain Go to the rule
+    // functions; with a superclass any code makes the grammar a code grammar.
+    val pred = "grammar A;\ns : {ok()}? X EOF ;\nX : 'x' ;\n"
     val withBase = IsTrue(plain, strings.Contains(parserOf(generate(pred, superClass)), "type AParser struct {\n\tB\n}"))
     IsFalse(withBase, strings.Contains(parserOf(generate(pred, EmptyArray[g4.OptionEntry]())), "type AParser struct"))
 }
+
+// TestPredicatesThatUseTheParser checks whether the native flavor makes ANTLR's
+// parser type, whose methods a grammar with nothing but predicates can call: it
+// does if one names the parser, in the predicate, its fail option or the type's
+// own methods.
+func TestPredicatesThatUseTheParser(t T) T = RunCases(t, (sub, rules, want) => {
+        val code = parserOf(generate("grammar A;\n" + rules + "\nX : 'x' ;\n", EmptyArray[g4.OptionEntry]()))
+        Eq(sub, strings.Contains(code, "type AParser struct {\n\t*ABaseParser\n}"), want)
+    },
+    Case[string, bool](Name = "token stream", Input = "s : {p.GetTokenStream().LA(1) != AParserX}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "on a line of its own", Input = "s : {\n  p.ok()\n}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "method", Input = "s : {!p.ok()}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "parser as an argument", Input = "s : {ok(p)}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "context", Input = "s : {localctx != nil}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "fail option", Input = "s : {ok()}?<fail={p.why()}> X EOF ;", Expected = true),
+    Case[string, bool](Name = "token constant", Input = "s : {next() == AParserX}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "method in members", Input = "@members { func (a *AParser) ok() bool { return true } }\ns : {ok()}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "no parser", Input = "s : {ok()}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "a field named p", Input = "s : {at.p > 1}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "p in a literal", Input = "s : {mode == \"p\" || mode == `a p`}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "p in a comment", Input = "s : {ok() /* as p does */}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "p in a longer name", Input = "s : {up > 0 && p2 > 0}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "a parameter named p", Input = "s : {func(p int) bool { return p > 0 }(n)}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "a variable named p", Input = "s : {func() bool { p := n; return p > 0 }()}? X EOF ;", Expected = false),
+    Case[string, bool](Name = "the parser beside a parameter named p", Input = "s : {func(p int) bool { return p > 0 }(p.GetState())}? X EOF ;", Expected = true),
+    Case[string, bool](Name = "a fail message", Input = "s : {ok()}?<fail='p failed'> X EOF ;", Expected = false),
+)
 
 func TestANTLRFlavorRunsCode(t T) T {
     // The walk parses a grammar with code, which it runs through functions

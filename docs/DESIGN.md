@@ -1924,9 +1924,12 @@ place of the `antlr.` package (`ExprParserRuleContext` for
   rule whose name it shares with another entry point (`parseX` and `x`) is
   rejected as a clash.
 - A grammar whose only code is semantic predicates that read no attribute
-  keeps the native flavor's rule functions, which evaluate them as plain Go
-  (see [Semantic predicates](#semantic-predicates)), and gets the parser it
-  got before.
+  and no parser keeps the native flavor's rule functions, which evaluate them
+  as plain Go (see [Semantic predicates](#semantic-predicates)), and gets the
+  parser it got before. A predicate that names `p` or `localctx`
+  (`{p.GetTokenStream().LA(1) != ExprParserID}?`), or code that names ANTLR's
+  parser type (a method's receiver `*ExprParser`, a token constant), makes it a
+  grammar with code as above (`usesParser`).
 - A grammar whose only code is embedded actions that cannot see the parser
   keeps the rule functions too, and its package functions defer the
   actions (see "Deferred actions" below).
@@ -2091,9 +2094,8 @@ parser the code sees: `p.Method()` in an action or a predicate calls them.
 They read what ANTLR's API gives on galop's types (`GetTokenStream().LT(1)`,
 `GetCurrentToken`, `GetParserRuleContext`, the contexts' getters, `GetText`).
 A grammar with a superclass is a code grammar whenever it has code at all,
-predicates that read no attribute included: such a predicate is plain Go
-to the rule functions, whose `p` is galop's internal parser, and with a
-superclass it may call the superclass. A grammar without code has no
+predicates that read no attribute and no parser included: such a predicate is
+plain Go to the rule functions, and with a superclass it may call the superclass. A grammar without code has no
 `ExprParser` type, so its superclass is not used. The native flavor's
 superclass cannot override how the parser parses, since the walk is
 galop's: ANTLR's `BaseParser` methods it overrides are not called.
