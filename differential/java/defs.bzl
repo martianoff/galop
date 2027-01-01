@@ -428,7 +428,7 @@ def java_perfgate(name, baseline, parsers, workloads, flavors = [], lexers = [],
                        [":" + p + suffix for p in lexers for suffix in ["_antlr_lib", "_galop_antlr_lib"]] + libs,
     )
 
-def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
+def java_parsers(name, grammar, grammar_name, lexer = None, imports = [], javacopts = []):
     """Generates and compiles ANTLR's Java lexer and parser and galop's.
 
     <name>_antlr_lib: ANTLR 4.13.1's, in package antlrgen, on ANTLR's Java
@@ -446,6 +446,7 @@ def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
         <grammar_name>Parser.
       lexer: the lexer grammar a parser grammar's tokenVocab option names.
       imports: the grammars the grammar imports, next to it.
+      javacopts: more options of javac, for every class.
     """
     grammars = [grammar] + ([lexer] if lexer else [])
     locations = " ".join(["$(location " + g + ")" for g in grammars])
@@ -483,19 +484,20 @@ def java_parsers(name, grammar, grammar_name, lexer = None, imports = []):
     java_library(
         name = name + "_antlr_lib",
         srcs = [":" + name + "_antlr_java"],
+        javacopts = javacopts,
         deps = [_RUNTIME],
     )
     java_library(
         name = name + "_galop_lib",
         srcs = [":" + name + "_galop_java"],
-        javacopts = _GALOP_JAVACOPTS,
+        javacopts = _GALOP_JAVACOPTS + javacopts,
     )
 
 # The package ANTLR's classes with its listener and visitor, and galop's
 # antlr-flavor classes, which name ANTLR's contexts, are compiled in.
 FLAVOR_PACKAGE = "antlrflavor"
 
-def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], api = None, deps = [], package = FLAVOR_PACKAGE):
+def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], api = None, deps = [], package = FLAVOR_PACKAGE, javacopts = []):
     """Generates and compiles ANTLR's Java classes and galop's antlr flavor.
 
     <name>_flavor_antlr_lib: ANTLR 4.13.1's lexer, parser, listener and
@@ -518,6 +520,7 @@ def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], a
         superclass.
       package: the classes' package; empty for a grammar whose @header
         declares it.
+      javacopts: see java_parsers.
     """
     grammars = [grammar] + ([lexer] if lexer else [])
     locations = " ".join(["$(location " + g + ")" for g in grammars])
@@ -562,12 +565,13 @@ def java_antlr_flavor(name, grammar, grammar_name, lexer = None, imports = [], a
     java_library(
         name = name + "_flavor_antlr_lib",
         srcs = [":" + name + "_flavor_antlr_java"],
+        javacopts = javacopts,
         deps = [_RUNTIME] + deps,
     )
     java_library(
         name = name + "_flavor_galop_lib",
         srcs = [":" + name + "_flavor_galop_java"],
-        javacopts = _GALOP_JAVACOPTS,
+        javacopts = _GALOP_JAVACOPTS + javacopts,
         deps = [":" + name + "_flavor_antlr_lib", _RUNTIME] + deps,
     )
     return api

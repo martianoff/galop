@@ -1708,6 +1708,44 @@ predicate, so a predicate that fails (`rule e failed predicate:
 {p.Precpred(p.GetParserRuleContext(), 4)}?`) goes to the rule's error exit in the
 new context, which ANTLR then unrolls into the parent as it ends any rule.
 
+#### Rules that never end
+
+ANTLR accepts a rule that no input can end, because every way through it calls it
+again:
+
+```antlr
+s : a EOF ;
+a : b a ;
+b : X ;
+```
+
+A parse that stops at the first syntax error always stops in such a rule. One that
+recovers may not: at the end of the input `b` reports its error, recovers and
+returns, `a` calls itself, and so on without reading a token. ANTLR's parser
+overflows its stack. The walk keeps the rules being parsed on the heap, so it went on
+until memory ran out.
+
+The generator finds these rules (`atn.EndlessRules`): a rule can end if one of its
+alternatives calls only rules that can, and the others never do. A grammar with one
+gets a check before each call of one. It compares the call with those of its rule still open: if it is made
+from the same state at the same token, with the same error recovery mode and the
+same states in which errors were met at that token, nothing that decides how the
+walk goes on has changed, and it would go on that way forever. It is not a limit on
+the nesting, so a deep parse that still reads tokens is not cut short. The walk then
+reports one more error, also in error recovery mode, at the current token:
+
+```
+parse stopped: rule a can never end, it calls itself again without reading a token
+```
+
+and ends every open rule, so the caller gets the errors up to there and the tree
+built so far. This is a **difference** from ANTLR, which has no result there. All
+targets and flavors do it, and no other grammar's code has any of it. One case is
+left: the Python, TypeScript and Java antlr flavors' parser of a grammar with code in
+its parser rules is ANTLR's own (see [Code in parser rules](#code-in-parser-rules)),
+and overflows as ANTLR's does. `differential/endless` has the grammar, and a test for
+each target.
+
 #### Recovering into ANTLR's contexts
 
 The antlr flavor's rule methods run the same walk; only the tree differs. The

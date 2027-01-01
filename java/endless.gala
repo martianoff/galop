@@ -1,0 +1,82 @@
+package java
+
+import (
+    "strings"
+
+    "github.com/martianoff/galop/atn"
+)
+
+// The end of a parse in a rule that never ends: the recovering walk's check
+// for a grammar with one (atn.EndlessRules), as the Go target's (see
+// golang/endless_go.gala). Every other grammar's walk has none of this.
+
+val endlessVars = "      ArrayList<_OpenCall> calls = new ArrayList<>();\n"
+
+val endlessCheck = `            if (_repeats(calls, _S_RULE[target], s)) {
+              return _giveUp(_S_RULE[target]);
+            }
+`
+
+val endlessMethods = `    // _repeats says whether calling rule from state s would repeat one of
+    // calls, the calls of rules that never end not returned from: nothing that
+    // decides how the walk goes on (key) has changed since, so it would go on
+    // forever. Otherwise it adds the call, if the rule never ends.
+    boolean _repeats(ArrayList<_OpenCall> calls, int rule, int s) {
+      if (!_ENDLESS[rule]) {
+        return false;
+      }
+      while (!calls.isEmpty() && calls.get(calls.size() - 1).depth >= stack.n) {
+        calls.remove(calls.size() - 1);
+      }
+      java.util.TreeSet<Integer> states = new java.util.TreeSet<>();
+      for (int i = 0; lastIndex == pos && i < lastStates.n; i++) {
+        states.add(lastStates.a[i]);
+      }
+      String key = rule + " " + s + " " + recovering + " " + states;
+      for (int i = calls.size() - 1; i >= 0 && calls.get(i).pos == pos; i--) {
+        if (calls.get(i).key.equals(key)) {
+          return true;
+        }
+      }
+      calls.add(new _OpenCall(stack.n, pos, key));
+      return false;
+    }
+
+    // _giveUp reports that rule never ends, in error recovery mode too, and
+    // ends every rule being parsed where the walk is; it returns the root's
+    // index.
+    int _giveUp(int rule) {
+      recovering = false;
+      _reportErr(new _Report(pos, "parse stopped: rule " + RULE_NAMES.get(rule) + " can never end, it calls itself again without reading a token"));
+      int s;
+      do {
+        s = _exit();
+      } while (s >= 0);
+      return root;
+    }
+
+`
+
+val endlessTable = `
+  // _OpenCall is a call, not returned from, of a rule that never ends (see
+  // _Recovery._repeats).
+  private static final class _OpenCall {
+    final int depth;
+    final int pos;
+    final String key;
+
+    _OpenCall(int depth, int pos, String key) {
+      this.depth = depth;
+      this.pos = pos;
+      this.key = key;
+    }
+  }
+`
+
+// recovery is recoveryTemplate for e's grammar, a code grammar's with code.
+func (e penv) recovery(code bool) string {
+    val endless = atn.EndlessRules(e.rules)
+    val (vars, check, methods, table) = if (endless.IsEmpty()) ("", "", "", "") else (endlessVars, endlessCheck, endlessMethods,
+        endlessTable + s"\n  // _ENDLESS is, by rule, whether no input ends it.\n  private static final boolean[] _ENDLESS = {${e.rules.Map((r) => s"${endless.Contains(r.Index)}").MkString(", ")}};\n")
+    variant(strings.NewReplacer("@ENDLESSVARS@\n", vars, "@ENDLESSCHECK@\n", check, "@ENDLESSMETHODS@\n", methods).Replace(recoveryTemplate), code) + table
+}

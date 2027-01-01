@@ -1,0 +1,44 @@
+package corpustest
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+    m "martianoff/gala/collection_mutable"
+    . "martianoff/gala/test"
+
+    "github.com/martianoff/galop/targets"
+    "github.com/martianoff/galop/tool"
+)
+
+// generated is the code of grammar G, src, in language and flavor ("" for none).
+func generated(src string, language string, flavor string) string {
+    val written = m.EmptyArray[string]()
+    val files = OneFile("G.g4", src)
+    val keeping = tool.Files(
+        Read = files.Read,
+        Write = (_, content) => {
+            written.Append(content)
+            Success[Void](Void())
+        },
+        Kind = files.Kind,
+    )
+    val args = ArrayOf("-Dlanguage=" + language).AppendAll(if (flavor == "") EmptyArray[string]() else ArrayOf("-Dflavor=" + flavor)).AppendAll(ArrayOf("-o", "out", "G.g4"))
+    tool.Run(args, tool.Toolkit(Targets = targets.All("9.9.9"), Files = keeping, Version = "9.9.9"))
+    ArrayTabulate(written.Size(), (i) => written.Get(i)).MkString("\n")
+}
+
+// TestOnlyEndlessRulesAreChecked checks that the recovering walk looks for a
+// rule that never ends only in a grammar with one, and that nothing of the
+// check's places in the templates is left in the code.
+func TestOnlyEndlessRulesAreChecked(t T) T =
+    ArrayOf(("Go", "native"), ("Go", "antlr"), ("Python3", "native"), ("Python3", "antlr"), ("TypeScript", "native"), ("TypeScript", "antlr"),
+        ("Java", "native"), ("Java", "antlr"), ("Rust", "")).FoldLeft(t, (acc, lf) => {
+        val (language, flavor) = lf
+        val tokens = "X : 'x' ;\nY : 'y' ;\n"
+        val ending = generated("grammar G;\ns : a EOF ;\na : X a | Y ;\n" + tokens, language, flavor)
+        val endless = generated("grammar G;\ns : a EOF ;\na : b a ;\nb : X ;\n" + tokens, language, flavor)
+        val t1 = EqMsg(acc, ending != "" && !strings.Contains(strings.ToLower(ending), "endless"), true, s"$language $flavor, every rule ends")
+        val t2 = EqMsg(t1, strings.Contains(endless, "can never end"), true, s"$language $flavor, a never ends")
+        EqMsg(t2, strings.Contains(endless, "@ENDLESS"), false, s"$language $flavor, filled")
+    })

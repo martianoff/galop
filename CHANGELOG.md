@@ -74,6 +74,15 @@ lists every merged pull request.
   lineCondition`, which ANTLR accepts: both became `LineConditionNode`. The names
   of such an alternative end with an underscore now: `LineConditionNode_`,
   `LineCondition::LineCondition_` and `visit_line_condition_`.
+- **Fixed:** a parse that recovers from syntax errors now ends in a grammar with a
+  rule no input can end, such as `a : b a ; b : X ;`. It could call the rule forever,
+  in every target and flavor, until memory ran out. ANTLR accepts such a rule, and
+  its parser overflows its stack there. galop's reports the errors up to that point
+  and one that names the rule, `parse stopped: rule a can never end, it calls itself
+  again without reading a token`, and returns the tree built so far. In Rust that
+  error has a kind of its own, `ParseErrorKind::EndlessRule`. No other grammar's
+  code changes. With code in the parser rules, the antlr flavor of Python, TypeScript
+  and Java is ANTLR's own parser, and still overflows.
 
 ## 1.0.3
 
