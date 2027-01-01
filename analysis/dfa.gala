@@ -21,7 +21,8 @@ import (
 //
 // A state other than the start is final, as in ANTLR's execATN in SLL mode,
 // when one alternative is left: it predicts it. EOF keeps only the
-// configurations at the end of a start rule. Nothing reached is a syntax error.
+// configurations that can end a start rule reading nothing but EOF. Nothing
+// reached is a syntax error.
 //
 // The automaton is kept only if it settles every input by itself, so the
 // decision needs no runtime prediction. Construction gives up, and the
@@ -295,18 +296,17 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
     if next.Exists((c) => b.d.stacks.depths.Get(c.Stack) > dfaStackLimit) {
         return b.giveUp("stack bound")
     }
+    if cls.Tokens.Contains(atn.TokenEOF) {
+        return b.d.altsEnding(next) match {
+            case None() => b.giveUp("runaway call stack")
+            case Some(Array()) => None()
+            case Some(Array(alt)) => Some(b.final(alt))
+            case _ => b.giveUp("conflict at EOF")
+        }
+    }
     val r = b.d.closure(next, 0)
     if r.Overflow {
         return b.giveUp("runaway call stack")
-    }
-    if cls.Tokens.Contains(atn.TokenEOF) {
-        // After EOF only the configurations at the end of a start rule remain.
-        val ended = altsOf(r.Moves.Filter((mv) => sourceOf(mv).State == endOfInput))
-        return ended match {
-            case Array() => None()
-            case Array(alt) => Some(b.final(alt))
-            case _ => b.giveUp("conflict at EOF")
-        }
     }
     val f = b.d.frontier(r.Moves)
     // A final verdict goes to the shared final state; the start state is
@@ -318,6 +318,34 @@ func (b automatonBuilder) target(cls tokenClass) Option[int] {
             if (b.known(f).IsEmpty() && b.edges.Size() >= dfaStateLimit) b.giveUp("state budget")
             else Some(b.state(f))
     }
+}
+
+// altsEnding lists the alternatives of from, reached on EOF, that can end a
+// start rule, or is None where it gives up. A start rule may be a rule
+// that ends with EOF and a caller that reads EOF after it: past the first EOF,
+// ANTLR's closure takes transitions on EOF as epsilon (treatEofAsEpsilon). A
+// rule that calls itself after an EOF has no last one, hence the limits.
+func (d decider) altsEnding(from Ptr[m.Array[config]]) Option[Array[int]] {
+    val alts = m.EmptyArray[int]()
+    val seen = m.EmptyHashSet[int64]()
+    var next = from
+    for next.NonEmpty() {
+        val r = d.closure(next, 0)
+        if r.Overflow || d.overBudget() || next.Exists((c) => d.stacks.depths.Get(c.Stack) > dfaStackLimit) {
+            return None()
+        }
+        // The next closure overwrites r's moves.
+        val more = m.EmptyArray[config]()
+        r.Moves.ForEach((mv) => {
+            if sourceOf(mv).State == endOfInput {
+                alts.Append(mv.Next.Alt)
+            } else if mv.Symbols.Contains(atn.TokenEOF) && seen.Add(mv.Next.key()) {
+                more.Append(mv.Next)
+            }
+        })
+        next = more
+    }
+    Some(sortedAlts(alts))
 }
 
 // seed is how a decision starts: the moves of transitions that consume at
