@@ -43,6 +43,26 @@ func (is upperInput) LA(offset int) int {
 	return int(unicode.ToUpper(rune(in)))
 }
 
+// inTurn gives LA(1) only once the characters before it are consumed, as ANTLR's
+// lexer reads them: one call of LA(1) and one of Consume each. A predicate may look
+// further ahead.
+type inTurn struct {
+	*antlr.InputStream
+	consumed int
+}
+
+func (is *inTurn) LA(offset int) int {
+	if offset == 1 && is.Index() > is.consumed {
+		return antlr.TokenEOF
+	}
+	return is.InputStream.LA(offset)
+}
+
+func (is *inTurn) Consume() {
+	is.InputStream.Consume()
+	is.consumed = max(is.consumed, is.Index())
+}
+
 // ownText embeds the runtime's own stream type and overrides the text its
 // tokens get.
 type ownText struct{ *antlr.InputStream }
@@ -73,6 +93,9 @@ var All = []Stream{
 		return &CaseChangingStream{antlr.NewInputStream(src), false}
 	}},
 	{"embedded, own LA", func(src string) antlr.CharStream { return upperInput{antlr.NewInputStream(src)} }},
+	{"embedded, own LA and Consume", func(src string) antlr.CharStream {
+		return &inTurn{InputStream: antlr.NewInputStream(src)}
+	}},
 	{"embedded, own text", func(src string) antlr.CharStream { return ownText{antlr.NewInputStream(src)} }},
 	{"embedded, own LA and text", func(src string) antlr.CharStream {
 		return upperOwnText{upperInput{antlr.NewInputStream(src)}}
