@@ -529,17 +529,17 @@ the others, so `-times=false` measures it too, and the baseline's rules give it 
 
 | Where | What | Judged |
 |---|---|---|
-| every PR and push: job `performance gate` | `perfgate` with the defaults above (about 2 minutes once built) | against `baseline.json`; enforcing (`PERF_ENFORCE: "true"` in `ci.yml`): a regression or a missing number fails the job |
+| every PR: job `performance gate (pull request)`; pushes to main: job `performance gate (main)` | `perfgate` with the defaults above (9 to 12 minutes once built) | against `baseline.json`; enforcing (`PERF_ENFORCE: "true"` in `ci.yml`): a regression, a missing number or an unfinished run fails the job |
 | pushes to main, `workflow_dispatch`, and PRs that change more than Markdown: jobs `fuzz (…)` | the large fuzz runs, one runner each: corpus mutants, held-out mutants, corpus recovery, held-out recovery, generated sets 1–4 | parity with ANTLR |
 | pushes to main and `workflow_dispatch`: job `performance sweep` | `perfgate -every=1 -mutants=300 -runs=7 -passes=7` | not judged: a wider report |
 
-A cold cache never turns a pull request red. The gate's build and measurement run
-under a time budget (25 minutes), and when they run past it the job
-skips the gate with a warning and passes. The gate starts from the caches of
-the `bazel test` shards, which build its binaries, so a skip means the run's
-change itself rebuilt them (a change to the generator, for example). On pushes to
-main the gates wait for the shards and start from the caches they saved in the
-same run, and a skipped gate fails the job.
+The gate's build and measurement run under a time budget (50 minutes), and when
+they run past it the gate fails as not measured: a run without numbers is never
+green. The gate starts from the caches of the `bazel test` shards, which build its
+binaries; the budget leaves room for a change that rebuilds them all (a change to
+the generator, for example). On pushes to main the gates wait for the shards and
+start from the caches they saved in the same run. The other targets' gates, below,
+run after this one in the same job, also when it failed.
 
 The gate writes its tables to the job summary and its numbers to the `perf` artifact
 (`perf.json`).
@@ -686,8 +686,8 @@ with the code and the [rules](#the-baselines-rules) the Go gate uses.
   shows there. An input with a ratio worse than its baseline is timed again, and
   each of its ratios is judged on the better of the two, as in the Go gate.
 
-CI runs it in the `performance gate` job after the Go gate, enforcing, under its own
-time budget (15 minutes): a cold cache skips it with a notice. Its numbers are in the
+CI runs it in the performance gate's job after the Go gate, enforcing, under its own
+time budget (15 minutes), past which it fails as not measured. Its numbers are in the
 `perf` artifact (`perf-python.json`).
 
 ```sh
@@ -781,8 +781,8 @@ with the [rules](#the-baselines-rules) the other gates use.
   `full-context-states` and `full-context-contexts`: what the prediction caches
   hold after that pass, the same numbers as the Java parser's.
 
-CI runs it in the `performance gate` job after the Python gate, enforcing, under
-its own time budget (10 minutes): a cold cache skips it with a notice. Its numbers
+CI runs it in the performance gate's job after the Python gate, enforcing, under
+its own time budget (10 minutes), past which it fails as not measured. Its numbers
 are in the `perf` artifact (`perf-typescript.json`).
 
 ```sh
@@ -887,8 +887,8 @@ with the [rules](#the-baselines-rules) the other gates use.
   how often the full-context automata were emptied, and how often all of them
   reached their bound and started over.
 
-CI runs it in the `performance gate` job after the TypeScript gate, enforcing,
-under its own time budget (10 minutes): a cold cache skips it with a notice. Its
+CI runs it in the performance gate's job after the TypeScript gate, enforcing,
+under its own time budget (10 minutes), past which it fails as not measured. Its
 numbers are in the `perf` artifact (`perf-java.json`).
 
 ```sh
@@ -948,8 +948,8 @@ with the [rules](#the-baselines-rules) the other gates use.
   allocator. Rust frees memory when it is dropped, so the count is the same on
   every machine and run.
 
-CI runs it in the `performance gate` job after the Java gate, enforcing, under
-its own time budget (10 minutes): a cold cache skips it with a notice. Its
+CI runs it in the performance gate's job after the Java gate, enforcing, under
+its own time budget (10 minutes), past which it fails as not measured. Its
 numbers are in the `perf` artifact (`perf-rust.json`).
 
 ```sh
