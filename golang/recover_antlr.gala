@@ -60,6 +60,43 @@ type PFXRecovery struct {
 	errors int
 }
 
+// PFXKept is the state an error strategy was left in, in error recovery mode,
+// when the parser got another.
+type PFXKept struct {
+	strategy   antlr.ErrorStrategy
+	lastIndex  int
+	lastStates []int32
+}
+
+// PFXMaxKept is for how many strategies a parser keeps that state at most: a
+// program that sets a new one for each call would have it grow without end. The
+// one left longest ago goes first.
+const PFXMaxKept = 16
+
+// useStrategy makes recovering, lastIndex and lastStates those of the parser's
+// error strategy, if it has got another since they were set: ANTLR's
+// DefaultErrorStrategy keeps them itself.
+func (p *PARSER) useStrategy() {
+	s := p.GetErrorHandler()
+	if s == nil || !reflect.TypeOf(s).Comparable() || s == p.strategy {
+		return
+	}
+	if p.recovering {
+		if len(p.kept) == PFXMaxKept {
+			p.kept = slices.Delete(p.kept, 0, 1)
+		}
+		p.kept = append(p.kept, PFXKept{p.strategy, p.lastIndex, p.lastStates})
+	}
+	p.strategy, p.recovering = s, false
+	for i, k := range p.kept {
+		if k.strategy == s {
+			p.recovering, p.lastIndex, p.lastStates = true, k.lastIndex, k.lastStates
+			p.kept = slices.Delete(p.kept, i, i+1)
+			return
+		}
+	}
+}
+
 // recoverParse parses from the first token as rule (its index) with ANTLR's
 // error recovery; see antlrRecoverySource. It predicts over the tokens
 // alone, as antlrError's replay does, in LL mode with ll and otherwise in
@@ -494,6 +531,7 @@ func (p *PARSER) GetNumberOfSyntaxErrors() int { return p.syntaxErrors }
 // as ANTLR's does; the next rule's method called reads it.
 func (p *PARSER) SetTokenStream(input antlr.TokenStream) {
 	p.ANTLRP.SetTokenStream(input)
+	p.useStrategy()
 	p.syntaxErrors, p.failed, p.recovering = 0, false, false
 }
 `),
@@ -501,6 +539,7 @@ func (p *PARSER) SetTokenStream(input antlr.TokenStream) {
 // SetInputStream is SetTokenStream, as in ANTLR.
 func (p *PARSER) SetInputStream(input antlr.TokenStream) {
 	p.ANTLRP.SetInputStream(input)
+	p.useStrategy()
 	p.syntaxErrors, p.failed, p.recovering = 0, false, false
 }
 `),

@@ -658,6 +658,27 @@ def _antlr_state(s):
     return _ANTLR_STATE[s] if s >= 0 else -1
 
 
+# The error strategy. ANTLR's DefaultErrorStrategy keeps its errorRecoveryMode,
+# lastErrorIndex and lastErrorStates from one call of a rule method to the next,
+# until a token matches or the parser is reset (which a new token stream does
+# too): a second call reports no error before that, and skips a token the first
+# one stopped at. The parser never calls the strategy, but goes on from its state
+# and leaves it as ANTLR's parser does, so a reset, or another strategy, counts as
+# it does in ANTLR. A strategy that is no DefaultErrorStrategy has no such state.
+
+
+def _strategy_of(parser):
+    """parser's error strategy, if it keeps the state above, or None."""
+    strategy = parser._errHandler
+    return strategy if isinstance(strategy, _DefaultStrategy) else None
+
+
+def _end_error_condition(strategy):
+    """A token matched, which ends error recovery."""
+    strategy.errorRecoveryMode = False
+    strategy.lastErrorIndex, strategy.lastErrorStates = -1, None
+
+
 class _Walk(_Recovery):
     """The recovering walk, recording what it does in ANTLR's state numbers:
     each node a rule call made, with its context's invoking state (calls);
@@ -666,7 +687,7 @@ class _Walk(_Recovery):
     sync at a loop back reports (sync_errs, by index), after which ANTLR's
     sync changes the ATN's cached next tokens (see _Build.report)."""
 
-    __slots__ = ("calls", "err_states", "exc_states", "sync_errs")
+    __slots__ = ("calls", "err_states", "exc_states", "sync_errs", "resumed")
 
     def __init__(self, ts):
         _Recovery.__init__(self, ts)
@@ -674,6 +695,24 @@ class _Walk(_Recovery):
         self.err_states = []
         self.exc_states = []
         self.sync_errs = set()
+        # resumed are the states errors were met in at the first token in
+        # earlier rule calls, in ANTLR's numbers.
+        self.resumed = ()
+
+    def _resume(self, strategy):
+        """Goes on from the state an earlier rule call left strategy in."""
+        self.recovering = strategy.errorRecoveryMode
+        if strategy.lastErrorStates and strategy.lastErrorIndex == self.ts.antlr[0].tokenIndex:
+            self.last_index, self.resumed = 0, strategy.lastErrorStates
+
+    def _leave(self, strategy):
+        """Leaves strategy in the state ANTLR's parse leaves it in."""
+        strategy.errorRecoveryMode = self.recovering
+        strategy.lastErrorIndex, strategy.lastErrorStates = -1, None
+        if self.last_index >= 0:
+            strategy.lastErrorIndex = self.ts.antlr[self.last_index].tokenIndex
+            states = list(self.resumed) if self.last_index == 0 else []
+            strategy.lastErrorStates = states + [_antlr_state(s) for s in self.last_states]
 
     def _sync(self, s, block_start):
         n = len(self.errs)
@@ -693,6 +732,12 @@ class _Walk(_Recovery):
             self.err_states.append(_antlr_state(self.state))
 
     def _error_exit(self, err):
+        if self.resumed:
+            if self.last_index != 0:
+                self.resumed = ()
+            elif self.pos == 0 and _antlr_state(self.state) in self.resumed:
+                # An earlier rule call met an error here: this one skips the token.
+                self.last_states.append(self.state)
         self.exc_states.append(_antlr_state(self.state))
         _Recovery._error_exit(self, err)
 
@@ -795,7 +840,11 @@ def _bail(parser, ts, rule):
     else:
         e = _InputMismatch(parser)
         e.offendingToken = tok
-    if reported:
+    strategy = parser._errHandler
+    if r.pos:
+        _end_error_condition(strategy)
+    if reported and not strategy.errorRecoveryMode:
+        strategy.errorRecoveryMode = True
         parser.notifyErrorListeners(err.msg, tok, e)
     # The rules end as the exception leaves them: exitRule sets the state to
     # the context's invoking state, a left-recursive rule's unrolling does not.
@@ -849,6 +898,16 @@ def _galop_parse(parser, rule, first=False):
     read = -1
     if valid:
         tree, root, calls = np._tree(), np.root, np.calls
+        # A token matched ends what an error in an earlier rule call left in
+        # the error strategy; there is seldom any, so look without a call.
+        strategy = parser._errHandler
+        try:
+            left = strategy.errorRecoveryMode or strategy.lastErrorStates
+        except AttributeError:
+            left = False
+        # A parse that read no token may have matched EOF.
+        if left and _strategy_of(parser) and (np.pos or any(k < 0 for kids in tree.kids for k in kids)):
+            _end_error_condition(strategy)
         if ts.types[np.pos] != EOF:
             read = _read_to(ts, rule)
     else:
@@ -856,7 +915,12 @@ def _galop_parse(parser, rule, first=False):
         # finds where ANTLR reads the token after each.
         r = _Walk(ts)
         r._recall(fulls)
+        strategy = _strategy_of(parser)
+        if strategy is not None:
+            r._resume(strategy)
         root = r.recover(rule)
+        if strategy is not None:
+            r._leave(strategy)
         tree = r.tree()
         read = r.read()
         calls, exc_states = r.calls, r.exc_states

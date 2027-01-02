@@ -818,6 +818,9 @@ val antlrRuntimeTemplate = `
     int at;
     Token before;
 
+    // earlier is the context a sync noted in an earlier rule call.
+    ParserRuleContext earlier;
+
     _Build(@CLASS@ parser, int[] starts, Tree tree, List<_Event> events, int[] calls, int[] excStates, int[] excNotes,
         BitSet inline) {
       p = parser;
@@ -909,7 +912,7 @@ val antlrRuntimeTemplate = `
       if (kind == NO_VIABLE_ALT) {
         return new NoViableAltException(p, p.getInputStream(), start >= 0 ? token(start) : tok, tok, null, p.getContext());
       }
-      ParserRuleContext noted = notedNode >= 0 ? contexts[notedNode] : null;
+      ParserRuleContext noted = notedNode >= 0 ? contexts[notedNode] : notedNode == -2 ? earlier : null;
       return _exceptionAt(p, kind, tok, msg, notedState, noted);
     }
 
@@ -1182,6 +1185,79 @@ val antlrRuntimeTemplate = `
     return s >= 0 ? _ANTLR_STATE[s] : -1;
   }
 
+  // _Kept is what ANTLR's DefaultErrorStrategy keeps from one call of a rule
+  // method to the next: its errorRecoveryMode, lastErrorIndex and
+  // lastErrorStates, until a token matches or the parser is reset (which a new
+  // token stream does too). A second call reports no error before that, and skips
+  // a token the first one stopped at. It also keeps the state and context a sync
+  // noted (nextTokensState, nextTokensContext), which a reset leaves: nextState and
+  // nextStack are those in galop's numbers. The fields are protected, so the parser
+  // keeps them itself, for each error strategy it has had. It must not refer to
+  // its strategy, which _keptOthers forgets when the program does. A parse without
+  // errors does not say what its syncs noted (see DESIGN.md).
+  private static final class _Kept {
+    boolean recovering;
+    int lastIndex = -1;
+    // lastStates is null where lastIndex is -1.
+    BitSet lastStates;
+    int nextState = -1;
+    int[] nextStack;
+    ParserRuleContext nextContext;
+
+    void endErrorCondition() {
+      recovering = false;
+      lastIndex = -1;
+      lastStates = null;
+    }
+
+    // fresh says whether this is what a new strategy keeps.
+    boolean fresh() {
+      return !recovering && lastIndex < 0 && nextStack == null && nextContext == null;
+    }
+  }
+
+  // _keptOf is what p's error strategy keeps, or null for nothing.
+  private static _Kept _keptOf(@CLASS@ p) {
+    ANTLRErrorStrategy strategy = p.getErrorHandler();
+    if (strategy == p._keptFor) {
+      return p._kept;
+    }
+    return p._keptOthers == null ? null : p._keptOthers.get(strategy);
+  }
+
+  // _keep is _keptOf, which it starts where there is nothing. The strategy
+  // becomes the one _kept is for.
+  private static _Kept _keep(@CLASS@ p) {
+    ANTLRErrorStrategy strategy = p.getErrorHandler();
+    if (p._kept != null && strategy == p._keptFor) {
+      return p._kept;
+    }
+    _Kept k = null;
+    if (p._keptOthers != null) {
+      k = p._keptOthers.remove(strategy);
+    }
+    if (p._kept != null && !p._kept.fresh()) {
+      if (p._keptOthers == null) {
+        p._keptOthers = new WeakHashMap<>();
+      }
+      p._keptOthers.put(p._keptFor, p._kept);
+    }
+    p._keptFor = strategy;
+    p._kept = k != null ? k : new _Kept();
+    return p._kept;
+  }
+
+  // _matches says whether tree has a token: whether a parse that read none
+  // matched EOF.
+  private static boolean _matches(Tree tree) {
+    for (int k : tree.kidList) {
+      if (k < 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // _Walk is the recovering walk, recording what it does in ANTLR's state
   // numbers: each node a rule call made, with its context's invoking state
   // (nodeCalls); the parser's state at each error it reports (errStates) and at
@@ -1193,13 +1269,17 @@ val antlrRuntimeTemplate = `
   // noted state, in ANTLR's numbers, and the serial of the context noted
   // (-1, -1 for none).
   private static class _Walk extends _Recovery {
+    // resumed are the states errors were met in at the first token in earlier
+    // rule calls, in ANTLR's numbers, or null.
+    BitSet resumed;
     final _Ints nodeCalls = new _Ints(64);
     final _Ints errStates = new _Ints(4);
     final _Ints excStates = new _Ints(4);
     final _Ints errNotes = new _Ints(8);
     final _Ints excNotes = new _Ints(8);
     final BitSet inline = new BitSet();
-    // notedSerial is the serial of the frame a sync noted nextState in;
+    // notedSerial is the serial of the frame a sync noted nextState in, or -2
+    // for one of an earlier rule call;
     // pending the noted state and serial of a mismatch recoverInline threw.
     int notedSerial = -1;
     int[] pending;
@@ -1208,9 +1288,41 @@ val antlrRuntimeTemplate = `
       super(ts);
     }
 
-    // nodeOf is the node of the frame of serial, or -1.
+    // _resume goes on from the state an earlier rule call left k in.
+    void _resume(_Kept k) {
+      recovering = k.recovering;
+      if (k.lastStates != null && k.lastIndex == ts.antlr[0].getTokenIndex()) {
+        lastIndex = 0;
+        resumed = k.lastStates;
+      }
+      nextState = k.nextState;
+      nextStack = k.nextStack;
+      notedSerial = nextStack == null ? -1 : -2;
+    }
+
+    // _leave leaves k in the state ANTLR's parse leaves its strategy in.
+    void _leave(_Kept k) {
+      k.recovering = recovering;
+      k.lastIndex = lastIndex >= 0 ? ts.antlr[lastIndex].getTokenIndex() : -1;
+      k.lastStates = null;
+      if (lastIndex >= 0) {
+        BitSet states = new BitSet();
+        if (lastIndex == 0 && resumed != null) {
+          states.or(resumed);
+        }
+        for (int i = 0; i < lastStates.n; i++) {
+          states.set(_antlrState(lastStates.a[i]));
+        }
+        k.lastStates = states;
+      }
+      k.nextState = nextState;
+      k.nextStack = nextStack;
+    }
+
+    // nodeOf is the node of the frame of serial, -1 for none and -2 for a
+    // context of an earlier rule call.
     int nodeOf(int serial) {
-      return serial >= 0 ? nodeOf.a[serial] : -1;
+      return serial >= 0 ? nodeOf.a[serial] : serial;
     }
 
     @Override
@@ -1263,6 +1375,14 @@ val antlrRuntimeTemplate = `
 
     @Override
     void _errorExit(_Report err) {
+      if (resumed != null) {
+        if (lastIndex != 0) {
+          resumed = null;
+        } else if (pos == 0 && resumed.get(_antlrState(state))) {
+          // An earlier rule call met an error here: this one skips the token.
+          lastStates.add(state);
+        }
+      }
       excStates.add(_antlrState(state));
       excNotes.add(pending != null ? pending[0] : -1);
       excNotes.add(pending != null ? pending[1] : -1);
@@ -1336,6 +1456,10 @@ val antlrRuntimeTemplate = `
     } catch (_Report e) {
       err = e;
     }
+    _Kept kept = _keep(parser);
+    if (r.pos > 0) {
+      kept.endErrorCondition();
+    }
     int kind = _exceptionKind(err.msg);
     int read = Math.min(Math.max(r.pos, r.peek), ts.types.length - 1);
     for (int i = 0; i < ts.errors.size(); i++) {
@@ -1380,7 +1504,10 @@ val antlrRuntimeTemplate = `
         } else {
           e = _exceptionAt(parser, FAILED_PREDICATE, tok, err.msg, -1, null);
         }
-        parser.notifyErrorListeners(tok, err.msg, e);
+        if (!kept.recovering) {
+          kept.recovering = true;
+          parser.notifyErrorListeners(tok, err.msg, e);
+        }
         parser.getErrorHandler().recover(parser, e);
       }
     } catch (RuntimeException x) {
@@ -1434,6 +1561,10 @@ val antlrRuntimeTemplate = `
     if (np != null && np.fuse != null) {
       ParserRuleContext ctx = np.fuse.root(np.root, parser.getContext(), parser.getState());
       parser.matchedEOF = np.fuse.matchedEOF;
+      _Kept kept = _keptOf(parser);
+      if (kept != null && (np.pos > 0 || np.fuse.matchedEOF)) {
+        kept.endErrorCondition();
+      }
       // The generated code's last state, after a left-recursive rule: the
       // loop's, at its last decision (its entry, or its loop back after an
       // iteration).
@@ -1448,6 +1579,9 @@ val antlrRuntimeTemplate = `
       }
       return ctx;
     }
+    _Kept kept = _keptOf(parser);
+    // noted is the node of the context noted now, -2 for the one kept.
+    int noted = -2;
     int[] starts = _RULE_STARTS;
     List<_Event> events = new ArrayList<>();
     Tree tree;
@@ -1462,6 +1596,9 @@ val antlrRuntimeTemplate = `
       tree = np._tree();
       root = np.root;
       calls = np.calls.toArray();
+      if (kept != null && (np.pos > 0 || _matches(tree))) {
+        kept.endErrorCondition();
+      }
       if (ts.types[np.pos] != EOF) {
         read = _readTo(ts, rule);
       }
@@ -1476,7 +1613,13 @@ val antlrRuntimeTemplate = `
       if (r == null) {
         r = new _Walk(ts);
         r._recall(stop);
+        kept = _keep(parser);
+        r._resume(kept);
         r.recover(rule);
+        r._leave(kept);
+        noted = r.nodeOf(r.nextStack == null ? -1 : r.notedSerial);
+      } else if (kept != null && r.pos > 0) {
+        kept.endErrorCondition();
       }
       root = r.root;
       tree = r.tree();
@@ -1524,9 +1667,13 @@ val antlrRuntimeTemplate = `
       b.direct = true;
       b.before = parser.getInputStream().LT(-1);
     }
+    b.earlier = kept == null ? null : kept.nextContext;
     b.flush(-1, 0, 0);
     ParserRuleContext ctx = b.build(root);
     b.finish();
+    if (noted != -2) {
+      kept.nextContext = noted >= 0 ? b.contexts[noted] : null;
+    }
     if (read >= 0) {
       _lexLater(parser, ts, read);
     }

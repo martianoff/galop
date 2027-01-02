@@ -767,11 +767,39 @@ function _antlrState(s: number): number {
   return s >= 0 ? _ANTLR_STATE[s] : -1;
 }
 
+// _Strategy is the state ANTLR's DefaultErrorStrategy keeps from one call of a
+// rule method to the next, until a token matches or the parser is reset (which a
+// new token stream does too): a second call reports no error before that, and
+// skips a token the first one stopped at. The parser never calls the strategy, but
+// goes on from its state and leaves it as ANTLR's parser does, so a reset, or
+// another strategy, counts as it does in ANTLR.
+interface _Strategy {
+  errorRecoveryMode: boolean;
+  lastErrorIndex: number;
+  lastErrorStates: number[] | null;
+}
+
+// _strategyOf is parser's error strategy, or null for one that is no
+// DefaultErrorStrategy, which has no such state.
+function _strategyOf(parser: _Any): _Strategy | null {
+  return parser._errHandler instanceof DefaultErrorStrategy ? (parser._errHandler as unknown as _Strategy) : null;
+}
+
+// _endErrorCondition ends error recovery: a token matched.
+function _endErrorCondition(strategy: _Strategy): void {
+  strategy.errorRecoveryMode = false;
+  strategy.lastErrorIndex = -1;
+  strategy.lastErrorStates = null;
+}
+
 // _Walk is the recovering walk, recording what it does in ANTLR's state
 // numbers: each node a rule call made, with its context's invoking state
 // (calls); the parser's state at each error it reports (errStates) and at
 // each error that ends a rule (excStates, as Tree.exceptions).
 class _Walk extends _Recovery {
+  // resumed are the states errors were met in at the first token in earlier
+  // rule calls, in ANTLR's numbers.
+  resumed: readonly number[] = [];
   calls: number[] = [];
   errStates: number[] = [];
   excStates: number[] = [];
@@ -790,7 +818,34 @@ class _Walk extends _Recovery {
     }
   }
 
+  // _resume goes on from the state an earlier rule call left strategy in.
+  _resume(strategy: _Strategy): void {
+    this.recovering = strategy.errorRecoveryMode;
+    if (strategy.lastErrorStates !== null && strategy.lastErrorIndex === this.ts.antlr[0].tokenIndex) {
+      this.lastIndex = 0;
+      this.resumed = strategy.lastErrorStates;
+    }
+  }
+
+  // _leave leaves strategy in the state ANTLR's parse leaves it in.
+  _leave(strategy: _Strategy): void {
+    _endErrorCondition(strategy);
+    strategy.errorRecoveryMode = this.recovering;
+    if (this.lastIndex >= 0) {
+      strategy.lastErrorIndex = this.ts.antlr[this.lastIndex].tokenIndex;
+      strategy.lastErrorStates = [...(this.lastIndex === 0 ? this.resumed : []), ...this.lastStates.map(_antlrState)];
+    }
+  }
+
   _errorExit(err: _Report): void {
+    if (this.resumed.length > 0) {
+      if (this.lastIndex !== 0) {
+        this.resumed = [];
+      } else if (this.pos === 0 && this.resumed.includes(_antlrState(this.state))) {
+        // An earlier rule call met an error here: this one skips the token.
+        this.lastStates.push(this.state);
+      }
+    }
     this.excStates.push(_antlrState(this.state));
     super._errorExit(err);
   }
@@ -884,6 +939,10 @@ function _bail(parser: _Any, ts: Tokens, rule: number): unknown {
   parser._input.seek(ts.antlr[kind === NO_VIABLE_ALT && err.start >= 0 ? err.start : err.at].tokenIndex);
   let cancel: unknown = null;
   try {
+    const strategy = parser._errHandler as unknown as _Strategy;
+    if (r.pos > 0) {
+      _endErrorCondition(strategy);
+    }
     if (kind === INPUT_MISMATCH) {
       // The failed match: the strategy's recoverInline makes the exception.
       parser._errHandler.recoverInline(parser);
@@ -895,7 +954,10 @@ function _bail(parser: _Any, ts: Tokens, rule: number): unknown {
         e = parser.createFailedPredicateException(err.msg.slice(err.msg.indexOf("{") + 1, err.msg.lastIndexOf("}?")));
         e.offendingToken = tok;
       }
-      parser.notifyErrorListeners(err.msg, tok, e);
+      if (!strategy.errorRecoveryMode) {
+        strategy.errorRecoveryMode = true;
+        parser.notifyErrorListeners(err.msg, tok, e);
+      }
       parser._errHandler.recover(parser, e);
     }
   } catch (x) {
@@ -1029,8 +1091,13 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
   let excStates: readonly number[] = [];
   // read is how far ANTLR's parse reads, where it stops before EOF.
   let read = -1;
+  const strategy = _strategyOf(parser);
   if (np !== null && ts.errors.length === 0) {
     tree = np._tree();
+    // A parse that read no token may have matched EOF.
+    if (strategy !== null && (np.pos > 0 || tree.kidList.some((k) => k < 0))) {
+      _endErrorCondition(strategy);
+    }
     root = np.root;
     calls = np.calls;
     if (ts.types[np.pos] !== EOF) {
@@ -1041,7 +1108,13 @@ function _galopParse(parser: _Any, rule: number, first: boolean = false): Parser
     // where ANTLR reads the token after each.
     const r = new _Walk(ts);
     r._recall(stop);
+    if (strategy !== null) {
+      r._resume(strategy);
+    }
     root = r.recover(rule);
+    if (strategy !== null) {
+      r._leave(strategy);
+    }
     tree = r.tree();
     read = r.read();
     calls = r.calls;
