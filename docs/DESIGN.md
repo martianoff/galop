@@ -781,6 +781,16 @@ megabytes of switches that read those tokens become one call. On that grammar
 the antlr flavor's parser goes from 38.1 MB to 9.6 MB, the native flavor's
 from 34.4 MB to 12.5 MB.
 
+The other targets write the tree the analysis simplifies for them
+(`DecisionPlan.WithoutIdleTests`): without the tests past the first token
+after which the decision goes to runtime prediction whatever the token is, and
+with one case for the first tokens that lead there. The Go generator keeps
+the whole tree, as the alternatives a test leaves open are those its native
+parser guesses among. In PostgreSQL's TypeScript parser 669 tests of a token
+past the first are left of 5,904. The parsers so read no token ahead that
+runtime prediction would not, which matters to a grammar with code: reading a
+token reports the lexer's errors before it.
+
 A case lists at most 8 tokens. A longer one, such as the 155 keywords that sq's
 SQLite grammar lets be names, tests the token against a bitset instead,
 after the switch of the short cases (`PFXInLook`): the bitsets of all

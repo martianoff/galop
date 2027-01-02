@@ -1219,6 +1219,43 @@ func alwaysRuntime(l Lookahead) bool = l match {
     case _ => false
 }
 
+// WithoutIdleTests is the plan for a target whose parsers predict at runtime
+// among all of a decision's alternatives, without the tests that change nothing
+// then (see withoutIdleTests). Go's do not: they may guess, among those a test
+// leaves open (Adaptive's), and its generator drops what its code makes idle.
+func (p DecisionPlan) WithoutIdleTests() DecisionPlan =
+    p.Copy(Lookahead = withoutIdleConflicts(withoutIdleTests(p.Lookahead)))
+
+// withoutIdleTests is l without the tests that change nothing, as the decision
+// goes to runtime prediction whatever the token is. Past the first token, a
+// token no case takes goes there (Otherwise), so a case that does too is left
+// out, and a switch without other cases is runtime prediction itself. At the
+// first token such cases are one, as a token none takes is a syntax error there.
+//
+// The parsers then also read no token ahead that runtime prediction, which reads
+// those ANTLR reads, does not.
+func withoutIdleTests(l Lookahead) Lookahead = l match {
+    case Conflicting(then) => Conflicting(withoutIdleTests(then))
+    case ByPrecedence(bounds, cases) => ByPrecedence(bounds, cases.Map(withoutIdleTests))
+    case Switch(depth, cases) => {
+        val (otherwise, tested) = cases.Partition((c) => c.Then == Otherwise())
+        val (idle, settled) = tested.Map((c) => LookaheadCase(c.Tokens, withoutIdleTests(c.Then))).Partition((c) => alwaysRuntime(c.Then))
+        val runtime = Adaptive(idle.FlatMap((c) => runtimeAlts(c.Then)).Distinct().Sorted())
+        if (otherwise.IsEmpty() && idle.IsEmpty()) Switch(depth, mergeCases(settled))
+        else if (otherwise.IsEmpty()) Switch(depth, mergeCases(settled.Append(LookaheadCase(atn.UnionAll(idle.Map(_.Tokens)), runtime))))
+        else if (settled.IsEmpty()) runtime
+        else Switch(depth, mergeCases(settled).AppendAll(otherwise))
+    }
+    case _ => l
+}
+
+// runtimeAlts are the alternatives l, which is always runtime, leaves open.
+func runtimeAlts(l Lookahead) Array[int] = l match {
+    case Adaptive(alts) => alts
+    case Conflicting(then) => runtimeAlts(then)
+    case _ => EmptyArray[int]()
+}
+
 // withSeed is the moves of a decision's seed followed by moves.
 func withSeed(seedMoves Array[move], moves Ptr[m.Array[move]]) Ptr[m.Array[move]] {
     val all = m.ArrayWithCapacity[move](seedMoves.Size() + moves.Size())

@@ -66,6 +66,29 @@ val tokensXYZ = `
 X : 'x' ; Y : 'y' ; Z : 'z' ; W : 'w' ; Q : 'q' ;
 `
 
+// TestWithoutIdleTests checks which tests go where a plan leaves tokens to
+// runtime prediction anyway: past the first token cases that lead there, and a
+// switch of nothing else; at the first token such cases become one, and a
+// conflict before nothing but runtime prediction goes too.
+func TestWithoutIdleTests(t T) T {
+    val a = analyzed("grammar I;\ns : X Y Z W EOF ;\n" + tokensXYZ).V1
+    val token = (name string, then Lookahead) => LookaheadCase(atn.SetOf(a.Vocab.TypeOf(name).Get()), then)
+    val otherwise = LookaheadCase(atn.EmptySet(), Otherwise())
+    val idle = Switch(2, ArrayOf(token("X", Adaptive(ArrayOf(1, 2))), token("Y", Adaptive(ArrayOf(2, 3))), otherwise))
+    val dec = analyzed("grammar D;\ns : X Y | X Z ;\n" + tokensXYZ).V1.Decisions.Head()
+    val of = (l Lookahead) => show(a, DecisionPlan(dec, NeedsAdaptive(), l, EmptyArray[Conflict](), EmptyArray[int]()).WithoutIdleTests().Lookahead)
+    RunCases(t, (sub, l, want) => Eq(sub, of(l), want),
+        Case[Lookahead, string](Name = "every token past the first", Input = Switch(1, ArrayOf(token("X", idle), token("Y", Predict(1)))), Expected = "{X:?1,2,3 Y:1}"),
+        Case[Lookahead, string](Name = "some tokens past the first",
+            Input = Switch(1, ArrayOf(token("X", Switch(2, ArrayOf(token("X", Predict(1)), token("Y", Adaptive(ArrayOf(1, 2))), otherwise))), token("Y", Predict(2)))),
+            Expected = "{X:{X:1 :?} Y:2}"),
+        Case[Lookahead, string](Name = "first tokens alike now", Input = Switch(1, ArrayOf(token("X", idle), token("Y", Predict(1)), token("Z", Adaptive(ArrayOf(1, 4))))),
+            Expected = "{X Z:?1,2,3,4 Y:1}"),
+        Case[Lookahead, string](Name = "a conflict", Input = Switch(1, ArrayOf(token("X", Conflicting(idle)), token("Y", Predict(1)))), Expected = "{X:?1,2,3 Y:1}"),
+        Case[Lookahead, string](Name = "nothing idle", Input = Switch(1, ArrayOf(token("X", Predict(1)), token("Y", Predict(2)))), Expected = "{X:1 Y:2}"),
+    )
+}
+
 func TestFirstFollowNullable(t T) T {
     val (a, an) = analyzed(`grammar F;
 s : a b EOF ;
