@@ -4,7 +4,8 @@
 // further token before that (see DecisionPlan.WithoutIdleTests in analysis/).
 // Reading a token ahead reports the lexer's errors before it. Each alternative's
 // action reports an error of its own, so the order of the errors shows how far
-// the parser had read when it chose, which must be as far as ANTLR's.
+// the parser had read when it chose, which must be as far as ANTLR's. A program that
+// starts with `!` has none of these reports, so that some have no error.
 grammar Idle;
 
 @header {
@@ -13,14 +14,18 @@ export const trace: string[] = [];
 }
 
 @parser::members {
-  /** seen records what, with the next token, and reports it. */
+  quiet = false;
+
+  /** seen records what, with the next token, and reports it unless quiet. */
   seen(what: string): void {
     trace.push(what + " " + this.getCurrentToken().text);
-    this.notifyErrorListeners("seen " + what, this.getCurrentToken(), undefined);
+    if (!this.quiet) {
+      this.notifyErrorListeners("seen " + what, this.getCurrentToken(), undefined);
+    }
   }
 }
 
-prog : stat* EOF ;
+prog : ('!' {this.quiet = true;})? stat* EOF ;
 stat : {this.seen("plain");} e ';'
      | {this.seen("assign");} e '=' e ';'
      | {this.seen("field");} e '.' ID ';'
