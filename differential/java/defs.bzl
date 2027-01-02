@@ -667,7 +667,59 @@ _ORDER_BOUNDS = {
     # again, also in the middle of a prediction.
     "full0": {"_FULL_MAX_STATES": "0", "_FULL_CREDIT": "1"},
     "full2": {"_FULL_MAX_STATES": "2", "_FULL_CREDIT": "1"},
+    # The prediction caches start over at every state they build, or at every
+    # few, so again and again in the middle of a parse.
+    "caches1": {"_CACHE_CONTEXTS": "1"},
+    "caches20": {"_CACHE_CONTEXTS": "20"},
+    "walks20": {"_CACHE_CONTEXTS": "20", "_SCAN_BUILD": "0"},
 }
+
+# SMALL_CACHES makes a parser's prediction caches start over every few states, in
+# the middle of a parse (see java_rebounded).
+SMALL_CACHES = {"_CACHE_CONTEXTS": "20"}
+
+def java_rebounded(name, parsers, grammar_name, bounds, package = GALOP_PACKAGE, flavor = False):
+    """Compiles a copy of galop's native Java parser with other bounds.
+
+    Args:
+      name: the library is <name>_lib.
+      parsers: the java_parsers name whose parser it copies.
+      grammar_name: see java_parsers.
+      bounds: the values of the parser's int constants to replace, by name.
+      package: the copy's package.
+      flavor: whether to copy the antlr flavor's parser of the java_antlr_flavor
+        parsers instead. Its package stays, as it is that of ANTLR's classes.
+    """
+    infix = "Galop" if flavor else ""
+    classes = [grammar_name + infix + "Lexer.java", grammar_name + infix + "Parser.java"]
+    native.genrule(
+        name = name + "_java",
+        srcs = [":" + parsers + ("_flavor" if flavor else "") + "_galop_java"],
+        outs = [name + "/" + c for c in classes],
+        cmd = """
+            set -e
+            for f in $(SRCS); do
+                sed -e 's/^package {galop};/package {package};/' {edits} "$$f" > $(RULEDIR)/{name}/$$(basename "$$f")
+            done
+            {checks}
+        """.format(
+            name = name,
+            package = package,
+            galop = GALOP_PACKAGE,
+            edits = " ".join(["-e 's/ int {} = .*;/ int {} = {};/'".format(k, k, v) for k, v in bounds.items()]),
+            # A bound the parser no longer declares would leave it as it is.
+            checks = "\n            ".join([
+                "grep -q ' int {} = {};' $(RULEDIR)/{}/{}".format(k, v, name, classes[1])
+                for k, v in bounds.items()
+            ]),
+        ),
+    )
+    java_library(
+        name = name + "_lib",
+        srcs = [":" + name + "_java"],
+        javacopts = _GALOP_JAVACOPTS,
+        deps = [":" + parsers + "_flavor_antlr_lib", _RUNTIME] if flavor else [],
+    )
 
 def java_order_test(name, grammar, grammar_name, answers):
     """Checks that galop's Java parsers answer alike whatever was parsed before.
@@ -686,34 +738,7 @@ def java_order_test(name, grammar, grammar_name, answers):
     java_antlr_flavor(name, grammar, grammar_name)
     libs = []
     for package, bounds in _ORDER_BOUNDS.items():
-        classes = [grammar_name + "Lexer.java", grammar_name + "Parser.java"]
-        native.genrule(
-            name = name + "_" + package + "_java",
-            srcs = [":" + name + "_galop_java"],
-            outs = [name + "/" + package + "/" + c for c in classes],
-            cmd = """
-                set -e
-                for f in $(SRCS); do
-                    sed -e 's/^package {galop};/package {package};/' {edits} "$$f" > $(RULEDIR)/{name}/{package}/$$(basename "$$f")
-                done
-                {checks}
-            """.format(
-                name = name,
-                package = package,
-                galop = GALOP_PACKAGE,
-                edits = " ".join(["-e 's/ int {} = .*;/ int {} = {};/'".format(k, k, v) for k, v in bounds.items()]),
-                # A bound the parser no longer declares would leave it as it is.
-                checks = "\n                ".join([
-                    "grep -q ' int {} = {};' $(RULEDIR)/{}/{}/{}".format(k, v, name, package, classes[1])
-                    for k, v in bounds.items()
-                ]),
-            ),
-        )
-        java_library(
-            name = name + "_" + package + "_lib",
-            srcs = [":" + name + "_" + package + "_java"],
-            javacopts = _GALOP_JAVACOPTS,
-        )
+        java_rebounded(name + "_" + package, name, grammar_name, bounds, package)
         libs.append(":" + name + "_" + package + "_lib")
     java_test(
         name = name + "_test",
@@ -738,7 +763,8 @@ def java_code_test(name, grammar, grammar_name, start, samples, mutants = 3000):
     It generates and compiles ANTLR 4.13.1's Java lexer and parser and
     galop's native ones (java_parsers), and runs CodeTest.java over the
     programs and mutants of them as `<name>_test`: the code's trace, the
-    contexts and the errors must be ANTLR's.
+    contexts and the errors must be ANTLR's. `<name>_small_test` does it with
+    SMALL_CACHES.
 
     Args:
       name: the test's name, also the prefix of the generated targets.
@@ -749,22 +775,24 @@ def java_code_test(name, grammar, grammar_name, start, samples, mutants = 3000):
       mutants: how many mutants of the programs to parse too.
     """
     java_parsers(name, grammar, grammar_name)
-    java_test(
-        name = name + "_test",
-        size = "medium",
-        main_class = "galopdiff.CodeTest",
-        use_testrunner = False,
-        args = [
-            ANTLR_PACKAGE + "." + grammar_name,
-            GALOP_PACKAGE + "." + grammar_name,
-            start,
-            "samples:$(rlocationpath " + samples + ")",
-            str(mutants),
-        ],
-        data = [samples],
-        runtime_deps = [
-            ":harness",
-            ":" + name + "_antlr_lib",
-            ":" + name + "_galop_lib",
-        ],
-    )
+    java_rebounded(name + "_small", name, grammar_name, SMALL_CACHES)
+    for suffix, lib in [("", name + "_galop_lib"), ("_small", name + "_small_lib")]:
+        java_test(
+            name = name + suffix + "_test",
+            size = "medium",
+            main_class = "galopdiff.CodeTest",
+            use_testrunner = False,
+            args = [
+                ANTLR_PACKAGE + "." + grammar_name,
+                GALOP_PACKAGE + "." + grammar_name,
+                start,
+                "samples:$(rlocationpath " + samples + ")",
+                str(mutants),
+            ],
+            data = [samples],
+            runtime_deps = [
+                ":harness",
+                ":" + name + "_antlr_lib",
+                ":" + lib,
+            ],
+        )

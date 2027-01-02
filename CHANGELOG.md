@@ -12,6 +12,18 @@ lists every merged pull request.
   plugin left 5.8 GB in the process before, and 0.7 GB now, where ANTLR's parser
   leaves 1.4 GB. They are also faster: the first pass over those files takes about
   half the time. Trees and errors are the same.
+- **Bounded memory:** what a Java parser keeps for later parses now has a limit: a
+  quarter of the largest heap the JVM may have, for each parser class on its own.
+  It starts over when it reaches it, so a program that parses more and more
+  different input runs out of memory for it much less often. If all it needs fits, as
+  the Dart files above do from a heap of 4 GB, nothing changes; if not, parsing
+  the same input again can take as long as the first time. The limit does not count
+  for what is being parsed: a very large input with a syntax error can go past it,
+  and with a grammar that has code (actions or semantic predicates), any input can.
+  If many threads parse at once, this adds up, and a small heap can still run out of
+  memory: with 16 threads on those Dart files and a grammar with code it was about
+  300 MB more than the limit, and with a heap of 512 MB 68 of 1,922 parses failed
+  (1,985 of 2,307 without the limit), with 1 GB none.
 
 ## 1.0.4
 

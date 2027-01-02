@@ -3,6 +3,7 @@ package galopdiff;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -19,8 +20,12 @@ import galopgen.OverflowParser;
  * <p>It parses Overflow.g4's input at every stack depth at which the parse
  * overflows, each time with the parser's classes loaded anew, and then parses a
  * list of inputs with the same classes. They must get the answers they get
- * without an overflow before. It runs interpreted (-Xint),
- * where a method's frame has the same size every time.
+ * without an overflow before. It runs interpreted (-Xint), where a method's
+ * frame has the same size every time.
+ *
+ * <p>Usage: OverflowTest starts|restarts, what the overflows must meet: the making
+ * of start states, or, in a parser with very small prediction caches, caches that
+ * started over during the parse.
  */
 public final class OverflowTest {
     // WARM are inputs whose prediction never falls back. After them, making the
@@ -114,6 +119,18 @@ public final class OverflowTest {
         }
     }
 
+    /** restarts is how often the parser's prediction caches have started over. */
+    private static int restarts(UnaryOperator<String> parser) {
+        try {
+            Field f = parser.getClass().getClassLoader().loadClass(OverflowParser.class.getName())
+                    .getDeclaredField("_resets");
+            f.setAccessible(true);
+            return f.getInt(null);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private static List<String> answers(UnaryOperator<String> parser) {
         List<String> out = new ArrayList<>();
         for (String text : AFTER) {
@@ -170,9 +187,11 @@ public final class OverflowTest {
         List<String> problems = new ArrayList<>();
         int inside = 0;
         int starting = 0;
+        int restarted = 0;
         int outside = 0;
         for (int depth = high; outside < 20; depth++) {
             UnaryOperator<String> parser = fresh();
+            int restarts = restarts(parser);
             String where = overflows(depth, parser);
             if (where == null) {
                 continue;
@@ -186,19 +205,23 @@ public final class OverflowTest {
             if (where.contains("_scanStarts")) {
                 starting++;
             }
+            if (restarts(parser) > restarts) {
+                restarted++;
+            }
             List<String> got = answers(parser);
             if (!got.equals(want)) {
                 problems.add("depth " + depth + ", overflow in" + where.substring(0, Math.min(200, where.length()))
                         + ":\n  " + got + "\n  want " + want);
             }
         }
-        if (!problems.isEmpty() || inside < 20 || starting == 0) {
+        int met = args[0].equals("starts") ? starting : restarted;
+        if (!problems.isEmpty() || inside < 20 || met == 0) {
             System.err.println("OverflowTest: " + problems.size() + " problems, " + inside + " overflows in the parser, "
-                    + starting + " of them making the start states");
+                    + starting + " of them making the start states, " + restarted + " after the caches started over");
             problems.stream().limit(5).forEach(System.err::println);
             System.exit(1);
         }
         System.out.println("OverflowTest: " + inside + " overflows in the parser, " + starting
-                + " of them making the start states, ok");
+                + " of them making the start states, " + restarted + " after the caches started over, ok");
     }
 }

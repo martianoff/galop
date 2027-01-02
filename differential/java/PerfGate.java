@@ -98,10 +98,11 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  *       speed or load.
  *   <li>For the native parsing workloads --caches names (comma-separated),
  *       counters "native/&lt;name&gt;/sll-states", "sll-contexts",
- *       "full-context-states", "full-context-contexts" and
- *       "full-context-resets": what the parser's prediction caches hold
- *       after one pass in a fresh JVM, and how often the full-context cache
- *       was emptied (see Caches).
+ *       "full-context-states", "full-context-contexts",
+ *       "full-context-resets" and "cache-resets": what the parser's prediction
+ *       caches hold after one pass in a fresh JVM, and how often the
+ *       full-context automata were emptied, and all caches replaced (see
+ *       Caches).
  * </ul>
  */
 public final class PerfGate {
@@ -556,6 +557,7 @@ public final class PerfGate {
     System.out.println("full-context-states " + c.fullStates);
     System.out.println("full-context-contexts " + c.fullContexts);
     System.out.println("full-context-resets " + c.fullResets);
+    System.out.println("cache-resets " + c.resets);
   }
 
   /** readSamples reads the inputs writeSamples wrote. */

@@ -876,9 +876,10 @@ with the [rules](#the-baselines-rules) the other gates use.
   lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's
   per-thread allocation counter. It does not depend on the machine's speed.
 - **Counters, exact, on chain:** `native/chain/sll-states`, `sll-contexts`,
-  `full-context-states`, `full-context-contexts` and `full-context-resets`, as
-  in the Go gate: what the prediction caches hold after one pass in a fresh JVM,
-  and how often the full-context cache was emptied.
+  `full-context-states`, `full-context-contexts`, `full-context-resets` and
+  `cache-resets`: what the prediction caches hold after one pass in a fresh JVM,
+  how often the full-context automata were emptied, and how often all of them
+  reached their bound and started over.
 
 CI runs it in the `performance gate` job after the TypeScript gate, enforcing,
 under its own time budget (10 minutes): a cold cache skips it with a notice. Its

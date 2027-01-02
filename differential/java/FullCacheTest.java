@@ -50,12 +50,15 @@ public final class FullCacheTest {
         return "[ ".repeat(i) + "shape s" + " < A 1".repeat(BOXES) + " >".repeat(BOXES) + " ]".repeat(i) + " shape e";
     }
 
-    /** cached is the value of the parser's private static field name. */
+    /** cached is the value of field name of the parser's prediction caches. */
     private static Object cached(Class<?> parser, String name) {
         try {
-            Field f = parser.getDeclaredField(name);
+            Field caches = parser.getDeclaredField("_caches");
+            caches.setAccessible(true);
+            Object all = caches.get(null);
+            Field f = all.getClass().getDeclaredField(name);
             f.setAccessible(true);
-            return f.get(null);
+            return f.get(all);
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
@@ -71,7 +74,7 @@ public final class FullCacheTest {
         for (int pass = 1; pass <= 4; pass++) {
             if (pass == 4) {
                 before = new IdentityHashMap<>();
-                for (Object st : ((Map<?, ?>) cached(parser, "_FULL_STATES")).values()) {
+                for (Object st : ((Map<?, ?>) cached(parser, "fullStates")).values()) {
                     before.put(st, st);
                 }
             }
@@ -79,9 +82,9 @@ public final class FullCacheTest {
                 parse.accept(i);
             }
         }
-        int configs = (Integer) cached(parser, "_fullConfigs");
+        int configs = (Integer) cached(parser, "fullConfigs");
         int added = 0;
-        Map<?, ?> after = (Map<?, ?>) cached(parser, "_FULL_STATES");
+        Map<?, ?> after = (Map<?, ?>) cached(parser, "fullStates");
         for (Object st : after.values()) {
             if (!before.containsKey(st)) {
                 added++;

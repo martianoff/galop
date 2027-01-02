@@ -296,6 +296,11 @@ val predictTemplate = `
       return kept;
     }
 
+    // bytes is the size of what holds them.
+    long bytes() {
+      return 4L * (start.length + data.length + ids.length);
+    }
+
     private int hash(int id) {
       int h = 0;
       for (int i = start[id]; i < start[id + 1]; i++) {
@@ -514,11 +519,6 @@ val predictTemplate = `
     }
   }
 
-  // _SLL_POOL holds the contexts of the SLL DFAs' states, and _fullPool those of
-  // the full-context automata's (see _FULL). Both are under _LOCK.
-  private static final _Pool _SLL_POOL = new _Pool(true);
-  private static _Pool _fullPool = new _Pool(false);
-
   // _Config is an ATN configuration: state, alternative, context,
 /*p*/  // reachesIntoOuterContext and precedenceFilterSuppressed.
 /*P*/  // reachesIntoOuterContext and precedenceFilterSuppressed, and its semantic
@@ -591,7 +591,7 @@ val predictTemplate = `
     final boolean loopEntry;
     final int rule;
     // pool holds the contexts of the configurations the prediction makes.
-    _Pool pool = _SLL_POOL;
+    _Pool pool;
 /*P*/    // ev evaluates the semantic predicates full-context prediction collects,
 /*P*/    // with the input at token at (the decision's start, where ANTLR's
 /*P*/    // closure seeks the input back to); without it, met notes that one was
@@ -600,9 +600,10 @@ val predictTemplate = `
 /*P*/    int at;
 /*P*/    boolean met;
 
-    _Prediction(int decision, int prec) {
+    _Prediction(int decision, int prec, _Pool pool) {
       this.decision = decision;
       this.prec = prec;
+      this.pool = pool;
       this.loopEntry = _DEC_LOOP_ENTRY[decision] != 0;
       this.rule = _S_RULE[_DEC_STATE[decision]];
     }
@@ -1248,6 +1249,8 @@ val predictTemplate = `
   // StackOverflowError, and later parses go on with what is stored. So each
   // stores a thing only when it is complete, and can be called again.
   private static final class _DFA {
+    // caches are the caches it is part of.
+    final _Caches caches;
     final ConcurrentHashMap<Integer, _DFAState> starts = new ConcurrentHashMap<>();
     // states is a hash table with open addressing, null for a free entry, and
     // size says how many it has.
@@ -1261,6 +1264,10 @@ val predictTemplate = `
     int[] precs;
     final HashMap<Integer, List<_DFAState>> first = new HashMap<>();
 
+    _DFA(_Caches caches) {
+      this.caches = caches;
+    }
+
     // start is the start state of prediction pr, made when it is first asked
     // for. It only gives the configurations to move from: as in ANTLR, it is
     // never an answer itself.
@@ -1273,6 +1280,7 @@ val predictTemplate = `
         int[] packed = _pack(items);
         s = new _DFAState(items, packed, _hash(packed), false);
         starts.put(pr.prec, s);
+        caches.add(_stateBytes(packed));
       }
       return s;
     }
@@ -1322,6 +1330,9 @@ val predictTemplate = `
       // twins comes first: a state with its cls is not looked at again.
       twins |= !_same(same.items, st.items);
       st.cls = same.id;
+      if (same == st) {
+        caches.add(4L * k.length + 100);
+      }
       return st.cls;
     }
 
@@ -1348,6 +1359,7 @@ val predictTemplate = `
       }
       states[i] = st;
       size++;
+      caches.add(_stateBytes(packed));
       return st;
     }
 
@@ -1361,14 +1373,10 @@ val predictTemplate = `
     }
   }
 
-  private static final _DFA[] _DFAS = _dfas();
-
-  private static _DFA[] _dfas() {
-    _DFA[] out = new _DFA[_DEC_STATE.length];
-    for (int i = 0; i < out.length; i++) {
-      out[i] = new _DFA();
-    }
-    return out;
+  // _stateBytes is about the size of a DFA state with the configurations packed
+  // in items: theirs, its edges' and its own, and its place in a table.
+  private static long _stateBytes(int[] items) {
+    return 4L * items.length + 4L * _NUM_EDGES + 100;
   }
 
   // _FullState is a state of full-context prediction: its key, which holds
@@ -1398,86 +1406,188 @@ val predictTemplate = `
     }
   }
 
-  // Full-context prediction is a function of the decision, the precedence
-  // its rule was called with, the call stack and the tokens it reads, and
-  // ANTLR keeps none of it in its DFA. _FULL caches it as an automaton per
-  // (decision, precedence, call stack), so prediction that repeats an
-  // earlier one reads its answer instead of computing closures. A key gets
-  // its automaton the second time it is predicted (_FULL_SEEN holds the keys
-  // seen once). The automata are DFAs, as the SLL DFA is: _FULL_STATES
-  // interns their states by decision and configurations (see _fullState), so
-  // a prediction that reaches configurations an earlier one reached, along
-  // other tokens, goes on from that one's state, and the automata grow with
-  // the configurations prediction meets, not with the token sequences it
-  // reads. _FULL holds at most _FULL_MAX start states, and _FULL_STATES at
-  // most _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations. A full
-  // cache takes no more states and goes on answering from those it has, until
-  // it no longer pays: _fullCredit loses one for each state refused and gains
-  // one for each prediction answered, up to _FULL_CREDIT, and where it runs
-  // out the cache is emptied (see _fullClear). So inputs that need a little
-  // more than the cache holds, parsed over and over, predict only that little
-  // uncached, where emptying the cache would compute it all again each time,
-  // and inputs that need other states get them. All are under _LOCK.
-  private static final HashMap<_Key, _FullState> _FULL = new HashMap<>();
-  private static final HashSet<_Key> _FULL_SEEN = new HashSet<>();
-  private static final HashMap<_Key, _FullState> _FULL_STATES = new HashMap<>();
   private static final int _FULL_MAX = 4096;
   private static final int _FULL_MAX_STATES = 1 << 15;
   private static final int _FULL_MAX_CONFIGS = 1 << 21;
   private static final int _FULL_CREDIT = 4096;
-  // _fullConfigs counts the configurations of _FULL_STATES.
-  private static int _fullConfigs;
-  private static int _fullCredit = _FULL_CREDIT;
-  // _fullResets counts how often the cache was emptied, for galop's own tests
-  // and performance gate.
-  private static int _fullResets;
 
-  // _fullState is the state of decision d's full-context automata with
-  // configurations items: the one _FULL_STATES holds, or a new one, which it
-  // adds, ending the step of _fullPool that made them. Where adding it would
-  // pass a bound of the cache, it refuses instead, and the prediction goes on
-  // uncached, in the same step. It holds _LOCK.
-  private static _FullState _fullState(int d, List<_Config> items) {
-    // No key has a temporary context's id, and a set with one is new.
-    _FullState st = _FULL_STATES.get(_fullKey(d, items));
-    if (st == null) {
-      if (_FULL_STATES.size() >= _FULL_MAX_STATES || _fullConfigs + items.size() > _FULL_MAX_CONFIGS) {
-        return _fullRefuse();
+  // _CACHE_BYTES and _CACHE_CONTEXTS bound the prediction caches (see _Caches),
+  // each parser class's on their own: about the bytes they may take, a quarter of
+  // the largest heap the JVM may have when this class is loaded, and the contexts
+  // they may keep.
+  private static final long _CACHE_BYTES = Runtime.getRuntime().maxMemory() / 4;
+  private static final int _CACHE_CONTEXTS = 1 << 23;
+
+  // _Caches are the prediction caches: the decisions' SLL DFAs, the full-context
+  // automata, and the contexts of their states. _caches are those a parse starts
+  // with, shared by every parse of the process. They only save work: what is in
+  // them changes no answer.
+  //
+  // Once they reach a bound, _caches are new, empty ones, and the others are gone
+  // when no parse uses them. A prediction goes on with those it started with, so
+  // they pass the bound by what predictions add that run then. A replay uses the
+  // same ones to its end, as it goes through ANTLR's states by which it met first
+  // (see _Predictor._rep), so one of a large input with a syntax error can pass
+  // it by far. In a grammar with code, that is every parse. Replays that run at
+  // the same time can each hold others.
+  //
+  // (A soft reference to them instead, which the JVM clears when the heap is
+  // short, was tried: the parse that runs out of memory is the one that uses the
+  // caches, so they cannot be cleared for it, and it failed where the bound does
+  // not.)
+  private static final class _Caches {
+    final _Pool sllPool = new _Pool(true);
+    final _DFA[] dfas = new _DFA[_DEC_STATE.length];
+    // bytes is about the size of what the caches hold but for the pools.
+    private long bytes;
+
+    // Full-context prediction is a function of the decision, the precedence
+    // its rule was called with, the call stack and the tokens it reads, and
+    // ANTLR keeps none of it in its DFA. full caches it as an automaton per
+    // (decision, precedence, call stack), so prediction that repeats an
+    // earlier one reads its answer instead of computing closures. A key gets
+    // its automaton the second time it is predicted (fullSeen holds the keys
+    // seen once). The automata are DFAs, as the SLL DFA is: fullStates
+    // interns their states by decision and configurations (see fullState), so
+    // a prediction that reaches configurations an earlier one reached, along
+    // other tokens, goes on from that one's state, and the automata grow with
+    // the configurations prediction meets, not with the token sequences it
+    // reads. full holds at most _FULL_MAX start states, and fullStates at
+    // most _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations. Full,
+    // they take no more states and go on answering from those they have, until
+    // that no longer pays: fullCredit loses one for each state refused and gains
+    // one for each prediction answered, up to _FULL_CREDIT, and where it runs
+    // out they are emptied (see fullClear). So inputs that need a little
+    // more than they hold, parsed over and over, predict only that little
+    // uncached, where emptying them would compute it all again each time,
+    // and inputs that need other states get them.
+    final HashMap<_Key, _FullState> full = new HashMap<>();
+    final HashSet<_Key> fullSeen = new HashSet<>();
+    final HashMap<_Key, _FullState> fullStates = new HashMap<>();
+/*P*/    // fullPred holds the keys whose start state collects a semantic
+/*P*/    // predicate: what it holds depends on what the predicate evaluates to, so
+/*P*/    // their prediction is never cached. It holds at most _FULL_MAX keys, and is
+/*P*/    // emptied when it is full.
+/*P*/    final HashSet<_Key> fullPred = new HashSet<>();
+/*P*/    // predBytes is the part of bytes that fullPred has.
+/*P*/    private long predBytes;
+    _Pool fullPool = new _Pool(false);
+    // fullConfigs counts the configurations of fullStates.
+    int fullConfigs;
+    int fullCredit = _FULL_CREDIT;
+    // fullBytes is the part of bytes that full, fullSeen and fullStates have, and
+    // seenBytes the part of it that fullSeen has.
+    private long fullBytes;
+    private long seenBytes;
+
+    _Caches() {
+      for (int i = 0; i < dfas.length; i++) {
+        dfas[i] = new _DFA(this);
       }
-      _fullPool.keep(items);
-      _Key k = _fullKey(d, items);
-      st = new _FullState(k);
-      _FULL_STATES.put(k, st);
-      _fullConfigs += items.size();
+      // An empty _DFA with its tables is about 300 bytes.
+      bytes = 300L * dfas.length;
     }
-    return st;
+
+    // add notes that the caches hold n bytes more, and replaces them if they have
+    // reached a bound. It holds _LOCK, as all methods do.
+    void add(long n) {
+      bytes += n;
+      if (_caches == this && (bytes + sllPool.bytes() + fullPool.bytes() >= _CACHE_BYTES
+          || sllPool.count() + fullPool.count() >= _CACHE_CONTEXTS)) {
+        _caches = new _Caches();
+        _resets++;
+      }
+    }
+
+    void addFull(long n) {
+      fullBytes += n;
+      add(n);
+    }
+
+    // seen says whether key was predicted before, and notes that it is now.
+    boolean seen(_Key key) {
+      if (fullSeen.contains(key)) {
+        return true;
+      }
+      if (fullSeen.size() >= _FULL_MAX) {
+        fullSeen.clear();
+        bytes -= seenBytes;
+        fullBytes -= seenBytes;
+        seenBytes = 0;
+      }
+      fullSeen.add(key);
+      long n = 4L * key.a.length + 100;
+      seenBytes += n;
+      addFull(n);
+      return false;
+    }
+
+/*P*/    // addPred notes that key's start state collects a predicate.
+/*P*/    void addPred(_Key key) {
+/*P*/      fullPred.add(key);
+/*P*/      long n = 4L * key.a.length + 100;
+/*P*/      predBytes += n;
+/*P*/      add(n);
+/*P*/    }
+/*P*/
+/*P*/    void clearPred() {
+/*P*/      fullPred.clear();
+/*P*/      bytes -= predBytes;
+/*P*/      predBytes = 0;
+/*P*/    }
+/*P*/
+    // fullState is the state of decision d's full-context automata with
+    // configurations items: the one fullStates holds, or a new one, which it
+    // adds, ending the step of fullPool that made them. Where adding it would
+    // pass a bound of the automata, it refuses instead, and the prediction goes
+    // on uncached, in the same step.
+    _FullState fullState(int d, List<_Config> items) {
+      // No key has a temporary context's id, and a set with one is new.
+      _FullState st = fullStates.get(_fullKey(d, items));
+      if (st == null) {
+        if (fullStates.size() >= _FULL_MAX_STATES || fullConfigs + items.size() > _FULL_MAX_CONFIGS) {
+          return fullRefuse();
+        }
+        fullPool.keep(items);
+        _Key k = _fullKey(d, items);
+        st = new _FullState(k);
+        fullStates.put(k, st);
+        fullConfigs += items.size();
+        addFull(4L * k.a.length + 200);
+      }
+      return st;
+    }
+
+    // fullRefuse counts a state the automata refuse, null (see full).
+    _FullState fullRefuse() {
+      if (--fullCredit <= 0) {
+        fullClear();
+      }
+      return null;
+    }
+
+    // fullClear empties the automata: their states and contexts, and the keys
+    // seen once.
+    private void fullClear() {
+      full.clear();
+      fullSeen.clear();
+      fullStates.clear();
+      fullPool = new _Pool(false);
+      _fullResets++;
+      fullConfigs = 0;
+      fullCredit = _FULL_CREDIT;
+      bytes -= fullBytes;
+      fullBytes = 0;
+      seenBytes = 0;
+    }
   }
 
-  // _fullRefuse counts a state the full cache refuses, null (see _FULL). It
-  // holds _LOCK.
-  private static _FullState _fullRefuse() {
-    if (--_fullCredit <= 0) {
-      _fullClear();
-    }
-    return null;
-  }
-
-  // _fullClear empties the full-context cache: the automata, their states
-  // and contexts, and the keys seen once. It holds _LOCK.
-  private static void _fullClear() {
-    _FULL.clear();
-    _FULL_SEEN.clear();
-    _FULL_STATES.clear();
-    _fullPool = new _Pool(false);
-    _fullResets++;
-    _fullConfigs = 0;
-    _fullCredit = _FULL_CREDIT;
-  }
-/*P*/  // _FULL_PRED holds the keys whose start state collects a semantic
-/*P*/  // predicate: what it holds depends on what the predicate evaluates to, so
-/*P*/  // their prediction is never cached. It holds at most _FULL_MAX keys, is
-/*P*/  // emptied when it is full, and is under _LOCK.
-/*P*/  private static final HashSet<_Key> _FULL_PRED = new HashSet<>();
+  private static volatile _Caches _caches = new _Caches();
+  // _resets counts how often _caches were replaced, and _fullResets how often
+  // their full-context automata were emptied, for galop's own tests and
+  // performance gate.
+  private static int _resets;
+  private static int _fullResets;
 
   // _KEEP_MAX bounds what a parse remembers of its full-context predictions
   // (see _Predictor.fulls), in entries of the call stacks in their keys, some
@@ -1516,9 +1626,9 @@ val predictTemplate = `
   }
 
   // _Predictor is runtime prediction for a parser: what _Parser and _Replay
-  // share. It predicts over _DFAS, the decisions' SLL DFAs every parse
-  // shares, a replay through ANTLR's states as this parse alone builds them
-  // (see _rep).
+  // share. It predicts over the decisions' SLL DFAs, which every parse shares
+  // (see _Caches), a replay through ANTLR's states as this parse alone builds
+  // them (see _rep).
   //
   // With sll set (a first pass, see _firstPass), an SLL conflict takes the
   // smallest alternative left instead of predicting with full context, as
@@ -1532,6 +1642,9 @@ val predictTemplate = `
     // peek is the furthest token prediction read.
     int peek;
     boolean sll;
+    // caches are the prediction caches it uses, for one prediction at least, and
+    // in a replay to its end.
+    _Caches caches = _caches;
     // reps are a replay's states by decision and class (see _rep); null in a
     // first pass.
     HashMap<Long, _DFAState> reps;
@@ -1551,6 +1664,11 @@ val predictTemplate = `
     }
 
     abstract int _deadEnd(int decision, int at);
+
+    // _renew goes over to the current prediction caches.
+    void _renew() {
+      caches = _caches;
+    }
 /*P*/
 /*P*/    // _evalPred evaluates semantic predicate k for prediction, with the
 /*P*/    // input at token at; see _Recovery.
@@ -1619,11 +1737,14 @@ val predictTemplate = `
     // _adaptive is ANTLR's adaptivePredict in LL mode for decision d, whose
     // rule was called with precedence prec.
     int _adaptive(int d, int prec) {
-      _DFA dfa = _DFAS[d];
+      if (reps == null && caches != _caches) {
+        _renew();
+      }
+      _DFA dfa = caches.dfas[d];
       _DFAState s = dfa.starts.get(prec);
       if (s == null) {
         synchronized (_LOCK) {
-          s = dfa.start(new _Prediction(d, prec));
+          s = dfa.start(new _Prediction(d, prec, caches.sllPool));
         }
       }
       if (reps != null) {
@@ -1636,7 +1757,7 @@ val predictTemplate = `
         _DFAState nxt = t + 1 < _NUM_EDGES ? s.edges[t + 1] : null;
         if (nxt == null) {
           synchronized (_LOCK) {
-            nxt = dfa.edge(new _Prediction(d, prec), s, t);
+            nxt = dfa.edge(new _Prediction(d, prec, caches.sllPool), s, t);
           }
         }
         if (i > peek) {
@@ -1652,7 +1773,7 @@ val predictTemplate = `
 /*p*/          if (sll) {
 /*p*/            return nxt.minAlt;
 /*p*/          }
-/*p*/          int alt = _predictFull(new _Prediction(d, prec));
+/*p*/          int alt = _predictFull(new _Prediction(d, prec, null));
 /*p*/          if (keeps) {
 /*p*/            fulls = new _Full(full, pos, alt, readTo, fulls);
 /*p*/            kept += full.a.length + _KEEP_ONE;
@@ -1666,7 +1787,7 @@ val predictTemplate = `
 /*P*/              return n[1];
 /*P*/            }
 /*P*/          }
-/*P*/          _Prediction fp = new _Prediction(d, prec);
+/*P*/          _Prediction fp = new _Prediction(d, prec, null);
 /*P*/          fp.at = pos;
 /*P*/          return _predictFull(fp);
         }
@@ -1708,9 +1829,9 @@ val predictTemplate = `
     int _fallBack(int d, _DFAState s, int i) {
       int alt;
       synchronized (_LOCK) {
-/*p*/        alt = _finishedEntryRule(_SLL_POOL, s.items);
+/*p*/        alt = _finishedEntryRule(caches.sllPool, s.items);
 /*P*/        // It evaluates the configurations' predicates.
-/*P*/        alt = _finished(_SLL_POOL, _unpack(s.items));
+/*P*/        alt = _finished(caches.sllPool, _unpack(s.items));
       }
       return alt != 0 ? alt : _deadEnd(d, i);
     }
@@ -1727,7 +1848,7 @@ val predictTemplate = `
     }
 
     // _predictFull is ANTLR's execATNWithFullContext, from the parser's call
-    // stack, through the automaton _FULL caches.
+    // stack, through the automaton that caches it (see _Caches).
     int _predictFull(_Prediction pr) {
       int alt;
       synchronized (_LOCK) {
@@ -1739,40 +1860,36 @@ val predictTemplate = `
     private int _predictFullLocked(_Prediction pr) {
       _Key key = _fullKeyOf(pr);
       full = key;
-/*P*/      if (_FULL_PRED.contains(key)) {
+/*P*/      if (caches.fullPred.contains(key)) {
 /*P*/        return _predictFullStack(pr);
 /*P*/      }
-      _FullState cached = _FULL.get(key);
+      _FullState cached = caches.full.get(key);
       if (cached == null) {
-        if (!_FULL_SEEN.contains(key)) {
-          if (_FULL_SEEN.size() >= _FULL_MAX) {
-            _FULL_SEEN.clear();
-          }
-          _FULL_SEEN.add(key);
+        if (!caches.seen(key)) {
           return _predictFullStack(pr);
         }
 /*P*/        // With no evaluator, the start state notes the predicates it
 /*P*/        // collects.
-        pr.pool = _fullPool;
+        pr.pool = caches.fullPool;
         pr.pool.begin();
         List<_Config> start = _start(pr, _outerCtx(pr.pool), true).items;
 /*P*/        if (pr.met) {
-/*P*/          if (_FULL_PRED.size() >= _FULL_MAX) {
-/*P*/            _FULL_PRED.clear();
+/*P*/          if (caches.fullPred.size() >= _FULL_MAX) {
+/*P*/            caches.clearPred();
 /*P*/          }
-/*P*/          _FULL_PRED.add(key);
+/*P*/          caches.addPred(key);
 /*P*/          return _predictFullStack(pr);
 /*P*/        }
-        cached = _FULL.size() < _FULL_MAX ? _fullState(pr.decision, start) : _fullRefuse();
+        cached = caches.full.size() < _FULL_MAX ? caches.fullState(pr.decision, start) : caches.fullRefuse();
         if (cached == null) {
           return _predictFullRest(pr, _pack(start), pos);
         }
-        _FULL.put(key, cached);
+        caches.full.put(key, cached);
       }
       _FullState st = cached;
       // The states' contexts stay in this pool also where the cache is emptied
       // below, and the prediction goes on uncached with them.
-      pr.pool = _fullPool;
+      pr.pool = caches.fullPool;
       int[] types = this.types;
       int i = pos;
       for (;;) {
@@ -1792,20 +1909,21 @@ val predictTemplate = `
             if (alt != 0) {
               nxt = alt;
             } else {
-              nxt = _fullState(pr.decision, reach.items);
+              nxt = caches.fullState(pr.decision, reach.items);
               if (nxt == null) {
                 return _predictFullRest(pr, items, i);
               }
             }
           }
           st.edges.put(t, nxt);
+          caches.addFull(50);
         }
         if (i > peek) {
           peek = i;
         }
         if (nxt instanceof Integer) {
-          if (_fullCredit < _FULL_CREDIT) {
-            _fullCredit++;
+          if (caches.fullCredit < _FULL_CREDIT) {
+            caches.fullCredit++;
           }
           readTo = i;
           return (Integer) nxt;

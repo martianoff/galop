@@ -4632,6 +4632,54 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   a parse that holds the lock reads or writes these arrays, or replaces one with a
   larger one. What a parse reads without it, a state's answer, edges and class
   number, is where it was.
+- The caches are bounded (`_Caches`), as the Go target's are: at a quarter of the
+  largest heap the JVM may have (`Runtime.maxMemory()`, read once, when the
+  parser's class is loaded) or 2^23 contexts, whichever they reach first. What
+  they take is added up from the sizes of their arrays as they grow, and was 2%
+  less than the heap they took on the Dart files. Each parser class has caches and
+  a bound of its own, so two in one process can take half the heap. There is no
+  option for it; the numbers are `_CACHE_BYTES` and `_CACHE_CONTEXTS`.
+
+  Caches that reach the bound are replaced by empty ones, and freed when no parse
+  uses them any more. A prediction ends with the ones it began with. A parse goes
+  over to the new ones at its next prediction, and the check before a walk (see
+  [Prediction does not depend on earlier
+  parses](#prediction-does-not-depend-on-earlier-parses)) then looks at its input
+  from the start again. No answer depends on any of this, only the time: the Dart
+  files need 0.7 GB, and where they do not fit, each pass over them takes about as
+  long as the first, 8 to 10 s instead of 0.3 s. Keeping what the last parses used
+  would not change that, as a replacement itself costs 0.5 s there; the rest is
+  that each file's own states are gone when it comes round again.
+
+  **What the bound does not promise.** A walk goes through ANTLR's states by which
+  it met first, which only means something within one set of caches, so it keeps
+  its own to the end. It is what parses input with a syntax error and, in a grammar
+  with code, every input. One very large such input can therefore take more than
+  the bound, as it does in ANTLR, whose DFA has none. The caches it used are freed
+  after it, also where the program keeps the parser, its tree or an exception: a
+  walk lets go of them when it ends (`_release`).
+
+  Walks that run at the same time add up. Each keeps the caches it began with, so
+  `N` of them can hold up to `N` replaced ones beside the current ones. With the
+  Dart grammar made a grammar with code, and 16 threads that parse the files in
+  random order, at most 3 were replaced and still in use, and all together took
+  some 300 MB more than the bound, whether that was 64, 128 or 256 MB. About 100
+  MB of it were states those walks had met themselves, and the rest what other
+  parses had left in the same caches. With a heap of 1 GB no parse failed (129 did
+  without a bound), with 512 MB 68 of 1,922 ran out of memory (1,985 of 2,307
+  without). A program with many threads and a small heap has to leave room for
+  that. Replacing the caches only once no walk uses the ones before them was tried:
+  fewer sets, but more in them, and in the end more memory. Not built: a walk could
+  go over to new caches by copying the states it met first into them, which would
+  save at most the other 200 MB there.
+
+  **Not a soft reference.** With one in place of the bound, the JVM would clear the
+  caches only when the heap is short. But the parse that then runs out of memory
+  is the one that uses them, so they cannot be cleared for it: with a heap of 512
+  MB, or of 1 GB with 60% of it taken by other data, the Dart files ended in an
+  `OutOfMemoryError`. With a bound of half the heap as well they did not, but that
+  gained much only at 2 GB, and a server would lose its caches when idle for long
+  (17 minutes with 1 GB free).
 - `parse<Rule>WithRecovery(tokens)` recovers as ANTLR's default error
   strategy does, as the TypeScript parser's does, and returns a
   `Recovered<XNode>`: `root`, the tree ANTLR's recovery builds, and
