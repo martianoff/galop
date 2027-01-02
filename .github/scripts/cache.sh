@@ -9,8 +9,9 @@
 #                             them to LIST (paths relative to DIR)
 #   cache.sh collect DIR OUT  hard-link into OUT the files of DIR this run has used
 #                             so far (after mark)
+#   cache.sh note DIR LIST    add those files to LIST (paths relative to DIR)
 #   cache.sh prune PREFIX KEY after saving KEY: delete main's caches named PREFIX
-#                             and an earlier run's id
+#                             and an earlier run's id, if KEY is there
 #
 # Go and Bazel both set a cache entry's mtime when they use it (Go only when the
 # mtime is over an hour old), so `mark` sets every restored file two hours back
@@ -64,26 +65,44 @@ collect)
   (cd "$dir" && find . -type f -newer "$stamp" -print0 | xargs -0 -r cp --parents -l -t "$out")
   echo "collected $(size "$out") from $dir into $out"
   ;;
+note)
+  list=$3
+  (cd "$dir" && find . -type f -newer "$stamp") >> "$list"
+  echo "noted $(sort -u "$list" | wc -l) files of $dir in $list"
+  ;;
 prune)
   prefix=$2 key=$3
+  # actions/cache/save ends green when it saved nothing too (over the quota,
+  # say), so look for KEY before deleting what it is to replace. A cache just
+  # saved can take a moment to be listed.
+  caches=
+  for wait in 0 5 15; do
+    sleep "$wait"
+    caches=$(gh cache list --ref refs/heads/main --key "$prefix" --limit 100 --json id,key \
+      --jq '.[] | "\(.id) \(.key)"')
+    case "$caches"$'\n' in *" $key"$'\n'*) break ;; esac
+    caches=
+  done
+  if [ -z "$caches" ]; then
+    echo "::warning::$key was not saved; main's older caches stay"
+    exit 0
+  fi
   # Keys are PREFIX followed by the run id, and runs on main overlap, so
   # delete only the caches of earlier runs: a run that finishes late keeps a
   # newer run's cache. A key with more than a run id after PREFIX is another
   # cache's (bazel-disk-core-ID is not a copy of bazel-disk-ID), and stays.
   run=${key##*-}
-  gh cache list --ref refs/heads/main --key "$prefix" --limit 100 --json id,key \
-    --jq '.[] | "\(.id) \(.key)"' |
-    while read -r id old; do
-      rest=${old#"$prefix"}
-      case "$rest" in '' | *[!0-9]*) continue ;; esac
-      if [ "$rest" -lt "$run" ]; then
-        echo "deleting $old, superseded by $key"
-        gh cache delete "$id"
-      fi
-    done
+  while read -r id old; do
+    rest=${old#"$prefix"}
+    case "$rest" in '' | *[!0-9]*) continue ;; esac
+    if [ "$rest" -lt "$run" ]; then
+      echo "deleting $old, superseded by $key"
+      gh cache delete "$id"
+    fi
+  done <<< "$caches"
   ;;
 *)
-  echo "usage: cache.sh mark DIR | trim DIR [LIST] | adopt SRC DIR LIST | collect DIR OUT | prune PREFIX KEY" >&2
+  echo "usage: cache.sh mark DIR | trim DIR [LIST] | adopt SRC DIR LIST | collect DIR OUT | note DIR LIST | prune PREFIX KEY" >&2
   exit 2
   ;;
 esac
