@@ -23,8 +23,8 @@ import (
 // Snake is name in snake case, as Rust names functions: `exprList` and
 // `ExprList` give `expr_list`, `HTTPServer` gives `http_server`. Runs of
 // underscores become one and trailing ones go (`func_` gives `func`), as
-// Rust's non_snake_case lint asks; a name that then meets another is a
-// clash (apiClashes).
+// Rust's non_snake_case lint asks; apiNames keeps rules apart whose names
+// then meet.
 func Snake(name string) string {
     val rs = ArrayFromSlice(ToRunes(name))
     val s = rs.ZipWithIndex().Map((ri) => {
@@ -47,23 +47,74 @@ func TypeName(name string) string =
 // NodeType is the node type of a rule or labeled alternative: `ExprNode`.
 func NodeType(name string) string = TypeName(name) + "Node"
 
-// mark is what the names of handle h's type, enum variant and listener and visitor
-// methods end with: an underscore for a labeled alternative whose names in Rust would
-// be those of one of rules (`line_condition : ... # lineCondition`), and nothing for
-// any other. A label that differs from a rule in its first letter's case alone keeps
-// its names, and clashes: ANTLR rejects it (error 124).
-func mark(rules Array[atn.RuleIR], h codegen.Handle) string {
-    val name = galastrings.S(h.Name).Capitalize().ToString()
-    val same = (r atn.RuleIR) => galastrings.S(r.Name).Capitalize().ToString() != name &&
-        (TypeName(r.Name) == TypeName(h.Name) || Snake(r.Name) == Snake(h.Name))
-    if (h.Alt > 0 && rules.Exists(same)) "_" else ""
+// apiNames are the names the typed API gives a grammar's rules and labeled
+// alternatives. Names ANTLR tells apart may meet in Rust's styles (rules
+// `reloptions` and `reloptions_`, `line_condition : ... # lineCondition`), so what
+// is made of a name ends with its mark: nothing for the first of such names, and
+// for each of the others one underscore more. rules are the rules' names.
+struct apiNames(marks HashMap[string, string], rules Array[string])
+
+// namesOf are the names of a grammar with rules, whose handles are handles. Of
+// names that meet, the first is a rule's already in snake case, then come the other
+// rules and then the labeled alternatives, in the grammar's order. A label that
+// differs from a rule in its first letter's case alone gets no mark, and clashes
+// (apiClashes): ANTLR rejects it (error 124).
+func namesOf(rules Array[atn.RuleIR], handles Array[Array[codegen.Handle]]) apiNames {
+    val names = rules.Map(_.Name)
+    val capital = (n string) => galastrings.S(n).Capitalize().ToString()
+    val capitals = HashSetFromSlice(names.Map(capital).ToGoSlice())
+    val labels = handles.FlatMap((hs) => hs.Filter(_.Alt > 0).Map(_.Name)).Distinct().Filter((l) => !capitals.Contains(capital(l)))
+    val inOrder = names.Filter((n) => Snake(n) == n).AppendAll(names.Filter((n) => Snake(n) != n)).AppendAll(labels)
+    // The marks given so far, by what the names with them become in Rust.
+    val start = Tuple(EmptyHashMap[string, string](), EmptyHashMap[string, Array[string]]())
+    val given = inOrder.FoldLeft(start, (acc, n) => {
+        val taken = styles(n).FlatMap((k) => acc.V2.GetOrElse(k, EmptyArray[string]()))
+        val m = ArrayTabulate(taken.Size() + 1, (i) => strings.Repeat("_", i)).Find((m) => !taken.Contains(m)).Get()
+        Tuple(acc.V1.Put(n, m), styles(n).FoldLeft(acc.V2, (used, k) => used.Put(k, used.GetOrElse(k, EmptyArray[string]()).Append(m))))
+    })
+    apiNames(given.V1, names)
 }
 
-// HandleType is the node type of handle h in a grammar with rules.
-func HandleType(rules Array[atn.RuleIR], h codegen.Handle) string = NodeType(h.Name) + mark(rules, h)
+// styles are what name becomes in Rust, as keys: its type's and its functions' names.
+func styles(name string) Array[string] = ArrayOf("type " + TypeName(name), "fn " + Snake(name))
 
-// altVariant is the variant of labeled alternative h in its rule's enum.
-func altVariant(rules Array[atn.RuleIR], h codegen.Handle) string = TypeName(h.Name) + mark(rules, h)
+// mark is what the names made of name, a rule's or a label's, end with.
+func (n apiNames) mark(name string) string = n.marks.GetOrElse(name, "")
+
+// constant is the constant of rule name, and the field that holds the rule's
+// attributes: the name as it is, or for a Rust keyword with the trailing underscores
+// that make it none, and no other rule's (`type` next to a rule `type_`).
+func (n apiNames) constant(name string) string {
+    val c = lexgen.RustName(name)
+    if (c == name) c
+    else ArrayTabulate(n.rules.Size() + 1, (i) => c + strings.Repeat("_", i)).Find((x) => !n.rules.Contains(x)).Get()
+}
+
+// variant is the variant of rule or labeled alternative name in the rule's enum,
+// which is named as the rule's own.
+func (n apiNames) variant(name string) string = TypeName(name) + n.mark(name)
+
+// node is the node type of rule or labeled alternative name.
+func (n apiNames) node(name string) string = NodeType(name) + n.mark(name)
+
+// attrs is the struct of the attributes and labels of rule name: `ExprAttrs`.
+func (n apiNames) attrs(name string) string = TypeName(name) + "Attrs" + n.mark(name)
+
+// attrsGetter is the Parser's getter of those attributes, its name ending with
+// suffix.
+func (n apiNames) attrsGetter(name string, suffix string) string = Snake(name) + "_attrs" + suffix + n.mark(name)
+
+// getter and getterAll are the getters of one child of rule name, and of all.
+func (n apiNames) getter(name string) string = GetterName(name) + n.mark(name)
+
+func (n apiNames) getterAll(name string) string = GetterName(Snake(name) + "_all") + n.mark(name)
+
+// entry is the entry of rule name whose name ends with suffix: `parse_expr_tokens`.
+func (n apiNames) entry(name string, suffix string) string = EntryName(name) + suffix + n.mark(name)
+
+// method is the listener's or visitor's method of rule or labeled alternative name,
+// after prefix: `enter_mul`.
+func (n apiNames) method(prefix string, name string) string = prefix + "_" + Snake(name) + n.mark(name)
 
 // nodeMethods are the methods a typed node has, its own and Node's through
 // Deref, and those of the traits it implements: a getter named like one gets
@@ -144,18 +195,28 @@ func VisitorName(grammar string) string = TypeName(grammar) + "Visitor"
 func fnDecl(ind string, head string, params Array[string], ret string, body Array[string]) string {
     val r = if (ret == "") "" else " -> " + ret
     val one = s"$ind$head(${params.MkString(", ")})$r {"
-    val empty = body.IsEmpty()
-    val fits = one.ByteSize() + (if (empty) 1 else 0) <= 100
+    val fits = one.ByteSize() <= 100
     val sig = if (fits) one else s"$ind$head(\n" + params.Map((p) => s"$ind    $p,\n").MkString("") + s"$ind)$r {"
-    if (empty) (if (fits) sig + "}\n" else sig + "\n" + ind + "}\n")
+    if (body.IsEmpty()) (if (fits && one.ByteSize() < 100) sig + "}\n" else sig + "\n" + ind + "}\n")
     else sig + "\n" + body.Map(_ + "\n").MkString("") + ind + "}\n"
 }
 
 // arm renders a match arm at indentation ind, as rustfmt lays it out: on
-// one line when it fits, else its expression in a block.
+// one line when it fits, else its expression in a block. A method's call, of a
+// listener or self, that does not fit there either has the method on a line of its
+// own, or else the argument.
 func arm(ind string, pat string, expr string) string {
     val one = s"$ind$pat => $expr,"
-    return if (one.ByteSize() <= 100) one + "\n" else s"$ind$pat => {\n$ind    $expr\n$ind}\n"
+    val inner = ind + "    "
+    val receiver = ArrayOf("listener", "self").Find((r) => strings.HasPrefix(expr, r + "."))
+    return if (one.ByteSize() <= 100) one + "\n"
+        else if (receiver.IsEmpty() || (inner + expr).ByteSize() <= 100) s"$ind$pat => {\n$inner$expr\n$ind}\n"
+        else {
+            val method = strings.TrimPrefix(expr, receiver.Get())
+            val open = strings.Index(expr, "(") + 1
+            if ((inner + method + ",").ByteSize() <= 100) s"$ind$pat => ${receiver.Get()}\n$inner$method,\n"
+            else s"$ind$pat => ${galastrings.S(expr).Take(open).ToString()}\n$inner${strings.TrimSuffix(galastrings.S(expr).Drop(open).ToString(), ")")},\n$ind),\n"
+        }
 }
 
 // typedAPI renders the typed API: the node types with their getters, the
@@ -166,7 +227,7 @@ func typedAPI(e penv) Tuple[string, string] {
     val handles = e.rules.Map((r) => codegen.Handles(e.vocab, r))
     val types = handles.Map((hs) => hs.Map((h) => emitNodeType(e, h, hs)).MkString("\n")).MkString("\n")
     val enums = handles.Collect({ case hs if hs.Size() > 1 => emitEnum(e, hs) }).MkString("\n")
-    val entries = e.rules.Map((r) => if (e.hasCode()) codeEntries(e, r) else emitEntries(r)).MkString("\n")
+    val entries = e.rules.Map((r) => if (e.hasCode()) codeEntries(e, r) else emitEntries(e.names, r)).MkString("\n")
     val listener = if (e.listener) "\n" + emitListener(e, handles) else ""
     val visitor = if (e.visitor) "\n" + emitVisitor(e, handles) else ""
     val api = "\n" + types + (if (enums == "") "" else "\n" + enums) + "\n" + entries + listener + visitor
@@ -178,7 +239,7 @@ func typedAPI(e penv) Tuple[string, string] {
     ).Collect({ case h if strings.Contains(api, h.V1) => h.V2 }).MkString("")
     val typed = strings.Contains(api, "self.0.rule_kids(") || strings.Contains(api, "self.0.labeled(")
     val typedImpls = if (typed) typedTrait + handles.FlatMap((hs) => hs).Map((h) => {
-        val t = HandleType(e.rules, h)
+        val t = e.names.node(h.Name)
         s"\nimpl<'t> Typed<'t> for $t<'t> {\n    fn wrap(node: Node<'t>) -> Self {\n        $t(node)\n    }\n}\n"
     }).MkString("") else ""
     Tuple(api + typedImpls, helpers)
@@ -186,7 +247,7 @@ func typedAPI(e penv) Tuple[string, string] {
 
 // emitNodeType renders the node type of handle h, one of hs, its rule's.
 func emitNodeType(e penv, h codegen.Handle, hs Array[codegen.Handle]) string {
-    val t = HandleType(e.rules, h)
+    val t = e.names.node(h.Name)
     val rule = e.rules.Get(h.Rule).Name
     val doc = if (h.Alt > 0) s"/// $t is a node of rule $rule's labeled alternative ${h.Name}."
         else if (hs.Size() > 1) s"/// $t is a node of rule $rule, which typed gives as its labeled alternative's\n/// node."
@@ -198,9 +259,9 @@ func emitNodeType(e penv, h codegen.Handle, hs Array[codegen.Handle]) string {
             s"        if $test {", s"            Some($t(node))", "        } else {", "            None", "        }"))
     val asNode = "\n    /// node is the node as a Node.\n" + fnDecl("    ", "pub fn node", ArrayOf("self"), "Node<'t>", ArrayOf("        self.0"))
     val typed = if (h.Alt == 0 && hs.Size() > 1) {
-        val en = TypeName(rule)
+        val en = e.names.variant(rule)
         val alts = hs.Drop(1)
-        val arms = alts.Map((h) => arm("            ", s"${h.Alt}", s"$en::${altVariant(e.rules, h)}(${HandleType(e.rules, h)}(self.0))")).MkString("") +
+        val arms = alts.Map((h) => arm("            ", s"${h.Alt}", s"$en::${e.names.variant(h.Name)}(${e.names.node(h.Name)}(self.0))")).MkString("") +
             arm("            ", "_", s"$en::$en(self)")
         s"\n    /// typed is the node as its labeled alternative's node, or as itself where\n    /// error recovery left it before it chose one (see $en).\n" +
             fnDecl("    ", "pub fn typed", ArrayOf("self"), s"$en<'t>", ArrayOf("        match self.0.alt() {", strings.TrimSuffix(arms, "\n"), "        }"))
@@ -224,9 +285,9 @@ func iterType(t string) string = s"impl DoubleEndedIterator<Item = $t> + 't"
 // occur more than once.
 func ruleGetter(e penv, r int, many bool) string {
     val name = e.rules.Get(r).Name
-    val g = GetterName(name)
-    val all = GetterName(Snake(name) + "_all")
-    val t = NodeType(name) + "<'t>"
+    val g = e.names.getter(name)
+    val all = e.names.getterAll(name)
+    val t = e.names.node(name) + "<'t>"
     if (many) s"\n    /// $all is the node's $name children.\n" + getterAllow(all) + fnDecl("    ", s"pub fn $all", ArrayOf("self"), iterType(t), ArrayOf(s"        self.0.rule_kids($r)")) +
         s"\n    /// $g is the node's i-th $name child, from 0.\n" + getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self", "i: usize"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).nth(i)"))
     else s"\n    /// $g is the node's $name child.\n" + getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<$t>", ArrayOf(s"        self.0.rule_kids($r).next()"))
@@ -251,9 +312,9 @@ func labelGetter(e penv, l codegen.LabelGroup) string {
     val label = l.Use.Name
     (l.Use.Rule, l.List) match {
         case (Some(r), true) => s"\n    /// $g is the nodes stored under label $label.\n" +
-            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType(NodeType(e.rules.Get(r).Name) + "<'t>"), ArrayOf(s"        self.0.labeled($n)"))
+            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType(e.names.node(e.rules.Get(r).Name) + "<'t>"), ArrayOf(s"        self.0.labeled($n)"))
         case (Some(r), false) => s"\n    /// $g is the node stored under label $label: its last match.\n" +
-            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<${NodeType(e.rules.Get(r).Name)}<'t>>", ArrayOf(s"        self.0.labeled($n).next_back()"))
+            getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), s"Option<${e.names.node(e.rules.Get(r).Name)}<'t>>", ArrayOf(s"        self.0.labeled($n).next_back()"))
         case (_, true) => s"\n    /// $g is the tokens stored under label $label.\n" +
             getterAllow(g) + fnDecl("    ", s"pub fn $g", ArrayOf("self"), iterType("Terminal<'t>"), ArrayOf(s"        self.0.labeled_tokens($n)"))
         case _ => s"\n    /// $g is the token stored under label $label: its last match.\n" +
@@ -270,72 +331,71 @@ func labelGetter(e penv, l codegen.LabelGroup) string {
 // both fire only where the module is private.
 func emitEnum(e penv, hs Array[codegen.Handle]) string {
     val rule = hs.Head().Name
-    val en = TypeName(rule)
+    val en = e.names.variant(rule)
     val upper = hs.Map((h) => TypeName(h.Name)).Exists((n) => n.Size() > 3 && galastrings.S(n).ForAll((c) => c >= 'A' && c <= 'Z'))
-    val variants = hs.Drop(1).Map((h) => s"    /// A node of labeled alternative ${h.Name}.\n    ${altVariant(e.rules, h)}(${HandleType(e.rules, h)}<'t>),\n").MkString("") +
+    val variants = hs.Drop(1).Map((h) => s"    /// A node of labeled alternative ${h.Name}.\n    ${e.names.variant(h.Name)}(${e.names.node(h.Name)}<'t>),\n").MkString("") +
         s"    /// A node of rule $rule with no labeled alternative, ANTLR's context of\n    /// the rule: one error recovery left before it chose one, in a tree\n" +
-        s"    /// parse_<rule>_with_recovery gave.\n    $en(${NodeType(rule)}<'t>),\n"
-    s"/// $en is a node of rule $rule as its labeled alternative's node (see\n/// ${NodeType(rule)}::typed).\n" +
+        s"    /// parse_<rule>_with_recovery gave.\n    $en(${e.names.node(rule)}<'t>),\n"
+    s"/// $en is a node of rule $rule as its labeled alternative's node (see\n/// ${e.names.node(rule)}::typed).\n" +
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n" +
         allowAttr("", ArrayOf(("clippy::enum_variant_names", true), ("clippy::upper_case_acronyms", upper))) +
         s"#[non_exhaustive]\npub enum $en<'t> {\n" + variants + "}\n"
 }
 
 // emitEntries renders rule r's entries.
-func emitEntries(r atn.RuleIR) string {
-    val entry = EntryName(r.Name)
-    val t = NodeType(r.Name)
+func emitEntries(names apiNames, r atn.RuleIR) string {
+    val entry = names.entry(r.Name, "")
+    val onTokens = names.entry(r.Name, "_tokens")
+    val recovering = names.entry(r.Name, "_with_recovery")
+    val recoveringTokens = names.entry(r.Name, "_with_recovery_tokens")
+    val t = names.node(r.Name)
     val ret = s"Result<Tree<'_, $t<'static>>, ParseError>"
-    s"/// $entry lexes src and parses it as rule ${r.Name} (see ${entry}_tokens).\n///\n/// # Errors\n///\n/// The first syntax error ANTLR's parser reports.\n" +
-        fnDecl("", s"pub fn $entry", ArrayOf("src: &str"), ret, ArrayOf(s"    ${entry}_tokens(lex(src))")) +
-        s"\n/// ${entry}_tokens parses tokens as rule ${r.Name}, from the first token, and\n/// returns the tree, whose root is a $t. The tree keeps the tokens, and\n/// the lexer's errors with them.\n///\n" +
+    s"/// $entry lexes src and parses it as rule ${r.Name} (see $onTokens).\n///\n/// # Errors\n///\n/// The first syntax error ANTLR's parser reports.\n" +
+        fnDecl("", s"pub fn $entry", ArrayOf("src: &str"), ret, ArrayOf(s"    $onTokens(lex(src))")) +
+        s"\n/// $onTokens parses tokens as rule ${r.Name}, from the first token, and\n/// returns the tree, whose root is a $t. The tree keeps the tokens, and\n/// the lexer's errors with them.\n///\n" +
         "/// # Errors\n///\n/// The first syntax error ANTLR's parser reports for tokens; NoEof if they do\n/// not end with EOF.\n" +
-        fnDecl("", s"pub fn ${entry}_tokens", ArrayOf("tokens: Tokens<'_>"), ret, ArrayOf(
+        fnDecl("", s"pub fn $onTokens", ArrayOf("tokens: Tokens<'_>"), ret, ArrayOf(
             s"    imp::parse(tokens, ${r.Index}).map(|data| Tree {", "        data,", "        root: PhantomData,", "    })")) +
-        s"\n/// ${entry}_with_recovery lexes src and parses it as rule ${r.Name},\n/// recovering from syntax errors (see ${entry}_with_recovery_tokens).\n" +
-        fnDecl("", s"pub fn ${entry}_with_recovery", ArrayOf("src: &str"), s"Tree<'_, $t<'static>>", ArrayOf(s"    ${entry}_with_recovery_tokens(lex(src))")) +
-        s"\n/// ${entry}_with_recovery_tokens parses tokens as rule ${r.Name}, from the\n/// first token, as ${entry}_tokens does, but recovers from syntax errors as\n" +
+        s"\n/// $recovering lexes src and parses it as rule ${r.Name},\n/// recovering from syntax errors (see $recoveringTokens).\n" +
+        fnDecl("", s"pub fn $recovering", ArrayOf("src: &str"), s"Tree<'_, $t<'static>>", ArrayOf(s"    $recoveringTokens(lex(src))")) +
+        s"\n/// $recoveringTokens parses tokens as rule ${r.Name}, from the\n/// first token, as $onTokens does, but recovers from syntax errors as\n" +
         "/// ANTLR's parser does with its default error strategy: the tree is the one\n/// ANTLR's recovery builds, with error tokens (see Terminal::is_error), and\n" +
         "/// Tree::syntax_errors lists every error ANTLR reports. Where the tokens\n/// do not end with EOF, the tree is the rule's node alone, with a NoEof\n/// error; without tokens, the node starts at a made-up EOF.\n" +
-        fnDecl("", s"pub fn ${entry}_with_recovery_tokens", ArrayOf("tokens: Tokens<'_>"), s"Tree<'_, $t<'static>>", ArrayOf(
+        fnDecl("", s"pub fn $recoveringTokens", ArrayOf("tokens: Tokens<'_>"), s"Tree<'_, $t<'static>>", ArrayOf(
             "    Tree {", s"        data: imp::parse_with_recovery(tokens, ${r.Index}),", "        root: PhantomData,", "    }"))
 }
-
-// method is the listener's or visitor's method of handle h, after prefix:
-// `enter_mul`.
-func method(rules Array[atn.RuleIR], prefix string, h codegen.Handle) string = prefix + "_" + Snake(h.Name) + mark(rules, h)
 
 // dispatch renders the arms of a match, on a node's rule and alternative,
 // that call call (given a handle and its node expression) for the handles
 // with methods, and other for the rest.
-func dispatch(rules Array[atn.RuleIR], handles Array[Array[codegen.Handle]], ind string, call func(codegen.Handle, string) string) Array[string] =
+func dispatch(names apiNames, handles Array[Array[codegen.Handle]], ind string, call func(codegen.Handle, string) string) Array[string] =
     handles.FlatMap((hs) => hs.Collect({ case h if h.Methods => Tuple(
         if (h.Alt > 0) s"(${h.Rule}, ${h.Alt})" else s"(${h.Rule}, _)",
-        call(h, s"${HandleType(rules, h)}(node)"),
+        call(h, s"${names.node(h.Name)}(node)"),
     )})).Map((a) => arm(ind, a.V1, a.V2))
 
 // emitListener renders the listener, whose methods do nothing, and walk.
 func emitListener(e penv, handles Array[Array[codegen.Handle]]) string {
     val l = ListenerName(e.grammar)
     val methods = handles.FlatMap((hs) => hs).Collect({ case h if h.Methods => {
-        val t = HandleType(e.rules, h)
-        val enter = method(e.rules, "enter", h)
-        val exit = method(e.rules, "exit", h)
+        val t = e.names.node(h.Name)
+        val enter = e.names.method("enter", h.Name)
+        val exit = e.names.method("exit", h.Name)
         s"\n    /// $enter is called as a walk enters a node of type $t.\n" + fnDecl("    ", s"fn $enter", ArrayOf("&mut self", s"_node: $t<'t>"), "", EmptyArray[string]()) +
             s"\n    /// $exit is called as a walk leaves a node of type $t.\n" + fnDecl("    ", s"fn $exit", ArrayOf("&mut self", s"_node: $t<'t>"), "", EmptyArray[string]())
     }}).MkString("")
-    fill(listenerTemplate, "@L@", l) + methods + "}\n" + listenerHook(e.rules, l, handles, "enter") + listenerHook(e.rules, l, handles, "exit") + fill(walkTemplate, "@SIG@", walkSignature(l))
+    fill(listenerTemplate, "@L@", l) + methods + "}\n" + listenerHook(e.names, l, handles, "enter") + listenerHook(e.names, l, handles, "exit") + fill(walkTemplate, "@SIG@", walkSignature(l))
 }
 
 // listenerHook renders enter or exit (prefix), which calls a listener's
 // method of that prefix for a node's rule or labeled alternative.
-func listenerHook(rules Array[atn.RuleIR], l string, handles Array[Array[codegen.Handle]], prefix string) string {
+func listenerHook(names apiNames, l string, handles Array[Array[codegen.Handle]], prefix string) string {
     val body = handles.FlatMap((hs) => hs).Filter(_.Methods) match {
         // One arm: clippy's single_match wants an if.
         case Array(rule) =>
-            ArrayOf(s"    if node.rule() == ${rule.Rule} {", s"        listener.${method(rules, prefix, rule)}(${NodeType(rule.Name)}(node));", "    }")
+            ArrayOf(s"    if node.rule() == ${rule.Rule} {", s"        listener.${names.method(prefix, rule.Name)}(${names.node(rule.Name)}(node));", "    }")
         case _ => ArrayOf("    match (node.rule(), node.alt()) {")
-            .AppendAll(dispatch(rules, handles, "        ", (h, n) => s"listener.${method(rules, prefix, h)}($n)").Map((a) => strings.TrimSuffix(a, "\n")))
+            .AppendAll(dispatch(names, handles, "        ", (h, n) => s"listener.${names.method(prefix, h.Name)}($n)").Map((a) => strings.TrimSuffix(a, "\n")))
             .Append("        _ => {}")
             .Append("    }")
     }
@@ -347,13 +407,13 @@ func listenerHook(rules Array[atn.RuleIR], l string, handles Array[Array[codegen
 // AbstractParseTreeVisitor's way to combine results.
 func emitVisitor(e penv, handles Array[Array[codegen.Handle]]) string {
     val v = VisitorName(e.grammar)
-    val arms = dispatch(e.rules, handles, "            ", (h, n) => s"self.${method(e.rules, "visit", h)}($n)")
+    val arms = dispatch(e.names, handles, "            ", (h, n) => s"self.${e.names.method("visit", h.Name)}($n)")
     val visit = "\n    /// visit visits a node: the method of its rule or labeled alternative.\n" +
         fnDecl("    ", "fn visit", ArrayOf("&mut self", "node: Node<'t>"), "Self::Output", ArrayOf("        match (node.rule(), node.alt()) {")
             .AppendAll(arms.Map((a) => strings.TrimSuffix(a, "\n"))).Append("            _ => self.visit_children(node),").Append("        }"))
     val methods = handles.FlatMap((hs) => hs).Collect({ case h if h.Methods => {
-        val t = HandleType(e.rules, h)
-        val m = method(e.rules, "visit", h)
+        val t = e.names.node(h.Name)
+        val m = e.names.method("visit", h.Name)
         s"\n    /// $m visits a node of type $t; by default, its children.\n" +
             fnDecl("    ", s"fn $m", ArrayOf("&mut self", s"node: $t<'t>"), "Self::Output", ArrayOf("        self.visit_children(node.node())"))
     }}).MkString("")

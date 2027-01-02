@@ -59,6 +59,15 @@ lists every merged pull request.
   PostgreSQL's parser, its predicates removed, is 1.1 to 1.2 MB smaller in the
   first three, of 6 to 7.5 MB. Go's parsers left these tests out already. Trees and
   errors are the same.
+- **Fixed:** the Rust target accepts a grammar whose rules or labeled alternatives
+  differ by underscores or case alone, as ANTLR does and as PostgreSQL's grammar
+  needs (`target_list` and `target_list_`). Rust's style gives them one name, which
+  was an error. The one in snake case keeps its names, and the names of each other
+  end with an underscore more: `TargetListNode_`, `target_list_()`,
+  `parse_target_list_tokens_`. Other grammars' names stay as they were.
+- **Fixed:** the Rust parser of a grammar with code and a rule named in camel case
+  compiles without a warning on a field it does not export, and the code for very
+  long rule names is laid out as rustfmt does it.
 
 ## 1.0.4
 

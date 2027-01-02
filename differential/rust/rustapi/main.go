@@ -65,9 +65,11 @@ type getter struct {
 // api is what rustapi reads of the module.
 type api struct {
 	types     []string            // node types (ProgNode), in order
+	names     map[string]string   // a node type: its rule or labeled alternative, as the grammar names it
 	getters   map[string][]getter // by node type
 	enums     map[string][]string // a labeled rule's node type: its enum's variants, by alt
 	enumName  map[string]string   // a labeled rule's node type: its enum
+	variants  map[string]string   // <enum>.<variant>: the variant's node type
 	listener  string
 	listenFns [][3]string // enter/exit, method, node type
 	visitor   string
@@ -77,13 +79,14 @@ type api struct {
 }
 
 var (
-	reStruct  = regexp.MustCompile(`^pub struct (\w+Node)<'t>\(Node<'t>\);$`)
-	reImpl    = regexp.MustCompile(`^impl<'t> (\w+Node)<'t> \{$`)
+	reStruct  = regexp.MustCompile(`^pub struct (\w+Node_*)<'t>\(Node<'t>\);$`)
+	reImpl    = regexp.MustCompile(`^impl<'t> (\w+Node_*)<'t> \{$`)
 	reFn      = regexp.MustCompile(`^(?:pub )?fn (\w+)\((.*?)\)(?: -> (.*?))? *\{`)
 	reTrait   = regexp.MustCompile(`^pub trait (\w+)(Listener|Visitor)<'t> \{$`)
 	reEnum    = regexp.MustCompile(`^pub enum (\w+)<'t> \{$`)
-	reVariant = regexp.MustCompile(`^    (\w+)\((\w+Node)<'t>\),$`)
-	reTyped   = regexp.MustCompile(`^(\d+|_) => (\w+)::(\w+)\((?:\w+Node\(self\.0\)|self)\),?$`)
+	reVariant = regexp.MustCompile(`^    (\w+)\((\w+Node_*)<'t>\),$`)
+	reNode    = regexp.MustCompile(`^(\w+) is a node of rule (\w+)(?:'s labeled alternative (\w+))?[.,]`)
+	reTyped   = regexp.MustCompile(`^(\d+|_) => (\w+)::(\w+)\((?:\w+Node_*\(self\.0\)|self)\),?$`)
 	docs      = []struct {
 		re          *regexp.Regexp
 		kind, shape string
@@ -153,7 +156,7 @@ func lines(src string) []string {
 
 // read reads the module's API.
 func read(src, start string) (*api, error) {
-	a := &api{getters: map[string][]getter{}, enums: map[string][]string{}, enumName: map[string]string{}}
+	a := &api{names: map[string]string{}, getters: map[string][]getter{}, enums: map[string][]string{}, enumName: map[string]string{}}
 	ls := lines(src)
 	impl, trait, enum := "", "", ""
 	doc := ""
@@ -187,6 +190,12 @@ func read(src, start string) (*api, error) {
 		}
 		if strings.HasPrefix(t, "/// ") {
 			doc = strings.TrimPrefix(t, "/// ")
+			if m := reNode.FindStringSubmatch(doc); m != nil {
+				a.names[m[1]] = m[2]
+				if m[3] != "" {
+					a.names[m[1]] = m[3]
+				}
+			}
 			if strings.HasPrefix(doc, "parse_") && strings.HasSuffix(doc, " lexes src and parses it as rule "+start+" (see "+strings.Fields(doc)[0]+"_tokens).") {
 				a.entry = strings.Fields(doc)[0]
 			}
@@ -224,7 +233,7 @@ func read(src, start string) (*api, error) {
 			}
 			p := strings.Split(m[2], ": ")
 			node := strings.TrimSuffix(p[len(p)-1], "<'t>")
-			if !strings.HasSuffix(node, "Node") || node == "Node" {
+			if !strings.HasSuffix(strings.TrimRight(node, "_"), "Node") || node == "Node" {
 				continue
 			}
 			switch {
@@ -244,13 +253,13 @@ func read(src, start string) (*api, error) {
 		return nil, fmt.Errorf("the module has no listener or no visitor (generate it with -listener -visitor)")
 	}
 	for typ, vs := range a.enums {
-		for i, v := range vs {
-			if variants[a.enumName[typ]+"."+v] == "" {
-				return nil, fmt.Errorf("enum %s has no variant %s", a.enumName[typ], v)
+		for _, v := range vs {
+			if a.names[variants[a.enumName[typ]+"."+v]] == "" {
+				return nil, fmt.Errorf("enum %s has no variant %s of a node type", a.enumName[typ], v)
 			}
-			vs[i] = v
 		}
 	}
+	a.variants = variants
 	return a, nil
 }
 
@@ -361,7 +370,7 @@ impl<'t> Rec<'_, 't> {
 	for _, t := range labeled {
 		w("    if let Some(x) = %s::cast(n) {\n        return match x.typed() {\n", t)
 		for _, v := range a.enums[t] {
-			w("            %s::%s(_) => %q,\n", a.enumName[t], v, v)
+			w("            %s::%s(_) => %q,\n", a.enumName[t], v, a.names[a.variants[a.enumName[t]+"."+v]])
 		}
 		w("            _ => \"?\",\n        };\n    }\n")
 	}
@@ -401,8 +410,7 @@ impl<'t> Rec<'_, 't> {
 	w("    fn visit_terminal(&mut self, t: Terminal<'t>) {\n        writeln!(self.out, \"W term t{}\", t.index()).unwrap();\n    }\n\n")
 	w("    fn visit_error_node(&mut self, t: Terminal<'t>) {\n        let s = t.show(self.ids);\n        writeln!(self.out, \"W err {s}\").unwrap();\n    }\n")
 	for _, f := range a.listenFns {
-		name := strings.TrimPrefix(strings.TrimPrefix(f[1], "enter_"), "exit_")
-		w("\n    fn %s(&mut self, n: %s<'t>) {\n        self.log(\"W %s\", n.node(), %q);\n    }\n", f[1], f[2], f[0], name)
+		w("\n    fn %s(&mut self, n: %s<'t>) {\n        self.log(\"W %s\", n.node(), %q);\n    }\n", f[1], f[2], f[0], a.names[f[2]])
 	}
 	w("}\n\n")
 	w("impl<'t> %s<'t> for Rec<'_, 't> {\n    type Output = usize;\n\n", a.visitor)
@@ -411,7 +419,7 @@ impl<'t> Rec<'_, 't> {
 	w("    fn visit_terminal(&mut self, t: Terminal<'t>) -> usize {\n        writeln!(self.out, \"V term t{}\", t.index()).unwrap();\n        1\n    }\n\n")
 	w("    fn visit_error_node(&mut self, t: Terminal<'t>) -> usize {\n        let s = t.show(self.ids);\n        writeln!(self.out, \"V err {s}\").unwrap();\n        1\n    }\n")
 	for _, f := range a.visitFns {
-		w("\n    fn %s(&mut self, n: %s<'t>) -> usize {\n        self.log(\"V visit\", n.node(), %q);\n        self.visit_children(n.node())\n    }\n", f[0], f[1], strings.TrimPrefix(f[0], "visit_"))
+		w("\n    fn %s(&mut self, n: %s<'t>) -> usize {\n        self.log(\"V visit\", n.node(), %q);\n        self.visit_children(n.node())\n    }\n", f[0], f[1], a.names[f[1]])
 	}
 	w("}\n")
 	return b.String()

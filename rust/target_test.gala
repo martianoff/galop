@@ -531,6 +531,37 @@ func TestLabelNamedLikeRule(t T) T {
     ).FoldLeft(t, (acc, want) => EqMsg(acc, strings.Contains(src, want), true, want))
 }
 
+// TestRulesWithOneRustName checks the names of rules ANTLR tells apart and Rust's
+// styles do not: the one in snake case keeps its names, in any order, and the
+// others' end with an underscore each more, also after `_all` and `_tokens`.
+func TestRulesWithOneRustName(t T) T {
+    val src = parserOf("grammar G;\ns : exprList expr_list_* expr_list EOF ;\nexprList : ID # one | ID ID # two ;\nexpr_list_ : ID ;\nexpr_list : ID ;\nID : [a-z]+ ;\n", codegen.Options(Listener = true, Visitor = true))
+    ArrayOf(
+        "ExprListNode is a node of rule expr_list.", "ExprListNode_ is a node of rule exprList,", "ExprListNode__ is a node of rule expr_list_.",
+        "pub enum ExprList_<'t> {", "ExprList_(ExprListNode_<'t>),", "_ => ExprList_::ExprList_(self),",
+        "pub fn expr_list(self) -> Option<ExprListNode<'t>> {", "pub fn expr_list_(self) -> Option<ExprListNode_<'t>> {",
+        "pub fn expr_list_all__(self) -> ", "pub fn expr_list__(self, i: usize) -> Option<ExprListNode__<'t>> {",
+        "pub fn parse_expr_list_tokens(", "pub fn parse_expr_list_tokens_(",
+        "pub fn parse_expr_list_with_recovery_tokens__(", "fn enter_expr_list(&mut self, _node: ExprListNode<'t>)",
+        "fn visit_expr_list__(&mut self, node: ExprListNode__<'t>)",
+    ).FoldLeft(t, (acc, want) => EqMsg(acc, strings.Contains(src, want), true, want))
+}
+
+// TestLongNames checks the layout rustfmt gives what fits no line, or one to the
+// last column: an empty function whose head has 100 columns, and a listener's call.
+func TestLongNames(t T) T {
+    val head = "fn " + strings.Repeat("f", 85)
+    val t1 = Eq(t, fnDecl("    ", head, ArrayOf("x: T"), "", EmptyArray[string]()), "    " + head + "(x: T) {\n    }\n")
+    val shorter = strings.TrimSuffix(head, "f")
+    val t2 = Eq(t1, fnDecl("    ", shorter, ArrayOf("x: T"), "", EmptyArray[string]()), "    " + shorter + "(x: T) {}\n")
+    // call is a call of method enter, whose name has n letters e.
+    val call = (n int) => ".enter_" + strings.Repeat("e", n) + "(n)"
+    val t3 = Eq(t2, arm("        ", "(1, _)", "listener" + call(70)), "        (1, _) => {\n            listener" + call(70) + "\n        }\n")
+    val t4 = Eq(t3, arm("        ", "(1, _)", "listener" + call(71)), "        (1, _) => listener\n            " + call(71) + ",\n")
+    val t5 = Eq(t4, arm("        ", "(1, _)", "self" + call(77)), "        (1, _) => self\n            " + call(77) + ",\n")
+    Eq(t5, arm("        ", "(1, _)", "self" + call(78)), "        (1, _) => self.enter_" + strings.Repeat("e", 78) + "(\n            n,\n        ),\n")
+}
+
 // TestAPIClashes checks the names the parser module would declare twice.
 func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
     (sub, src, want) => {
@@ -567,17 +598,13 @@ func TestAPIClashes(t T) T = RunCases[string, Array[string]](t,
     Case[string, Array[string]](
         Name = "rules whose snake case names meet",
         Input = "grammar G;\ns : exprList expr_list EOF ;\nexprList : ID ;\nexpr_list : ID ;\nID : [a-z]+ ;\n",
-        Expected = ArrayOf(
-            "Rust target: rule exprList and rule expr_list both get the name ExprListNode; rename one of them",
-            "Rust target: the entry of rule exprList and the entry of rule expr_list both get the name parse_expr_list; rename one of them",
-            "Rust target: the tokens entry of rule exprList and the tokens entry of rule expr_list both get the name parse_expr_list_tokens; rename one of them",
-            "Rust target: the recovering entry of rule exprList and the recovering entry of rule expr_list both get the name parse_expr_list_with_recovery; rename one of them",
-            "Rust target: the recovering tokens entry of rule exprList and the recovering tokens entry of rule expr_list both get the name parse_expr_list_with_recovery_tokens; rename one of them",
-            "Rust target: rule exprList in SNode and rule expr_list in SNode both get the name expr_list; rename one of them",
-            "Rust target: rule exprList and rule expr_list both get the name enter_expr_list; rename one of them",
-            "Rust target: rule exprList and rule expr_list both get the name exit_expr_list; rename one of them",
-            "Rust target: rule exprList and rule expr_list both get the name visit_expr_list; rename one of them",
-        ),
+        Expected = EmptyArray[string](),
+    ),
+    Case[string, Array[string]](
+        Name = "labeled rules, their labels and a keyword that differ by underscores and case",
+        Input = "grammar G;\ns : type type_ type__ a_b* aB* ab_all EOF ;\ntype : ID ;\ntype_ : ID ;\ntype__ : ID ;\n" +
+            "a_b : ID # x | ID ID # y ;\naB : ID # z | ID ID # w ;\nab_all : ID # a_B_ | ID ID # A__B ;\nID : [a-z]+ ;\n",
+        Expected = EmptyArray[string](),
     ),
     Case[string, Array[string]](
         Name = "a rule named like a recovering entry",

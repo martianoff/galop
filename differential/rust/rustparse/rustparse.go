@@ -32,6 +32,8 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	gotoken "go/token"
+	"go/types"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -39,6 +41,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -315,12 +318,20 @@ func clip(s string) string {
 	return s
 }
 
-// norm is a type, rule or getter name as both sides can give it: lower case,
-// without underscores (ANTLR's Go contexts are ExprStatContext, galop's
-// listener has enter_expr_stat).
+// norm is a type, rule or getter name as both sides can give it: as the grammar
+// has it, but for the case of the first letter, which ANTLR's Go names raise
+// (ExprStatContext, AllExpr), and without the underscore ANTLR ends a name with
+// that Go has taken (rule type's getter Type_).
 func norm(s string) string {
-	return strings.ToLower(strings.ReplaceAll(s, "_", ""))
+	s = strings.ToLower(s[:1]) + s[1:]
+	if base, ok := strings.CutSuffix(s, "_"); ok && (gotoken.IsKeyword(base) || types.Universe.Lookup(base) != nil || slices.Contains(taken, base)) {
+		return base
+	}
+	return s
 }
+
+// taken are the names ANTLR's Go target escapes that are not Go's own.
+var taken = []string{"rule", "parserRule", "action", "start", "stop", "exception"}
 
 // tokens lexes text with ANTLR's lexer.
 func tokens(ref Reference, text string) *antlr.CommonTokenStream {
