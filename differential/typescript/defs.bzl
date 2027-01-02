@@ -508,10 +508,12 @@ def ts_order_test(name, grammar, grammar_name, answers):
         srcs = ["node_run.py"],
         main = "node_run.py",
         args = ["$(rlocationpath " + _NODE + ")"] + native + flavor + _package("antlr4", "@npm_antlr4") +
+               ["--file", "caches.mjs=$(rlocationpath :caches.mjs)"] +
                ["--file", "reuse_order_test.mjs=$(rlocationpath :reuse_order_test.mjs)", "--",
                 "reuse_order_test.mjs", "dir:n/galop", "dir:a", "rloc:$(rlocationpath " + answers + ")"],
         data = native_data + flavor_data + [
             _NODE,
+            ":caches.mjs",
             ":reuse_order_test.mjs",
             answers,
             "@npm_antlr4//:files",
@@ -520,7 +522,7 @@ def ts_order_test(name, grammar, grammar_name, answers):
         deps = ["@rules_python//python/runfiles"],
     )
 
-def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None, script = "code_test.mjs"):
+def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3000, samples = False, decls = [], modules = {}, size = "medium", parsers = None, script = "code_test.mjs", srcs = []):
     """Checks galop's native TypeScript parser of a grammar with code against ANTLR's.
 
     It generates ANTLR 4.13.1's TypeScript lexer and parser and galop's
@@ -547,10 +549,14 @@ def ts_code_test(name, grammar, grammar_name, start, args, programs, mutants = 3
       parsers: the prefix of a ts_parsers of the grammar to use, made by
         another ts_code_test, rather than making one.
       script: the test script, which gets code_test.mjs's arguments.
+      srcs: the modules script imports.
     """
     if parsers == None:
         ts_parsers(name, grammar, grammar_name, decls = decls)
     files, data = _files(parsers or name, grammar_name, False)
+    for f in srcs:
+        files += ["--file", f + "=$(rlocationpath :" + f + ")"]
+        data.append(":" + f)
     for dest, label in modules.items():
         files += ["--file", dest + "=$(rlocationpath " + label + ")"]
         data.append(label)

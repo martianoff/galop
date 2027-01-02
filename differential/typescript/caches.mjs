@@ -4,7 +4,10 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import v8 from "node:v8";
+import vm from "node:vm";
 
 let copies = 0;
 
@@ -21,8 +24,50 @@ export async function open(dir, name, constants = {}) {
     src = parts.join(`const ${constant} = ${value};`);
   }
   const file = join(dir, `${name}_copy${++copies}.js`);
-  writeFileSync(file, src + "\nexport const cachesNow = () => ({ caches: _caches, width: _WIDTH });\n");
+  writeFileSync(file, src + "\nexport const cachesNow = () => ({ caches: _caches, width: _WIDTH, resets: _resets, bound: _CACHE_BYTES });\n");
   return import(pathToFileURL(file).href);
+}
+
+// SMALL makes a parser's prediction caches start over every few states, in the
+// middle of a parse.
+export const SMALL = { _CACHE_CONTEXTS: 20 };
+
+// keepsNone checks that nothing a program keeps of a parse holds on to prediction
+// caches that were replaced, in module m, which open loaded with SMALL. parses are
+// functions that parse and return what to keep.
+export async function keepsNone(what, m, parses) {
+  const kept = [];
+  const made = [];
+  for (const parse of parses) {
+    made.push(new WeakRef(m.cachesNow().caches));
+    kept.push(parse());
+  }
+  await released(what, m, made, kept);
+  if (m.cachesNow().resets < 10) {
+    throw new Error(`${what}: the caches were replaced only ${m.cachesNow().resets} times`);
+  }
+}
+
+// released checks that of made, weak references to caches module m had, only the
+// current ones are there while the program keeps kept.
+export async function released(what, m, made, kept) {
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc");
+  let alive = 0;
+  for (let i = 0; i < 20; i++) {
+    // A WeakRef holds what it gave until the program waits.
+    await setTimeout(5);
+    gc();
+    alive = new Set(made.map((r) => r.deref()).filter((c) => c !== undefined && c !== m.cachesNow().caches)).size;
+    if (alive === 0) {
+      break;
+    }
+  }
+  console.log(`${what}: ${kept.length} results kept hold ${alive} replaced caches, of ${m.cachesNow().resets}`);
+  // kept.length keeps them to here.
+  if (alive > 0 && kept.length > 0) {
+    throw new Error(`${what}: what the program keeps holds ${alive} caches that were replaced`);
+  }
 }
 
 // held is how many contexts of pool the contexts ids reach, and EMPTY. A parent's

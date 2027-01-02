@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CharStream, CommonTokenStream } from "antlr4";
+import { keepsNone, open, SMALL } from "./caches.mjs";
 
 const [nativeDir, flavorDir, answersPath] = process.argv.slice(2);
 const ORDERS = 5;
@@ -112,11 +113,60 @@ for (const constants of [
   // A walk computes the full-context predictions the parser no longer
   // remembered: here all but the first.
   { _SCAN_BUILD: 0, _KEEP_MAX: 0 },
+  // The prediction caches start over at every state they build, or at every few,
+  // so again and again in the middle of a parse.
+  { _CACHE_CONTEXTS: 1 },
+  SMALL,
+  { ...SMALL, _SCAN_BUILD: 0 },
 ]) {
   const p = await variant(nativeDir, "fallback_parser", constants);
   const what = JSON.stringify(constants, (_k, v) => (v === Infinity ? "none" : v));
   check("native with " + what, native(p), 2);
   check("recovering with " + what, recovering(p), 1);
+}
+// Nothing a program keeps of a parse holds caches that were replaced.
+const small = await open(nativeDir, "fallback_parser", SMALL);
+await keepsNone("native", small, ROWS.map(([rule, text]) => () => {
+  let first;
+  try {
+    first = small["parse" + capital(rule)](text);
+  } catch (e) {
+    first = e;
+  }
+  return [first, small["parse" + capital(rule) + "WithRecovery"](text)];
+}));
+const smallFlavor = await open(flavorDir, "FallbackGalopParser", SMALL);
+await keepsNone("antlr flavor", smallFlavor, ROWS.map(([rule, text]) => () => {
+  const p = new smallFlavor.default(new CommonTokenStream(new FlavorLexer(new CharStream(text))));
+  p.removeErrorListeners();
+  return [p, p[rule]()];
+}));
+// Nor do the errors of walks whose caches had no room to grow.
+const roomless = { _MAX_INTS: 1 << 10 };
+const errorsOf = (parses) => parses.map((parse) => () => {
+  try {
+    parse();
+    return null;
+  } catch (e) {
+    if (!(e instanceof RangeError)) {
+      throw e;
+    }
+    roomErrors++;
+    return e;
+  }
+});
+let roomErrors = 0;
+const noRoom = await open(nativeDir, "fallback_parser", roomless);
+await keepsNone("native, without room", noRoom, errorsOf(ROWS.map(([rule, text]) => () =>
+  noRoom["parse" + capital(rule) + "WithRecovery"](text))));
+const noRoomFlavor = await open(flavorDir, "FallbackGalopParser", roomless);
+await keepsNone("antlr flavor, without room", noRoomFlavor, errorsOf(ROWS.map(([rule, text]) => () => {
+  const p = new noRoomFlavor.default(new CommonTokenStream(new FlavorLexer(new CharStream(text))));
+  p.removeErrorListeners();
+  p[rule]();
+})));
+if (roomErrors < 20) {
+  throw new Error(`only ${roomErrors} errors kept`);
 }
 if (failed) {
   process.exit(1);

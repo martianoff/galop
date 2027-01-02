@@ -30,6 +30,13 @@ lists every merged pull request.
   above ended Node.js with "heap out of memory" even at a limit of 4 GB, and now
   take 0.85 GB. Parsing such an input for the first time takes a quarter to half as
   long as before, and later parses are no slower. Trees and errors are the same.
+- **Bounded memory:** what a TypeScript parser keeps for later parses has a limit
+  as well, for each parser module on its own: a quarter of the largest heap
+  Node.js may have, and at most 2 GB. An older Node.js (before 20.16, or 22 before
+  22.3) does not tell the parser how much that is; there and elsewhere, as in a
+  browser, it is 256 MB. What was said of Java's limit holds here too: it does not
+  count for what is being parsed, and if what a program needs does not fit,
+  parsing the same input again can take as long as the first time.
 - **Fixed:** in the antlr flavor of Python, TypeScript and Java, a program that
   calls a rule method again on the same parser after a syntax error, as in a loop
   over a statement rule, gets ANTLR's errors and trees. The second call could
@@ -43,6 +50,10 @@ lists every merged pull request.
   Parsers of grammars with code in their parser rules are ANTLR's own in Python,
   TypeScript and Java, and were right. Every release up to 1.0.4 is
   affected.
+- **Changed:** in native TypeScript modules, a token, channel or mode named
+  `RangeError` or `globalThis` has a constant with an underscore now
+  (`RangeError_`), as `Error` has, because the modules use those names themselves.
+  Code that uses such a constant has to be adapted.
 - **Changed:** the lexers of some grammars, in every target, have smaller tables:
   characters that no state of the lexer tells apart share a column now. Most
   lexers are as before; Cypher's table is about a quarter smaller, and that of
