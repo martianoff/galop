@@ -746,6 +746,9 @@ Node.js is the hermetic one Bazel fetches (22.23.4). The inputs:
   after a check that each gives ANTLR's tokens on every script. Its ratios,
   `plsql/w1/warm/native-vs-antlr4` and `plsql/w1/warm/antlrflavor-vs-antlr4`,
   are held to a fixed bar of 1, as in the Go gate.
+- **chain:** the Go gate's chain input (`Chain.g4`), parsed once by the native
+  parser, for what its prediction caches hold then. It is not timed: ANTLR's
+  parsers would take most of the gate's time budget.
 
 It keeps the inputs every timed engine parses without a syntax error (for
 signoz-errors, those every engine finds an error in), writes a report in the Go gate's format, and `//differential/cmd/perfjudge` judges it
@@ -774,6 +777,9 @@ with the [rules](#the-baselines-rules) the other gates use.
   how much the heap grew between garbage collections (`v8.GCProfiler`); the
   median is stable to well under 1% from run to run, and does not depend on the
   machine's speed. It rises with any extra object per token or per node.
+- **Counters, exact, on chain:** `native/chain/sll-states`, `sll-contexts`,
+  `full-context-states` and `full-context-contexts`: what the prediction caches
+  hold after that pass, the same numbers as the Java parser's.
 
 CI runs it in the `performance gate` job after the Python gate, enforcing, under
 its own time budget (10 minutes): a cold cache skips it with a notice. Its numbers

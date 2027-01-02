@@ -27,46 +27,6 @@ package typescript
 val predictTemplate = `
 const _EMPTY_RET = 0x7fffffff;
 
-// Prediction contexts are graph-structured stacks, interned so that equal
-// contexts have equal ids: _CTX_RET[id] and _CTX_PAR[id] are a context's
-// return states, ascending, and their parents' ids. Context 0 is EMPTY, whose
-// only pair is (_EMPTY_RET, -1). They are shared by every parse, as the
-// cached DFA states are, so that those keep their meaning.
-const _CTX_RET: number[][] = [[_EMPTY_RET]];
-const _CTX_PAR: number[][] = [[-1]];
-const _CTX_ID = new Map<string, number>([[_EMPTY_RET + ":-1,", 0]]);
-// _MERGED caches merges: _MERGED[wildcard][a] maps b to the merge of a and b.
-const _MERGED: Map<number, number>[][] = [[], []];
-
-function _intern(rets: number[], pars: number[]): number {
-  let key = "";
-  for (let i = 0; i < rets.length; i++) {
-    key += rets[i] + ":" + pars[i] + ",";
-  }
-  let id = _CTX_ID.get(key);
-  if (id === undefined) {
-    // By index, so that an error between the two, such as a full stack the
-    // program catches, leaves no id with only one of them.
-    id = _CTX_PAR.length;
-    _CTX_RET[id] = rets;
-    _CTX_PAR[id] = pars;
-    _CTX_ID.set(key, id);
-  }
-  return id;
-}
-
-function _singleton(parent: number, ret: number): number {
-  if (parent === -1 && ret === _EMPTY_RET) {
-    return 0;
-  }
-  return _intern([ret], [parent]);
-}
-
-function _hasEmptyPath(ctx: number): boolean {
-  const rets = _CTX_RET[ctx];
-  return rets[rets.length - 1] === _EMPTY_RET;
-}
-/*P*/
 /*P*/// Semantic contexts are conjunctions of semantic predicates (ANTLR's AND,
 /*P*/// which keeps each operand once), interned so that equal contexts have
 /*q*/// equal ids: _SEM_AND[id] holds a context's predicate numbers, ascending.
@@ -184,115 +144,364 @@ function _hasEmptyPath(ctx: number): boolean {
 /*Q*/  return h;
 /*Q*/}
 
-// _merge is ANTLR's PredictionContext.merge; wildcard is rootIsWildcard (SLL).
-function _merge(a: number, b: number, wildcard: boolean): number {
-  if (a === b) {
-    return a;
-  }
-  const rows = _MERGED[wildcard ? 1 : 0];
-  let row = rows[a];
-  if (row === undefined) {
-    row = new Map<number, number>();
-    rows[a] = row;
-  }
-  let m = row.get(b);
-  if (m === undefined) {
-    m = _mergeUncached(a, b, wildcard);
-    row.set(b, m);
-  }
-  return m;
+// _STEP_TABLE is the size a _Pool's tables for a step start with, and go back to
+// after a step that grew them: clearing a large one at every step takes time.
+const _STEP_TABLE = 256;
+
+// _larger is a with room for n numbers at least, and for half as many more.
+function _larger(a: Int32Array, n: number): Int32Array {
+  const b = new Int32Array(Math.max(n, a.length + (a.length >> 1)));
+  b.set(a);
+  return b;
 }
 
-function _mergeUncached(a: number, b: number, wildcard: boolean): number {
-  if (_CTX_RET[a].length === 1 && _CTX_RET[b].length === 1) {
-    return _mergeSingletons(a, b, wildcard);
-  }
-  if (wildcard) {
-    if (a === 0) {
-      return a;
-    }
-    if (b === 0) {
-      return b;
-    }
-  }
-  return _mergeArrays(a, b, wildcard);
-}
+// _Pool holds prediction contexts. They are graph-structured stacks, interned so
+// that equal contexts of a pool have equal ids. A context is its return states,
+// ascending, each with its parent's id: context id's pairs are data from
+// start[id] to start[id + 1]. Context 0 is EMPTY, whose only pair is
+// (_EMPTY_RET, -1).
+//
+// Building a state of a DFA makes many more contexts than the state holds in the
+// end: the closure interns one at every rule call, and a merge replaces those it
+// merges. So each step that builds a state starts with begin, which makes the
+// contexts that follow temporary, and ends with keep, which keeps those the
+// state's configurations hold and drops the others and the merges. What builds
+// no state to keep, as an uncached prediction, has a pool of its own or ends with
+// begin.
+//
+// A step can end early with an error the program catches, as where the stack is
+// full (see _Caches). Nothing holds its temporary contexts then, and the next
+// begin drops them.
+class _Pool {
+  // wildcard is rootIsWildcard of ANTLR's merges, in SLL prediction.
+  readonly wildcard: boolean;
+  start: Int32Array = new Int32Array(64);
+  data: Int32Array = new Int32Array(256);
+  // The contexts below kept stay, and those from there to n are the step's
+  // temporary ones.
+  kept = 1;
+  n = 1;
+  // ids and stepIds find the kept contexts and the temporary ones by their pairs:
+  // hash tables with open addressing, 0 for a free entry (nothing looks for
+  // EMPTY). used says that stepIds may have some.
+  ids: Int32Array = new Int32Array(64);
+  stepIds: Int32Array = new Int32Array(_STEP_TABLE);
+  used = false;
+  // The step's merges, a table as well: that of contexts mergeA[i] and mergeB[i]
+  // is merges[i]. No pair is of EMPTY twice, so 0 and 0 is a free entry.
+  mergeA: Int32Array = new Int32Array(_STEP_TABLE);
+  mergeB: Int32Array = new Int32Array(_STEP_TABLE);
+  merges: Int32Array = new Int32Array(_STEP_TABLE);
+  mergeCount = 0;
 
-function _mergeSingletons(a: number, b: number, wildcard: boolean): number {
-  let ra = _CTX_RET[a][0];
-  let pa = _CTX_PAR[a][0];
-  let rb = _CTX_RET[b][0];
-  let pb = _CTX_PAR[b][0];
-  if (wildcard) {
-    if (a === 0 || b === 0) {
+  constructor(wildcard: boolean) {
+    this.wildcard = wildcard;
+    this.data[0] = _EMPTY_RET;
+    this.data[1] = -1;
+    this.start[1] = 2;
+  }
+
+  // begin starts a step, and drops what the last one left.
+  begin(): void {
+    this.n = this.kept;
+    if (this.used) {
+      if (this.stepIds.length > _STEP_TABLE) {
+        this.stepIds = new Int32Array(_STEP_TABLE);
+      } else {
+        this.stepIds.fill(0);
+      }
+      this.used = false;
+    }
+    if (this.mergeCount > 0) {
+      if (this.mergeA.length > _STEP_TABLE) {
+        const a = new Int32Array(_STEP_TABLE);
+        const b = new Int32Array(_STEP_TABLE);
+        const m = new Int32Array(_STEP_TABLE);
+        this.mergeA = a;
+        this.mergeB = b;
+        this.merges = m;
+      } else {
+        this.mergeA.fill(0);
+        this.mergeB.fill(0);
+      }
+      this.mergeCount = 0;
+    }
+  }
+
+  // keep ends a step: it keeps the temporary contexts that configurations items
+  // hold, and their parents, and gives items their new ids. It adds them one by
+  // one, in their order, so parents first, and each is complete once kept counts
+  // it: wherever an error ends this, the pool is right.
+  keep(items: readonly _Config[]): void {
+    const first = this.kept;
+    const n = this.n;
+    if (n > first) {
+      const start = this.start;
+      const data = this.data;
+      // to is 1 for a context to keep, and then its new id.
+      const to = new Int32Array(n - first);
+      for (const c of items) {
+        if (c.ctx >= first) {
+          to[c.ctx - first] = 1;
+        }
+      }
+      for (let id = n - 1; id >= first; id--) {
+        if (to[id - first] !== 0) {
+          for (let i = start[id] + 1; i < start[id + 1]; i += 2) {
+            if (data[i] >= first) {
+              to[data[i] - first] = 1;
+            }
+          }
+        }
+      }
+      for (let id = first; id < n; id++) {
+        if (to[id - first] === 0) {
+          continue;
+        }
+        // It moves down over contexts that are not kept, or stays.
+        const next = this.kept;
+        const from = start[id];
+        const length = start[id + 1] - from;
+        const at = start[next];
+        for (let i = 0; i < length; i += 2) {
+          const parent = data[from + i + 1];
+          data[at + i] = data[from + i];
+          data[at + i + 1] = parent >= first ? to[parent - first] : parent;
+        }
+        start[next + 1] = at + length;
+        this.kept = next + 1;
+        this.ids = this.put(this.ids, next, 1);
+        to[id - first] = next;
+      }
+      for (const c of items) {
+        if (c.ctx >= first) {
+          c.ctx = to[c.ctx - first];
+        }
+      }
+    }
+    this.begin();
+  }
+
+  // find is where table, ids or stepIds, has a context with context id's pairs, or
+  // has none free for it.
+  find(table: Int32Array, id: number): number {
+    const start = this.start;
+    const data = this.data;
+    const from = start[id];
+    const end = start[id + 1];
+    const mask = table.length - 1;
+    let h = 0;
+    for (let i = from; i < end; i++) {
+      h = Math.imul(h ^ data[i], 0x9E3779B1);
+      h ^= h >>> 15;
+    }
+    for (let i = h & mask; ; i = (i + 1) & mask) {
+      const other = table[i];
+      if (other === 0) {
+        return i;
+      }
+      let at = start[other];
+      if (start[other + 1] - at === end - from) {
+        let k = from;
+        while (k < end && data[at] === data[k]) {
+          at++;
+          k++;
+        }
+        if (k === end) {
+          return i;
+        }
+      }
+    }
+  }
+
+  // put adds context id, which is new, to table, which has those from first, and
+  // is the table: another one with room where it was half full.
+  put(table: Int32Array, id: number, first: number): Int32Array {
+    if (2 * (id - first + 1) > table.length) {
+      const larger = new Int32Array(2 * table.length);
+      for (let other = first; other < id; other++) {
+        larger[this.find(larger, other)] = other;
+      }
+      table = larger;
+    }
+    table[this.find(table, id)] = id;
+    return table;
+  }
+
+  // room makes room for length more numbers of a new context n, and is where they
+  // go.
+  room(length: number): number {
+    if (this.n + 2 > this.start.length) {
+      this.start = _larger(this.start, 0);
+    }
+    const at = this.start[this.n];
+    if (at + length > this.data.length) {
+      this.data = _larger(this.data, at + length);
+    }
+    return at;
+  }
+
+  // intern is the id of the context whose length numbers are in data past the last
+  // context's.
+  intern(length: number): number {
+    const id = this.n;
+    const at = this.start[id];
+    this.start[id + 1] = at + length;
+    // A context with a temporary parent is temporary too.
+    let old = true;
+    for (let i = at + 1; i < at + length; i += 2) {
+      if (this.data[i] >= this.kept) {
+        old = false;
+      }
+    }
+    const found = (old ? this.ids[this.find(this.ids, id)] : 0) || this.stepIds[this.find(this.stepIds, id)];
+    if (found !== 0) {
+      return found;
+    }
+    this.used = true;
+    this.stepIds = this.put(this.stepIds, id, this.kept);
+    this.n = id + 1;
+    return id;
+  }
+
+  singleton(parent: number, ret: number): number {
+    if (parent === -1 && ret === _EMPTY_RET) {
       return 0;
     }
-  } else {
-    if (a === 0) {
-      return _intern([rb, _EMPTY_RET], [pb, -1]);
-    }
-    if (b === 0) {
-      return _intern([ra, _EMPTY_RET], [pa, -1]);
-    }
+    const at = this.room(2);
+    this.data[at] = ret;
+    this.data[at + 1] = parent;
+    return this.intern(2);
   }
-  if (ra === rb) {
-    const parent = _merge(pa, pb, wildcard);
-    if (parent === pa) {
+
+  pair(ret1: number, parent1: number, ret2: number, parent2: number): number {
+    const at = this.room(4);
+    const data = this.data;
+    data[at] = ret1;
+    data[at + 1] = parent1;
+    data[at + 2] = ret2;
+    data[at + 3] = parent2;
+    return this.intern(4);
+  }
+
+  hasEmptyPath(ctx: number): boolean {
+    return this.data[this.start[ctx + 1] - 2] === _EMPTY_RET;
+  }
+
+  // merge is ANTLR's PredictionContext.merge.
+  merge(a: number, b: number): number {
+    if (a === b) {
       return a;
     }
-    if (parent === pb) {
-      return b;
+    let i = _mergeSlot(this.mergeA, this.mergeB, a, b);
+    if (this.mergeA[i] === a && this.mergeB[i] === b) {
+      return this.merges[i];
     }
-    return _singleton(parent, ra);
+    const m = this.mergeUncached(a, b);
+    if (2 * (this.mergeCount + 1) > this.mergeA.length) {
+      const size = 2 * this.mergeA.length;
+      const moreA = new Int32Array(size);
+      const moreB = new Int32Array(size);
+      const more = new Int32Array(size);
+      for (let k = 0; k < this.mergeA.length; k++) {
+        if (this.mergeA[k] !== 0 || this.mergeB[k] !== 0) {
+          const to = _mergeSlot(moreA, moreB, this.mergeA[k], this.mergeB[k]);
+          moreA[to] = this.mergeA[k];
+          moreB[to] = this.mergeB[k];
+          more[to] = this.merges[k];
+        }
+      }
+      this.mergeA = moreA;
+      this.mergeB = moreB;
+      this.merges = more;
+    }
+    // mergeUncached merged others, so the place can be another.
+    i = _mergeSlot(this.mergeA, this.mergeB, a, b);
+    this.mergeCount++;
+    this.merges[i] = m;
+    this.mergeA[i] = a;
+    this.mergeB[i] = b;
+    return m;
   }
-  if (ra > rb) {
-    const r = ra;
-    ra = rb;
-    rb = r;
-    const p = pa;
-    pa = pb;
-    pb = p;
+
+  mergeUncached(a: number, b: number): number {
+    const start = this.start;
+    if (start[a + 1] - start[a] === 2 && start[b + 1] - start[b] === 2) {
+      return this.mergeSingletons(a, b);
+    }
+    if (this.wildcard && (a === 0 || b === 0)) {
+      return 0;
+    }
+    return this.mergeArrays(a, b);
   }
-  return _intern([ra, rb], [pa, pb]);
+
+  mergeSingletons(a: number, b: number): number {
+    const ra = this.data[this.start[a]];
+    const pa = this.data[this.start[a] + 1];
+    const rb = this.data[this.start[b]];
+    const pb = this.data[this.start[b] + 1];
+    if (a === 0 || b === 0) {
+      if (this.wildcard) {
+        return 0;
+      }
+      return a === 0 ? this.pair(rb, pb, _EMPTY_RET, -1) : this.pair(ra, pa, _EMPTY_RET, -1);
+    }
+    if (ra === rb) {
+      const parent = this.merge(pa, pb);
+      if (parent === pa) {
+        return a;
+      }
+      if (parent === pb) {
+        return b;
+      }
+      return this.singleton(parent, ra);
+    }
+    return ra < rb ? this.pair(ra, pa, rb, pb) : this.pair(rb, pb, ra, pa);
+  }
+
+  mergeArrays(a: number, b: number): number {
+    let i = this.start[a];
+    let j = this.start[b];
+    const endA = this.start[a + 1];
+    const endB = this.start[b + 1];
+    // Merging parents adds contexts, which can replace data, and this one's pairs
+    // wait in out.
+    const out: number[] = [];
+    while (i < endA || j < endB) {
+      if (j === endB || (i < endA && this.data[i] < this.data[j])) {
+        out.push(this.data[i], this.data[i + 1]);
+        i += 2;
+      } else if (i === endA || this.data[j] < this.data[i]) {
+        out.push(this.data[j], this.data[j + 1]);
+        j += 2;
+      } else {
+        const pa = this.data[i + 1];
+        const pb = this.data[j + 1];
+        out.push(this.data[i], pa === pb ? pa : this.merge(pa, pb));
+        i += 2;
+        j += 2;
+      }
+    }
+    if (out.length === 2) {
+      return this.singleton(out[1], out[0]);
+    }
+    const at = this.room(out.length);
+    this.data.set(out, at);
+    return this.intern(out.length);
+  }
 }
 
-function _mergeArrays(a: number, b: number, wildcard: boolean): number {
-  const ra = _CTX_RET[a];
-  const pa = _CTX_PAR[a];
-  const rb = _CTX_RET[b];
-  const pb = _CTX_PAR[b];
-  let i = 0;
-  let j = 0;
-  const rets: number[] = [];
-  const pars: number[] = [];
-  while (i < ra.length && j < rb.length) {
-    if (ra[i] === rb[j]) {
-      rets.push(ra[i]);
-      pars.push(pa[i] === pb[j] ? pa[i] : _merge(pa[i], pb[j], wildcard));
-      i++;
-      j++;
-    } else if (ra[i] < rb[j]) {
-      rets.push(ra[i]);
-      pars.push(pa[i]);
-      i++;
-    } else {
-      rets.push(rb[j]);
-      pars.push(pb[j]);
-      j++;
-    }
+// _mergeSlot is where a _Pool's table of merges has contexts a and b, or has none
+// free for them.
+function _mergeSlot(tableA: Int32Array, tableB: Int32Array, a: number, b: number): number {
+  const mask = tableA.length - 1;
+  let h = Math.imul(a, 0x9E3779B1) ^ Math.imul(b, 0x85EBCA6B);
+  h ^= h >>> 15;
+  let i = h & mask;
+  while ((tableA[i] !== 0 || tableB[i] !== 0) && (tableA[i] !== a || tableB[i] !== b)) {
+    i = (i + 1) & mask;
   }
-  for (; i < ra.length; i++) {
-    rets.push(ra[i]);
-    pars.push(pa[i]);
-  }
-  for (; j < rb.length; j++) {
-    rets.push(rb[j]);
-    pars.push(pb[j]);
-  }
-  if (rets.length === 1) {
-    return _singleton(pars[0], rets[0]);
-  }
-  return _intern(rets, pars);
+  return i;
 }
 
 // _Config is an ATN configuration: state, alternative, context,
@@ -324,10 +533,10 @@ class _Configs {
   readonly items: _Config[] = [];
 /*p*/  readonly index = new Map<number, number>();
 /*P*/  readonly index = new Map<string, number>();
-  readonly full: boolean;
+  readonly pool: _Pool;
 
-  constructor(full: boolean) {
-    this.full = full;
+  constructor(pool: _Pool) {
+    this.pool = pool;
   }
 
 /*p*/  add(state: number, alt: number, ctx: number, outer: number, sup: boolean): void {
@@ -342,7 +551,7 @@ class _Configs {
       return;
     }
     const c = this.items[i];
-    c.ctx = _merge(c.ctx, ctx, !this.full);
+    c.ctx = this.pool.merge(c.ctx, ctx);
     if (outer > c.outer) {
       c.outer = outer;
     }
@@ -365,6 +574,8 @@ class _Prediction {
   readonly prec: number;
   readonly loopEntry: boolean;
   readonly rule: number;
+  // pool holds the contexts of the configurations the prediction makes.
+  pool: _Pool;
 /*P*/  // ev evaluates the semantic predicates full-context prediction collects,
 /*P*/  // with the input at token at (the decision's start, where ANTLR's closure
 /*P*/  // seeks the input back to); without it, met notes that one was collected
@@ -373,9 +584,10 @@ class _Prediction {
 /*P*/  at = 0;
 /*P*/  met = false;
 
-  constructor(decision: number, prec: number) {
+  constructor(decision: number, prec: number, pool: _Pool) {
     this.decision = decision;
     this.prec = prec;
+    this.pool = pool;
     this.loopEntry = _DEC_LOOP_ENTRY[decision] !== 0;
     this.rule = _S_RULE[_DEC_STATE[decision]];
   }
@@ -387,10 +599,12 @@ class _Prediction {
   busy: Set<string>, collect: boolean, full: boolean, depth: number, eof: boolean): void {
   if (_S_STOP[st] !== 0) {
     if (ctx !== 0) {
-      const rets = _CTX_RET[ctx];
-      const pars = _CTX_PAR[ctx];
-      for (let i = 0; i < rets.length; i++) {
-        if (rets[i] === _EMPTY_RET) {
+      // The closure adds contexts, which can replace data, but not ctx's pairs.
+      const end = pr.pool.start[ctx + 1];
+      for (let i = pr.pool.start[ctx]; i < end; i += 2) {
+        const ret = pr.pool.data[i];
+        const parent = pr.pool.data[i + 1];
+        if (ret === _EMPTY_RET) {
           if (full) {
 /*p*/            out.add(st, alt, 0, outer, sup);
 /*P*/            out.add(st, alt, 0, outer, sup, sem);
@@ -400,8 +614,8 @@ class _Prediction {
           }
           continue;
         }
-/*p*/        _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
-/*P*/        _closure(pr, rets[i], alt, pars[i], outer, sup, sem, out, busy, collect, full, depth - 1, eof);
+/*p*/        _closure(pr, ret, alt, parent, outer, sup, out, busy, collect, full, depth - 1, eof);
+/*P*/        _closure(pr, ret, alt, parent, outer, sup, sem, out, busy, collect, full, depth - 1, eof);
       }
       return;
     }
@@ -440,8 +654,8 @@ class _Prediction {
 /*p*/      out.add(target, alt, ctx, outer, sup);
 /*P*/      out.add(target, alt, ctx, outer, sup, sem);
     } else if (kind === 1) {
-/*p*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
-/*P*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
+/*p*/      _closure(pr, target, alt, pr.pool.singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/      _closure(pr, target, alt, pr.pool.singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
         depth >= 0 ? depth + 1 : depth, false);
     } else if (kind === 2) {
 /*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, false);
@@ -495,7 +709,7 @@ class _Prediction {
   }
   const end = _TRANS_START[st + 1];
   for (let i = _TRANS_START[st]; i < end; i++) {
-    if (i === _TRANS_START[st] && _S_PREC_LOOP[st] !== 0 && _canDrop(st, ctx)) {
+    if (i === _TRANS_START[st] && _S_PREC_LOOP[st] !== 0 && _canDrop(pr.pool, st, ctx)) {
       continue;
     }
     const kind = _TRANS[3 * i];
@@ -505,8 +719,8 @@ class _Prediction {
 /*p*/      _closure(pr, target, alt, ctx, outer, sup, out, busy, collect, full, depth, eof);
 /*P*/      _closure(pr, target, alt, ctx, outer, sup, sem, out, busy, collect, full, depth, eof);
     } else if (kind === 1) {
-/*p*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, out, busy, collect, full,
-/*P*/      _closure(pr, target, alt, _singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
+/*p*/      _closure(pr, target, alt, pr.pool.singleton(ctx, arg), outer, sup, out, busy, collect, full,
+/*P*/      _closure(pr, target, alt, pr.pool.singleton(ctx, arg), outer, sup, sem, out, busy, collect, full,
         depth >= 0 ? depth + 1 : depth, eof);
     } else if (kind === 4) {
       // A precedence predicate, precpred(_p, arg): evaluated while a start
@@ -556,12 +770,12 @@ class _Prediction {
 
 // _canDrop is ANTLR's canDropLoopEntryEdgeInLeftRecursiveRule: every return
 // state of ctx leads straight back to the loop entry st.
-function _canDrop(st: number, ctx: number): boolean {
-  if (ctx === 0 || _hasEmptyPath(ctx)) {
+function _canDrop(pool: _Pool, st: number, ctx: number): boolean {
+  if (ctx === 0 || pool.hasEmptyPath(ctx)) {
     return false;
   }
-  for (const ret of _CTX_RET[ctx]) {
-    if (_LOOP_RETURN[ret] !== st) {
+  for (let i = pool.start[ctx]; i < pool.start[ctx + 1]; i += 2) {
+    if (_LOOP_RETURN[pool.data[i]] !== st) {
       return false;
     }
   }
@@ -571,7 +785,7 @@ function _canDrop(st: number, ctx: number): boolean {
 // _start is ANTLR's computeStartState, with applyPrecedenceFilter for an SLL
 // start state of a precedence DFA.
 function _start(pr: _Prediction, ctx: number, full: boolean): _Configs {
-  const out = new _Configs(full);
+  const out = new _Configs(pr.pool);
   const st = _DEC_STATE[pr.decision];
   const first = _TRANS_START[st];
   for (let i = first; i < _TRANS_START[st + 1]; i++) {
@@ -582,7 +796,7 @@ function _start(pr: _Prediction, ctx: number, full: boolean): _Configs {
     return out;
   }
   const alt1 = new Map<number, number>();
-  const kept = new _Configs(false);
+  const kept = new _Configs(pr.pool);
   for (const c of out.items) {
     if (c.alt === 1) {
       alt1.set(c.state, c.ctx);
@@ -600,16 +814,16 @@ function _start(pr: _Prediction, ctx: number, full: boolean): _Configs {
   return kept;
 }
 
-// _reach is ANTLR's computeReachSet: the configurations after token t, or
-// null.
-function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _Configs | null {
-  const intermediate = new _Configs(full);
+// _reach is ANTLR's computeReachSet: the configurations those packed in data
+// from at to to (see _WIDTH) lead to after token t, or null.
+function _reach(pr: _Prediction, data: Int32Array, at: number, to: number, t: number, full: boolean): _Configs | null {
+  const intermediate = new _Configs(pr.pool);
   const skipped: _Config[] = [];
-  for (const c of configs.items) {
-    const st = c.state;
+  for (; at < to; at += _WIDTH) {
+    const st = data[at];
     if (_S_STOP[st] !== 0) {
       if (full || t === EOF) {
-        skipped.push(c);
+        skipped.push(_unpack(data, at));
       }
       continue;
     }
@@ -617,8 +831,9 @@ function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _
     for (let i = _TRANS_START[st]; i < end; i++) {
       const kind = _TRANS[3 * i];
       if ((kind === 2 && _TRANS[3 * i + 2] === t) || (kind === 3 && _TSETS[_TRANS[3 * i + 2]].has(t))) {
-/*p*/        intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
-/*P*/        intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup, c.sem);
+        const x = data[at + 3];
+/*p*/        intermediate.add(_TRANS[3 * i + 1], data[at + 1], data[at + 2], x >> 1, (x & 1) !== 0);
+/*P*/        intermediate.add(_TRANS[3 * i + 1], data[at + 1], data[at + 2], x >> 1, (x & 1) !== 0, data[at + 4]);
       }
     }
   }
@@ -629,7 +844,7 @@ function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _
     }
   }
   if (reach === null) {
-    reach = new _Configs(full);
+    reach = new _Configs(pr.pool);
     const busy = new Set<string>();
     for (const c of intermediate.items) {
 /*p*/      _closure(pr, c.state, c.alt, c.ctx, c.outer, c.sup, reach, busy, false, full, 0, t === EOF);
@@ -639,7 +854,7 @@ function _reach(pr: _Prediction, configs: _Configs, t: number, full: boolean): _
   if (t === EOF) {
     // After EOF only configurations at the end of a rule matter.
     if (!reach.items.every((c) => _S_STOP[c.state] !== 0)) {
-      const kept = new _Configs(full);
+      const kept = new _Configs(pr.pool);
       for (const c of reach.items) {
         if (_S_STOP[c.state] !== 0) {
           kept.addConfig(c);
@@ -730,13 +945,14 @@ function _singleViable(items: readonly _Config[]): number {
 
 // _finishedEntryRule is getAltThatFinishedDecisionEntryRule: ANTLR's
 // fallback where no alternative is viable, the lowest one that left the
-// decision's rule.
-function _finishedEntryRule(items: readonly _Config[]): number {
+// decision's rule. The configurations are packed in data from at to to (see
+// _WIDTH), and pool holds their contexts.
+function _finishedEntryRule(pool: _Pool, data: Int32Array, at: number, to: number): number {
   let alt = 0;
-  for (const c of items) {
-    if (c.outer > 0 || (_S_STOP[c.state] !== 0 && _hasEmptyPath(c.ctx))) {
-      if (alt === 0 || c.alt < alt) {
-        alt = c.alt;
+  for (; at < to; at += _WIDTH) {
+    if (data[at + 3] > 1 || (_S_STOP[data[at]] !== 0 && pool.hasEmptyPath(data[at + 2]))) {
+      if (alt === 0 || data[at + 1] < alt) {
+        alt = data[at + 1];
       }
     }
   }
@@ -792,32 +1008,133 @@ function _finishedEntryRule(items: readonly _Config[]): number {
 /*P*/  return needs ? out : null;
 /*P*/}
 
+// _WIDTH is how many numbers a packed configuration has: its state, alternative
+// and context, and twice outer plus one where sup is set (and with semantic
+// predicates, its semantic context).
+/*p*/const _WIDTH = 4;
+/*P*/const _WIDTH = 5;
+
+// _packTo packs configurations items into data from at.
+function _packTo(data: Int32Array, at: number, items: readonly _Config[]): void {
+  for (const c of items) {
+    data[at] = c.state;
+    data[at + 1] = c.alt;
+    data[at + 2] = c.ctx;
+    data[at + 3] = 2 * c.outer + (c.sup ? 1 : 0);
+/*P*/    data[at + 4] = c.sem;
+    at += _WIDTH;
+  }
+}
+
+function _pack(items: readonly _Config[]): Int32Array {
+  const data = new Int32Array(_WIDTH * items.length);
+  _packTo(data, 0, items);
+  return data;
+}
+
+// _unpack is the configuration packed in data from at.
+function _unpack(data: Int32Array, at: number): _Config {
+  const x = data[at + 3];
+/*p*/  return new _Config(data[at], data[at + 1], data[at + 2], x >> 1, (x & 1) !== 0);
+/*P*/  return new _Config(data[at], data[at + 1], data[at + 2], x >> 1, (x & 1) !== 0, data[at + 4]);
+}
+
+// States are told apart by two bits of the number that has a configuration's
+// outer and sup: sup, and _LEFT, whether it left the decision's rule, not how
+// far. _ALL is both, and _SUP what ANTLR compares.
+const _SUP = 1;
+const _LEFT = 2;
+const _ALL = _SUP | _LEFT;
+
+function _flags(x: number, bits: number): number {
+  return ((x & 1) | (x > 1 ? _LEFT : 0)) & bits;
+}
+
+// _hash is a hash code of the configurations packed in data from at to to, in any
+// order, with bits of their flags.
+function _hash(data: Int32Array, at: number, to: number, bits: number): number {
+  let sum = 0;
+  for (; at < to; at += _WIDTH) {
+    let h = Math.imul(Math.imul(data[at], 31) + data[at + 1], 0x9E3779B1);
+    h = Math.imul((h ^ (h >>> 15)) + data[at + 2], 0x85EBCA6B);
+    h = Math.imul((h ^ (h >>> 13)) + _flags(data[at + 3], bits), 0xC2B2AE35);
+/*P*/    h = Math.imul((h ^ (h >>> 16)) + data[at + 4], 0x9E3779B1);
+    sum = (sum + (h ^ (h >>> 16))) | 0;
+  }
+  return sum;
+}
+
+// _same says whether the length numbers of configurations packed in data from a
+/*p*/// and from b are the same ones, with the same bits of their flags, in any order.
+/*P*/// and from b are the same ones, with the same bits of their flags, in the same
+/*P*/// order: a state's predicates are evaluated in the order of its configurations
+/*P*/// (see _predAlts), and ANTLR's states differ by it too.
+function _same(data: Int32Array, a: number, b: number, length: number, bits: number): boolean {
+  for (let i = 0; i < length; i += _WIDTH) {
+    if (data[a + i] !== data[b + i] || data[a + i + 1] !== data[b + i + 1] || data[a + i + 2] !== data[b + i + 2]
+/*p*/      || _flags(data[a + i + 3], bits) !== _flags(data[b + i + 3], bits)) {
+/*p*/      // They are often in the same order, and mostly differ where not.
+/*p*/      return _sortedKey(data, a, length, bits) === _sortedKey(data, b, length, bits);
+/*P*/      || _flags(data[a + i + 3], bits) !== _flags(data[b + i + 3], bits) || data[a + i + 4] !== data[b + i + 4]) {
+/*P*/      return false;
+    }
+  }
+  return true;
+}
+/*p*/
+/*p*/function _sortedKey(data: Int32Array, at: number, length: number, bits: number): string {
+/*p*/  const keys: string[] = [];
+/*p*/  for (let i = at; i < at + length; i += _WIDTH) {
+/*p*/    keys.push(data[i] + "," + data[i + 1] + "," + data[i + 2] + "," + _flags(data[i + 3], bits));
+/*p*/  }
+/*p*/  return keys.sort().join(";");
+/*p*/}
+
+// _stateCount counts the DFA states made.
+let _stateCount = 0;
+
 // _DFAState is a state of a decision's SLL DFA: its configurations, its
 // edges by token type + 1, and its answer: alt when one alternative is left,
 // or full on an SLL conflict, where minAlt is the smallest alternative left
 // (what an SLL first pass takes, see _Predictor). With semantic predicates,
 // preds are the predicates that decide such a state (see _predAlts).
 class _DFAState {
-  readonly configs: _Configs;
+  // The configurations are length numbers of its _Caches' configs, from at, and
+  // hash is their _hash.
+  readonly at: number;
+  readonly length: number;
+  readonly hash: number;
   readonly edges: (_DFAState | undefined)[] = [];
   alt = 0;
   full = false;
   minAlt = 0;
 /*P*/  preds: [number, number[][] | null][] | null = null;
-  // key is the state's configurations (see _configsKey), and cls numbers the
-  // sets ANTLR takes for one state, 0 until it is asked for (see
-  // _DFA.classify).
-  key = "";
+  // id numbers the states, from 1, and cls is the id of the first state met that
+  // ANTLR takes for the same one, 0 until it is asked for (see _DFA.classify);
+  // clsHash is what that is found by.
+  readonly id = ++_stateCount;
   cls = 0;
+  clsHash = 0;
 
-  constructor(configs: _Configs) {
-    this.configs = configs;
+  constructor(at: number, length: number, hash: number) {
+    this.at = at;
+    this.length = length;
+    this.hash = hash;
   }
 }
 
-const _ERROR = new _DFAState(new _Configs(false));
+const _ERROR = new _DFAState(0, 0, 0);
 
-let _classes = 0;
+// _freeSlot is the first free place for hash in table, a hash table of states
+// with open addressing.
+function _freeSlot(table: (_DFAState | null)[], hash: number): number {
+  const mask = table.length - 1;
+  let i = hash & mask;
+  while (table[i] !== null) {
+    i = (i + 1) & mask;
+  }
+  return i;
+}
 
 // _DFA is a decision's SLL DFA, cached across parses: its start states (one
 // per precedence for a left-recursive rule's decision) and its states by
@@ -830,16 +1147,24 @@ let _classes = 0;
 // whatever was parsed before (see galop's docs/DESIGN.md, "Prediction does not
 // depend on earlier parses").
 class _DFA {
+  // caches are the caches it is part of.
+  readonly caches: _Caches;
   readonly starts = new Map<number, _DFAState>();
-  readonly states = new Map<string, _DFAState>();
-  // classes are the numbers of ANTLR's states by what ANTLR compares, each
-  // with the key of a state of it; twins says that one has states with
-  // another.
-  readonly classes = new Map<string, [number, string]>();
+  // states is a hash table with open addressing, and size says how many it has.
+  states: (_DFAState | null)[] = [null, null, null, null];
+  size = 0;
+  // classes is a table of a state of each of ANTLR's states, by clsHash, and
+  // classCount says how many; twins says that one has states with other flags.
+  classes: (_DFAState | null)[] = [null, null, null, null];
+  classCount = 0;
   twins = false;
   // See _Parser._settled.
   precs: number[] | null = null;
   readonly first = new Map<number, _DFAState[]>();
+
+  constructor(caches: _Caches) {
+    this.caches = caches;
+  }
 
   // start is the start state of prediction pr, made when it is first asked
   // for. It only gives the configurations to move from: as in ANTLR, it is
@@ -847,7 +1172,14 @@ class _DFA {
   start(pr: _Prediction): _DFAState {
     let s = this.starts.get(pr.prec);
     if (s === undefined) {
-      s = new _DFAState(_start(pr, 0, false));
+      pr.pool.begin();
+      const items = _start(pr, 0, false).items;
+      pr.pool.keep(items);
+      const caches = this.caches;
+      const length = caches.addConfigs(items);
+      const at = caches.used;
+      caches.used = at + length;
+      s = new _DFAState(at, length, 0);
       this.starts.set(pr.prec, s);
     }
     return s;
@@ -856,8 +1188,15 @@ class _DFA {
   // edge is the state token t leads to from state s, which has no edge for it
   // yet, or _ERROR.
   edge(pr: _Prediction, s: _DFAState, t: number): _DFAState {
-    const reach = _reach(pr, s.configs, t, false);
-    const nxt = reach === null ? _ERROR : this.state(reach);
+    pr.pool.begin();
+    const reach = _reach(pr, this.caches.configs, s.at, s.at + s.length, t, false);
+    let nxt = _ERROR;
+    if (reach === null) {
+      pr.pool.begin();
+    } else {
+      pr.pool.keep(reach.items);
+      nxt = this.state(reach.items);
+    }
     s.edges[t + 1] = nxt;
     return nxt;
   }
@@ -881,60 +1220,101 @@ class _DFA {
   // classify sets cls of state st. ANTLR takes two sets for one state where
   // they have the same configurations and both, or neither, have one that left
   // the decision's rule; where prediction ends follows from the configurations,
-  // but a start state never ends one. That is st's key without the marks of
-  // which ones left. Most states are never asked for this.
+  // but a start state never ends one. Most states are never asked for this.
   classify(st: _DFAState): number {
-    if (st.key === "") {
-      st.key = _configsKey(st.configs.items);
+    const data = this.caches.configs;
+    const hash = _hash(data, st.at, st.at + st.length, _SUP);
+    const left = this.left(st);
+    const mask = this.classes.length - 1;
+    for (let i = hash & mask; ; i = (i + 1) & mask) {
+      const other = this.classes[i];
+      if (other === null) {
+        break;
+      }
+      if (other.clsHash === hash && other.length === st.length && other.alt === st.alt && other.full === st.full
+        && this.left(other) === left && _same(data, other.at, st.at, st.length, _SUP)) {
+        // twins comes first: a state with its cls is not looked at again.
+        if (!_same(data, other.at, st.at, st.length, _ALL)) {
+          this.twins = true;
+        }
+        st.cls = other.id;
+        return st.cls;
+      }
     }
-    const left = st.key.includes("+");
-    const key = st.alt + (st.full ? "f" : "") + (left ? "+" + st.key.replaceAll("+", "") : ":" + st.key);
-    let cls = this.classes.get(key);
-    if (cls === undefined) {
-      cls = [++_classes, st.key];
-      this.classes.set(key, cls);
-    } else if (cls[1] !== st.key) {
-      this.twins = true;
+    if (2 * (this.classCount + 1) > this.classes.length) {
+      this.classes = _rehash(this.classes, (other) => other.clsHash);
     }
-    st.cls = cls[0];
+    st.clsHash = hash;
+    this.classes[_freeSlot(this.classes, hash)] = st;
+    this.classCount++;
+    st.cls = st.id;
     return st.cls;
   }
 
-  state(configs: _Configs): _DFAState {
-    const key = _configsKey(configs.items);
-    let st = this.states.get(key);
-    if (st === undefined) {
-      st = new _DFAState(configs);
-      st.key = key;
-      const items = configs.items;
-      const alt = _uniqueAlt(items);
-      if (alt !== 0) {
-        st.alt = alt;
-      } else if (_sllConflict(items)) {
-        st.full = true;
-        st.minAlt = _minOf(items.map((c) => c.alt));
+  // left says whether one of st's configurations left the decision's rule.
+  left(st: _DFAState): boolean {
+    const data = this.caches.configs;
+    for (let i = st.at + 3; i < st.at + st.length; i += _WIDTH) {
+      if (data[i] > 1) {
+        return true;
       }
-/*P*/      if (st.alt !== 0 || st.full) {
-/*P*/        st.preds = _predAlts(items);
-/*P*/      }
-      this.states.set(key, st);
     }
+    return false;
+  }
+
+  // sameState says whether a and b are one state, as start states are not in
+  // states.
+  sameState(a: _DFAState, b: _DFAState): boolean {
+    return a === b || (a.length === b.length && _same(this.caches.configs, a.at, b.at, a.length, _ALL));
+  }
+
+  // state is the state with configurations items, added if there is none.
+  state(items: readonly _Config[]): _DFAState {
+    const caches = this.caches;
+    const length = caches.addConfigs(items);
+    const at = caches.used;
+    const hash = _hash(caches.configs, at, at + length, _ALL);
+    const mask = this.states.length - 1;
+    for (let i = hash & mask; ; i = (i + 1) & mask) {
+      const other = this.states[i];
+      if (other === null) {
+        break;
+      }
+      if (other.hash === hash && other.length === length && _same(caches.configs, other.at, at, length, _ALL)) {
+        return other;
+      }
+    }
+    // The configurations stay first, so that no state is without them.
+    caches.used = at + length;
+    const st = new _DFAState(at, length, hash);
+    const alt = _uniqueAlt(items);
+    if (alt !== 0) {
+      st.alt = alt;
+    } else if (_sllConflict(items)) {
+      st.full = true;
+      st.minAlt = _minOf(items.map((c) => c.alt));
+    }
+/*P*/    if (st.alt !== 0 || st.full) {
+/*P*/      st.preds = _predAlts(items);
+/*P*/    }
+    if (2 * (this.size + 1) > this.states.length) {
+      this.states = _rehash(this.states, (other) => other.hash);
+    }
+    this.states[_freeSlot(this.states, hash)] = st;
+    this.size++;
     return st;
   }
 }
 
-const _DFAS: _DFA[] = Array.from(_DEC_STATE, () => new _DFA());
-
-// _configsKey is the key of a set of configurations in an SLL DFA: theirs,
-/*p*/// sorted, each marked with a + if it left the decision's rule.
-/*P*/// each marked with a + if it left the decision's rule. They are not sorted: a
-/*P*/// state's predicates are evaluated in the order of its configurations (see
-/*P*/// _predAlts), and ANTLR's states differ by it too.
-function _configsKey(items: _Config[]): string {
-/*p*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + (c.outer > 0 ? "+" : ""));
-/*P*/  const keys = items.map((c) => c.state + "," + c.alt + "," + c.ctx + "," + (c.sup ? 1 : 0) + "," + c.sem + (c.outer > 0 ? "+" : ""));
-/*p*/  keys.sort();
-  return keys.join(";");
+// _rehash is a table twice as large as table with its states, by hashOf.
+function _rehash(table: (_DFAState | null)[], hashOf: (st: _DFAState) => number): (_DFAState | null)[] {
+  const larger = new Array<_DFAState | null>(2 * table.length).fill(null);
+  for (const st of table) {
+    if (st !== null) {
+      larger[_freeSlot(larger, hashOf(st))] = st;
+    }
+  }
+  return larger;
 }
 
 // _fullKey is the key of a state of decision d's full-context automata: d,
@@ -945,7 +1325,7 @@ function _configsKey(items: _Config[]): string {
 // _closure).
 /*P*/// It evaluates semantic predicates at once, so sem is 0 as well.
 // So the key is the state's configurations too (see _FullState).
-function _fullKey(d: number, items: _Config[]): string {
+function _fullKey(d: number, items: readonly _Config[]): string {
   const key = [d];
   for (const c of items.slice().sort((x, y) => x.state - y.state || x.alt - y.alt)) {
     key.push(c.state, c.alt, c.ctx);
@@ -958,7 +1338,7 @@ function _fullKey(d: number, items: _Config[]): string {
 // answer (an alternative; 0 where prediction fails with no alternative to
 // fall back on). A state is kept for as long as the cache is, and its
 // configurations are read only to compute an edge, so they are some 15 bytes
-// each in the key rather than _Config objects with an index.
+// each in the key.
 class _FullState {
   readonly key: string;
   readonly edges = new Map<number, _FullState | number>();
@@ -967,89 +1347,124 @@ class _FullState {
     this.key = key;
   }
 
-  // configs is the state's configurations.
-  configs(): _Configs {
-    const out = new _Configs(true);
+  // configs is the state's configurations, packed (see _WIDTH).
+  configs(): Int32Array {
     const k = this.key.split(",");
-    for (let i = 1; i < k.length; i += 3) {
-/*p*/      out.items.push(new _Config(+k[i], +k[i + 1], +k[i + 2], 0, false));
-/*P*/      out.items.push(new _Config(+k[i], +k[i + 1], +k[i + 2], 0, false, 0));
+    const out = new Int32Array((k.length - 1) / 3 * _WIDTH);
+    for (let i = 1, at = 0; i < k.length; i += 3, at += _WIDTH) {
+      out[at] = +k[i];
+      out[at + 1] = +k[i + 1];
+      out[at + 2] = +k[i + 2];
     }
     return out;
   }
 }
 
-// Full-context prediction is a function of the decision, the precedence its
-// rule was called with, the call stack and the tokens it reads, and ANTLR
-// keeps none of it in its DFA. _FULL caches it as an automaton per
-// (decision, precedence, call stack), so prediction that repeats an earlier
-// one reads its answer instead of computing closures. A key gets its
-// automaton the second time it is predicted (_FULL_SEEN holds the keys seen
-// once). The automata are DFAs, as the SLL DFA is: _FULL_STATES interns
-// their states by decision and configurations (see _fullState), so a
-// prediction that reaches configurations an earlier one reached, along other
-// tokens, goes on from that one's state, and the automata grow with the
-// configurations prediction meets, not with the token sequences it reads.
-// _FULL holds at most _FULL_MAX start states, and _FULL_STATES at most
-// _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations. A full cache
-// takes no more states and goes on answering from those it has, until it no
-// longer pays: _fullCredit loses one for each state refused and gains one for
-// each prediction answered, up to _FULL_CREDIT, and where it runs out the
-// cache is emptied (see _fullClear). So inputs that need a little more than
-// the cache holds, parsed over and over, predict only that little uncached,
-// where emptying the cache would compute it all again each time, and inputs
-// that need other states get them.
-const _FULL = new Map<string, _FullState>();
-const _FULL_SEEN = new Set<string>();
-const _FULL_STATES = new Map<string, _FullState>();
 const _FULL_MAX = 4096;
 const _FULL_MAX_STATES = 1 << 15;
 const _FULL_MAX_CONFIGS = 1 << 21;
 const _FULL_CREDIT = 4096;
-// _fullConfigs counts the configurations of _FULL_STATES.
-let _fullConfigs = 0;
-let _fullCredit = _FULL_CREDIT;
 
-// _fullState is the state of decision d's full-context automata with
-// configurations configs: the one _FULL_STATES holds, or a new one, which it
-// adds. Where adding it would pass a bound of the cache, it refuses
-// instead, and the prediction goes on uncached.
-function _fullState(d: number, configs: _Configs): _FullState | null {
-  const k = _fullKey(d, configs.items);
-  let st = _FULL_STATES.get(k);
-  if (st === undefined) {
-    if (_FULL_STATES.size >= _FULL_MAX_STATES || _fullConfigs + configs.items.length > _FULL_MAX_CONFIGS) {
-      return _fullRefuse();
+// _Caches are the prediction caches: the decisions' SLL DFAs, the full-context
+// automata, and the contexts of their states. Every parse shares _caches. They only
+// save work: what is in them changes no answer. Any step that adds to them can end
+// early with an error the program catches, as where the stack is full, and later
+// parses go on with what is stored. So each stores a thing only when it is
+// complete, and can be made again.
+class _Caches {
+  readonly sllPool = new _Pool(true);
+  readonly dfas: _DFA[] = Array.from(_DEC_STATE, () => new _DFA(this));
+  // configs has the configurations of the SLL DFAs' states, packed (see _WIDTH),
+  // up to used.
+  configs: Int32Array = new Int32Array(1024);
+  used = 0;
+
+  // Full-context prediction is a function of the decision, the precedence its
+  // rule was called with, the call stack and the tokens it reads, and ANTLR
+  // keeps none of it in its DFA. full caches it as an automaton per
+  // (decision, precedence, call stack), so prediction that repeats an earlier
+  // one reads its answer instead of computing closures. A key gets its
+  // automaton the second time it is predicted (fullSeen holds the keys seen
+  // once). The automata are DFAs, as the SLL DFA is: fullStates interns
+  // their states by decision and configurations (see fullState), so a
+  // prediction that reaches configurations an earlier one reached, along other
+  // tokens, goes on from that one's state, and the automata grow with the
+  // configurations prediction meets, not with the token sequences it reads.
+  // full holds at most _FULL_MAX start states, and fullStates at most
+  // _FULL_MAX_STATES states and _FULL_MAX_CONFIGS configurations. Full, they
+  // take no more states and go on answering from those they have, until that no
+  // longer pays: fullCredit loses one for each state refused and gains one for
+  // each prediction answered, up to _FULL_CREDIT, and where it runs out they are
+  // emptied (see fullClear). So inputs that need a little more than they hold,
+  // parsed over and over, predict only that little uncached, where emptying them
+  // would compute it all again each time, and inputs that need other states get
+  // them.
+  readonly full = new Map<string, _FullState>();
+  readonly fullSeen = new Set<string>();
+  readonly fullStates = new Map<string, _FullState>();
+/*P*/  // fullPred holds the keys whose start state collects a semantic predicate:
+/*P*/  // what it holds depends on what the predicate evaluates to, so their
+/*P*/  // prediction is never cached. It holds at most _FULL_MAX keys, and is
+/*P*/  // emptied when it is full.
+/*P*/  readonly fullPred = new Set<string>();
+  fullPool = new _Pool(false);
+  // fullConfigs counts the configurations of fullStates.
+  fullConfigs = 0;
+  fullCredit = _FULL_CREDIT;
+
+  // addConfigs packs configurations items into configs past used, and is how many
+  // numbers they take. They stay where used then counts them.
+  addConfigs(items: readonly _Config[]): number {
+    const length = _WIDTH * items.length;
+    if (this.used + length > this.configs.length) {
+      this.configs = _larger(this.configs, this.used + length);
     }
-    st = new _FullState(k);
-    _FULL_STATES.set(k, st);
-    _fullConfigs += configs.items.length;
+    _packTo(this.configs, this.used, items);
+    return length;
   }
-  return st;
+
+  // fullState is the state of decision d's full-context automata with
+  // configurations items: the one fullStates holds, or a new one, which it adds,
+  // ending the step of fullPool that made them. Where adding it would pass a bound
+  // of the automata, it refuses instead, and the prediction goes on uncached, in
+  // the same step.
+  fullState(d: number, items: readonly _Config[]): _FullState | null {
+    // No key has a temporary context's id, and a set with one is new.
+    let st = this.fullStates.get(_fullKey(d, items));
+    if (st === undefined) {
+      if (this.fullStates.size >= _FULL_MAX_STATES || this.fullConfigs + items.length > _FULL_MAX_CONFIGS) {
+        return this.fullRefuse();
+      }
+      this.fullPool.keep(items);
+      const key = _fullKey(d, items);
+      st = new _FullState(key);
+      this.fullStates.set(key, st);
+      this.fullConfigs += items.length;
+    }
+    return st;
+  }
+
+  // fullRefuse counts a state the automata refuse, null (see full).
+  fullRefuse(): null {
+    if (--this.fullCredit <= 0) {
+      this.fullClear();
+    }
+    return null;
+  }
+
+  // fullClear empties the automata: their states and contexts, and the keys seen
+  // once.
+  fullClear(): void {
+    this.full.clear();
+    this.fullSeen.clear();
+    this.fullStates.clear();
+    this.fullPool = new _Pool(false);
+    this.fullConfigs = 0;
+    this.fullCredit = _FULL_CREDIT;
+  }
 }
 
-// _fullRefuse counts a state the full cache refuses, null (see _FULL).
-function _fullRefuse(): null {
-  if (--_fullCredit <= 0) {
-    _fullClear();
-  }
-  return null;
-}
-
-// _fullClear empties the full-context cache: the automata, their states and
-// the keys seen once.
-function _fullClear(): void {
-  _FULL.clear();
-  _FULL_SEEN.clear();
-  _FULL_STATES.clear();
-  _fullConfigs = 0;
-  _fullCredit = _FULL_CREDIT;
-}
-/*P*/// _FULL_PRED holds the keys whose start state collects a semantic predicate:
-/*P*/// what it holds depends on what the predicate evaluates to, so their
-/*P*/// prediction is never cached. It holds at most _FULL_MAX keys, and is
-/*P*/// emptied when it is full.
-/*P*/const _FULL_PRED = new Set<string>();
+const _caches = new _Caches();
 
 // _KEEP_MAX bounds what a parse remembers of its full-context predictions (see
 // _Parser.fulls), in characters of their keys, some 16 MB. Each counts
@@ -1069,9 +1484,9 @@ interface _Full {
 }
 
 // _Predictor is runtime prediction for a parser: what _Parser, _Replay and
-// _Recovery share. It predicts over _DFAS, the decisions' SLL DFAs every
-// parse shares, a replay through ANTLR's states as this parse alone builds them
-// (reps, see _DFA.rep).
+// _Recovery share. It predicts over the decisions' SLL DFAs, which every parse
+// shares (see _Caches), a replay through ANTLR's states as this parse alone builds
+// them (reps, see _DFA.rep).
 //
 // With sll set (a first pass, see _parse), an SLL conflict takes the smallest
 // alternative left instead of predicting with full context, as ANTLR's SLL
@@ -1085,6 +1500,7 @@ abstract class _Predictor {
   // peek is the furthest token prediction read.
   peek = 0;
   sll = false;
+  readonly caches = _caches;
   // reps are a replay's states by class (see _DFA.rep); null in a first pass.
   reps: Map<number, _DFAState> | null = null;
   // keeps says whether fulls keeps the full-context predictions (see _Parser).
@@ -1132,26 +1548,30 @@ abstract class _Predictor {
 /*P*/  }
 /*P*/
 /*P*/  // _finished is getSynValidOrSemInvalidAltThatFinishedDecisionEntryRule:
-/*P*/  // _finishedEntryRule over the configurations whose semantic context holds
-/*P*/  // (with the input at the decision's first token), then over the others.
-/*P*/  _finished(items: readonly _Config[]): number {
+/*P*/  // _finishedEntryRule over the configurations of state s whose semantic
+/*P*/  // context holds (with the input at the decision's first token), then over the
+/*P*/  // others.
+/*P*/  _finished(s: _DFAState): number {
+/*P*/    const data = this.caches.configs;
 /*P*/    const valid: _Config[] = [];
 /*P*/    const invalid: _Config[] = [];
-/*P*/    for (const c of items) {
+/*P*/    for (let at = s.at; at < s.at + s.length; at += _WIDTH) {
+/*P*/      const c = _unpack(data, at);
 /*P*/      if (c.sem === 0 || _SEM_AND[c.sem].every((k) => this._evalPred(k, this.pos))) {
 /*P*/        valid.push(c);
 /*P*/      } else {
 /*P*/        invalid.push(c);
 /*P*/      }
 /*P*/    }
-/*P*/    const alt = _finishedEntryRule(valid);
-/*P*/    return alt !== 0 || invalid.length === 0 ? alt : _finishedEntryRule(invalid);
+/*P*/    const pool = this.caches.sllPool;
+/*P*/    const alt = _finishedEntryRule(pool, _pack(valid), 0, _WIDTH * valid.length);
+/*P*/    return alt !== 0 ? alt : _finishedEntryRule(pool, _pack(invalid), 0, _WIDTH * invalid.length);
 /*P*/  }
 
-  _outerCtx(): number {
+  _outerCtx(pool: _Pool): number {
     let ctx = 0;
     for (const follow of this.stack) {
-      ctx = _singleton(ctx, follow);
+      ctx = pool.singleton(ctx, follow);
     }
     return ctx;
   }
@@ -1159,9 +1579,10 @@ abstract class _Predictor {
   // _adaptive is ANTLR's adaptivePredict in LL mode for decision d, whose
   // rule was called with precedence prec.
   _adaptive(d: number, prec: number): number {
-    const dfa = _DFAS[d];
+    const dfa = this.caches.dfas[d];
+    const pool = this.caches.sllPool;
     const reps = this.reps;
-    let s: _DFAState = dfa.starts.get(prec) ?? dfa.start(new _Prediction(d, prec));
+    let s: _DFAState = dfa.starts.get(prec) ?? dfa.start(new _Prediction(d, prec, pool));
     if (reps !== null) {
       s = dfa.rep(reps, s);
     }
@@ -1173,7 +1594,7 @@ abstract class _Predictor {
       let nxt: _DFAState | undefined = s.edges[t + 1];
       if (nxt === undefined) {
         if (pr === null) {
-          pr = new _Prediction(d, prec);
+          pr = new _Prediction(d, prec, pool);
         }
         nxt = dfa.edge(pr, s, t);
       }
@@ -1190,7 +1611,7 @@ abstract class _Predictor {
 /*p*/        if (this.sll) {
 /*p*/          return nxt.minAlt;
 /*p*/        }
-/*p*/        const alt = this._predictFull(pr === null ? new _Prediction(d, prec) : pr);
+/*p*/        const alt = this._predictFull(new _Prediction(d, prec, pool));
 /*p*/        if (this.keeps) {
 /*p*/          this.fulls = { key: this.full, pos: this.pos, alt, readTo: this.readTo, prev: this.fulls };
 /*p*/          this.kept += this.full.length + _KEEP_ONE;
@@ -1212,7 +1633,7 @@ abstract class _Predictor {
 /*P*/          this.skipped?.push([d, prec, this.stack.slice(), this.pos]);
 /*P*/          return nxt.minAlt;
 /*P*/        }
-/*P*/        const fp = pr === null ? new _Prediction(d, prec) : pr;
+/*P*/        const fp = new _Prediction(d, prec, pool);
 /*P*/        fp.at = this.pos;
 /*P*/        return this._predictFull(fp);
       }
@@ -1235,45 +1656,51 @@ abstract class _Predictor {
   // leaves no alternative viable: ANTLR takes the lowest that left the
   // decision's rule.
   _fallBack(d: number, s: _DFAState, i: number): number {
-/*p*/    const alt = _finishedEntryRule(s.configs.items);
-/*P*/    const alt = this._finished(s.configs.items);
+/*p*/    const alt = _finishedEntryRule(this.caches.sllPool, this.caches.configs, s.at, s.at + s.length);
+/*P*/    const alt = this._finished(s);
     return alt !== 0 ? alt : this._deadEnd(d, i);
   }
 
   // _predictFull is ANTLR's execATNWithFullContext, from the parser's call
-  // stack, through the automaton _FULL caches.
+  // stack, through the automaton that caches it (see _Caches).
   _predictFull(pr: _Prediction): number {
+    const caches = this.caches;
     const key = this._fullKeyOf(pr);
     this.full = key;
-/*P*/    if (_FULL_PRED.has(key)) {
+/*P*/    if (caches.fullPred.has(key)) {
 /*P*/      return this._predictFullStack(pr);
 /*P*/    }
-    let cached = _FULL.get(key);
+    let cached = caches.full.get(key);
     if (cached === undefined) {
-      if (!_FULL_SEEN.has(key)) {
-        if (_FULL_SEEN.size >= _FULL_MAX) {
-          _FULL_SEEN.clear();
+      if (!caches.fullSeen.has(key)) {
+        if (caches.fullSeen.size >= _FULL_MAX) {
+          caches.fullSeen.clear();
         }
-        _FULL_SEEN.add(key);
+        caches.fullSeen.add(key);
         return this._predictFullStack(pr);
       }
 /*P*/      // With no evaluator, the start state notes the predicates it collects.
-      const start = _start(pr, this._outerCtx(), true);
+      pr.pool = caches.fullPool;
+      pr.pool.begin();
+      const start = _start(pr, this._outerCtx(pr.pool), true).items;
 /*P*/      if (pr.met) {
-/*P*/        if (_FULL_PRED.size >= _FULL_MAX) {
-/*P*/          _FULL_PRED.clear();
+/*P*/        if (caches.fullPred.size >= _FULL_MAX) {
+/*P*/          caches.fullPred.clear();
 /*P*/        }
-/*P*/        _FULL_PRED.add(key);
+/*P*/        caches.fullPred.add(key);
 /*P*/        return this._predictFullStack(pr);
 /*P*/      }
-      const st0 = _FULL.size < _FULL_MAX ? _fullState(pr.decision, start) : _fullRefuse();
+      const st0 = caches.full.size < _FULL_MAX ? caches.fullState(pr.decision, start) : caches.fullRefuse();
       if (st0 === null) {
-        return this._predictFullFrom(pr, start, this.pos);
+        return this._predictFullRest(pr, _pack(start), this.pos);
       }
       cached = st0;
-      _FULL.set(key, cached);
+      caches.full.set(key, cached);
     }
     let st: _FullState = cached;
+    // The states' contexts stay in this pool also where the automata are emptied
+    // below, and the prediction goes on uncached with them.
+    pr.pool = caches.fullPool;
     const types = this.types;
     let i = this.pos;
     for (;;) {
@@ -1281,14 +1708,15 @@ abstract class _Predictor {
       let nxt: _FullState | number | null | undefined = st.edges.get(t);
       if (nxt === undefined) {
         const configs = st.configs();
-        const reach = _reach(pr, configs, t, true);
+        pr.pool.begin();
+        const reach = _reach(pr, configs, 0, configs.length, t, true);
         if (reach === null) {
-          nxt = _finishedEntryRule(configs.items);
+          nxt = _finishedEntryRule(pr.pool, configs, 0, configs.length);
         } else {
           const alt = _uniqueAlt(reach.items) || _singleViable(reach.items);
-          nxt = alt !== 0 ? alt : _fullState(pr.decision, reach);
+          nxt = alt !== 0 ? alt : caches.fullState(pr.decision, reach.items);
           if (nxt === null) {
-            return this._predictFullFrom(pr, configs, i);
+            return this._predictFullRest(pr, configs, i);
           }
         }
         st.edges.set(t, nxt);
@@ -1298,8 +1726,8 @@ abstract class _Predictor {
       }
       if (typeof nxt === "number") {
         this.readTo = i;
-        if (_fullCredit < _FULL_CREDIT) {
-          _fullCredit++;
+        if (caches.fullCredit < _FULL_CREDIT) {
+          caches.fullCredit++;
         }
         return nxt !== 0 ? nxt : this._deadEnd(pr.decision, i);
       }
@@ -1321,29 +1749,42 @@ abstract class _Predictor {
   // uncached.
   _predictFullStack(pr: _Prediction): number {
 /*P*/    pr.ev = this;
-    return this._predictFullFrom(pr, _start(pr, this._outerCtx(), true), this.pos);
+    // Its contexts go with the prediction. A predicate it evaluates can parse with
+    // this module itself, which may begin steps of the others.
+    pr.pool = new _Pool(false);
+    return this._predictFullFrom(pr, _pack(_start(pr, this._outerCtx(pr.pool), true).items), this.pos);
   }
 
-  // _predictFullFrom is execATNWithFullContext, uncached, from configurations
-  // prev at token i.
-  _predictFullFrom(pr: _Prediction, prev: _Configs, i: number): number {
+  // _predictFullRest is the rest of a prediction the automata refuse a state, from
+  // the configurations packed in prev at token i, in the step that made them.
+  _predictFullRest(pr: _Prediction, prev: Int32Array, i: number): number {
+    try {
+      return this._predictFullFrom(pr, prev, i);
+    } finally {
+      pr.pool.begin();
+    }
+  }
+
+  // _predictFullFrom is execATNWithFullContext, uncached, from the configurations
+  // packed in prev at token i. It keeps none of the contexts it makes.
+  _predictFullFrom(pr: _Prediction, prev: Int32Array, i: number): number {
     const types = this.types;
     for (;;) {
       const t = types[i];
-      const reach = _reach(pr, prev, t, true);
+      const reach = _reach(pr, prev, 0, prev.length, t, true);
       if (i > this.peek) {
         this.peek = i;
       }
       this.readTo = i;
       if (reach === null) {
-        const alt = _finishedEntryRule(prev.items);
+        const alt = _finishedEntryRule(pr.pool, prev, 0, prev.length);
         return alt !== 0 ? alt : this._deadEnd(pr.decision, i);
       }
       const alt = _uniqueAlt(reach.items) || _singleViable(reach.items);
       if (alt !== 0) {
         return alt;
       }
-      prev = reach;
+      prev = _pack(reach.items);
       if (t !== EOF) {
         i++;
       }

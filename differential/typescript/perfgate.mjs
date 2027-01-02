@@ -41,12 +41,17 @@
 //   heap in one warm pass, the median of seven (V8's heap statistics around
 //   each garbage collection, from v8.GCProfiler). It does not depend on the
 //   machine's speed or load.
+// - Counters, for inputs "caches:...", "native/<name>/sll-states",
+//   "sll-contexts", "full-context-states" and "full-context-contexts": what the
+//   native parser's prediction caches hold after one pass over the inputs (see
+//   caches.mjs). Such a workload is not timed, and has no ANTLR parsers ("-").
 
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import v8 from "node:v8";
+import { count, open } from "./caches.mjs";
 import { engines, inputsOf, lexerEngines, recoveringEngines } from "./engines.mjs";
 
 const SAMPLE_MS = 50;
@@ -141,6 +146,19 @@ const r = { counters: {}, ratios: {}, info: {} };
 
 for (let i = 0; i + 9 <= workloads.length; i += 9) {
   const [name, grammar, base, start, antlrDir, ngDir, galopDir, flavorDir, given] = workloads.slice(i, i + 9);
+  if (given.startsWith("caches:")) {
+    const m = await open(galopDir, base + "_parser");
+    const parse = m["parse" + start[0].toUpperCase() + start.slice(1)];
+    const texts = inputsOf(given.slice("caches:".length));
+    texts.forEach((t) => parse(t));
+    const c = count(m);
+    r.counters["native/" + name + "/files"] = texts.length;
+    r.counters["native/" + name + "/sll-states"] = c.sllStates;
+    r.counters["native/" + name + "/sll-contexts"] = c.sllContexts;
+    r.counters["native/" + name + "/full-context-states"] = c.fullStates;
+    r.counters["native/" + name + "/full-context-contexts"] = c.fullContexts;
+    continue;
+  }
   // "sll:<inputs>" keeps the inputs both ANTLR runtimes parse in SLL mode
   // without an error, where their two stages are their SLL parse alone.
   const sllOnly = given.startsWith("sll:");

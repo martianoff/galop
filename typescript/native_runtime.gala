@@ -625,7 +625,7 @@ class _Parser extends _Predictor {
   // after so many steps or so much built, which only means that a walk has to
   // tell.
   _settled(d: number): boolean {
-    const dfa = _DFAS[d];
+    const dfa = this.caches.dfas[d];
     const precs = dfa.precs ?? _scanStarts(dfa, d);
     this.scans ??= new Map();
     let scan = this.scans.get(d);
@@ -641,7 +641,7 @@ class _Parser extends _Predictor {
         scan.at = 0;
         scan.met = new Map();
         for (const prec of precs) {
-          if (!_meet(scan.met, dfa.starts.get(prec)!)) {
+          if (!_meet(dfa, scan.met, dfa.starts.get(prec)!)) {
             return false;
           }
         }
@@ -657,13 +657,13 @@ class _Parser extends _Predictor {
       for (let st of states) {
         for (let j = scan.at; ; ) {
           scan.steps++;
-          if (scan.met !== null && !_meet(scan.met, st)) {
+          if (scan.met !== null && !_meet(dfa, scan.met, st)) {
             return false;
           }
           if (types[j] !== EOF) {
             j++;
           }
-          const nxt = st.edges[types[j] + 1] ?? this._scanEdge(dfa, new _Prediction(d, 0), st, types[j]);
+          const nxt = st.edges[types[j] + 1] ?? this._scanEdge(dfa, new _Prediction(d, 0, dfa.caches.sllPool), st, types[j]);
           if (this.built > _SCAN_BUILD) {
             return false;
           }
@@ -688,7 +688,7 @@ class _Parser extends _Predictor {
   _scanFirst(dfa: _DFA, precs: readonly number[], d: number, t: number): _DFAState[] {
     const states: _DFAState[] = [];
     for (const prec of precs) {
-      const pr = new _Prediction(d, prec);
+      const pr = new _Prediction(d, prec, dfa.caches.sllPool);
       const start = dfa.start(pr);
       const st = start.edges[t + 1] ?? this._scanEdge(dfa, pr, start, t);
       if (st === _ERROR || st.alt !== 0 || st.full || states.includes(st)) {
@@ -706,7 +706,7 @@ class _Parser extends _Predictor {
   // _scanEdge is dfa.edge, counted in built.
   _scanEdge(dfa: _DFA, pr: _Prediction, s: _DFAState, t: number): _DFAState {
     const st = dfa.edge(pr, s, t);
-    this.built += st === _ERROR ? 1 : st.configs.items.length;
+    this.built += st === _ERROR ? 1 : st.length / _WIDTH;
     return st;
   }
 
@@ -909,23 +909,23 @@ function _llPass(p: _Parser, rule: number, walk: boolean): _Parser | _FirstWalk 
 // from.
 val scanTemplate = `
 // _Scan is how far _settled has looked for a decision: the next token to predict
-// from, the steps taken, and the key of the state met of each class, null while
+// from, the steps taken, and the state first met of each class, null while
 // the decision has no class with two.
 interface _Scan {
   at: number;
   steps: number;
-  met: Map<number, string> | null;
+  met: Map<number, _DFAState> | null;
 }
 
 // _meet notes that state st was met, and says whether it is the only one of its
 // class in met.
-function _meet(met: Map<number, string>, st: _DFAState): boolean {
-  const key = met.get(st.cls);
-  if (key === undefined) {
-    met.set(st.cls, st.key);
+function _meet(dfa: _DFA, met: Map<number, _DFAState>, st: _DFAState): boolean {
+  const first = met.get(st.cls);
+  if (first === undefined) {
+    met.set(st.cls, st);
     return true;
   }
-  return key === st.key;
+  return dfa.sameState(first, st);
 }
 
 // _scanStarts sets dfa.precs, the precedences the rule of decision d can be
@@ -940,7 +940,7 @@ function _scanStarts(dfa: _DFA, d: number): number[] {
     }
   }
   for (const prec of precs) {
-    const st = dfa.start(new _Prediction(d, prec));
+    const st = dfa.start(new _Prediction(d, prec, dfa.caches.sllPool));
     if (st.cls === 0) {
       dfa.classify(st);
     }

@@ -460,6 +460,32 @@ def ts_antlr_api_test(name, parsers, grammar, grammar_name, test):
         deps = ["@rules_python//python/runfiles"],
     )
 
+def ts_script_test(name, parsers, script, args = [], srcs = [], data = [], size = "small"):
+    """Runs a script over galop's native parser of ts_parsers as `<name>_test`.
+
+    Args:
+      name: the test's name.
+      parsers: (ts_parsers name, grammar name) of the parser; its modules are
+        in the directory galop.
+      script: the script, which gets the directory and args.
+      args: see node_run.py.
+      srcs: the modules script imports.
+      data: what args refer to.
+      size: the test's size.
+    """
+    files, modules = _files(parsers[0], parsers[1], False)
+    for f in [script] + srcs:
+        files += ["--file", f + "=$(rlocationpath :" + f + ")"]
+    py_test(
+        name = name + "_test",
+        size = size,
+        srcs = ["node_run.py"],
+        main = "node_run.py",
+        args = ["$(rlocationpath " + _NODE + ")"] + files + ["--", script, "dir:galop"] + args,
+        data = modules + [_NODE, ":" + script] + [":" + f for f in srcs] + data,
+        deps = ["@rules_python//python/runfiles"],
+    )
+
 def ts_order_test(name, grammar, grammar_name, answers):
     """Checks that galop's TypeScript parsers answer alike whatever was parsed before.
 
@@ -915,6 +941,7 @@ def _node_binary(name, script, script_args, script_data, workloads, modules):
     data = [
         _NODE,
         ":" + script,
+        ":caches.mjs",
         ":engines.mjs",
         "@npm_antlr4//:files",
         "@npm_antlr4//:package.json",
@@ -935,6 +962,8 @@ def _node_binary(name, script, script_args, script_data, workloads, modules):
         args = args + more_args + [
             "--file",
             script + "=$(rlocationpath :" + script + ")",
+            "--file",
+            "caches.mjs=$(rlocationpath :caches.mjs)",
             "--file",
             "engines.mjs=$(rlocationpath :engines.mjs)",
             "--",
@@ -957,7 +986,9 @@ def _workloads(workloads):
     "sll:<inputs>" for perfgate.mjs keeps those ANTLR parses in SLL mode;
     "native:<inputs>", for a grammar whose antlr flavor is ANTLR's own parser
     (one with code in its parser rules), times no antlr flavor, and its
-    ts_parsers needs no ts_antlr_flavor.
+    ts_parsers needs no ts_antlr_flavor; "caches:<inputs>" for perfgate.mjs
+    times nothing and only counts what the native parser's prediction caches
+    hold, and needs a ts_parsers alone.
     """
     args = []
     data = []
@@ -974,6 +1005,15 @@ def _workloads(workloads):
             if target not in data:
                 data.append(target)
             run += ["'" + label + "'", grammar_name, "-", start, "dir:" + parsers + "/antlr", "-", "dir:" + parsers + "/galop", "dir:" + parsers + "/aflavor", spec + "$(rlocationpath " + target + ")"]
+            continue
+        if inputs.startswith("caches:"):
+            files, more = _files(parsers, grammar_name, False, parsers + "/")
+            args += files
+            data += more
+            spec, target = _inputs(inputs[len("caches:"):])
+            if target not in data:
+                data.append(target)
+            run += ["'" + label + "'", grammar_name, grammar_name.lower(), start, "-", "-", "dir:" + parsers + "/galop", "-", "caches:" + spec + "$(rlocationpath " + target + ")"]
             continue
         flavor = not inputs.startswith("native:")
         if not flavor:
