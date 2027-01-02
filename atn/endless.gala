@@ -1,0 +1,29 @@
+package atn
+
+import . "martianoff/gala/collection_immutable"
+
+// Endless rules. Every way through `a : b a ;` calls a again, so no input
+// ends it. ANTLR accepts such a rule. A parse that stops at the first syntax
+// error always meets one in it, but one that recovers can go on calling it
+// without reading a token: ANTLR's overflows the stack, and galop's ends the
+// parse (see "Rules that never end" in docs/DESIGN.md).
+
+// EndlessRules are the indexes of the rules no input ends, in order.
+func EndlessRules(rules Array[RuleIR]) Array[int] {
+    val ending = endingRules(rules, EmptyArray[int]())
+    rules.Map(_.Index).Filter((i) => !ending.Contains(i))
+}
+
+// endingRules are the rules some input ends, given that those of known do.
+func endingRules(rules Array[RuleIR], known Array[int]) Array[int] {
+    val next = rules.Filter((r) => r.Alts.Exists((alt) => alt.Steps.ForAll((s) => canEnd(s, known)))).Map(_.Index)
+    if (next.Size() == known.Size()) known else endingRules(rules, next)
+}
+
+// canEnd says whether some input ends step s, if only the rules of ending do.
+func canEnd(s Step, ending Array[int]) bool = s match {
+    case CallRule(rule, _, _, _, _) => ending.Contains(rule)
+    case Choose(_, alts, exit) => exit.IsDefined() || alts.Exists((alt) => alt.ForAll((x) => canEnd(x, ending)))
+    case Loop(plus, _, _, body) => !plus || body.ForAll((x) => canEnd(x, ending))
+    case _ => true
+}

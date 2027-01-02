@@ -1,0 +1,87 @@
+package golang
+
+import (
+    "strings"
+
+    "github.com/martianoff/galop/atn"
+)
+
+// The end of a parse in a rule that never ends. In a grammar with a rule no
+// input ends (atn.EndlessRules), such as `a : b a ;`, the recovering walk
+// could call the rule again and again without reading a token: b recovers from
+// its error and returns, and a goes on. ANTLR's parser overflows its stack
+// there. galop's walk ends the parse once a call repeats one still open (see
+// "Rules that never end" in docs/DESIGN.md). Every other grammar's walk has
+// none of this.
+
+// endlessVars, in the walk, declares the open calls of rules that never end.
+val endlessVars = "\tvar open []PFXOpenCall\n"
+
+// endlessCheck, in the walk, is before a rule is called.
+val endlessCheck = `			if r.repeats(&open, PFXStateRule[t], s) {
+				return r.giveUp(PFXStateRule[t])
+			}
+`
+
+// endlessSource is the check's code, after the walk.
+val endlessSource = `
+// PFXOpenCall is a call, not returned from, of a rule that never ends, with
+// what decides how the walk goes on from it: where it was made from, the
+// current token, and the error strategy's state, states being those errors
+// were met in at that token, in order.
+type PFXOpenCall struct {
+	rule, from int32
+	depth, pos int
+	recovering bool
+	states     []int32
+}
+
+// repeats says whether calling rule from state from would repeat a call in
+// open: nothing has changed since, so the walk would call it forever.
+// Otherwise it adds the call to open if the rule never ends. It drops the
+// calls that returned.
+func (r *PFXRecovery) repeats(open *[]PFXOpenCall, rule, from int32) bool {
+	if !PFXEndless[rule] {
+		return false
+	}
+	p := r.e.p
+	calls := *open
+	for len(calls) > 0 && calls[len(calls)-1].depth >= len(p.stack) {
+		calls = calls[:len(calls)-1]
+	}
+	call := PFXOpenCall{rule: rule, from: from, depth: len(p.stack), pos: p.pos, recovering: r.recovering}
+	if r.lastIndex == p.pos {
+		call.states = slices.Clone(r.lastStates)
+		slices.Sort(call.states)
+		call.states = slices.Compact(call.states)
+	}
+	for i := len(calls) - 1; i >= 0 && calls[i].pos == p.pos; i-- {
+		c := calls[i]
+		if c.rule == rule && c.from == from && c.recovering == call.recovering && slices.Equal(c.states, call.states) {
+			return true
+		}
+	}
+	*open = append(calls, call)
+	return false
+}
+
+// giveUp reports that rule never ends, in error recovery mode too, and ends
+// every rule being parsed where the walk is. It returns the root.
+func (r *PFXRecovery) giveUp(rule int32) int32 {
+	r.recovering = false
+	r.report(&PFXEmuError{at: r.e.p.pos, msg: "parse stopped: rule " + PFXRuleName[rule] + " can never end, it calls itself again without reading a token"})
+	for {
+		if _, root := r.exit(); root >= 0 {
+			return root
+		}
+	}
+}
+`
+
+// recoveryWalk is recoveryWalkSource for e's grammar.
+func recoveryWalk(e env) string {
+    val endless = atn.EndlessRules(e.rules)
+    val (vars, check, code) = if (endless.IsEmpty()) ("", "", "") else (endlessVars, endlessCheck,
+        "\n// PFXEndless is, by rule, whether no input ends it.\n" + goSlice("PFXEndless", "bool", e.rules.Map((r) => s"${endless.Contains(r.Index)}")) + endlessSource)
+    strings.NewReplacer("@ENDLESSVARS@\n", vars, "@ENDLESSCHECK@\n", check).Replace(recoveryWalkSource) + code
+}

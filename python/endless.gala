@@ -1,0 +1,56 @@
+package python
+
+import (
+    "strings"
+
+    "github.com/martianoff/galop/atn"
+)
+
+// The end of a parse in a rule that never ends: the recovering walk's check
+// for a grammar with one (atn.EndlessRules), as the Go target's (see
+// golang/endless_go.gala). Every other grammar's walk has none of this.
+
+val endlessVars = "        calls = []\n"
+
+val endlessCheck = `                    if self._repeats(calls, _S_RULE[target], s):
+                        return self._give_up(_S_RULE[target])
+`
+
+val endlessMethods = `    def _repeats(self, calls, rule, s):
+        """Whether calling rule from state s would repeat one of calls, the
+        calls of rules that never end not returned from: nothing that decides
+        how the walk goes on has changed since, so it would go on forever.
+        Otherwise it adds the call, if the rule never ends."""
+        if rule not in _ENDLESS:
+            return False
+        depth, pos = len(self.stack), self.pos
+        while calls and calls[-1][0] >= depth:
+            calls.pop()
+        states = frozenset(self.last_states) if self.last_index == pos else frozenset()
+        call = (depth, pos, rule, s, self.recovering, states)
+        for other in reversed(calls):
+            if other[1] != pos:
+                break
+            if other[2:] == call[2:]:
+                return True
+        calls.append(call)
+        return False
+
+    def _give_up(self, rule):
+        """Reports that rule never ends, in error recovery mode too, and ends
+        every rule being parsed where the walk is; returns the root's index."""
+        self.recovering = False
+        self._report_err(_Report(self.pos, "parse stopped: rule " + RULE_NAMES[rule] + " can never end, it calls itself again without reading a token"))
+        while self._exit() >= 0:
+            pass
+        return self.root
+
+`
+
+// recovery is recoveryTemplate for e's grammar, a code grammar's with code.
+func (e penv) recovery(code bool) string {
+    val endless = atn.EndlessRules(e.rules)
+    val (vars, check, methods, table) = if (endless.IsEmpty()) ("", "", "", "") else (endlessVars, endlessCheck, endlessMethods,
+        s"\n\n# The rules no input ends.\n_ENDLESS = frozenset((${endless.Map((i) => s"$i,").MkString(" ")}))\n")
+    variant(strings.NewReplacer("@ENDLESSVARS@\n", vars, "@ENDLESSCHECK@\n", check, "@ENDLESSMETHODS@\n", methods).Replace(recoveryTemplate), code) + table
+}

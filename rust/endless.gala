@@ -1,0 +1,111 @@
+package rust
+
+import (
+    "strings"
+
+    . "martianoff/gala/collection_immutable"
+
+    "github.com/martianoff/galop/atn"
+)
+
+// The end of a parse in a rule that never ends: the recovering walk's check
+// for a grammar with one (atn.EndlessRules), as the Go target's (see
+// golang/endless_go.gala). Every other grammar's walk has none of this.
+
+val endlessVars = "            let mut calls: Vec<OpenCall> = Vec::new();\n"
+
+val endlessCheck = `                if let Some(rule) = self.repeats(&mut calls, s, from_back) {
+                    self.give_up(s, rule);
+                    return self.root;
+                }
+`
+
+val endlessMethods = `        // repeats is the rule state s calls if the call would repeat one of
+        // calls, the calls of rules that never end not returned from: nothing
+        // that decides how the walk goes on has changed since, so it would go
+        // on forever. Otherwise it adds the call, if the rule never ends.
+        fn repeats(&self, calls: &mut Vec<OpenCall>, s: usize, from_back: bool) -> Option<usize> {
+            if S_STOP[s] || S_DEC[s] >= 0 || TRANS[3 * TRANS_START[s] as usize] != 1 {
+                return None;
+            }
+            let rule = usize::from(S_RULE[TRANS[3 * TRANS_START[s] as usize + 1] as usize]);
+            if !ENDLESS[rule] {
+                return None;
+            }
+            let pos = self.e.pr.pos;
+            let mut call = OpenCall {
+                depth: self.frames.len(),
+                pos,
+                from: s,
+                from_back,
+                recovering: self.recovering,
+                states: Vec::new(),
+            };
+            if self.last_index == Some(pos) {
+                call.states.clone_from(&self.last_states);
+                call.states.sort_unstable();
+                call.states.dedup();
+            }
+            while calls.last().is_some_and(|c| c.depth >= call.depth) {
+                calls.pop();
+            }
+            let same = |c: &OpenCall| {
+                c.from == s && c.from_back == from_back && c.recovering == call.recovering && c.states == call.states
+            };
+            if calls.iter().rev().take_while(|c| c.pos == pos).any(same) {
+                return Some(rule);
+            }
+            calls.push(call);
+            None
+        }
+
+        // give_up reports that rule, which state s calls, never ends, in error
+        // recovery mode too, and ends every rule being parsed where the walk is.
+        fn give_up(&mut self, s: usize, rule: usize) {
+            self.state = s;
+            self.recovering = false;
+            self.report(Report {
+                kind: ParseErrorKind::EndlessRule,
+                at: self.e.pr.pos,
+                msg: format!("parse stopped: rule {} can never end, it calls itself again without reading a token", RULE_NAMES[rule]),
+                start: None,
+            });
+            while self.exit().is_some() {}
+        }
+
+`
+
+val endlessTable = `
+    // OpenCall is a call, not returned from, of a rule that never ends (see
+    // Recovery::repeats): the rules being parsed then, the current token, the
+    // state it was made from, and the error strategy's state.
+    struct OpenCall {
+        depth: usize,
+        pos: usize,
+        from: usize,
+        from_back: bool,
+        recovering: bool,
+        states: Vec<usize>,
+    }
+`
+
+// endlessKind is the error's kind, in the tree's module.
+val endlessKind = `    /// "parse stopped: rule ... can never end, ...": every way through the rule calls it again,
+    /// and the recovering parse, which could not end either, stopped there.
+    /// ANTLR's parser overflows its stack.
+    EndlessRule,
+`
+
+// endlessOf is template with what it has for rules that never end, if e's
+// grammar has one.
+func (e penv) endlessOf(template string) string {
+    val parts = if (atn.EndlessRules(e.rules).IsEmpty()) ArrayOf("", "", "", "") else ArrayOf(endlessVars, endlessCheck, endlessMethods, endlessKind)
+    strings.NewReplacer("@ENDLESSVARS@\n", parts.Get(0), "@ENDLESSCHECK@\n", parts.Get(1), "@ENDLESSMETHODS@\n", parts.Get(2), "@ENDLESSKIND@\n", parts.Get(3)).Replace(template)
+}
+
+// endlessTables are the check's type and the rules that never end, if any.
+func (e penv) endlessTables() string {
+    val endless = atn.EndlessRules(e.rules)
+    if (endless.IsEmpty()) "" else endlessTable +
+        s"\n    // ENDLESS is, by rule, whether no input ends it.\n    static ENDLESS: [bool; ${e.rules.Size()}] = [${e.rules.Map((r) => s"${endless.Contains(r.Index)}").MkString(", ")}];\n"
+}

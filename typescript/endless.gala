@@ -1,0 +1,62 @@
+package typescript
+
+import (
+    "strings"
+
+    "github.com/martianoff/galop/atn"
+)
+
+// The end of a parse in a rule that never ends: the recovering walk's check
+// for a grammar with one (atn.EndlessRules), as the Go target's (see
+// golang/endless_go.gala). Every other grammar's walk has none of this.
+
+val endlessVars = "    const calls: { depth: number; pos: number; key: string }[] = [];\n"
+
+val endlessCheck = `          if (this._repeats(calls, _S_RULE[target], s)) {
+            return this._giveUp(_S_RULE[target]);
+          }
+`
+
+val endlessMethods = `  // _repeats says whether calling rule from state s would repeat one of calls,
+  // the calls of rules that never end not returned from: nothing that decides
+  // how the walk goes on (key) has changed since, so it would go on forever.
+  // Otherwise it adds the call, if the rule never ends.
+  _repeats(calls: { depth: number; pos: number; key: string }[], rule: number, s: number): boolean {
+    if (!_ENDLESS.includes(rule)) {
+      return false;
+    }
+    const depth = this.stack.length;
+    while (calls.length > 0 && calls[calls.length - 1].depth >= depth) {
+      calls.pop();
+    }
+    const states = this.lastIndex === this.pos ? [...new Set(this.lastStates)].sort((a, b) => a - b) : [];
+    const key = [rule, s, this.recovering ? 1 : 0, ...states].join(" ");
+    for (let i = calls.length - 1; i >= 0 && calls[i].pos === this.pos; i--) {
+      if (calls[i].key === key) {
+        return true;
+      }
+    }
+    calls.push({ depth, pos: this.pos, key });
+    return false;
+  }
+
+  // _giveUp reports that rule never ends, in error recovery mode too, and ends
+  // every rule being parsed where the walk is; it returns the root's index.
+  _giveUp(rule: number): number {
+    this.recovering = false;
+    this._reportErr(new _Report(this.pos, "parse stopped: rule " + RULE_NAMES[rule] + " can never end, it calls itself again without reading a token"));
+    while (this._exit() >= 0) {
+      // Each caller ends too.
+    }
+    return this.root;
+  }
+
+`
+
+// recovery is recoveryTemplate for e's grammar, a code grammar's with code.
+func (e penv) recovery(code bool) string {
+    val endless = atn.EndlessRules(e.rules)
+    val (vars, check, methods, table) = if (endless.IsEmpty()) ("", "", "", "") else (endlessVars, endlessCheck, endlessMethods,
+        s"\n// _ENDLESS are the rules no input ends.\nconst _ENDLESS: readonly number[] = [${endless.MkString(", ")}];\n")
+    variant(strings.NewReplacer("@ENDLESSVARS@\n", vars, "@ENDLESSCHECK@\n", check, "@ENDLESSMETHODS@\n", methods).Replace(recoveryTemplate), code) + table
+}
