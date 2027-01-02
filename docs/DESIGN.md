@@ -4589,8 +4589,8 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   a method of `Node` or `Object` gets a trailing underscore (`start_()`).
 - Runtime prediction, the SLL first pass with its retry of one item, and the
   replay that reports ANTLR's first error are the TypeScript parser's. Their
-  caches (prediction contexts and their merges, the decisions' SLL DFAs, the
-  full-context automata) are shared by every parse of the process, on any
+  caches (the decisions' SLL DFAs, the full-context automata, and the
+  prediction contexts of their states) are shared by every parse of the process, on any
   thread: what builds or reads their insides holds one lock, and a parse
   reads a DFA state's answer and edges without it. The answer is in final
   fields, set before the state is published, and an edge, once set, never
@@ -4601,6 +4601,26 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   parses](#prediction-does-not-depend-on-earlier-parses)). A program can
   catch the `StackOverflowError` of a deeply nested input and go on parsing:
   what prediction keeps is stored only when it is complete.
+- The caches keep only the contexts their states hold, as the Go target's do
+  (see [Concurrency](#concurrency)), in a pool each for the SLL DFAs and the
+  full-context automata (`_Pool`). The contexts a step makes come after the kept
+  ones in the pool's lists, are found through a map of their own, and are gone
+  with the step's merges when it ends. Where the step built a state, `keep` first
+  adds those the state's configurations reach to the kept ones, one by one and
+  parents first, and the state is stored after them: an error that ends this
+  anywhere leaves complete contexts that nothing holds, and the next step drops
+  the rest. A full-context prediction that is not cached has a pool of its own,
+  which goes with it. Semantic predicates are only evaluated in such a
+  prediction or between steps, so one whose code parses with the same grammar
+  builds states of the shared caches in no other step's way.
+
+  Before, both caches shared one pool that kept every context and every merge,
+  and each state kept the index its configurations were found by while it was
+  built. 554 Dart files of the Flutter repository, parsed recovering by the
+  native parser of a Dart 2 grammar that a SonarQube plugin uses, left 5.8 GB in
+  one process: 19.0 million contexts, of which the states held 6.9 million. Now
+  they leave 2.3 GB, with the same trees and errors, and the first pass takes 27%
+  less time.
 - `parse<Rule>WithRecovery(tokens)` recovers as ANTLR's default error
   strategy does, as the TypeScript parser's does, and returns a
   `Recovered<XNode>`: `root`, the tree ANTLR's recovery builds, and

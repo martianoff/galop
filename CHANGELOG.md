@@ -3,6 +3,15 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
+## Unreleased
+
+- **Less memory:** Java parsers of both flavors keep much less for later parses.
+  While they predict, they make many more contexts than the prediction states they
+  store need, and kept them all. Parsing 554 Dart files with the grammar of a
+  SonarQube plugin left 5.8 GB in the process before, and 2.3 GB now. They
+  are also faster the first time they parse an input: by about a quarter on those
+  files, and by 5% to 33% on four other grammars. Trees and errors are the same.
+
 ## 1.0.4
 
 - **Fixed:** what a parser makes of an input no longer depends on what the process

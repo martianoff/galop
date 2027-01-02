@@ -109,6 +109,7 @@ import (
 	"github.com/martianoff/galop/differential/antlrgala"
 	"github.com/martianoff/galop/differential/attrs/workload"
 	"github.com/martianoff/galop/differential/chain"
+	chaininput "github.com/martianoff/galop/differential/chain/input"
 	passload "github.com/martianoff/galop/differential/codepass/workload"
 	"github.com/martianoff/galop/differential/corpus"
 	"github.com/martianoff/galop/differential/cypher"
@@ -994,7 +995,7 @@ func loadInputs() (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chain.Input(chain.Files, chain.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs, "codepass": passload.Input(passload.Files, passload.Statements), "postgres": postgres.Input(),
+	inputs := map[string][]string{"corpus": subset, "generated": generated, "mutants": mutants(subset, *mutantCount), "large": {largeInput(subset)}, "recovery": recoveryInput(subset), "milvus": exprs, "chain": chaininput.Input(chaininput.Files, chaininput.Statements), "cypher": cypher.Input(cypher.Queries), "flow": flow.Input(flow.Files, flow.Items), "attrs": workload.Input(workload.Files, workload.Statements), "gala-actions": subset, "plan-actions": exprs, "codepass": passload.Input(passload.Files, passload.Statements), "postgres": postgres.Input(),
 		"plsql": plsqlinput.Input(plsqlinput.Keywords(string(grammar)), plsqlinput.Files, plsqlinput.Lines)}
 	for in, srcs := range inputs {
 		if len(srcs) == 0 {
