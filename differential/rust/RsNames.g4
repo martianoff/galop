@@ -7,15 +7,17 @@
 // trait methods name labels of a token, a rule and lists of both (a label
 // cannot share a rule's name: ANTLR's error 69); call's alternatives are
 // labeled in upper case (upper_case_acronyms), and one of line_cond's is named like
-// the rule but for the underscore. The generated crate must pass
-// Clippy with no warning, as a library and as a binary.
+// the rule but for the underscore. Rules lines, lines_ and liNes differ by what
+// Rust's names leave out, and so do type and type_, where type is a keyword. The
+// generated crate must pass Clippy with no warning, as a library and as a binary.
 grammar RsNames;
 
 prog : one many EOF ;
 
 one : new | not | neg | default | add | sub | mul | div | rem | hash | cmp | from_str
     | as_mut | as_ref | borrow | borrow_mut | deref_mut | into_iter | bitand | bitor | bitxor
-    | shr | drop | as_x | into_x | to_x | to_x_mut | is_x | from_x | labels | call | line_cond ;
+    | shr | drop | as_x | into_x | to_x | to_x_mut | is_x | from_x | labels | call | line_cond
+    | lines_ liNes lines* | type type_ ;
 
 many : '[' (new | not | add | from_str | into_iter | as_x | from_x | to_x_mut)* ']' ;
 
@@ -28,6 +30,12 @@ call : '(' ID ')' # CALL
 line_cond : 'H' ID # lineCond
           | 'H'    # lineOnceCond
           ;
+
+lines : 'L' ID ;
+lines_ returns [n: i32] : 'L' { $n = 1; } ;
+liNes : 'L' # oneLine | 'L' ID # twoLines ;
+type returns [n: i32] : 'T' { $n = 1; } ;
+type_ returns [n: i32] : 'T' { $n = 2; } ;
 
 new : 'a' ;
 not : 'b' ;

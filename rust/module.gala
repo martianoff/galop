@@ -20,7 +20,7 @@ func nativeParser(e penv) string {
         val lit = vocab.LiteralName(t).Filter(printable).Map((l) => " // " + l).GetOrElse("")
         s"    pub const ${lexgen.RustName(vocab.Names.Get(t))}: i32 = $t;$lit\n"
     }).MkString("")
-    val rules = e.rules.Map((r) => s"    pub const ${lexgen.RustName(r.Name)}: usize = ${r.Index};\n").MkString("")
+    val rules = e.rules.Map((r) => s"    pub const ${e.names.constant(r.Name)}: usize = ${r.Index};\n").MkString("")
     val code = if (e.hasCode()) codeTop(e) + "\n" else ""
     fill(
         variant(e.endlessOf(treeTemplate), e.hasCode()),
@@ -64,36 +64,37 @@ func apiClashes(g g4.Grammar, c atn.Compiled, opts codegen.Options, code bool) A
     val target = "Rust target"
     val rules = c.Rules
     val handles = rules.Map((r) => codegen.Handles(c.Vocab, r))
+    val names = namesOf(rules, handles)
     val own = moduleTypes.AppendAll(if (code) codeTypes else EmptyArray[string]()).Map((n) => Tuple(n, s"the module's own $n"))
-        .AppendAll(if (code) rules.Map((r) => Tuple(attrsType(r.Name), s"the attributes of rule ${r.Name}")) else EmptyArray[Tuple[string, string]]())
-    val nodeTypes = handles.FlatMap((hs) => hs.Map((h) => Tuple(HandleType(rules, h),
+        .AppendAll(if (code) rules.Map((r) => Tuple(names.attrs(r.Name), s"the attributes of rule ${r.Name}")) else EmptyArray[Tuple[string, string]]())
+    val nodeTypes = handles.FlatMap((hs) => hs.Map((h) => Tuple(names.node(h.Name),
         if (h.Alt > 0) s"labeled alternative ${h.Name} of rule ${rules.Get(h.Rule).Name}" else s"rule ${rules.Get(h.Rule).Name}")))
-    val enums = handles.Collect({ case hs if hs.Size() > 1 => Tuple(TypeName(hs.Head().Name), s"the enum of rule ${hs.Head().Name}") })
+    val enums = handles.Collect({ case hs if hs.Size() > 1 => Tuple(names.variant(hs.Head().Name), s"the enum of rule ${hs.Head().Name}") })
     val traits = ArrayOf(
         When(opts.Listener, Tuple(ListenerName(g.Name), "the listener")),
         When(opts.Visitor, Tuple(VisitorName(g.Name), "the visitor")),
     ).Collect((o) => o)
     val types = codegen.DeclClashes(target, own.AppendAll(nodeTypes).AppendAll(enums).AppendAll(traits))
-    val consts = codegen.DeclClashes(target, rules.Map((r) => Tuple("rule::" + lexgen.RustName(r.Name), s"rule ${r.Name}")))
+    val consts = codegen.DeclClashes(target, rules.Map((r) => Tuple("rule::" + names.constant(r.Name), s"rule ${r.Name}")))
     val entries = codegen.DeclClashes(target, rules.FlatMap((r) => ArrayOf(
-        Tuple(EntryName(r.Name), s"the entry of rule ${r.Name}"),
-        Tuple(EntryName(r.Name) + "_tokens", s"the tokens entry of rule ${r.Name}"),
-        Tuple(EntryName(r.Name) + "_with_recovery", s"the recovering entry of rule ${r.Name}"),
-        Tuple(EntryName(r.Name) + "_with_recovery_tokens", s"the recovering tokens entry of rule ${r.Name}"),
+        Tuple(names.entry(r.Name, ""), s"the entry of rule ${r.Name}"),
+        Tuple(names.entry(r.Name, "_tokens"), s"the tokens entry of rule ${r.Name}"),
+        Tuple(names.entry(r.Name, "_with_recovery"), s"the recovering entry of rule ${r.Name}"),
+        Tuple(names.entry(r.Name, "_with_recovery_tokens"), s"the recovering tokens entry of rule ${r.Name}"),
     )))
     val getters = handles.FlatMap((hs) => hs.FlatMap((h) => {
-        val of = s" in ${HandleType(rules, h)}"
+        val of = s" in ${names.node(h.Name)}"
         codegen.DeclClashes(target, h.Getters.FlatMap((gt) => {
             val elem = if (gt.Elem.IsRule) rules.Get(gt.Elem.Id).Name else c.Vocab.Name(gt.Elem.Id)
-            val (name, all, what) = if (gt.Elem.IsRule) Tuple(GetterName(elem), GetterName(Snake(elem) + "_all"), "rule " + elem)
+            val (name, all, what) = if (gt.Elem.IsRule) Tuple(names.getter(elem), names.getterAll(elem), "rule " + elem)
                 else Tuple(TokenGetter(elem), elem + "_all", "token " + elem)
             if (gt.Many) ArrayOf(Tuple(all, what + of), Tuple(name, what + of)) else ArrayOf(Tuple(name, what + of))
         }).AppendAll(h.Labels.Map((l) => Tuple(GetterName(l.Use.Name), s"label ${l.Use.Name}$of"))))
     }))
     val variants = handles.Collect({ case hs if hs.Size() > 1 => codegen.DeclClashes(target,
-        hs.Drop(1).Map((h) => Tuple(s"${TypeName(hs.Head().Name)}::${altVariant(rules, h)}", s"labeled alternative ${h.Name} of rule ${hs.Head().Name}"))) }).FlatMap((x) => x)
+        hs.Drop(1).Map((h) => Tuple(s"${names.variant(hs.Head().Name)}::${names.variant(h.Name)}", s"labeled alternative ${h.Name} of rule ${hs.Head().Name}"))) }).FlatMap((x) => x)
     val withMethods = handles.FlatMap((hs) => hs).Collect({ case h if h.Methods =>
-        Tuple(Snake(h.Name) + mark(rules, h), if (h.Alt > 0) s"labeled alternative ${h.Name} of rule ${rules.Get(h.Rule).Name}" else s"rule ${h.Name}") })
+        Tuple(Snake(h.Name) + names.mark(h.Name), if (h.Alt > 0) s"labeled alternative ${h.Name} of rule ${rules.Get(h.Rule).Name}" else s"rule ${h.Name}") })
     val listens = if (opts.Listener) codegen.DeclClashes(target, listenerBase.Map((m) => Tuple(m, s"the listener's $m"))
         .AppendAll(withMethods.FlatMap((m) => ArrayOf(Tuple("enter_" + m.V1, m.V2), Tuple("exit_" + m.V1, m.V2))))) else EmptyArray[string]()
     val visits = if (opts.Visitor) codegen.DeclClashes(target, visitorBase.Map((m) => Tuple(m, s"the visitor's $m"))

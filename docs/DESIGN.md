@@ -5503,10 +5503,15 @@ parse makes a few vectors, not an allocation per node.
 
 Names the module would declare twice are error 505, as in the other native
 targets: two node types (a labeled alternative named like a rule), an enum
-and one of the module's own types (`Tree`, `Node`, ...), two rules whose
-snake case names meet (`exprList` and `expr_list`; runs of underscores
-become one, and trailing ones go, as Rust's lint wants), two getters of a
-node type, two listener or visitor methods.
+and one of the module's own types (`Tree`, `Node`, ...), two getters of a
+node type, two listener or visitor methods. Two rules are not: Rust's lints
+want runs of underscores to become one and trailing ones to go, so `exprList`,
+`expr_list` and `expr_list_` are one name in Rust, but ANTLR accepts a grammar
+with all three. The one in snake case keeps its names, and everything named after
+another ends with an underscore more (`ExprListNode_`, `expr_list_()`,
+`parse_expr_list_tokens_`, `visit_expr_list_`, then `ExprListNode__` and so on,
+in the grammar's order). A grammar without such rules has no such names. A keyword's constant
+(`rule::type_` for rule `type`) gives way to a rule of that name.
 
 **The first syntax error.** `ParseError` has a `kind`, the `line` and
 `column` of the offending token, ANTLR's `message`, the token's index in

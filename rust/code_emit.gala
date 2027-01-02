@@ -76,14 +76,11 @@ func (e penv) codeScope(rule int, alt int) g4.AltScope = e.ce().codeScope(rule, 
 // trailing underscore where Rust reserves it.
 func fieldName(name string) string = if (lexgen.RustKeywords.Contains(name)) name + "_" else name
 
-// attrsType is the struct of a rule's attributes and labels: `ExprAttrs`.
-func attrsType(rule string) string = TypeName(rule) + "Attrs"
-
 // attrsVec is the Galop's vector of the attributes of rule index rule.
 func (e penv) attrsVec(rule int) string = e.attrsVecOf(e.rules.Get(rule).Name)
 
 // attrsVecOf is that vector for the rule named name.
-func (e penv) attrsVecOf(name string) string = "self.galop.attrs." + fieldName(name)
+func (e penv) attrsVecOf(name string) string = "self.galop.attrs." + e.names.constant(name)
 
 // own is field f of the context the code runs in, of rule index rule.
 func (e penv) own(rule int, f string) string = s"${e.attrsVec(rule)}[galop_ctx.slot()].$f"
@@ -372,7 +369,7 @@ func attrsStructs(e penv) string {
     val labels = labelFields(e.ce())
     val structs = e.rules.Map((ir) => {
         val r = e.grammarRule(ir.Index)
-        val t = attrsType(r.Name)
+        val t = e.names.attrs(r.Name)
         val attrs = g4.RuleAttrs(r)
         val args = e.ruleArgs(ir.Index)
         val fields = attrs.Map((ka) => fieldDecl(fieldName(ka.V2.Name), attrType(ka.V2))).AppendAll(labels.Get(ir.Index))
@@ -382,13 +379,14 @@ func attrsStructs(e penv) string {
         }).AppendAll(labels.Get(ir.Index).Map((f) => s"${f.Name}: ${if (strings.HasPrefix(f.Type, "Vec")) "Vec::new()" else "None"}"))
         val params = args.Map((d) => s"${fieldName(d.Name)}: ${attrType(d)}")
         val many = if (params.Size() > 7) "    #[allow(clippy::too_many_arguments)]\n" else ""
-        s"/// $t are the attributes of an invocation of rule ${r.Name}: its arguments,\n/// return values and locals, and its labels (see Parser::${fieldName(Snake(r.Name))}_attrs).\n" +
+        s"/// $t are the attributes of an invocation of rule ${r.Name}: its arguments,\n/// return values and locals, and its labels (see Parser::${e.names.attrsGetter(r.Name, "")}).\n" +
             "#[allow(non_snake_case)]\n" +
             (if (fields.IsEmpty()) s"pub struct $t {}\n\n" else s"pub struct $t {\n" + fields.Map((f) => s"    pub ${f.Name}: ${f.Type},\n").MkString("") + "}\n\n") +
             s"impl $t {\n$many" + fnDecl("    ", "fn new", params, "Self", ArrayOf("        " + structLit(t, inits, "        "))) + "}\n"
     })
-    structs.MkString("\n") + "\n// GalopAttrs holds the attributes of the contexts of a parse, by rule.\n#[derive(Default)]\nstruct GalopAttrs {\n" +
-        e.rules.Map((r) => s"    ${fieldName(r.Name)}: Vec<${attrsType(r.Name)}>,\n").MkString("") + "}\n\n" +
+    structs.MkString("\n") + "\n// GalopAttrs holds the attributes of the contexts of a parse, by rule.\n#[derive(Default)]\n" +
+        allowAttr("", ArrayOf(("non_snake_case", e.rules.Exists((r) => Snake(r.Name) != r.Name)))) + "struct GalopAttrs {\n" +
+        e.rules.Map((r) => s"    ${e.names.constant(r.Name)}: Vec<${e.names.attrs(r.Name)}>,\n").MkString("") + "}\n\n" +
         "// galop_slot is where the attributes of the context a label holds are.\n#[allow(dead_code)]\n" +
         "fn galop_slot(c: Option<Ctx>) -> usize {\n    c.expect(\"galop: the label holds no context\").slot()\n}\n"
 }
@@ -397,9 +395,10 @@ func attrsStructs(e penv) string {
 // attributes.
 func parserMethods(e penv) string = "impl<'src> Parser<'src> {\n" + e.rules.Map((ir) => {
     val name = ir.Name
-    val entry = EntryName(name)
-    val node = NodeType(name) + "<'static>"
-    val t = attrsType(name)
+    val entry = e.names.entry(name, "")
+    val recovering = e.names.entry(name, "_with_recovery")
+    val node = e.names.node(name) + "<'static>"
+    val t = e.names.attrs(name)
     val args = e.ruleArgs(ir.Index)
     val params = ArrayOf("&mut self").AppendAll(args.Map((d) => s"${fieldName(d.Name)}: ${attrType(d)}"))
     val many = if (params.Size() > 7) "    #[allow(clippy::too_many_arguments)]\n" else ""
@@ -407,23 +406,24 @@ func parserMethods(e penv) string = "impl<'src> Parser<'src> {\n" + e.rules.Map(
         s"        self.galop.reset($stop);",
         s"        ${e.attrsVec(ir.Index)}.push($t::new(${args.Map((d) => fieldName(d.Name)).MkString(", ")}));",
     )
-    val getter = Snake(name) + "_attrs"
+    val getter = e.names.attrsGetter(name, "")
+    val getterMut = e.names.attrsGetter(name, "_mut")
     s"    /// $entry parses the parser's tokens as rule $name, from the first token,\n" +
         "    /// running the grammar's code as ANTLR's parser runs it, and returns the\n" +
         "    /// tree and the rule's context.\n    ///\n    /// # Errors\n    ///\n" +
         "    /// The first syntax error ANTLR's parser reports, or the grammar's code\n" +
         "    /// reports, once the code ANTLR's parser runs before it ran; NoEof if the\n    /// tokens do not end with EOF.\n" +
         many + fnDecl("    ", s"pub fn $entry", params, s"Result<Parsed<'src, $node>, ParseError>", push(true).Append(s"        self.galop_parse(${ir.Index})")) +
-        s"\n    /// ${entry}_with_recovery parses the parser's tokens as rule $name, as\n" +
+        s"\n    /// $recovering parses the parser's tokens as rule $name, as\n" +
         s"    /// $entry does, but recovers from syntax errors as ANTLR's parser does,\n" +
         "    /// running the grammar's code all the way (see Tree::syntax_errors).\n" +
-        many + fnDecl("    ", s"pub fn ${entry}_with_recovery", params, s"Parsed<'src, $node>", push(false).Append(s"        self.galop_recover(${ir.Index})")) +
+        many + fnDecl("    ", s"pub fn $recovering", params, s"Parsed<'src, $node>", push(false).Append(s"        self.galop_recover(${ir.Index})")) +
         s"\n    /// $getter are the attributes of context c of rule $name.\n" +
         allowAttr("    ", ArrayOf(("clippy::wrong_self_convention", breaksSelfConvention(getter, false)))) +
         fnDecl("    ", s"pub fn $getter", ArrayOf("&self", "c: Ctx"), s"&$t", ArrayOf(s"        &${e.attrsVec(ir.Index)}[c.slot()]")) +
-        s"\n    /// ${getter}_mut are the attributes of context c of rule $name.\n" +
-        allowAttr("    ", ArrayOf(("clippy::wrong_self_convention", breaksSelfConvention(getter + "_mut", false)))) +
-        fnDecl("    ", s"pub fn ${getter}_mut", ArrayOf("&mut self", "c: Ctx"), s"&mut $t", ArrayOf(s"        &mut ${e.attrsVec(ir.Index)}[c.slot()]"))
+        s"\n    /// $getterMut are the attributes of context c of rule $name.\n" +
+        allowAttr("    ", ArrayOf(("clippy::wrong_self_convention", breaksSelfConvention(getterMut, false)))) +
+        fnDecl("    ", s"pub fn $getterMut", ArrayOf("&mut self", "c: Ctx"), s"&mut $t", ArrayOf(s"        &mut ${e.attrsVec(ir.Index)}[c.slot()]"))
 }).MkString("\n") + "}\n"
 
 // codeMethods are the Parser's methods the walk runs the grammar's code
@@ -446,14 +446,14 @@ func codeMethods(e penv) string {
     val calls = callSites(e.ce()).Map((c) => {
         val callee = calleeOf(e, c.State)
         val args = e.rustCode(c.Rule, e.codeScope(c.Rule, c.Alt), c.Args.Text)
-        block(s"${c.State}", s"let galop_v = ${attrsType(e.rules.Get(callee).Name)}::new($args);\n${e.attrsVec(callee)}.push(galop_v);\nreturn ${e.attrsVec(callee)}.len() - 1;")
+        block(s"${c.State}", s"let galop_v = ${e.names.attrs(e.rules.Get(callee).Name)}::new($args);\n${e.attrsVec(callee)}.push(galop_v);\nreturn ${e.attrsVec(callee)}.len() - 1;")
     })
     // A call with arguments made the callee's attributes above; any other
     // context but the entry's gets them here. A rule with arguments has no
     // other: no left-recursive rule takes arguments (ANTLR's error 169).
     val contexts = e.rules.Map((ir) => {
         val vec = e.attrsVec(ir.Index)
-        val push = if (e.ruleArgs(ir.Index).NonEmpty()) "" else s"if galop_call != -1 {\n    $vec.push(${attrsType(ir.Name)}::new());\n}\n"
+        val push = if (e.ruleArgs(ir.Index).NonEmpty()) "" else s"if galop_call != -1 {\n    $vec.push(${e.names.attrs(ir.Name)}::new());\n}\n"
         block(s"${ir.Index}", s"$push$vec.len() - 1")
     })
     val recursions = a.ContextSteps.ZipWithIndex().Collect({
@@ -548,8 +548,11 @@ func variant(template string, code bool) string {
 // codeEntries renders a code grammar's entries of rule r, which parse with
 // a new Parser (see parserMethods) and take the rule's arguments.
 func codeEntries(e penv, r atn.RuleIR) string {
-    val entry = EntryName(r.Name)
-    val t = NodeType(r.Name)
+    val entry = e.names.entry(r.Name, "")
+    val onTokens = e.names.entry(r.Name, "_tokens")
+    val recovering = e.names.entry(r.Name, "_with_recovery")
+    val recoveringTokens = e.names.entry(r.Name, "_with_recovery_tokens")
+    val t = e.names.node(r.Name)
     val args = e.ruleArgs(r.Index)
     val params = args.Map((d) => s"${fieldName(d.Name)}: ${attrType(d)}")
     val names = args.Map((d) => ", " + fieldName(d.Name)).MkString("")
@@ -568,15 +571,15 @@ func codeEntries(e penv, r atn.RuleIR) string {
     val tree = s"Tree<$l, $t<'static>>"
     val ret = s"Result<$tree, ParseError>"
     s"/// $entry lexes $srcName and parses it as rule ${r.Name} with a new Parser (see\n/// Parser::$entry).\n///\n/// # Errors\n///\n/// The first syntax error ANTLR's parser reports, or the grammar's code reports.\n" +
-        many + fnDecl("", s"pub fn $entry$gen", ArrayOf(src).AppendAll(params), ret, ArrayOf(s"    ${entry}_tokens($lexer($srcName)$names)")) +
-        s"\n/// ${entry}_tokens parses $tokensName as rule ${r.Name} with a new Parser (see\n/// Parser::$entry).\n///\n" +
+        many + fnDecl("", s"pub fn $entry$gen", ArrayOf(src).AppendAll(params), ret, ArrayOf(s"    $onTokens($lexer($srcName)$names)")) +
+        s"\n/// $onTokens parses $tokensName as rule ${r.Name} with a new Parser (see\n/// Parser::$entry).\n///\n" +
         "/// # Errors\n///\n/// The first syntax error ANTLR's parser reports, or the grammar's code reports;\n/// NoEof if the tokens do not end with EOF.\n" +
-        many + fnDecl("", s"pub fn ${entry}_tokens$gen", ArrayOf(s"$tokensName: Tokens<$l>").AppendAll(params), ret,
+        many + fnDecl("", s"pub fn $onTokens$gen", ArrayOf(s"$tokensName: Tokens<$l>").AppendAll(params), ret,
             ArrayOf(chain(ArrayOf(s"Parser::new($tokensName)", s".$entry(${args.Map((d) => fieldName(d.Name)).MkString(", ")})", ".map(|p| p.tree)"), "    "))) +
-        s"\n/// ${entry}_with_recovery lexes $srcName and parses it as rule ${r.Name} with a new\n/// Parser, recovering from syntax errors (see Parser::${entry}_with_recovery).\n" +
-        many + fnDecl("", s"pub fn ${entry}_with_recovery$gen", ArrayOf(src).AppendAll(params), tree,
-            ArrayOf(s"    ${entry}_with_recovery_tokens($lexer($srcName)$names)")) +
-        s"\n/// ${entry}_with_recovery_tokens parses $tokensName as rule ${r.Name} with a new\n/// Parser, recovering from syntax errors (see Parser::${entry}_with_recovery).\n" +
-        many + fnDecl("", s"pub fn ${entry}_with_recovery_tokens$gen", ArrayOf(s"$tokensName: Tokens<$l>").AppendAll(params), tree,
-            ArrayOf(chain(ArrayOf(s"Parser::new($tokensName)", s".${entry}_with_recovery(${args.Map((d) => fieldName(d.Name)).MkString(", ")})", ".tree"), "    ")))
+        s"\n/// $recovering lexes $srcName and parses it as rule ${r.Name} with a new\n/// Parser, recovering from syntax errors (see Parser::$recovering).\n" +
+        many + fnDecl("", s"pub fn $recovering$gen", ArrayOf(src).AppendAll(params), tree,
+            ArrayOf(s"    $recoveringTokens($lexer($srcName)$names)")) +
+        s"\n/// $recoveringTokens parses $tokensName as rule ${r.Name} with a new\n/// Parser, recovering from syntax errors (see Parser::$recovering).\n" +
+        many + fnDecl("", s"pub fn $recoveringTokens$gen", ArrayOf(s"$tokensName: Tokens<$l>").AppendAll(params), tree,
+            ArrayOf(chain(ArrayOf(s"Parser::new($tokensName)", s".$recovering(${args.Map((d) => fieldName(d.Name)).MkString(", ")})", ".tree"), "    ")))
 }
