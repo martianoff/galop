@@ -5,6 +5,7 @@ import (
 
 	"github.com/antlr4-go/antlr/v4"
 
+	"github.com/martianoff/galop/differential/chain/input"
 	ga "github.com/martianoff/galop/differential/convert/chain/antlr"
 )
 
@@ -38,7 +39,7 @@ func trees(t *testing.T, srcs []string) []string {
 // with ANTLR's parser: the trees must be the same.
 func TestInputParsesAsANTLR(t *testing.T) {
 	fresh()
-	srcs := Input(Files, Statements)
+	srcs := input.Input(input.Files, input.Statements)
 	got := trees(t, srcs)
 	for i, src := range srcs {
 		p := ga.NewChainParser(antlr.NewCommonTokenStream(ga.NewChainLexer(antlr.NewInputStream(src)), antlr.TokenDefaultChannel))
@@ -87,7 +88,7 @@ func live(pool *chainGalopCtxPool, states map[string]*chainGalopDFAState, outer 
 // contexts (galop#132: 98% of an SLL DFA's pool on a Java grammar).
 func TestCachesKeepOnlyTheirStatesContexts(t *testing.T) {
 	fresh()
-	trees(t, Input(Files, Statements))
+	trees(t, input.Input(input.Files, input.Statements))
 	c := CachesNow()
 	if c.SLLResets > 0 || c.FullResets > 0 {
 		t.Errorf("the caches started over (SLL %d times, full-context %d times)", c.SLLResets, c.FullResets)
@@ -112,7 +113,7 @@ func TestCachesKeepOnlyTheirStatesContexts(t *testing.T) {
 // more than a step's contexts, and the trees stay the same.
 func TestBoundedCachesGiveTheSameTrees(t *testing.T) {
 	fresh()
-	srcs := Input(Files, Statements)
+	srcs := input.Input(input.Files, input.Statements)
 	want := trees(t, srcs)
 	defer func(sll, full int) {
 		chainGalopDFAMaxContexts, chainGalopFullMaxContexts = sll, full

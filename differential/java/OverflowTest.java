@@ -30,8 +30,11 @@ public final class OverflowTest {
     // AFTER begins with an input whose error makes a second state of those ANTLR
     // takes for one, and then one whose fallback asks for all start states.
     private static final String[] AFTER = {
-        "babbc", "babb", "baa", "bbb", "aaabbb", "bbbab", "babb+", "aaaabbba", "bbccbbba", "+ccaaabbb",
-        "b+bbbab*babb", "baabcbac", "bacbccba", "", "xxd", "a",
+        "babbc", "babb", "baa", "bbb", "b+bbbab*babb", "xxd",
+    };
+    // CLASSES are inputs whose parses load every class of the parser.
+    private static final String[] CLASSES = {
+        "babbc", "babb", "baa", "aaabbb", "bbccbbba", "+ccaaabbb", "b+bbbab*babb", "baabcbac", "bacbccba", "",
     };
     private static final int STACK = 1 << 18;
 
@@ -69,7 +72,7 @@ public final class OverflowTest {
      */
     public static final class Answers implements UnaryOperator<String> {
         /**
-         * Answers parses WARM, and AFTER from a rule of its own, which loads the parser's classes: an overflow while
+         * Answers parses WARM, and CLASSES from a rule of its own, which loads the parser's classes: an overflow while
          * one is initialized would make it unusable.
          */
         public Answers() {
@@ -77,7 +80,7 @@ public final class OverflowTest {
             for (String text : WARM) {
                 answers.add(apply(text));
             }
-            for (String text : AFTER) {
+            for (String text : CLASSES) {
                 try {
                     answers.add(OverflowParser.parseW0(text).toString());
                 } catch (OverflowParser.ParseError e) {

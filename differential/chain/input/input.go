@@ -1,17 +1,23 @@
-// Package chain is galop's native parser for Chain.g4, expressions as the
-// Java Language Specification writes them (see the grammar), and the input
-// the performance gate parses with it: Java-like statements made from a
-// fixed seed. Their prediction makes many contexts that no cached state
-// keeps, which once made galop's prediction caches start over every few
-// thousand tokens (galop#132).
-package chain
+// Package input is the input the performance gates parse with Chain.g4 (see
+// //differential/chain): Java-like statements made from a fixed seed. Their
+// prediction makes many contexts that no cached state keeps, which once made
+// galop's prediction caches start over every few thousand tokens (galop#132).
+package input
 
 import (
 	"math/rand"
 	"strings"
 )
 
-// Input is the performance gate's input: files sources of statements
+// Files and Statements size the performance gates' input (see Input): about
+// 35,000 tokens, past which the prediction caches of galop's Go parsers used to
+// start over (both of them, on this input), and within the bounds of both now.
+const (
+	Files      = 10
+	Statements = 20
+)
+
+// Input is the performance gates' input: files sources of statements
 // statements each, the i-th made from seed i+1.
 func Input(files, statements int) []string {
 	srcs := make([]string, files)

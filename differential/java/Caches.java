@@ -1,0 +1,95 @@
+package galopdiff;
+
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Caches is what the prediction caches of one of galop's Java parsers hold: the
+ * states of the SLL DFAs and of the full-context automata, and the contexts kept
+ * for each. It reads the parser's private fields, by name.
+ */
+final class Caches {
+  final int sllStates;
+  final int sllContexts;
+  final int fullStates;
+  final int fullContexts;
+  final int fullResets;
+
+  /** held are the contexts the states' configurations reach, EMPTY included. */
+  final int sllHeld;
+
+  final int fullHeld;
+
+  private Caches(Class<?> parser) throws ReflectiveOperationException {
+    List<Integer> sll = new ArrayList<>();
+    int states = 0;
+    for (Object dfa : (Object[]) get(parser, null, "_DFAS")) {
+      for (String map : new String[] {"starts", "states"}) {
+        Collection<?> all = ((Map<?, ?>) get(dfa.getClass(), dfa, map)).values();
+        states += all.size();
+        for (Object state : all) {
+          for (Object config : (List<?>) get(state.getClass(), state, "items")) {
+            sll.add((Integer) get(config.getClass(), config, "ctx"));
+          }
+        }
+      }
+    }
+    List<Integer> full = new ArrayList<>();
+    Collection<?> automata = ((Map<?, ?>) get(parser, null, "_FULL_STATES")).keySet();
+    for (Object key : automata) {
+      // The decision, then state, alternative and context of each configuration.
+      int[] a = (int[]) get(key.getClass(), key, "a");
+      for (int i = 3; i < a.length; i += 3) {
+        full.add(a[i]);
+      }
+    }
+    Object sllPool = get(parser, null, "_SLL_POOL");
+    Object fullPool = get(parser, null, "_fullPool");
+    sllStates = states;
+    sllContexts = (Integer) get(sllPool.getClass(), sllPool, "kept");
+    sllHeld = held(sllPool, sllContexts, sll);
+    fullStates = automata.size();
+    fullContexts = (Integer) get(fullPool.getClass(), fullPool, "kept");
+    fullHeld = held(fullPool, fullContexts, full);
+    fullResets = (Integer) get(parser, null, "_fullResets");
+  }
+
+  static Caches of(Class<?> parser) {
+    try {
+      return new Caches(parser);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /** held counts the contexts of pool that contexts ids reach, and EMPTY. A parent's id is below its child's. */
+  private static int held(Object pool, int kept, List<Integer> ids) throws ReflectiveOperationException {
+    List<?> pars = (List<?>) get(pool.getClass(), pool, "pars");
+    boolean[] reached = new boolean[kept];
+    reached[0] = true;
+    for (int id : ids) {
+      reached[id] = true;
+    }
+    int n = 0;
+    for (int id = kept - 1; id >= 0; id--) {
+      if (reached[id]) {
+        n++;
+        for (int parent : (int[]) pars.get(id)) {
+          if (parent >= 0) {
+            reached[parent] = true;
+          }
+        }
+      }
+    }
+    return n;
+  }
+
+  private static Object get(Class<?> c, Object o, String name) throws ReflectiveOperationException {
+    Field f = c.getDeclaredField(name);
+    f.setAccessible(true);
+    return f.get(o);
+  }
+}

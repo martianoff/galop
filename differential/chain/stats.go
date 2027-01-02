@@ -1,12 +1,7 @@
+// Package chain is galop's native Go parser for Chain.g4, expressions as the
+// Java Language Specification writes them (see the grammar), which the
+// performance gate runs on the input of //differential/chain/input.
 package chain
-
-// Files and Statements size the performance gate's input (see Input): about
-// 35,000 tokens, past which galop's prediction caches used to start over
-// (both of them, on this input), and within the bounds of both now.
-const (
-	Files      = 10
-	Statements = 20
-)
 
 // Stats is the work one parse did, as the generated parser counts it.
 type Stats = chainGalopStats

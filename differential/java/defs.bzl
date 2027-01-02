@@ -373,7 +373,7 @@ def java_flavor_lexers(name, grammar, grammar_name, defines = [], base = None, b
         deps = [_RUNTIME] + base_deps,
     )
 
-def java_perfgate(name, baseline, parsers, workloads, flavors = [], lexers = [], libs = []):
+def java_perfgate(name, baseline, parsers, workloads, flavors = [], lexers = [], libs = [], caches = []):
     """`bazel run :<name>` is the Java performance gate (PerfGate.java).
 
     Args:
@@ -384,6 +384,7 @@ def java_perfgate(name, baseline, parsers, workloads, flavors = [], lexers = [],
       lexers: the java_flavor_lexers names the workloads use, whose galop
         class is an antlr-flavor lexer (see PerfGate.java).
       libs: other libraries the workloads' classes are in.
+      caches: the native parsing workloads to count the prediction caches of.
       workloads: (name, ANTLR class, galop class, inputs) tuples: a lexer
         class, or for a parsing workload prefix#rule (see PerfGate.java);
         inputs as PerfGate.java reads them with a label in place of the
@@ -393,6 +394,7 @@ def java_perfgate(name, baseline, parsers, workloads, flavors = [], lexers = [],
     args = [
         "--judge=$(rlocationpath //differential/cmd/perfjudge)",
         "--baseline=$(rlocationpath " + baseline + ")",
+        "--caches=" + ",".join(caches),
     ]
     data = ["//differential/cmd/perfjudge", baseline]
     for wname, antlr_class, galop_class, inputs in workloads:
@@ -661,6 +663,10 @@ _ORDER_BOUNDS = {
     "unbounded": {"_SCAN_BUILD": "1 << 30"},
     # A walk computes every full-context prediction but the first again.
     "keep0": {"_SCAN_BUILD": "0", "_KEEP_MAX": "0"},
+    # The full-context cache holds next to nothing, and is emptied again and
+    # again, also in the middle of a prediction.
+    "full0": {"_FULL_MAX_STATES": "0", "_FULL_CREDIT": "1"},
+    "full2": {"_FULL_MAX_STATES": "2", "_FULL_CREDIT": "1"},
 }
 
 def java_order_test(name, grammar, grammar_name, answers):

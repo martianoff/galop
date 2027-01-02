@@ -828,6 +828,9 @@ recovering (`parse-signoz-errors`):
 - **signoz-errors:** 300 mutants of SigNoz's expressions (one to three
   characters inserted, removed or swapped; the TypeScript gate's), those
   with a syntax error;
+- **chain:** the Go gate's chain input, parsed with `Chain.g4` by the native
+  parser. Building its prediction states makes far more contexts than the states
+  hold, so it also has counters of what the caches keep (below).
 - **plsql:** the Go gate's PL/SQL input, lexed by galop's antlr-flavor lexer
   for `PlSqlLexer.g4` against ANTLR's, after a check that it gives ANTLR's
   tokens on every script. Its ratios, `plsql/w1/*/antlrflavor-vs-antlr`, are
@@ -872,6 +875,10 @@ with the [rules](#the-baselines-rules) the other gates use.
   flavor's `antlrflavor/<input>/bytes-per-pass`), the bytes galop's
   lexer (and parser) allocates in one warm pass, the median of seven, from the JVM's
   per-thread allocation counter. It does not depend on the machine's speed.
+- **Counters, exact, on chain:** `native/chain/sll-states`, `sll-contexts`,
+  `full-context-states`, `full-context-contexts` and `full-context-resets`, as
+  in the Go gate: what the prediction caches hold after one pass in a fresh JVM,
+  and how often the full-context cache was emptied.
 
 CI runs it in the `performance gate` job after the TypeScript gate, enforcing,
 under its own time budget (10 minutes): a cold cache skips it with a notice. Its

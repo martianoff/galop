@@ -15,6 +15,7 @@ exports_files([
     "JavaCodeParser.g4",
     "JavaSeek.g4",
     "Literals.g4",
+    "Nested.g4",
     "Overflow.g4",
     "PlusLoops.g4",
     "PredAnd.g4",
@@ -27,6 +28,7 @@ java_library(
     srcs = [
         "ActionsTest.java",
         "AntlrParserTest.java",
+        "Caches.java",
         "CodeTest.java",
         "Debug.java",
         "Inputs.java",
@@ -394,6 +396,7 @@ java_parser_test(
     grammar = grammar,
     grammar_name = grammar_name,
 ) for name, grammar, grammar_name in [
+    ("chain", "//differential/convert:grammars/Chain.g4", "Chain"),
     ("filterquery", "//testdata/grammars:FilterQuery.g4", "FilterQuery"),
     ("gala", "//testdata/grammars:gala.g4", "gala"),
 ]]
@@ -510,10 +513,12 @@ java_test(
 # The antlr flavor's lexer and parser against ANTLR's, parsing the same
 # (antlrflavor-...). And the Go gate's PL/SQL input (see //differential/plsql)
 # lexed with PlSqlLexer.g4's lexers: galop's native lexer (plsql-native) and
-# antlr flavor (plsql).
+# antlr flavor (plsql). And its chain input (see //differential/chain/input),
+# with counters of what the prediction caches hold after one pass.
 java_perfgate(
     name = "perfgate",
     baseline = "//differential/perf:java_baseline.json",
+    caches = ["chain"],
     flavors = [
         "filterquery_bench",
         "gala_bench",
@@ -522,6 +527,7 @@ java_perfgate(
     lexers = ["plsql"],
     libs = [":plsql_native_lib"],
     parsers = [
+        "chain_bench",
         "filterquery_bench",
         "gala_bench",
     ],
@@ -533,6 +539,7 @@ java_perfgate(
         ("parse-signoz-1k", "antlrgen.FilterQuery#query", "galopgen.FilterQuery#query", "join:1000:100://differential/signoz:exprs.json"),
         ("parse-gala", "antlrgen.gala#sourceFile", "galopgen.gala#sourceFile", "nth:3://differential:corpus"),
         ("parse-signoz-errors", "antlrgen.FilterQuery#query", "galopgen.FilterQuery#query", "mutants:300:json://differential/signoz:exprs.json"),
+        ("chain", "antlrgen.Chain#prog", "galopgen.Chain#prog", "json://differential/chain:inputs"),
         ("antlrflavor-signoz", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "json://differential/signoz:exprs.json"),
         ("antlrflavor-signoz-1k", "antlrgen.FilterQuery#query", "flavor:antlrflavor.FilterQueryGalop#query", "join:1000:100://differential/signoz:exprs.json"),
         ("antlrflavor-gala", "antlrgen.gala#sourceFile", "flavor:antlrflavor.galaGalop#sourceFile", "nth:3://differential:corpus"),
@@ -622,6 +629,45 @@ java_test(
     main_class = "galopdiff.OverflowTest",
     use_testrunner = False,
     deps = [":overflow_galop_lib"],
+)
+
+# Nested.g4, whose predicate parses with its own parser's class while a
+# full-context prediction evaluates it (see NestedTest.java).
+java_parsers(
+    name = "nested",
+    grammar = "Nested.g4",
+    grammar_name = "Nested",
+)
+
+java_test(
+    name = "nested_test",
+    size = "small",
+    srcs = ["NestedTest.java"],
+    main_class = "galopdiff.NestedTest",
+    use_testrunner = False,
+    deps = [
+        ":nested_antlr_lib",
+        ":nested_galop_lib",
+        "@antlr4_runtime//jar",
+    ],
+)
+
+# The prediction caches on the gate's chain input keep only contexts their
+# states hold (see ContextsTest.java).
+java_test(
+    name = "contexts_test",
+    size = "medium",
+    srcs = ["ContextsTest.java"],
+    args = ["json:$(rlocationpath //differential/chain:inputs)"],
+    data = ["//differential/chain:inputs"],
+    main_class = "galopdiff.ContextsTest",
+    use_testrunner = False,
+    deps = [
+        ":chain_bench_antlr_lib",
+        ":chain_bench_galop_lib",
+        ":harness",
+        "@antlr4_runtime//jar",
+    ],
 )
 
 # FullCache.g4's parsers, both flavors, over thousands of distinct inputs

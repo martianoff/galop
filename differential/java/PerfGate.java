@@ -43,7 +43,7 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  *
  * <p>Usage: PerfGate --judge=&lt;perfjudge&gt; --baseline=&lt;file&gt;
  * [--json=&lt;file&gt;] [--update=&lt;path&gt;] [--enforce=true]
- * [--rounds=N] &lt;workload&gt;..., each workload four arguments: &lt;name&gt;
+ * [--caches=&lt;name&gt;,...] [--rounds=N] &lt;workload&gt;..., each workload four arguments: &lt;name&gt;
  * &lt;ANTLR lexer class&gt; &lt;galop lexer class&gt; &lt;inputs&gt;, the
  * classes of a parsing workload a prefix and a rule instead
  * (antlrgen.FilterQuery#query: its Lexer and Parser classes), the
@@ -96,6 +96,12 @@ import org.antlr.v4.runtime.tree.TerminalNode;
  *       (or lexer and parser) allocates in one warm pass, the median of seven (the JVM's
  *       per-thread allocation counter). It does not depend on the machine's
  *       speed or load.
+ *   <li>For the native parsing workloads --caches names (comma-separated),
+ *       counters "native/&lt;name&gt;/sll-states", "sll-contexts",
+ *       "full-context-states", "full-context-contexts" and
+ *       "full-context-resets": what the parser's prediction caches hold
+ *       after one pass in a fresh JVM, and how often the full-context cache
+ *       was emptied (see Caches).
  * </ul>
  */
 public final class PerfGate {
@@ -537,6 +543,21 @@ public final class PerfGate {
     System.out.println((System.nanoTime() - t0) / 1e6);
   }
 
+  /**
+   * cachesMain runs in a fresh JVM: it parses the inputs once with galop's
+   * native parser className (prefix#rule), and prints what its prediction
+   * caches hold, a name and a number a line.
+   */
+  static void cachesMain(String className, String inputs) throws Throwable {
+    sink += pass(engine("native", className), readSamples(Path.of(inputs)));
+    Caches c = Caches.of(Class.forName(className.substring(0, className.indexOf('#')) + "Parser"));
+    System.out.println("sll-states " + c.sllStates);
+    System.out.println("sll-contexts " + c.sllContexts);
+    System.out.println("full-context-states " + c.fullStates);
+    System.out.println("full-context-contexts " + c.fullContexts);
+    System.out.println("full-context-resets " + c.fullResets);
+  }
+
   /** readSamples reads the inputs writeSamples wrote. */
   static List<String> readSamples(Path inputs) throws IOException {
     List<String> texts = new ArrayList<>();
@@ -654,6 +675,10 @@ public final class PerfGate {
       coldMain(args[1], args[2], args[3]);
       return;
     }
+    if (args.length > 0 && args[0].equals("--caches")) {
+      cachesMain(args[1], args[2]);
+      return;
+    }
     if (args.length > 0 && args[0].equals("--warm")) {
       warmMain(args[1], args[2], args[3], args[4], Integer.parseInt(args[5]), args[6]);
       return;
@@ -668,6 +693,7 @@ public final class PerfGate {
       }
     }
     int rounds = Integer.parseInt(flags.getOrDefault("rounds", "7"));
+    List<String> caches = Arrays.asList(flags.getOrDefault("caches", "").split(","));
     String baseline = Inputs.text(flags.get("baseline"));
     Map<String, Long> counters = new LinkedHashMap<>();
     Map<String, Double> ratios = new LinkedHashMap<>();
@@ -754,6 +780,12 @@ public final class PerfGate {
         bytes.add((double) allocated(engines.get(label), texts));
       }
       counters.put(label + "/" + name + "/bytes-per-pass", Math.round(median(bytes)));
+      if (caches.contains(name)) {
+        for (String line : child("--caches", galopClass, samples.toString()).split("\\R")) {
+          String[] f = line.split(" ");
+          counters.put(label + "/" + name + "/" + f[0], Long.parseLong(f[1]));
+        }
+      }
     }
 
     String report = "{\n  \"counters\": " + json(counters) + ",\n  \"ratios\": " + json(ratios)
