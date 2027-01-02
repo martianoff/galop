@@ -48,6 +48,12 @@ lists every merged pull request.
   lexers are as before; Cypher's table is about a quarter smaller, and that of
   Gremlin's grammar, which lists some 200 Unicode ranges in one rule, three
   quarters. The tokens are the same.
+- **Changed:** the TypeScript modules of a large grammar are smaller and load
+  faster, as their number tables are strings now, which the modules decode. In
+  the native flavor, Gremlin's lexer and parser load in 37 ms instead of 70, with
+  the change above, and PostgreSQL's in 87 instead of 110. Parsing is as fast as
+  before. Code that reads the modules' tables, whose names start with an
+  underscore, may find them in another form.
 
 ## 1.0.4
 

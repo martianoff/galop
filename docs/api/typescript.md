@@ -329,8 +329,8 @@ start-up compiling the generated modules, above all for a large grammar.
 Node.js 22 and later can keep the compiled code on disk: set
 `NODE_COMPILE_CACHE=<directory>`, or call `module.enableCompileCache()` (from
 `node:module`) before importing the parser with `import()`. For a grammar of
-85 KB, importing the native flavor's lexer and parser took 71 ms without the
-cache and 24 ms with it, from the second run on.
+85 KB, importing the native flavor's lexer and parser took 32 ms without the
+cache and 19 ms with it, from the second run on.
 
 ## Not part of the API
 

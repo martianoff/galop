@@ -114,12 +114,14 @@ func tsStringList(name string, values Array[string], doc string) string =
     s"/** $name $doc */\nexport const $name: readonly string[] = [\n" +
         values.Grouped(8).Map((row) => "  " + row.Map((v) => strconv.Quote(v)).MkString(", ") + ",").MkString("\n") + "\n];\n"
 
-// TsInts renders a module-level constant array of numbers, twenty to a line,
-// as an Int32Array, with its comment ("// <name> <doc>"; none when doc is
-// empty).
+// TsInts renders a module-level constant array of numbers as an Int32Array,
+// with its comment ("// <name> <doc>"; none when doc is empty): twenty numbers to
+// a line, or for more than inlineInts a string _ints decodes (TsRunsDecoder,
+// which the module must have).
 func TsInts(name string, values Array[int], doc string) string =
-    (if (doc == "") "" else s"// $name $doc\n") + s"const $name = new Int32Array([\n" +
-        values.Grouped(20).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n]);\n"
+    (if (doc == "") "" else s"// $name $doc\n") + s"const $name = " +
+        (if (values.Size() > inlineInts) s"_ints(\"${EncodeRuns(values)}\", ${values.Size()});\n"
+        else "new Int32Array([\n" + values.Grouped(20).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n]);\n")
 
 // tsTables renders the DFA and, when it has dynamic edges, the lexer ATN and
 // its simulator; with a lexer class, those of a lexer that runs grammar code
@@ -140,6 +142,7 @@ func tsTables(d DFA, className string = "") string {
     val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
     val (opLists, accModes) = if (code) codeModeOps(d) else modeOpLists(d)
     val tables = ArrayOf(
+        TsRunsDecoder,
         s"\n// _NUM_CLASSES is the number of input classes: code points every\n// transition treats alike.\nconst _NUM_CLASSES = $numClasses;\n",
         s"// _DYNAMIC marks an edge that needs a deeper rule-call stack than the DFA\n// keeps; the token is then matched on the ATN.\nconst _DYNAMIC = $DynamicEdge;\n",
         s"// _EOF_CLASS is the input class of the end of the input, -1 when no rule\n// matches EOF.\nconst _EOF_CLASS = ${d.EOFClass()};\n",
@@ -169,11 +172,11 @@ func tsATNTables(m Model) string {
     val sets = m.Out.FlatMap((out) => out.Collect({ case Consume(_, _, in) => bitString(in) })).Distinct()
     val actLists = m.Out.FlatMap((out) => out.Collect({ case Act(_, acts) => acts.MkString(",") })).Distinct()
     val trans = m.Out.Map((out) => out.Map((e) => e match {
-        case Eps(target) => s"0, $target, 0"
-        case Call(target, follow) => s"1, $target, $follow"
-        case Consume(target, _, in) => s"2, $target, ${sets.IndexOf(bitString(in))}"
-        case Act(target, acts) => s"3, $target, ${actLists.IndexOf(acts.MkString(","))}"
-        case Pred(target, p) => s"4, $target, $p"
+        case Eps(target) => ArrayOf(0, target, 0)
+        case Call(target, follow) => ArrayOf(1, target, follow)
+        case Consume(target, _, in) => ArrayOf(2, target, sets.IndexOf(bitString(in)))
+        case Act(target, acts) => ArrayOf(3, target, actLists.IndexOf(acts.MkString(",")))
+        case Pred(target, p) => ArrayOf(4, target, p)
     }))
     val flags = ArrayTabulate(m.Out.Size(), (s) =>
         (if (m.IsStop.Get(s)) 1 else 0) + (if (m.NonGreedy.Get(s)) 2 else 0) + (if (m.EpsilonOnly.Get(s)) 4 else 0)
@@ -196,9 +199,8 @@ func tsATNTables(m Model) string {
         TsInts("_STATE_FLAGS", flags, "holds each ATN state's flags: 1 rule stop, 2 non-greedy decision, 4\n// epsilon only."),
         TsInts("_STATE_TYPE", stateType, "is the token type of each rule stop state's rule (0 for fragments)."),
         TsInts("_TRANS_START", codegen.Offsets(trans.Map(_.Size())), "indexes each ATN state's first transition in _TRANS, in threes."),
-        "// _TRANS holds the ATN's transitions, three numbers each: kind (0 epsilon,\n" +
-            "// 1 rule call, 2 consume, 3 actions), target state, and the follow state,\n// set or action list.\nconst _TRANS = new Int32Array([\n" +
-            trans.FlatMap((out) => out).Grouped(6).Map((row) => "  " + row.MkString(", ") + ",").MkString("\n") + "\n]);\n",
+        TsInts("_TRANS", trans.FlatMap((out) => out.FlatMap((t) => t)),
+            "holds the ATN's transitions, three numbers each: kind (0 epsilon,\n// 1 rule call, 2 consume, 3 actions), target state, and the follow state,\n// set or action list."),
         "// _SETS are the classes each consuming transition's set matches.\nconst _SETS: readonly ReadonlySet<number>[] = [\n" +
             classSets.Map((cs) => "  new Set([" + cs.MkString(", ") + "]),").MkString("\n") + "\n];\n",
         "// _ACT_LISTS are the action ids each actions transition appends.\nconst _ACT_LISTS: readonly (readonly number[])[] = [\n" +
