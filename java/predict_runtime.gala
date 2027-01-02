@@ -16,8 +16,9 @@ package java
 // The caches (contexts, merges, DFAs, full-context automata) are shared by
 // every parse of the process, on any thread. What builds or reads their
 // insides holds _LOCK. A DFA state's answer and edges are read without it:
-// its answer is in final fields, and an edge, once set, never changes, so a
-// warm parse takes no lock.
+// its answer is in final fields, and an edge, once set, never changes. Nor does
+// a state's class, which a walk reads (see _Predictor._rep). So a warm parse or
+// walk takes no lock except for a fallback or a full-context prediction.
 //
 // Semantic predicates are collected and evaluated where ANTLR's Java runtime
 // does (see docs/DESIGN.md, "Semantic predicates"); an action is a transition
@@ -77,8 +78,14 @@ val predictTemplate = `
     _Key k = new _Key(key);
     Integer id = _CTX_ID.get(k);
     if (id == null) {
-      id = _CTX_RET.size();
-      _CTX_RET.add(rets);
+      // _CTX_RET has one more than _CTX_PAR where an error ended the last call
+      // between the two (see _DFA).
+      id = _CTX_PAR.size();
+      if (_CTX_RET.size() > id) {
+        _CTX_RET.set(id, rets);
+      } else {
+        _CTX_RET.add(rets);
+      }
       _CTX_PAR.add(pars);
       _CTX_ID.put(k, id);
     }
@@ -860,20 +867,26 @@ val predictTemplate = `
   }
 
   // _configsKey is the key of a set of configurations in an SLL DFA: theirs,
-  // sorted.
+/*p*/  // sorted, each with whether it left the decision's rule (_LEFT).
+/*P*/  // each with whether it left the decision's rule (_LEFT). They are not
+/*P*/  // sorted: a state's predicates are evaluated in the order of its
+/*P*/  // configurations (see _predAlts), and ANTLR's states differ by it too.
   private static _Key _configsKey(List<_Config> items) {
 /*p*/    int[] key = new int[4 * items.size()];
 /*P*/    int[] key = new int[5 * items.size()];
     int at = 0;
-    for (_Config c : _sorted(items)) {
+/*p*/    for (_Config c : _sorted(items)) {
+/*P*/    for (_Config c : items) {
       key[at++] = c.state;
       key[at++] = c.alt;
       key[at++] = c.ctx;
-      key[at++] = c.sup ? 1 : 0;
+      key[at++] = (c.sup ? 1 : 0) | (c.outer > 0 ? _LEFT : 0);
 /*P*/      key[at++] = c.sem;
     }
     return new _Key(key);
   }
+
+  private static final int _LEFT = 2;
 
   // _fullKey is the key of a state of decision d's full-context automata: d,
   // then the state, alternative and context of each of its configurations,
@@ -911,9 +924,19 @@ val predictTemplate = `
     final boolean full;
     final int minAlt;
 /*P*/    final _PredAlt[] preds;
+    // id numbers the states, from 1, and cls is the id of the first state met
+    // that ANTLR takes for the same one, 0 until it is asked for (see
+    // _DFA.classify). key is the state's configurations (see _configsKey), null
+    // in a start state until it is asked for. cls and key are set under _LOCK,
+    // and key is read under it; cls may be read without, as an int is either
+    // not set yet or right.
+    final int id = ++_stateCount;
+    int cls;
+    _Key key;
 
-    _DFAState(_Configs configs, boolean answers) {
+    _DFAState(_Configs configs, _Key key, boolean answers) {
       this.configs = configs;
+      this.key = key;
       List<_Config> items = configs.items;
       int unique = answers && !items.isEmpty() ? _uniqueAlt(items) : 0;
       boolean conflict = answers && unique == 0 && !items.isEmpty() && _sllConflict(items);
@@ -932,20 +955,100 @@ val predictTemplate = `
     }
   }
 
-  private static final _DFAState _ERROR = new _DFAState(new _Configs(false), false);
+  // _stateCount counts the DFA states made, under _LOCK.
+  private static int _stateCount;
 
-  // _DFA is a decision's SLL DFA, cached across parses as ANTLR caches it:
-  // its start states (one per precedence for a left-recursive rule's
-  // decision) and its states by configurations (under _LOCK).
+  private static final _DFAState _ERROR = new _DFAState(new _Configs(false), null, false);
+
+  // _DFA is a decision's SLL DFA, cached across parses: its start states (one
+  // per precedence for a left-recursive rule's decision) and its states by
+  // configurations.
+  //
+  // Two sets are one state only where the same configurations left the
+  // decision's rule. ANTLR's states differ in less, so an ANTLR state keeps
+  // which ones did from the input that built it, and answers a later input by
+  // it. Here a state follows from the decision, the precedence and the tokens
+  // read, whatever was parsed before (see galop's docs/DESIGN.md, "Prediction
+  // does not depend on earlier parses").
+  //
+  // Its methods hold _LOCK, as what reads its fields does, but for starts. Any
+  // of them can end early with an error the program catches, such as a
+  // StackOverflowError, and later parses go on with what is stored. So each
+  // stores a thing only when it is complete, and can be called again.
   private static final class _DFA {
     final ConcurrentHashMap<Integer, _DFAState> starts = new ConcurrentHashMap<>();
     final HashMap<_Key, _DFAState> states = new HashMap<>();
+    // classes are a state of each of ANTLR's states, by what ANTLR compares;
+    // twins says that one has states with another key.
+    final HashMap<_Key, _DFAState> classes = new HashMap<>();
+    boolean twins;
+    // See _Parser._settled.
+    int[] precs;
+    final HashMap<Integer, List<_DFAState>> first = new HashMap<>();
+
+    // start is the start state of prediction pr, made when it is first asked
+    // for. It only gives the configurations to move from: as in ANTLR, it is
+    // never an answer itself.
+    _DFAState start(_Prediction pr) {
+      _DFAState s = starts.get(pr.prec);
+      if (s == null) {
+        s = new _DFAState(_start(pr, 0, false), null, false);
+        starts.put(pr.prec, s);
+      }
+      return s;
+    }
+
+    // edge is the state token t leads to from state s, or _ERROR.
+    _DFAState edge(_Prediction pr, _DFAState s, int t) {
+      _DFAState nxt = t + 1 < _NUM_EDGES ? s.edges[t + 1] : null;
+      if (nxt != null) {
+        return nxt;
+      }
+      _Configs reach = _reach(pr, s.configs, t, false);
+      nxt = reach == null ? _ERROR : state(reach);
+      if (t + 1 < _NUM_EDGES) {
+        s.edges[t + 1] = nxt;
+      }
+      return nxt;
+    }
+
+    // classify is cls of state st, which it sets. ANTLR takes two sets for
+    // one state where they have the same configurations and both, or neither,
+    // have one that left the decision's rule; where prediction ends follows
+    // from the configurations, but a start state never ends one. That is st's
+    // key without _LEFT. Most states are never asked for this.
+    int classify(_DFAState st) {
+      if (st.cls != 0) {
+        return st.cls;
+      }
+      if (st.key == null) {
+        st.key = _configsKey(st.configs.items);
+      }
+      int[] key = st.key.a;
+      int[] k = Arrays.copyOf(key, key.length + 2);
+      int left = 0;
+/*p*/      for (int i = 3; i < key.length; i += 4) {
+/*P*/      for (int i = 3; i < key.length; i += 5) {
+        left |= k[i] & _LEFT;
+        k[i] &= ~_LEFT;
+      }
+      k[key.length] = st.alt;
+      k[key.length + 1] = left | (st.full ? 1 : 0);
+      _DFAState same = classes.putIfAbsent(new _Key(k), st);
+      if (same == null) {
+        same = st;
+      }
+      // twins comes first: a state with its cls is not looked at again.
+      twins |= !same.key.equals(st.key);
+      st.cls = same.id;
+      return st.cls;
+    }
 
     _DFAState state(_Configs configs) {
       _Key k = _configsKey(configs.items);
       _DFAState st = states.get(k);
       if (st == null) {
-        st = new _DFAState(configs, true);
+        st = new _DFAState(configs, k, true);
         states.put(k, st);
       }
       return st;
@@ -1062,38 +1165,46 @@ val predictTemplate = `
 /*P*/  // emptied when it is full, and is under _LOCK.
 /*P*/  private static final HashSet<_Key> _FULL_PRED = new HashSet<>();
 
-  // _FRESH caches a replay's fallback at a DFA state (see _freshAlt) by the
-  // decision and the precedences and tokens of the edges the replay first
-  // reached the state along. It holds at most _FULL_MAX answers, is emptied
-  // when full, and is under _LOCK.
-  private static final HashMap<_Key, Integer> _FRESH = new HashMap<>();
+  // _KEEP_MAX bounds what a parse remembers of its full-context predictions
+  // (see _Predictor.fulls), in entries of the call stacks in their keys, some
+  // 16 MB. Each counts _KEEP_ONE entries more for the rest of it. A parse past
+  // the bound remembers no more, and a walk computes the others.
+  private static final int _KEEP_MAX = 1 << 22;
+  private static final int _KEEP_ONE = 24;
 
-  // _From is where a replay first reached a DFA state from: the state, the
-  // token and the precedence.
-  private static final class _From {
-    final _DFAState state;
-    final int token;
-    final int prec;
+  // _Full is a full-context prediction: what it was asked (see _fullKeyOf), at
+  // which token, its answer, the last token it read, and the one before it. It
+  // is its own hash key, by what it was asked and where.
+  private static final class _Full {
+    final _Key key;
+    final int pos;
+    final int alt;
+    final int readTo;
+    _Full prev;
 
-    _From(_DFAState state, int token, int prec) {
-      this.state = state;
-      this.token = token;
-      this.prec = prec;
+    _Full(_Key key, int pos, int alt, int readTo, _Full prev) {
+      this.key = key;
+      this.pos = pos;
+      this.alt = alt;
+      this.readTo = readTo;
+      this.prev = prev;
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * key.hash + pos;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      return o instanceof _Full && ((_Full) o).pos == pos && ((_Full) o).key.equals(key);
     }
   }
 
   // _Predictor is runtime prediction for a parser: what _Parser and _Replay
   // share. It predicts over _DFAS, the decisions' SLL DFAs every parse
-  // shares.
-  //
-  // ANTLR's prediction falls back on an alternative, where no alternative is
-  // viable, by flags the configurations of its cached DFA state keep from
-  // when the state was built (how far each reached into the outer context),
-  // so what it reports can depend on what the process parsed before. A
-  // replay reports what ANTLR reports parsing the tokens in a fresh process:
-  // it notes, in fresh, the state and token it first reached each DFA state
-  // from, and at a fallback builds the configurations again along those
-  // edges, as a DFA built by this parse alone holds them (see _freshAlt).
+  // shares, a replay through ANTLR's states as this parse alone builds them
+  // (see _rep).
   //
   // With sll set (a first pass, see _firstPass), an SLL conflict takes the
   // smallest alternative left instead of predicting with full context, as
@@ -1107,11 +1218,18 @@ val predictTemplate = `
     // peek is the furthest token prediction read.
     int peek;
     boolean sll;
-    // fresh, in a replay, maps each DFA state the replay reached to where it
-    // first reached it from; null in a first pass.
-    HashMap<_DFAState, _From> fresh;
-    // deadAt is where full-context prediction failed (see _predictFull).
-    int deadAt;
+    // reps are a replay's states by decision and class (see _rep); null in a
+    // first pass.
+    HashMap<Long, _DFAState> reps;
+    // keeps says whether fulls keeps the full-context predictions, and kept
+    // counts them (see _KEEP_MAX).
+    boolean keeps;
+    int kept;
+    _Full fulls;
+    // full is what the last full-context prediction was asked, and readTo the
+    // last token it read.
+    _Key full;
+    int readTo;
 
     _Predictor(@LEXER@.Tokens ts) {
       this.ts = ts;
@@ -1188,19 +1306,15 @@ val predictTemplate = `
     // rule was called with precedence prec.
     int _adaptive(int d, int prec) {
       _DFA dfa = _DFAS[d];
-      _DFAState start = dfa.starts.get(prec);
-      if (start == null) {
+      _DFAState s = dfa.starts.get(prec);
+      if (s == null) {
         synchronized (_LOCK) {
-          start = dfa.starts.get(prec);
-          if (start == null) {
-            // A start state only gives the configurations to move from: as
-            // in ANTLR, it is never an answer itself.
-            start = new _DFAState(_start(new _Prediction(d, prec), 0, false), false);
-            dfa.starts.put(prec, start);
-          }
+          s = dfa.start(new _Prediction(d, prec));
         }
       }
-      _DFAState s = start;
+      if (reps != null) {
+        s = _rep(dfa, d, s);
+      }
       int[] types = this.types;
       int i = pos;
       for (;;) {
@@ -1208,38 +1322,29 @@ val predictTemplate = `
         _DFAState nxt = t + 1 < _NUM_EDGES ? s.edges[t + 1] : null;
         if (nxt == null) {
           synchronized (_LOCK) {
-            nxt = t + 1 < _NUM_EDGES ? s.edges[t + 1] : null;
-            if (nxt == null) {
-              _Configs reach = _reach(new _Prediction(d, prec), s.configs, t, false);
-              nxt = reach == null ? _ERROR : dfa.state(reach);
-              if (t + 1 < _NUM_EDGES) {
-                s.edges[t + 1] = nxt;
-              }
-            }
+            nxt = dfa.edge(new _Prediction(d, prec), s, t);
           }
         }
         if (i > peek) {
           peek = i;
         }
         if (nxt == _ERROR) {
-/*p*/          int alt;
-/*p*/          synchronized (_LOCK) {
-/*p*/            alt = fresh == null ? _finishedEntryRule(s.configs.items) : _freshAlt(d, s);
-/*p*/          }
-/*P*/          // The fallback evaluates the configurations' predicates, so it is
-/*P*/          // not cached (see _freshAlt); it reads the shared contexts, under
-/*P*/          // _LOCK, as full-context prediction does.
-/*P*/          int alt;
-/*P*/          synchronized (_LOCK) {
-/*P*/            alt = _finished((fresh == null || !fresh.containsKey(s) ? s.configs : _freshConfigs(d, s)).items);
-/*P*/          }
-          return alt != 0 ? alt : _deadEnd(d, i);
+          return _fallBack(d, s, i);
         }
-        if (fresh != null && !fresh.containsKey(nxt)) {
-          fresh.put(nxt, new _From(s, t, prec));
+        if (reps != null) {
+          nxt = _rep(dfa, d, nxt);
         }
         if (nxt.full) {
-/*p*/          return sll ? nxt.minAlt : _predictFull(new _Prediction(d, prec));
+/*p*/          if (sll) {
+/*p*/            return nxt.minAlt;
+/*p*/          }
+/*p*/          int alt = _predictFull(new _Prediction(d, prec));
+/*p*/          if (keeps) {
+/*p*/            fulls = new _Full(full, pos, alt, readTo, fulls);
+/*p*/            kept += full.a.length + _KEEP_ONE;
+/*p*/            keeps = kept < _KEEP_MAX;
+/*p*/          }
+/*p*/          return alt;
 /*P*/          // Predicates that let one alternative through settle the conflict.
 /*P*/          if (nxt.preds != null) {
 /*P*/            int[] n = _evalPreds(nxt.preds);
@@ -1266,46 +1371,45 @@ val predictTemplate = `
       }
     }
 
-    // _freshAlt is the fallback alternative at DFA state s of decision d as
-    // a DFA built by this replay alone gives it. It depends only on d and the
-    // edges the replay first reached s along from a start state, which key
-    // it in _FRESH. It holds _LOCK.
-    int _freshAlt(int d, _DFAState s) {
-      if (!fresh.containsKey(s)) {
-        return _finishedEntryRule(s.configs.items);
-      }
-      _Ints k = new _Ints(16);
-      k.add(d);
-      for (_From from = fresh.get(s); from != null; from = fresh.get(from.state)) {
-        k.add(from.prec);
-        k.add(from.token);
-      }
-      _Key key = new _Key(k.toArray());
-      Integer alt = _FRESH.get(key);
-      if (alt == null) {
-        if (_FRESH.size() >= _FULL_MAX) {
-          _FRESH.clear();
+    // _rep is ANTLR's state for state s of decision d, whose DFA is dfa, as
+    // one parse builds ANTLR's DFA in a fresh process: the first of its class
+    // that parse met. An ANTLR state keeps the configurations of the set that
+    // came first in the parse, and everything reached from it follows from
+    // those. That is what prediction falls back by where no alternative is
+    // viable. A start state is a state like the others.
+    _DFAState _rep(_DFA dfa, int d, _DFAState s) {
+      int cls = s.cls;
+      if (cls == 0) {
+        synchronized (_LOCK) {
+          cls = dfa.classify(s);
         }
-        alt = _finishedEntryRule(_freshConfigs(d, s).items);
-        _FRESH.put(key, alt);
       }
-      return alt;
+      _DFAState first = reps.putIfAbsent((long) d << 32 | cls, s);
+      return first == null ? s : first;
     }
 
-    // _freshConfigs is the configurations of DFA state s of decision d as a
-    // DFA built by this replay alone holds them: a start state's, which
-    // depend on nothing else, or those of the state the replay first reached
-    // s from, built again, moved over the token it read. It holds _LOCK.
-    _Configs _freshConfigs(int d, _DFAState s) {
-      ArrayList<_From> path = new ArrayList<>();
-      for (_From from = fresh.get(s); from != null; from = fresh.get(from.state)) {
-        path.add(from);
+    // _fallBack is the prediction of decision d from state s, where token i
+    // leaves no alternative viable: ANTLR takes the lowest that left the
+    // decision's rule.
+    int _fallBack(int d, _DFAState s, int i) {
+      int alt;
+      synchronized (_LOCK) {
+/*p*/        alt = _finishedEntryRule(s.configs.items);
+/*P*/        // It evaluates the configurations' predicates.
+/*P*/        alt = _finished(s.configs.items);
       }
-      _Configs configs = path.isEmpty() ? s.configs : path.get(path.size() - 1).state.configs;
-      for (int k = path.size() - 1; k >= 0; k--) {
-        configs = _reach(new _Prediction(d, path.get(k).prec), configs, path.get(k).token, false);
-      }
-      return configs;
+      return alt != 0 ? alt : _deadEnd(d, i);
+    }
+
+    // _fullKeyOf is what a full-context prediction depends on, besides the
+    // tokens from the current one: the decision, the precedence and the call
+    // stack.
+    _Key _fullKeyOf(_Prediction pr) {
+      int[] k = new int[stack.n + 2];
+      k[0] = pr.decision;
+      k[1] = pr.prec;
+      System.arraycopy(stack.a, 0, k, 2, stack.n);
+      return new _Key(k);
     }
 
     // _predictFull is ANTLR's execATNWithFullContext, from the parser's call
@@ -1315,15 +1419,12 @@ val predictTemplate = `
       synchronized (_LOCK) {
         alt = _predictFullLocked(pr);
       }
-      return alt != 0 ? alt : _deadEnd(pr.decision, deadAt);
+      return alt != 0 ? alt : _deadEnd(pr.decision, readTo);
     }
 
     private int _predictFullLocked(_Prediction pr) {
-      int[] k = new int[stack.n + 2];
-      k[0] = pr.decision;
-      k[1] = pr.prec;
-      System.arraycopy(stack.a, 0, k, 2, stack.n);
-      _Key key = new _Key(k);
+      _Key key = _fullKeyOf(pr);
+      full = key;
 /*P*/      if (_FULL_PRED.contains(key)) {
 /*P*/        return _predictFullStack(pr);
 /*P*/      }
@@ -1386,7 +1487,7 @@ val predictTemplate = `
           if (_fullCredit < _FULL_CREDIT) {
             _fullCredit++;
           }
-          deadAt = i;
+          readTo = i;
           return (Integer) nxt;
         }
         st = (_FullState) nxt;
@@ -1413,8 +1514,8 @@ val predictTemplate = `
         if (i > peek) {
           peek = i;
         }
+        readTo = i;
         if (reach == null) {
-          deadAt = i;
           return _finishedEntryRule(prev.items);
         }
         int alt = _uniqueAlt(reach.items);
