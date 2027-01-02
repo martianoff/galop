@@ -43,6 +43,11 @@ lists every merged pull request.
   Parsers of grammars with code in their parser rules are ANTLR's own in Python,
   TypeScript and Java, and were right. Every release up to 1.0.4 is
   affected.
+- **Changed:** the lexers of some grammars, in every target, have smaller tables:
+  characters that no state of the lexer tells apart share a column now. Most
+  lexers are as before; Cypher's table is about a quarter smaller, and that of
+  Gremlin's grammar, which lists some 200 Unicode ranges in one rule, three
+  quarters. The tokens are the same.
 
 ## 1.0.4
 

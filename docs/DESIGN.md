@@ -2943,7 +2943,12 @@ passed a non-greedy decision, lexer commands travel with the configuration (and 
 ignored inside a called rule), and the longest accepted prefix wins.
 
 - **Alphabet.** Code points are partitioned into classes that every transition
-  treats alike (62 for `gala.g4`); DFA edges are per class.
+  treats alike (62 for `gala.g4`); DFA edges are per class. Classes that no
+  state of the finished DFA tells apart are then made one (`DFA.mergeClasses`):
+  Gremlin's lexer, whose identifier rule lists some 200 Unicode ranges next to
+  a rule call, goes from 300 classes to 74, and its table to a quarter. Only a
+  lexer that never matches on the ATN (below) is merged: the ATN's sets are in
+  the unmerged classes, and there is always one that tells two of them apart.
 - **Rules of sets.** A lexer rule whose every alternative matches one symbol
   from a set (`'a'..'z' | 'A'..'Z' | '_'`) compiles to one set transition, as
   ANTLR's ATN optimizer merges them (`optimizeSets`). A Unicode category

@@ -241,6 +241,24 @@ func TestPartitionClasses(t T) T {
     Eq(t, classes.Map(_.String()).MkString(" "), "{0..47, 58..96, 123..1114111} {48..57} {97..100, 102..122} {101}")
 }
 
+// TestClassesNoStateTellsApartAreOne checks DFA.mergeClasses: classes with the
+// same edges in every state are one in the DFA. A lexer that also runs on the
+// ATN keeps the model's, which its sets are in, and the EOF class stays the last.
+func TestClassesNoStateTellsApartAreOne(t T) T {
+    val listed = dfaOf("lexer grammar L;\nID : START PART* ;\nfragment START : [a-z] ;\nfragment PART : START | [0-9] | [_] | [\\u00C0-\\u00D6] ;\n")
+    val t1 = Eq(t, listed.Model.Classes.Size(), 5)
+    val t2 = Eq(t1, listed.Classes.Map(_.String()).MkString(" "), "{0..47, 58..94, 96, 123..191, 215..1114111} {48..57, 95, 192..214} {97..122}")
+    val t3 = IsTrue(t2, listed.Edges.ForAll(_.Size() == 3))
+    val t4 = Eq(t3, names(listed, listed.Tokenize("a1_\u00C0")), "ID:a1_\u00C0 EOF")
+    val dynamic = built(nestedGrammar, Options(MaxDepth = 3))
+    val t5 = IsTrue(t4, dynamic.NeedsATN())
+    val t6 = Eq(t5, dynamic.Classes.Map(_.String()), dynamic.Model.Classes.Map(_.String()))
+    val eof = dfaOf("lexer grammar E;\nID : START PART* EOF ;\nfragment START : [a-z] ;\nfragment PART : START | [0-9] | [_] ;\n")
+    val t7 = Eq(t6, eof.Model.EOFClass(), 4)
+    val t8 = Eq(t7, eof.EOFClass(), 3)
+    Eq(t8, names(eof, eof.Tokenize("a1")), "ID:a1 EOF")
+}
+
 // TestModes checks lexer modes: pushMode and popMode nest, mode replaces the
 // mode on top of the stack, and the same text is another token in another
 // mode; commands run even with skip and more.

@@ -6,6 +6,8 @@ import (
     . "martianoff/gala/collection_immutable"
     mut "martianoff/gala/collection_mutable"
     . "martianoff/gala/concurrent"
+
+    "github.com/martianoff/galop/atn"
 )
 
 // DFA construction reproduces ANTLR 4's LexerATNSimulator. A DFA state is the
@@ -268,6 +270,9 @@ struct DFA(
     MaxDepth int,
     States Array[DFAState],
     Edges Array[Array[int]],
+    // Classes are the input classes Edges is indexed by: Model.Classes, or
+    // fewer (see mergeClasses).
+    Classes Array[atn.IntervalSet],
     // Starts is each mode's start state, in mode order, or the PredNode that
     // decides it; the first mode's is 0 unless a predicate decides it.
     Starts Array[int] = ArrayOf(0),
@@ -300,6 +305,45 @@ val DefaultMaxStates = 2000
 // two ways (earthly's shell arguments) double the states with every
 // character, at any depth, so that DFA has no useful size.
 val CapFactor = 2
+
+// ClassRanges lists d's classes as ascending, disjoint runs covering every
+// code point (the EOF class is not one of them).
+func (d DFA) ClassRanges() Array[ClassRange] = classRanges(d.Classes)
+
+// EOFClass is the class of the end of the input in d, -1 when no rule matches
+// EOF.
+func (d DFA) EOFClass() int = eofClass(d.Classes)
+
+// mergeClasses is d with the classes that its edges do not tell apart made one,
+// numbered by their smallest code points. The sets of a grammar's rules tell
+// classes apart that no state of the DFA does, such as the ranges listed in
+// PART : START | [0-9] | [_]: the call of START keeps them from being one set.
+//
+// A lexer that also runs on the ATN (NeedsATN) keeps the model's classes: the
+// ATN's transitions match sets of them, and there is a set between any two.
+// The EOF class stays one of its own, and the last.
+func (d DFA) mergeClasses() DFA {
+    if d.NeedsATN() {
+        return d
+    }
+    val eof = d.EOFClass()
+    val columns = ArrayTabulate(d.Classes.Size(), (c) =>
+        if (c == eof) "EOF" else d.Edges.Map((row) => strconv.Itoa(row.Get(c))).MkString(","))
+    val kept = columns.Distinct()
+    if kept.Size() == columns.Size() {
+        return d
+    }
+    val ids = kept.ZipWithIndex().FoldLeft(EmptyHashMap[string, int](), (acc, ki) => acc.Put(ki.V1, ki.V2))
+    val first = kept.Map((key) => columns.IndexOf(key))
+    val classes = d.Classes.Zip(columns).FoldLeft(kept.Map((_) => EmptyArray[atn.Interval]()), (acc, cc) => {
+        val id = ids.Get(cc.V2).Get()
+        acc.Updated(id, acc.Get(id).AppendAll(cc.V1.Ranges))
+    })
+    d.Copy(
+        Edges = d.Edges.Map((row) => first.Map((c) => row.Get(c))),
+        Classes = classes.Map((ranges) => atn.IntervalSet(ranges.SortWith((a, b) => a.Lo < b.Lo))),
+    )
+}
 
 // HasDynamicEdges reports whether some edge, or a mode's start, leaves the
 // static DFA.
@@ -418,7 +462,7 @@ func Build(m Model, opts Options) Either[Array[string], DFA] {
         val same = leastSameDepth(opts.MaxDepth, done.Deepest)
         return if (same > 1) Build(m, opts.Copy(MaxDepth = same / 2)).Fold((_) => capped(m, opts, same, done, ids), (d) => Right[Array[string], DFA](d)) else capped(m, opts, same, done, ids)
     }
-    Right(DFA(m, opts.MaxDepth, done.States, done.Edges, ids, done.Nodes))
+    Right(DFA(m, opts.MaxDepth, done.States, done.Edges, m.Classes, ids, done.Nodes).mergeClasses())
 }
 
 // starts are the start states, one per mode, in mode order, each with the
@@ -439,7 +483,7 @@ func startProblem(starts Array[Tuple[rowTarget, int]], depth int) Array[string] 
 // budget would have, up to the cap.
 func capped(m Model, opts Options, depth int, done growth, ids Array[int]) Either[Array[string], DFA] {
     val whole = grow(Sim(m, depth), opts.Parallel, 0, CapFactor * opts.MaxStates, done)
-    Right(DFA(m, depth, whole.States, whole.Edges, ids, whole.Nodes))
+    Right(DFA(m, depth, whole.States, whole.Edges, m.Classes, ids, whole.Nodes).mergeClasses())
 }
 
 // leastSameDepth is the least of depth, depth/2, depth/4, ... that holds a

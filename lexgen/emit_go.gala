@@ -164,7 +164,7 @@ func antlrLexerConstants(a atn.ATN, channels Array[string], exported string, ant
         ) + "\n"
 
 func dfaStats(d DFA) string =
-    s"${d.States.Size()} states, ${d.Model.Classes.Size()} input classes, rule calls up to ${d.MaxDepth} deep"
+    s"${d.States.Size()} states, ${d.Classes.Size()} input classes, rule calls up to ${d.MaxDepth} deep"
 
 // literalNames are the token types' literal names, ANTLR's LiteralNames, as
 // its Go and Python code holds them.
@@ -221,10 +221,10 @@ func combinedLexerVocab(a atn.ATN) atn.Vocabulary {
 func dfaTables(d DFA, prefix string, lexerType string = "") string {
     val m = d.Model
     val code = lexerType != ""
-    val numClasses = m.Classes.Size()
+    val numClasses = d.Classes.Size()
     val accepts = codeAccepts(d)
     val (opLists, accModes) = if (code) codeModeOps(d) else modeOpLists(d)
-    val ranges = m.ClassRanges()
+    val ranges = d.ClassRanges()
     // The runs cover every code point in order, so those below 128 spell out the ASCII table.
     val ascii = ranges.Collect({ case r if r.Lo < 128 => ArrayFill((if (r.Hi < 128) r.Hi else 127) - r.Lo + 1, r.Class) }).FlatMap((a) => a)
     val high = ranges.Collect({ case r if r.Hi >= 128 => if (r.Lo < 128) r.Copy(Lo = 128) else r })
@@ -250,9 +250,9 @@ func dfaTables(d DFA, prefix string, lexerType string = "") string {
         s"// ${prefix}ModeOps are the mode operations a token's commands run, in order, as\n" +
             "// (kind, mode) pairs: 1 mode(m), 2 pushMode(m), 3 popMode.\n" +
             s"var ${prefix}ModeOps = [][]int32{\n" + opLists.Map((ops) => "\t{" + ops.MkString(", ") + "},").MkString("\n") + "\n}\n",
-    ).AppendAll(if (m.EOFClass() >= 0) ArrayOf(
+    ).AppendAll(if (d.EOFClass() >= 0) ArrayOf(
         s"// ${prefix}EOFClass is the input class of the end of the input.\n" +
-            s"const ${prefix}EOFClass = ${m.EOFClass()}\n",
+            s"const ${prefix}EOFClass = ${d.EOFClass()}\n",
     ) else EmptyArray[string]())
     val sim = if (code) goCodeTables(d, prefix) + goCodeSim(d, prefix, lexerType)
         else if (d.HasDynamicEdges()) atnTables(m, prefix) + goSim(d, prefix)
@@ -1276,11 +1276,11 @@ val goResumeEOF = `	if at.off >= len(data) {
 // goMatch is goMatchTemplate for d, with the end-of-input step when a rule
 // matches EOF.
 func goMatch(d DFA, prefix string) string =
-    fill(goMatchTemplate, "@P@", prefix, "@EOF@", if (d.Model.EOFClass() >= 0) fill(goEOFStep, "@P@", prefix) else "")
+    fill(goMatchTemplate, "@P@", prefix, "@EOF@", if (d.EOFClass() >= 0) fill(goEOFStep, "@P@", prefix) else "")
 
 // goSim is goSimTemplate for d, with the EOF transitions when a rule matches EOF.
 func goSim(d DFA, prefix string) string {
-    val eof = d.Model.EOFClass() >= 0
+    val eof = d.EOFClass() >= 0
     fill(
         goSimTemplate,
         "@P@", prefix,
