@@ -1,7 +1,7 @@
 """Macros that check galop's Rust target against ANTLR's Go lexers and time it."""
 
 load("@rules_go//go:def.bzl", "go_library", "go_test")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy", "rust_library", "rust_test")
 
 _PREFIX = "github.com/martianoff/galop/differential/rust/"
 
@@ -379,6 +379,63 @@ def rust_parsers(name, grammar, grammar_name, start, lexer = None, lexer_name = 
         deps = [":" + name + "_crate"],
     )
     return parser_module
+
+# The bounds rust_order_test tries besides the ones galop writes, by crate. They
+# decide only how an answer is found, so none may change one.
+_ORDER_BOUNDS = {
+    "build0": {"SCAN_BUILD": "0"},
+    "build1": {"SCAN_BUILD": "1"},
+    "unbounded": {"SCAN_BUILD": "usize::MAX"},
+    # A walk computes every full-context prediction but the first again.
+    "keep0": {"SCAN_BUILD": "0", "KEEP_MAX": "0"},
+}
+
+def rust_order_test(name, grammar, grammar_name, start, answers):
+    """Checks that galop's Rust parser answers alike whatever was parsed before.
+
+    It generates the parser of rust_parsers, copies of it with the bounds of
+    _ORDER_BOUNDS, and runs reuse_order_test.rs over them as `<name>_test`.
+
+    Args:
+      name: the test's name, also the prefix of the generated targets.
+      grammar: see rust_parsers.
+      grammar_name: see rust_parsers.
+      start: see rust_parsers.
+      answers: a file of rules, inputs and ANTLR's answers, which
+        reuse_order_test.rs includes.
+    """
+    parser = rust_parsers(name, grammar, grammar_name, start)
+    files = [rust_lexer_module(grammar_name, False) + ".rs", parser + ".rs", "lib.rs"]
+    aliases = {":" + name + "_crate": "grammar"}
+    for crate, bounds in _ORDER_BOUNDS.items():
+        out = name + "_" + crate
+        native.genrule(
+            name = out + "_rs",
+            srcs = [":" + name + "_rs"],
+            outs = [out + "/" + f for f in files],
+            cmd = "set -e; cp $(SRCS) $(RULEDIR)/" + out + "/; f=$(RULEDIR)/" + out + "/" + parser + ".rs; " + "; ".join([
+                # A bound the parser no longer declares fails the build.
+                "sed -i.bak 's/const {k}: usize = .*;/const {k}: usize = {v};/' $$f; rm $$f.bak; grep -q 'const {k}: usize = {v};' $$f".format(k = k, v = v)
+                for k, v in bounds.items()
+            ]),
+        )
+        rust_library(
+            name = out + "_crate",
+            srcs = [":" + out + "_rs"],
+            crate_name = crate,
+            crate_root = out + "/lib.rs",
+            edition = EDITION,
+        )
+        aliases[":" + out + "_crate"] = crate
+    rust_test(
+        name = name + "_test",
+        size = "small",
+        srcs = ["reuse_order_test.rs"],
+        aliases = aliases,
+        compile_data = [answers],
+        edition = EDITION,
+        deps = aliases.keys(),
+    )
 
 def rust_parser_test(name, grammar, grammar_name, start, lexer = None, lexer_name = None, parser_grammar = False, samples = None, sample_flags = None, corpus = None, imports = [], trees = None, none_valid = False):
     """Checks galop's Rust parser of a grammar against ANTLR's Go parser.

@@ -308,12 +308,13 @@ mod imp {
 /*p{*/
     // Pool is the buffers a parse works in, which the thread keeps for its
     // next one (see Parser): a pass's nodes, the children and labeled tokens
-    // of the rules being parsed, and the predictor's call stack and the
-    // input's bracket pairs (see Predictor::pair_brackets). A tree is
-    // built in them and copied out at its size, so a parse allocates its
-    // tree's vectors once each, and a pass that fails allocates none. It
-    // keeps a buffer only up to POOL_MAX entries, so a thread that once
-    // parsed a large input does not hold its memory (see Pool::keep).
+    // of the rules being parsed, and the predictor's call stack, the
+    // input's bracket pairs (see Predictor::pair_brackets) and a walk's
+    // states (see Predictor::walk). A tree is built in them and copied out at
+    // its size, so a parse allocates its tree's vectors once each, and a pass
+    // that fails allocates none. It keeps a buffer only up to POOL_MAX
+    // entries, so a thread that once parsed a large input does not hold its
+    // memory (see Pool::keep).
     #[derive(Default)]
     struct Pool {
         nodes: Nodes,
@@ -321,6 +322,7 @@ mod imp {
         labs: Vec<(u16, u32)>,
         stack: Vec<i32>,
         pairs: Vec<i32>,
+        reps: Reps,
     }
 
     // POOL_MAX is the most entries a buffer the Pool keeps may have room
@@ -430,7 +432,8 @@ mod imp {
 
     // parse parses tokens as rule: in SLL mode first where SLL_FIRST allows
     // it (see Predictor), then, if that fails, in LL mode. Where LL fails too,
-    // it reports ANTLR's first syntax error (see Replay).
+    // it reports ANTLR's first syntax error (see Replay); where prediction
+    // falls back in LL mode, a walk may parse in its place (see first_walk).
     pub(super) fn parse(tokens: Tokens<'_>, rule: usize) -> Result<Data<'_>, ParseError> {
         if tokens.tokens.last().map(|t| t.kind) != Some(token::EOF) {
             return Err(no_eof());
@@ -439,8 +442,12 @@ mod imp {
             let mut cache = cache.borrow_mut();
             let cache = cache.get_or_insert_with(Cache::new);
             match fast(cache, &tokens, rule) {
-                Some((nodes, root)) => Ok(nodes.data(tokens, root)),
-                None => Err(syntax_error(cache, &tokens, rule)),
+                Ok((nodes, root)) => Ok(nodes.data(tokens, root)),
+                Err(None) => Err(syntax_error(cache, &tokens, rule)),
+                Err(Some(fulls)) => match first_walk(cache, &tokens, rule, fulls) {
+                    Ok((nodes, root)) => Ok(nodes.data(tokens, root)),
+                    Err(err) => Err(err),
+                },
             }
         })
     }
@@ -448,21 +455,26 @@ mod imp {
     // fast parses tokens, which end with EOF, as rule: first in SLL mode
     // where SLL_FIRST allows it, reading bracketed groups, in LL mode
     // otherwise; then where that was an SLL pass and failed, with an SLL
-    // pass over tokens alone if it read groups, then with an LL pass. It
-    // gives the tree's nodes and root, or None for tokens with a syntax
-    // error.
-    fn fast(cache: &mut Cache, tokens: &Tokens<'_>, rule: usize) -> Option<(Nodes, u32)> {
+    // pass over tokens alone if it read groups, then with an LL pass.
+    fn fast(cache: &mut Cache, tokens: &Tokens<'_>, rule: usize) -> Fast {
         let (parsed, grouped) = pass(cache, tokens, rule, SLL_FIRST[rule], SLL_FIRST[rule]);
-        if parsed.is_some() || !SLL_FIRST[rule] {
+        if parsed.is_ok() || !SLL_FIRST[rule] {
             return parsed;
         }
         if grouped {
-            if let (Some(parsed), _) = pass(cache, tokens, rule, true, false) {
-                return Some(parsed);
+            let (parsed, _) = pass(cache, tokens, rule, true, false);
+            if parsed.is_ok() {
+                return parsed;
             }
         }
         pass(cache, tokens, rule, false, false).0
     }
+
+    // Fast is what fast gives: the tree's nodes and root, or that the parse
+    // failed: on a syntax error (None), or where prediction fell back and a
+    // walk has to tell what ANTLR falls back on, with the full-context
+    // predictions made so far (see Predictor::recall).
+    type Fast = Result<(Nodes, u32), Option<Vec<Full>>>;
 
     // pass parses tokens as rule, in SLL mode if sll is set. With groups
     // set it reads bracketed groups, where the grammar has brackets and the
@@ -478,11 +490,17 @@ mod imp {
         rule: usize,
         sll: bool,
         groups: bool,
-    ) -> (Option<(Nodes, u32)>, bool) {
+    ) -> (Fast, bool) {
         let mut p = Parser::new(cache, tokens, sll);
+        // Only a parse whose entry rule does not end with EOF can fall back on
+        // valid input.
+        p.pr.keeps = !SLL_FIRST[rule];
         p.pr.group = groups && GROUPS && p.pr.pair_brackets();
         let grouped = p.pr.group;
-        let parsed = run(&mut p, rule).ok().map(|root| (p.nodes.exact(), root));
+        let parsed = match run(&mut p, rule) {
+            Ok(root) => Ok((p.nodes.exact(), root)),
+            Err(Stop) => Err(p.pr.fell.then(|| std::mem::take(&mut p.pr.fulls))),
+        };
         (parsed, grouped)
     }
 /*}*/

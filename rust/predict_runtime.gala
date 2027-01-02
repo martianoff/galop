@@ -17,8 +17,7 @@ package rust
 // thread's own (Cache, in a thread local): a parse borrows its thread's for
 // its whole run, so prediction takes no lock, and threads never wait for
 // each other. ANTLR's are the process's; what a parse returns does not
-// depend on which DFA states are cached (see Predictor for the one answer
-// that could, and how the replay keeps it ANTLR's).
+// depend on which DFA states are cached (see Dfa).
 //
 // In a code grammar's parser (see variant) configurations carry semantic
 // contexts and prediction evaluates the grammar's semantic predicates where
@@ -51,7 +50,6 @@ val predictTemplate = `
         full_ids: HashMap<Rc<[i32]>, usize>,
         full_configs: usize,
         full_credit: usize,
-/*p*/        fresh: HashMap<Vec<i32>, i32>,
 /*p*/        pool: Pool,
 /*P*/        // full_pred holds the keys whose start state collects a semantic
 /*P*/        // predicate: what it holds depends on what the predicate evaluates
@@ -60,7 +58,7 @@ val predictTemplate = `
     }
 
     // FULL_MAX bounds the full-context automata a thread keeps (see
-    // Predictor::full), and the replay's fallbacks (see Predictor::fresh_alt).
+    // Predictor::full).
     const FULL_MAX: usize = 4096;
     // FULL_MAX_STATES and FULL_MAX_CONFIGS bound the states of a thread's
     // full-context automata and the configurations they hold (see
@@ -81,7 +79,6 @@ val predictTemplate = `
                 full_ids: HashMap::default(),
                 full_configs: 0,
                 full_credit: FULL_CREDIT,
-/*p*/                fresh: HashMap::default(),
 /*p*/                pool: Pool::default(),
 /*P*/                full_pred: HashSet::default(),
             }
@@ -892,11 +889,16 @@ val predictTemplate = `
         full: bool,
 /*p*/        min_alt: i32,
 /*P*/        preds: Option<Rc<[PredAlt]>>,
+        // key is the state's configurations (see configs_key), empty in a
+        // start state until it is asked for, and cls a state ANTLR takes for
+        // the same one, UNSET until it is asked for (see Dfa::classify).
+        key: Rc<[i32]>,
+        cls: u32,
     }
 
     impl DfaState {
-/*p*/        fn new(items: Vec<Config>, answers: bool) -> Self {
-/*P*/        fn new(items: Vec<Config>, answers: bool, cx: &Contexts) -> Self {
+/*p*/        fn new(items: Vec<Config>, key: Rc<[i32]>, answers: bool) -> Self {
+/*P*/        fn new(items: Vec<Config>, key: Rc<[i32]>, answers: bool, cx: &Contexts) -> Self {
             let unique = if answers && !items.is_empty() {
                 unique_alt(&items)
             } else {
@@ -920,6 +922,8 @@ val predictTemplate = `
                 full,
 /*p*/                min_alt,
 /*P*/                preds,
+                key,
+                cls: UNSET,
             }
         }
     }
@@ -978,17 +982,24 @@ val predictTemplate = `
 /*P*/        }
 /*P*/    }
 
+    // LEFT marks, in a key, a configuration that left the decision's rule.
+    const LEFT: i32 = 2;
+
     // configs_key is the key of a set of configurations in an SLL DFA:
-    // theirs, sorted.
+/*p*/    // theirs, sorted, each with whether it left the decision's rule.
+/*P*/    // theirs, each with whether it left the decision's rule. They are not
+/*P*/    // sorted: a state's predicates are evaluated in the order of its
+/*P*/    // configurations (see pred_alts), and ANTLR's states differ by it too.
     fn configs_key(items: &[Config]) -> Vec<i32> {
-        let mut sorted = items.to_vec();
+/*p*/        let mut sorted = items.to_vec();
 /*p*/        sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup));
-/*P*/        sorted.sort_by_key(|c| (c.state, c.alt, c.ctx, c.sup, c.sem));
 /*p*/        let mut key = Vec::with_capacity(4 * sorted.len());
-/*P*/        let mut key = Vec::with_capacity(5 * sorted.len());
-        for c in &sorted {
-/*p*/            key.extend([c.state, c.alt, c.ctx, i32::from(c.sup)]);
-/*P*/            key.extend([c.state, c.alt, c.ctx, i32::from(c.sup), c.sem]);
+/*p*/        for c in &sorted {
+/*P*/        let mut key = Vec::with_capacity(5 * items.len());
+/*P*/        for c in items {
+            let flags = i32::from(c.sup) | if c.outer > 0 { LEFT } else { 0 };
+/*p*/            key.extend([c.state, c.alt, c.ctx, flags]);
+/*P*/            key.extend([c.state, c.alt, c.ctx, flags, c.sem]);
         }
         key
     }
@@ -1012,31 +1023,231 @@ val predictTemplate = `
         key
     }
 
-    // Dfa is a decision's SLL DFA, cached across parses as ANTLR caches it:
-    // its start states (one per precedence for a left-recursive rule's
-    // decision) and its states, by configurations.
+    // Dfa is a decision's SLL DFA, cached across parses: its start states
+    // (one per precedence for a left-recursive rule's decision) and its
+    // states, by configurations.
+    //
+    // Two sets are one state only where the same configurations left the
+    // decision's rule. ANTLR's states differ in less, so an ANTLR state keeps
+    // which ones did from the input that built it, and answers a later input
+    // by it. Here a state follows from the decision, the precedence and the
+    // tokens read, whatever was parsed before (see galop's docs/DESIGN.md,
+    // "Prediction does not depend on earlier parses").
     #[derive(Default)]
     struct Dfa {
         starts: HashMap<i32, u32>,
         states: Vec<DfaState>,
-        ids: HashMap<Vec<i32>, u32>,
+        ids: HashMap<Rc<[i32]>, u32>,
+        // classes are the first state of each of ANTLR's states, by what
+        // ANTLR compares; twins says that one has states with another key.
+        classes: HashMap<Vec<i32>, u32>,
+        twins: bool,
+/*p*/        // See Predictor::settled.
+/*p*/        precs: Option<Rc<[i32]>>,
+/*p*/        first: HashMap<i32, Rc<[u32]>>,
     }
 
     impl Dfa {
+        // start is the start state of prediction pr, made when it is first
+        // asked for. It only gives the configurations to move from: as in
+        // ANTLR, it is never an answer itself.
+        fn start(&mut self, cx: &mut Contexts, pr: &Pred) -> u32 {
+            if let Some(&s) = self.starts.get(&pr.prec) {
+                return s;
+            }
+/*p*/            let configs = start_state(cx, pr, 0, false);
+/*P*/            let (configs, _) = start_state(cx, pr, 0, false, None);
+            let s = self.states.len() as u32;
+/*p*/            let state = DfaState::new(configs.items, Rc::new([]), false);
+/*P*/            let state = DfaState::new(configs.items, Rc::new([]), false, cx);
+            self.states.push(state);
+            self.starts.insert(pr.prec, s);
+            s
+        }
+
+        // edge is the state token t, or the bracketed group it opens, leads
+        // to from state s, or ERROR. e is its edge, None for a type no edge
+        // has.
+        fn edge(
+            &mut self,
+            cx: &mut Contexts,
+            pr: &Pred,
+            s: u32,
+            t: i32,
+            group: bool,
+            e: Option<usize>,
+        ) -> u32 {
+            let next = match reach(cx, pr, &self.states[s as usize].items, t, group, false) {
+/*p*/                Some(r) => self.state(r),
+/*P*/                Some(r) => self.state(r, cx),
+                None => ERROR,
+            };
+            if let Some(e) = e {
+                self.states[s as usize].edges[e] = next;
+            }
+            next
+        }
+
         // state is the state with configs, added if new.
 /*p*/        fn state(&mut self, configs: Configs) -> u32 {
 /*P*/        fn state(&mut self, configs: Configs, cx: &Contexts) -> u32 {
             let key = configs_key(&configs.items);
-            if let Some(&id) = self.ids.get(&key) {
+            if let Some(&id) = self.ids.get(&key[..]) {
                 return id;
             }
             let id = self.states.len() as u32;
-/*p*/            self.states.push(DfaState::new(configs.items, true));
-/*P*/            self.states.push(DfaState::new(configs.items, true, cx));
+            let key: Rc<[i32]> = key.into();
+/*p*/            let state = DfaState::new(configs.items, Rc::clone(&key), true);
+/*P*/            let state = DfaState::new(configs.items, Rc::clone(&key), true, cx);
+            self.states.push(state);
             self.ids.insert(key, id);
             id
         }
+
+        // classify is cls of state s, which it sets. ANTLR takes two sets for
+        // one state where they have the same configurations and both, or
+        // neither, have one that left the decision's rule; where prediction
+        // ends follows from the configurations, but a start state never ends
+        // one. That is the state's key without LEFT. Most states are never
+        // asked for this.
+        fn classify(&mut self, s: u32) -> u32 {
+            let st = &mut self.states[s as usize];
+            if st.cls != UNSET {
+                return st.cls;
+            }
+            if st.key.is_empty() {
+                st.key = configs_key(&st.items).into();
+            }
+            let mut key = Vec::with_capacity(st.key.len() + 2);
+            key.extend_from_slice(&st.key);
+            let mut left = 0;
+/*p*/            for flags in key.iter_mut().skip(3).step_by(4) {
+/*P*/            for flags in key.iter_mut().skip(3).step_by(5) {
+                left |= *flags & LEFT;
+                *flags &= !LEFT;
+            }
+            key.extend([st.alt, left | i32::from(st.full)]);
+            let cls = *self.classes.entry(key).or_insert(s);
+            self.states[s as usize].cls = cls;
+            self.twins |= !self.same(s, cls);
+            cls
+        }
+
+        // same says whether states a and b, which are classified, have the
+        // same key.
+        fn same(&self, a: u32, b: u32) -> bool {
+            a == b || self.states[a as usize].key == self.states[b as usize].key
+        }
+
+        // rep is ANTLR's state for state s of decision d, as one parse builds
+        // ANTLR's DFA from nothing: the first of its class that parse met,
+        // which reps keeps. An ANTLR state keeps the configurations of the set
+        // that came first in the parse, and everything reached from it follows
+        // from those. That is what prediction falls back by where no
+        // alternative is viable. A start state is a state like the others.
+        fn rep(&mut self, reps: &mut Reps, d: usize, s: u32) -> u32 {
+            let cls = self.classify(s);
+            *reps.entry((d, cls)).or_insert(s)
+        }
+/*p{*/
+
+        // scan_starts is the precedences the rule of decision d can be called
+        // with, whose start states it makes and classifies the first time.
+        fn scan_starts(&mut self, cx: &mut Contexts, d: usize) -> Rc<[i32]> {
+            if let Some(precs) = &self.precs {
+                return Rc::clone(precs);
+            }
+            let rule = S_RULE[DEC_STATE[d] as usize];
+            let mut precs = vec![0];
+            for s in 0..S_RULE.len() {
+                let i = TRANS_START[s] as usize;
+                if TRANS_START[s + 1] as usize > i
+                    && TRANS[3 * i] == 1
+                    && S_RULE[TRANS[3 * i + 1] as usize] == rule
+                    && !precs.contains(&S_CALL_PREC[s])
+                {
+                    precs.push(S_CALL_PREC[s]);
+                }
+            }
+            for &prec in &precs {
+                let s = self.start(cx, &Pred::new(d, prec));
+                self.classify(s);
+            }
+            let precs: Rc<[i32]> = precs.into();
+            self.precs = Some(Rc::clone(&precs));
+            precs
+        }
+
+        // scan_first is the states that predictions of decision d, with any
+        // of precs, go on from after their first token, t. Most end at it.
+        fn scan_first(
+            &mut self,
+            cx: &mut Contexts,
+            precs: &[i32],
+            d: usize,
+            t: i32,
+            built: &mut usize,
+        ) -> Rc<[u32]> {
+            if let Some(states) = self.first.get(&t) {
+                return Rc::clone(states);
+            }
+            let mut states = Vec::new();
+            for &prec in precs {
+                let pr = Pred::new(d, prec);
+                let start = self.start(cx, &pr);
+                let s = self.scan_edge(cx, &pr, start, t, built);
+                if self.goes_on(s) && !states.contains(&s) {
+                    self.classify(s);
+                    states.push(s);
+                }
+            }
+            let states: Rc<[u32]> = states.into();
+            self.first.insert(t, Rc::clone(&states));
+            states
+        }
+
+        // scan_edge is the state token t leads to from state s, or ERROR;
+        // what it builds is counted in built.
+        fn scan_edge(
+            &mut self,
+            cx: &mut Contexts,
+            pr: &Pred,
+            s: u32,
+            t: i32,
+            built: &mut usize,
+        ) -> u32 {
+            let e = Some(t.wrapping_add(1) as usize).filter(|&e| e < NUM_EDGES);
+            let next = e.map_or(UNSET, |e| self.states[s as usize].edges[e]);
+            if next != UNSET {
+                return next;
+            }
+            let next = self.edge(cx, pr, s, t, false, e);
+            *built += match next {
+                ERROR => 1,
+                next => self.states[next as usize].items.len(),
+            };
+            next
+        }
+
+        // goes_on says whether prediction reads on at state s.
+        fn goes_on(&self, s: u32) -> bool {
+            s != ERROR && {
+                let st = &self.states[s as usize];
+                st.alt == 0 && !st.full
+            }
+        }
+
+        // meet notes in met that state s was met, and says whether it is the
+        // only one of its class there.
+        fn meet(&self, met: &mut HashMap<u32, u32>, s: u32) -> bool {
+            let first = *met.entry(self.states[s as usize].cls).or_insert(s);
+            self.same(s, first)
+        }
+/*}*/
     }
+
+    // Reps are a walk's states by decision and class (see Dfa::rep).
+    type Reps = HashMap<(usize, u32), u32>;
 
     // FullState is a state of full-context prediction: its key, which holds
     // its configurations (see full_key) and which Cache::full_ids shares, and
@@ -1072,14 +1283,40 @@ val predictTemplate = `
         State(usize),
     }
 
-    // From is where a replay first reached a DFA state from: the state, the
-    // token and the precedence.
-    #[derive(Clone, Copy)]
-    struct From {
-        state: u32,
-        token: i32,
-        prec: i32,
+/*p{*/
+    // SCAN_STEPS bounds the steps of Predictor::settled, per token, and
+    // SCAN_BUILD what it builds for one parse, in configurations: a step along
+    // an edge the DFA has costs next to nothing, and one that builds a state
+    // of a large grammar a lot more. What is built stays, so parsing the like
+    // again gets further.
+    const SCAN_STEPS: usize = 16;
+    const SCAN_BUILD: usize = 5000;
+
+    // Scan is how far Predictor::settled has looked for a decision: the next
+    // token to predict from, the steps taken, and the state met of each class,
+    // None while the decision has no class with two.
+    #[derive(Default)]
+    struct Scan {
+        at: usize,
+        steps: usize,
+        met: Option<HashMap<u32, u32>>,
     }
+
+    // KEEP_MAX bounds what a parse remembers of its full-context predictions
+    // (see Predictor::fulls), in numbers of their keys, some 16 MB. Each
+    // counts KEEP_ONE more for the rest of it. A parse past the bound
+    // remembers no more, and a walk computes the others.
+    const KEEP_MAX: usize = 1 << 22;
+    const KEEP_ONE: usize = 16;
+
+    // Full is a full-context prediction: what it was asked (see
+    // Predictor::full_key), its answer and the last token it read.
+    struct Full {
+        key: Vec<i32>,
+        alt: i32,
+        read_to: usize,
+    }
+/*}*/
 
     // outer_ctx is the context of the call stack stack.
     fn outer_ctx(cx: &mut Contexts, stack: &[i32]) -> i32 {
@@ -1095,16 +1332,8 @@ val predictTemplate = `
 
     // Predictor is runtime prediction for a parse: what Parser and Replay
     // share. It predicts over its thread's DFAs, which every parse on the
-    // thread shares.
-    //
-    // ANTLR's prediction falls back on an alternative, where no alternative
-    // is viable, by flags the configurations of its cached DFA state keep
-    // from when the state was built (how far each reached into the outer
-    // context), so what it reports can depend on what was parsed before. A
-    // replay reports what ANTLR reports parsing the tokens afresh: it notes,
-    // in fresh, the state and token it first reached each DFA state from, and
-    // at a fallback builds the configurations again along those edges, as a
-    // DFA built by this parse alone holds them (see fresh_alt).
+    // thread shares, a replay through ANTLR's states as this parse alone
+    // builds them (reps, see Dfa::rep).
     //
     // With sll set (an SLL pass, see parse), an SLL conflict takes the
     // smallest alternative left instead of predicting with full context, as
@@ -1128,17 +1357,51 @@ val predictTemplate = `
 /*p*/        sll: bool,
 /*p*/        group: bool,
 /*p*/        pairs: Vec<i32>,
-        fresh: Option<HashMap<(usize, u32), From>>,
+        reps: Option<Reps>,
+/*p*/        // scans are, by decision, how far settled has looked, and built is
+/*p*/        // the size of the states it built for that.
+/*p*/        scans: HashMap<usize, Scan>,
+/*p*/        built: usize,
+/*p*/        // fell says that prediction fell back where settled cannot tell
+/*p*/        // what ANTLR falls back on, so that a walk has to parse.
+/*p*/        fell: bool,
+/*p*/        // fulls are the full-context predictions, for that walk, while
+/*p*/        // keeps says so, and kept is their size (see KEEP_MAX). read_to is
+/*p*/        // the last token the last one read.
+/*p*/        keeps: bool,
+/*p*/        kept: usize,
+/*p*/        fulls: Vec<Full>,
+/*p*/        read_to: usize,
+/*p*/        // known are, in a walk, those it took over (see recall), by what
+/*p*/        // they were asked.
+/*p*/        known: HashMap<Vec<i32>, (i32, usize)>,
 /*P*/        host: &'a mut super::Parser<'src>,
     }
 
 /*p{*/
     impl Drop for Predictor<'_, '_> {
-        // drop gives the call stack and the brackets' pairs back to the
-        // thread's Pool.
+        // drop gives the call stack, the brackets' pairs and a walk's states,
+        // emptied, back to the thread's Pool.
         fn drop(&mut self) {
             self.cache.pool.stack = Pool::keep(&mut self.stack);
             self.cache.pool.pairs = Pool::keep(&mut self.pairs);
+            if let Some(mut reps) = self.reps.take() {
+                if reps.capacity() <= POOL_MAX {
+                    reps.clear();
+                    self.cache.pool.reps = reps;
+                }
+            }
+        }
+    }
+
+    impl<'a, 'src> Predictor<'a, 'src> {
+        // walk is the predictor of a walk, which goes through ANTLR's states
+        // (see Dfa::rep). It starts with none.
+        fn walk(cache: &'a mut Cache, ts: &'a Tokens<'src>) -> Self {
+            let reps = std::mem::take(&mut cache.pool.reps);
+            let mut pr = Predictor::new(cache, ts, false);
+            pr.reps = Some(reps);
+            pr
         }
     }
 
@@ -1163,7 +1426,15 @@ val predictTemplate = `
 /*p*/                sll,
 /*p*/                group: false,
 /*p*/                pairs,
-                fresh: None,
+                reps: None,
+/*p*/                scans: HashMap::default(),
+/*p*/                built: 0,
+/*p*/                fell: false,
+/*p*/                keeps: false,
+/*p*/                kept: 0,
+/*p*/                fulls: Vec::new(),
+/*p*/                read_to: 0,
+/*p*/                known: HashMap::default(),
 /*P*/                host,
             }
         }
@@ -1239,23 +1510,10 @@ val predictTemplate = `
         fn adaptive(&mut self, d: usize, prec: i32) -> Result<i32, Dead> {
             let pr = Pred::new(d, prec);
             let cache = &mut *self.cache;
-            let start = match cache.dfas[d].starts.get(&prec) {
-                Some(&s) => s,
-                None => {
-                    // A start state only gives the configurations to move
-                    // from: as in ANTLR, it is never an answer itself.
-/*p*/                    let configs = start_state(&mut cache.cx, &pr, 0, false);
-/*P*/                    let (configs, _) = start_state(&mut cache.cx, &pr, 0, false, None);
-                    let dfa = &mut cache.dfas[d];
-                    let s = dfa.states.len() as u32;
-/*p*/                    dfa.states.push(DfaState::new(configs.items, false));
-/*P*/                    dfa.states
-/*P*/                        .push(DfaState::new(configs.items, false, &cache.cx));
-                    dfa.starts.insert(prec, s);
-                    s
-                }
-            };
-            let mut s = start;
+            let mut s = cache.dfas[d].start(&mut cache.cx, &pr);
+            if let Some(reps) = &mut self.reps {
+                s = cache.dfas[d].rep(reps, d, s);
+            }
             let mut i = self.pos;
             loop {
                 self.note(i);
@@ -1267,40 +1525,16 @@ val predictTemplate = `
                 };
                 if next == UNSET {
                     let cache = &mut *self.cache;
-                    let dfa = &mut cache.dfas[d];
-                    let items = &dfa.states[s as usize].items;
-                    next = match reach(&mut cache.cx, &pr, items, t, group, false) {
-/*p*/                        Some(r) => dfa.state(r),
-/*P*/                        Some(r) => dfa.state(r, &cache.cx),
-                        None => ERROR,
-                    };
-                    if let Some(e) = e {
-                        dfa.states[s as usize].edges[e] = next;
-                    }
+                    next = cache.dfas[d].edge(&mut cache.cx, &pr, s, t, group, e);
                 }
                 if next == ERROR {
-                    let alt = if self.fresh.is_some() {
-                        self.fresh_alt(d, s)
-                    } else {
-/*p*/                        finished_entry_rule(
-/*p*/                            &self.cache.cx,
-/*p*/                            &self.cache.dfas[d].states[s as usize].items,
-/*p*/                        )
-/*P*/                        let items = self.cache.dfas[d].states[s as usize].items.clone();
-/*P*/                        self.finished(&items)
-                    };
-                    return if alt != 0 {
-                        Ok(alt)
-                    } else {
-                        Err(Dead { at: i, full: false })
+                    return match self.fall_back(d, s) {
+                        0 => Err(Dead { at: i, full: false }),
+                        alt => Ok(alt),
                     };
                 }
-                if let Some(fresh) = &mut self.fresh {
-                    fresh.entry((d, next)).or_insert(From {
-                        state: s,
-                        token: t,
-                        prec,
-                    });
+                if let Some(reps) = &mut self.reps {
+                    next = self.cache.dfas[d].rep(reps, d, next);
                 }
                 let state = &self.cache.dfas[d].states[next as usize];
 /*P*/                let preds = state.preds.clone();
@@ -1308,7 +1542,7 @@ val predictTemplate = `
 /*p*/                    return if self.sll {
 /*p*/                        Ok(state.min_alt)
 /*p*/                    } else {
-/*p*/                        self.full(&pr)
+/*p*/                        self.full_known(&pr)
 /*p*/                    };
 /*P*/                    // Predicates that let one alternative through settle the
 /*P*/                    // conflict.
@@ -1399,48 +1633,140 @@ val predictTemplate = `
         }
 /*}*/
 
-        // fresh_alt is the alternative prediction falls back on at DFA state
-        // s of decision d in a replay, from the configurations of s as a DFA
-        // built by this replay alone holds them: a start state's, which
-        // depend on nothing else, or those of the state the replay first
-        // reached s from, built again, moved over the token it read. They
-        // are a function of the start state and the tokens and precedences
-        // along that path, so Cache::fresh keeps the alternative by those
-        // (at most FULL_MAX, emptied when full).
-        fn fresh_alt(&mut self, d: usize, s: u32) -> i32 {
-            let mut path = Vec::new();
-            let mut at = s;
-            if let Some(fresh) = &self.fresh {
-                while let Some(from) = fresh.get(&(d, at)) {
-                    path.push(*from);
-                    at = from.state;
+        // fall_back is the prediction of decision d from state s, where a
+        // token leaves no alternative viable, 0 for none: ANTLR takes the
+        // lowest that left the decision's rule.
+/*p*/        //
+/*p*/        // A parser falls back so where settled says that the state is the
+/*p*/        // one ANTLR has; elsewhere it stops, for a walk to find out (fell).
+/*p*/        // An SLL pass just fails.
+        fn fall_back(&mut self, d: usize, s: u32) -> i32 {
+/*p{*/
+            if self.reps.is_none() {
+                if self.sll {
+                    return 0;
+                }
+                if !self.settled(d) {
+                    self.fell = true;
+                    return 0;
                 }
             }
-/*p*/            let mut key = Vec::with_capacity(2 + 2 * path.len());
-/*p*/            key.extend([d as i32, at as i32]);
-/*p*/            for from in path.iter().rev() {
-/*p*/                key.extend([from.token, from.prec]);
-/*p*/            }
-            let cache = &mut *self.cache;
-/*p*/            if let Some(&alt) = cache.fresh.get(&key) {
-/*p*/                return alt;
-/*p*/            }
-            let mut items = cache.dfas[d].states[at as usize].items.clone();
-            for from in path.iter().rev() {
-                let pr = Pred::new(d, from.prec);
-                items = reach(&mut cache.cx, &pr, &items, from.token, false, false)
-                    .map_or_else(Vec::new, |r| r.items);
-            }
-/*p*/            let alt = finished_entry_rule(&cache.cx, &items);
-/*p*/            if cache.fresh.len() >= FULL_MAX {
-/*p*/                cache.fresh.clear();
-/*p*/            }
-/*p*/            cache.fresh.insert(key, alt);
-/*p*/            alt
-/*P*/            // The fallback evaluates the configurations' predicates, so it is
-/*P*/            // not cached.
+            finished_entry_rule(&self.cache.cx, &self.cache.dfas[d].states[s as usize].items)
+/*}*/
+/*P*/            let items = self.cache.dfas[d].states[s as usize].items.clone();
 /*P*/            self.finished(&items)
         }
+/*p{*/
+
+        // settled says whether ANTLR's DFA of decision d holds the states of
+        // the shared one. ANTLR predicted d only from tokens up to the current
+        // one, with a precedence its rule is called with. So every state it
+        // can have built is among those predictions from all of these tokens,
+        // with all of these precedences, go through; where no two of them are
+        // one state in ANTLR, its DFA is made of the same states. Predictions
+        // that static lookahead answered in this parse are among them too.
+        //
+        // It goes on from where the parse's last call for d stopped, and gives
+        // up after so many steps or so much built, which only means that a walk
+        // has to tell.
+        fn settled(&mut self, d: usize) -> bool {
+            let cache = &mut *self.cache;
+            let (dfa, cx) = (&mut cache.dfas[d], &mut cache.cx);
+            let precs = dfa.scan_starts(cx, d);
+            let scan = self.scans.entry(d).or_default();
+            let toks = &self.ts.tokens;
+            let limit = SCAN_STEPS * (self.pos + 16);
+            let pr = Pred::new(d, 0);
+            loop {
+                if scan.met.is_none() && dfa.twins {
+                    // From the start again: this input's states alone count.
+                    scan.at = 0;
+                    let met = scan.met.insert(HashMap::default());
+                    if !precs.iter().all(|prec| dfa.meet(met, dfa.starts[prec])) {
+                        return false;
+                    }
+                }
+                if scan.at > self.pos {
+                    return true;
+                }
+                let states = dfa.scan_first(cx, &precs, d, toks[scan.at].kind, &mut self.built);
+                if self.built > SCAN_BUILD {
+                    return false;
+                }
+                for &first in states.iter() {
+                    let mut s = first;
+                    let mut j = scan.at;
+                    loop {
+                        scan.steps += 1;
+                        if scan.met.as_mut().is_some_and(|met| !dfa.meet(met, s)) {
+                            return false;
+                        }
+                        if toks[j].kind != token::EOF {
+                            j += 1;
+                        }
+                        let next = dfa.scan_edge(cx, &pr, s, toks[j].kind, &mut self.built);
+                        if self.built > SCAN_BUILD {
+                            return false;
+                        }
+                        if !dfa.goes_on(next) {
+                            break;
+                        }
+                        dfa.classify(next);
+                        s = next;
+                        if scan.steps > limit {
+                            return false;
+                        }
+                    }
+                }
+                scan.at += 1;
+            }
+        }
+
+        // recall takes over the full-context predictions of the parser that
+        // fell back. The walk makes the same ones up to there, and they are
+        // what takes time in a large grammar. Such a prediction is a function
+        // of the decision, the precedence, the call stack and the tokens from
+        // the current one, and known has all of them in its keys, so it gives
+        // what the walk would compute, whatever it did before.
+        fn recall(&mut self, fulls: Vec<Full>) {
+            self.known = fulls
+                .into_iter()
+                .map(|f| (f.key, (f.alt, f.read_to)))
+                .collect();
+        }
+
+        // full_known is full, from known where that has the answer; where
+        // keeps is set, fulls keeps it.
+        fn full_known(&mut self, pr: &Pred) -> Result<i32, Dead> {
+            if !self.known.is_empty() {
+                if let Some(&(alt, read_to)) = self.known.get(&self.full_key(pr)) {
+                    self.note(read_to);
+                    return Ok(alt);
+                }
+            }
+            let alt = self.full(pr)?;
+            if self.keeps {
+                let key = self.full_key(pr);
+                self.kept += key.len() + KEEP_ONE;
+                self.keeps = self.kept < KEEP_MAX;
+                self.fulls.push(Full {
+                    key,
+                    alt,
+                    read_to: self.read_to,
+                });
+            }
+            Ok(alt)
+        }
+
+        // full_key is what a full-context prediction depends on: the token it
+        // starts at, the decision, the precedence and the call stack.
+        fn full_key(&self, pr: &Pred) -> Vec<i32> {
+            let mut key = Vec::with_capacity(self.stack.len() + 3);
+            key.extend([self.pos as i32, pr.decision as i32, pr.prec]);
+            key.extend_from_slice(&self.stack);
+            key
+        }
+/*}*/
 
         // full is ANTLR's execATNWithFullContext, from the parser's call
         // stack. Full-context prediction is a function of the decision, the
@@ -1531,6 +1857,7 @@ val predictTemplate = `
                 };
                 match edge {
                     FullEdge::Alt(alt) => {
+/*p*/                        self.read_to = i;
                         cache.full_credit = FULL_CREDIT.min(cache.full_credit + 1);
                         return match alt {
                             0 => Err(Dead { at: i, full: true }),
@@ -1573,6 +1900,7 @@ val predictTemplate = `
 /*p*/                if i > self.peek.get() {
 /*p*/                    self.peek.set(i);
 /*p*/                }
+/*p*/                self.read_to = i;
 /*P*/                self.host.galop.note(i);
                 let t = self.ts.tokens[i].kind;
                 let Some(r) = reach(&mut cache.cx, pr, &prev, t, false, true) else {
