@@ -1,0 +1,88 @@
+package lexgen
+
+import (
+    . "martianoff/gala/collection_immutable"
+    mut "martianoff/gala/collection_mutable"
+)
+
+// inlineInts is the most numbers a table of a TypeScript module is written out
+// with. A longer one is a string (EncodeRuns): JavaScript makes something of each
+// number in the source whenever a program starts, which took most of a large
+// grammar's load time.
+val inlineInts = 64
+
+// EncodeRuns is values as one string of javaDigits. Each run of numbers that
+// differ from the one before by the same step (the first from 0) is the step,
+// zigzag-encoded and doubled, as a javaVarint; for a run of more than one
+// number the doubled step is one more, and the run's length follows. A table of
+// few distinct rows, or of offsets, is short so.
+func EncodeRuns(values Array[int]) string {
+    val size = values.Size()
+    val out = mut.EmptyArray[string]()
+    var before = 0
+    var i = 0
+    // Reason 5: the run's end is found by reading on, over tables of up to
+    // millions of numbers.
+    for i < size {
+        val step = values.Get(i) - before
+        var n = 1
+        for i + n < size && values.Get(i + n) - values.Get(i + n - 1) == step {
+            n = n + 1
+        }
+        val zigzag = if (step >= 0) 2 * step else -2 * step - 1
+        out.Append(if (n == 1) javaVarint(2 * zigzag) else javaVarint(2 * zigzag + 1) + javaVarint(n))
+        before = values.Get(i + n - 1)
+        i = i + n
+    }
+    ArrayFromSlice(out.ToGoSlice()).MkString("")
+}
+
+// TsRunsDecoder is the function a TypeScript module decodes its tables with
+// (see TsInts).
+val TsRunsDecoder = `
+// _ints decodes a table of n numbers: runs of numbers that differ from the one
+// before by the same step. Numbers are in digits of five bits, lowest first,
+// from '0' with the backslash left out; a digit from 32 up is followed by more.
+// A run is its step, zigzag-encoded, times two, plus one if its length follows.
+function _ints(s: string, n: number): Int32Array {
+  const out = new Int32Array(n);
+  let at = 0;
+  let value = 0;
+  let step = 0;
+  let counting = false;
+  let x = 0;
+  let shift = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    const d = c > 92 ? c - 49 : c - 48;
+    x |= (d & 31) << shift;
+    if (d >= 32) {
+      shift += 5;
+      continue;
+    }
+    let count = 1;
+    if (counting) {
+      count = x;
+      counting = false;
+    } else {
+      step = (x >>> 2) ^ -((x >>> 1) & 1);
+      counting = (x & 1) === 1;
+    }
+    x = 0;
+    shift = 0;
+    if (counting) {
+      continue;
+    }
+    if (step === 0) {
+      out.fill(value, at, at + count);
+      at += count;
+    } else {
+      for (; count > 0; count--) {
+        value += step;
+        out[at++] = value;
+      }
+    }
+  }
+  return out;
+}
+`

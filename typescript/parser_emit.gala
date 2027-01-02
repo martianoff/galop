@@ -95,7 +95,7 @@ func plainParserBody(e penv) string {
     val funcs = ruleFunctions(e, errors)
     val nodes = if (e.antlr) plainNodes else typedAPI(e)
     val parse = if (e.antlr) firstPassTemplate else fill(firstWalkTemplate, "@WALK@", "_Recovery") + parseTemplate + firstPassTemplate + entries
-    ruleConsts + "\n\n" + ruleNames + variant(treeTemplate, false) + nodes + setsTemplate +
+    ruleConsts + "\n\n" + ruleNames + variant(treeTemplate, false) + nodes + lexgen.TsRunsDecoder + setsTemplate +
         atnTables(e) + errorTables(e, errors) + recoveryTables(e) + "\n" + funcs.Tables +
         variant(predictTemplate, false) + errorsCode(e) + funcs.Parser +
         lexgen.TsInts("_SLL_FIRST", e.rules.Map((r) => if (e.analysis.Repair.SLLFirst(r.Index)) 1 else 0), "says whether a parse of each rule may run an SLL first pass (see\n// _Predictor).") +
@@ -116,7 +116,7 @@ func ruleFunctions(e penv, errors analysis.ErrorModel) ruleFuncs {
     val rulesCode = e.rules.Map((r) => emitRule(e, r, setNames)).MkString("\n") + (if (items) itemMethod else "") +
         (if (e.antlr) treeFinishers(e) else "")
     val decisionsCode = e.plans.Map((p) => emitDecision(e, p, setNames, errors.MissOf(p.Decision))).MkString("\n")
-    val setCode = setTable.Sets.ZipWithIndex().Map((si) => s"const _SET${si.V2} = _tset([${si.V1.Values().MkString(", ")}]);").MkString("\n") + earlySets(e)
+    val setCode = setTable.Sets.ZipWithIndex().Map((si) => s"const _SET${si.V2} = ${tsSet(si.V1)};").MkString("\n") + earlySets(e)
     val funcs = "const _RULE_FUNCS: readonly ((p: _Parser) => number)[] = [\n" + e.rules.Map((r) => {
         val call = if (e.recursive(r.Index)) s"p._r${r.Index}(0)" else s"p._r${r.Index}()"
         if (e.analysis.Early.Entry(r.Index)) s"  (p) => {\n    p.early = ${r.Index + 1};\n    return $call;\n  }," else s"  (p) => $call,"
@@ -469,7 +469,16 @@ func tsBools(name string, values Array[bool]) string = tsInts(name, values.Map((
 
 // tsSets renders token sets as a module-level array of _TSets.
 func tsSets(name string, sets Array[atn.IntervalSet]) string =
-    s"const $name: readonly _TSet[] = [\n" + sets.Map((set) => s"  _tset([${set.Values().MkString(", ")}]),").MkString("\n") + "\n];\n"
+    s"const $name: readonly _TSet[] = [\n" + sets.Map((set) => s"  ${tsSet(set)},").MkString("\n") + "\n];\n"
+
+// tsSet is the expression for a token set: its values, or for a longer one
+// where that is shorter the string _tsetOf decodes.
+func tsSet(set atn.IntervalSet) string {
+    val values = set.Values()
+    val listed = s"_tset([${values.MkString(", ")}])"
+    val encoded = s"_tsetOf(\"${lexgen.EncodeRuns(values)}\", ${values.Size()})"
+    if (values.Size() > 8 && encoded.ByteSize() < listed.ByteSize()) encoded else listed
+}
 
 // atnTables renders the parser ATN for runtime prediction, as the Python
 // target's atnTables does, with each state's transitions and static closure

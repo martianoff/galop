@@ -4232,7 +4232,12 @@ flowchart LR
   default-channel tokens' types, starts, ends, lines and columns as arrays,
   the off-channel tokens, and the token recognition errors with the index of
   the token a parser reads when ANTLR reports each. The tables are
-  `Int32Array`s (the DFA's edges flat, by state and input class).
+  `Int32Array`s (the DFA's edges flat, by state and input class). One of more
+  than 64 numbers is written as a string that the module decodes when it loads
+  (`lexgen.EncodeRuns`: runs of numbers a constant step apart), and so is a
+  token set where that is shorter: compiling the numbers as source was most of
+  a large grammar's load time. The Python modules keep their tables as tuples:
+  Python reads those from its `.pyc` file faster than it could decode a string.
 - `parse<Rule>(tokens)` returns the rule's `Node`, and throws `ParseError`
   with ANTLR's first error; `parse<Rule>WithRecovery(tokens)` returns ANTLR's
   error-recovered tree and its errors, and `mergeErrors` adds the lexer's.
