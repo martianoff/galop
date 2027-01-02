@@ -673,7 +673,39 @@ val predictTemplate = `
 /*P*/            ev: ev.map(|f| f as &mut dyn FnMut(i32) -> bool),
 /*P*/            met: false,
 /*P*/        };
-        for i in first..TRANS_START[st + 1] as usize {
+        // alt1 is, by state, the context the filter compares with.
+        let mut alt1 = HashMap::default();
+        let shared = !full && DEC_SHARED[pr.decision];
+        if shared {
+            // Operators that share a state, one at a time: ANTLR keeps their
+            // configurations apart until the filter, which knows the last one's.
+            let block = TRANS[3 * first + 1] as usize;
+            for i in TRANS_START[block] as usize..TRANS_START[block + 1] as usize {
+/*p*/                let mut w = Walk {
+/*p*/                    pr,
+/*p*/                    cx: &mut *cx,
+/*p*/                    busy: HashSet::default(),
+/*p*/                    collect: true,
+/*p*/                    full,
+/*p*/                };
+/*P*/                w.busy.clear();
+                let mut one = Configs::new(false);
+                let c = Config {
+                    state: TRANS[3 * i + 1],
+                    alt: 1,
+                    ctx,
+                    outer: 0,
+                    sup: false,
+/*P*/                    sem: 0,
+                };
+                w.closure(c, &mut one, 0, false);
+                for c in one.items {
+                    alt1.insert(c.state, c.ctx);
+                    out.add(w.cx, c);
+                }
+            }
+        }
+        for i in first + usize::from(shared)..TRANS_START[st + 1] as usize {
 /*p*/            let mut w = Walk {
 /*p*/                pr,
 /*p*/                cx: &mut *cx,
@@ -697,11 +729,12 @@ val predictTemplate = `
 /*p*/            return out;
 /*P*/            return (out, met);
         }
-        let mut alt1 = HashMap::default();
         let mut kept = Configs::new(false);
         for c in &out.items {
             if c.alt == 1 {
-                alt1.insert(c.state, c.ctx);
+                if !shared {
+                    alt1.insert(c.state, c.ctx);
+                }
                 kept.add(cx, *c);
             }
         }

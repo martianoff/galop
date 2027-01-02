@@ -26,6 +26,7 @@ at build time, never checked in. `go.mod` here exists for Bazel's `go_deps`.
 | `measure/` | Timing helpers shared by `cmd/bench` and `cmd/perfgate` |
 | `errors/`, `repair/` | Test grammars (`Errors.g4`, `Repair.g4`) with both flavors and ANTLR's parser, checked against ANTLR (below) |
 | `calls/` | `Calls.g4`, a small grammar for programs that call rule methods more than once on one parser: the antlr flavors of Go, Python, TypeScript and Java against ANTLR's parsers, also after a reset or with a new token stream or error strategy between the calls |
+| `operators/` | `Operators.g4`, left-recursive rules whose operators start with the same rule, and a generator of random ones (`random/`) |
 | `tails/` | `Tails.g4`, a grammar whose alternatives end in a call, after another call or with no call before, or in a token, and a left-recursive rule that recovers at the input's start: both flavors against ANTLR's Go parser (below) |
 | `reuse/` | `Reuse.g4`, a grammar whose entry rules end without EOF where the answer depends on which sets of configurations are one DFA state: both Go flavors against ANTLR's Go parser in a fresh process |
 | `attrs/` | `Attrs.g4`, a grammar with rule arguments, return values, locals, `@init`, `@after`, actions and attribute references: both flavors against ANTLR's Go parser (below), and `workload/`, the performance gate's `attrs` input |

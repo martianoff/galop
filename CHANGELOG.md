@@ -68,6 +68,16 @@ lists every merged pull request.
 - **Fixed:** the Rust parser of a grammar with code and a rule named in camel case
   compiles without a warning on a field it does not export, and the code for very
   long rule names is laid out as rustfmt does it.
+- **Fixed:** two operators of a left-recursive rule that start with the same rule,
+  such as `e : e cmp e | e cmp ANY e`, or reach it through a block. Where input ends or
+  goes wrong inside such an operator, ANTLR often ends the expression before it, and
+  galop went into it. From a rule that does not end with EOF, **galop could reject
+  input that ANTLR accepts** (`a <`, of which ANTLR parses the `a`); from one that does,
+  it could report other syntax errors than ANTLR, and recover to another tree. Input
+  that both accept had the same tree. In Go, Python, Java and Rust, in both flavors
+  where there are two; TypeScript follows. Affected are Go since 0.4.0, Python since
+  0.8.0, TypeScript since 0.14.0, Java since 0.17.0 and Rust since 0.19.0, up to
+  1.0.4.
 
 ## 1.0.4
 

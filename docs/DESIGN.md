@@ -410,6 +410,15 @@ return:
     leaves a rule through a rule-stop follow link whose call was the decision
     rule's outermost one (`outermostPrecedenceReturn`: a call of the rule with
     precedence 0).
+  - The filter knows one context of a state, that of the last alternative-1
+    configuration there, in all four runtimes. Configurations of operators of
+    different precedence have different predicates, so two operators that reach one
+    state, because they start with the same rule (`e : e cmp e | e cmp ANY e`), have
+    two there, and a configuration that leaves the loop, whose merged context is both
+    operators', stays. It decides what follows on input that none of the operators can
+    finish: the prediction falls back on leaving the loop. So from a rule that does not
+    end with EOF ANTLR parses `a <` as `a`, where with one such operator it reports an
+    error.
   - Any other decision with predicated configurations evaluates them when a state
     accepts or conflicts (`predicateDFAState`, `evalSemanticContext`): an
     alternative passes if one of its configurations has no predicate or a passing
@@ -455,7 +464,11 @@ per closure path. For a decision other than the loop entry ANTLR instead carries
 the predicate to the state that accepts or conflicts; evaluating it at the start
 removes the failing alternative's configurations earlier, which can only change
 which token a "no viable alternative" error ends at, and the comparisons below
-have found no input where it does. The first-error replay (`errors_go.gala`)
+have found no input where it does. At the loop entry it would also merge the
+contexts of operators that share a state before the filter compares them, so there
+the operators are closed one at a time and the filter keeps the last one's. The
+generator marks the loops that need it (`analysis.operatorsShare`): `differential/operators`
+checks such rules, 60 of them random, in every target. The first-error replay (`errors_go.gala`)
 keeps the precedences of the calls on its stack, reports a failing
 `CheckPrecedence` as ANTLR's Go runtime words it ("rule e failed predicate:
 {p.Precpred(p.GetParserRuleContext(), 2)}?"), and builds its own flagged SLL

@@ -1021,12 +1021,32 @@ func (m *PFXSLLFailure) start(d int, prec int32) int32 {
 	s := PFXDecisionState[d]
 	m.prec, m.collect, m.starting, m.called = prec, true, true, false
 	m.filter, m.rule = PFXDecisionLoopEntry[d], PFXStateRule[s]
-	for i := PFXTransStart[s]; i < PFXTransStart[s+1]; i++ {
+	first := PFXTransStart[s]
+	// alt1 is, by state, the context the filter compares with. For operators that
+	// share a state, see the predictor's startSLL.
+	var alt1 map[int32]int32
+	if PFXDecisionShared[d] {
+		alt1 = map[int32]int32{}
+		block := PFXTransTarget[first]
+		first++
+		var one PFXFlagSet
+		for i := PFXTransStart[block]; i < PFXTransStart[block+1]; i++ {
+			one.reset()
+			m.resetBusy()
+			m.closure(PFXFlagConfig{PFXTransTarget[i], 1, 0, 0, false, false}, &one, 0)
+			for _, c := range one.list {
+				alt1[c.state] = c.ctx
+				m.set.add(c, &m.pool)
+			}
+		}
+		m.resetBusy()
+	}
+	for i := first; i < PFXTransStart[s+1]; i++ {
 		m.closure(PFXFlagConfig{PFXTransTarget[i], i - PFXTransStart[s] + 1, 0, 0, false, false}, &m.set, 0)
 	}
 	m.collect, m.starting = false, false
 	if m.filter {
-		m.precedenceFilter(&m.set)
+		m.precedenceFilter(&m.set, alt1)
 	}
 	st := m.share(d, &m.set)
 	if PFXDecisionPrecedence[d] {
@@ -1041,12 +1061,15 @@ func (m *PFXSLLFailure) start(d int, prec int32) int32 {
 }
 
 // precedenceFilter is the predictor's, for flagged configurations. As ANTLR's
-// makes a new set, dips is that of the configurations left.
-func (m *PFXSLLFailure) precedenceFilter(set *PFXFlagSet) {
-	alt1 := map[int32]int32{}
-	for _, c := range set.list {
-		if c.alt == 1 {
-			alt1[c.state] = c.ctx
+// makes a new set, dips is that of the configurations left. alt1 is nil where the
+// operators share no state.
+func (m *PFXSLLFailure) precedenceFilter(set *PFXFlagSet, alt1 map[int32]int32) {
+	if alt1 == nil {
+		alt1 = map[int32]int32{}
+		for _, c := range set.list {
+			if c.alt == 1 {
+				alt1[c.state] = c.ctx
+			}
 		}
 	}
 	n := 0
