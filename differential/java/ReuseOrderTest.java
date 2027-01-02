@@ -1,5 +1,6 @@
 package galopdiff;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -44,18 +45,31 @@ public final class ReuseOrderTest {
 
     private ReuseOrderTest() {}
 
-    public static void main(String[] args) throws InterruptedException {
+    public static void main(String[] args) throws InterruptedException, ReflectiveOperationException {
         for (String line : Inputs.text(args[0]).split("\n")) {
             if (!line.isEmpty() && !line.startsWith("#")) {
                 rows.add(line.split("\t", -1));
             }
         }
+        int wrapped = 0;
         for (int i = 1; i < args.length; i++) {
             String pkg = args[i];
             // The threads come first, while nothing is cached.
             threads(pkg + " native", native_(pkg));
             check(pkg + " native", native_(pkg), i == 1 ? ORDERS : 2);
             check(pkg + " recovering", recovering(pkg), i == 1 ? ORDERS : 1);
+            // In a process that runs for long, the number of the states ever made
+            // passes the largest int, and later 0.
+            for (int from : new int[] {Integer.MAX_VALUE - 100, -100}) {
+                wrapped += number(pkg, from, () -> {
+                    order(pkg + " native, states from " + from, native_(pkg), 1);
+                    order(pkg + " recovering, states from " + from, recovering(pkg), 2);
+                }) ? 1 : 0;
+            }
+        }
+        // The parsers whose caches start over go on making states.
+        if (wrapped < 6) {
+            failures.add("the states' numbers wrapped only " + wrapped + " times");
         }
         threads("antlr flavor", ReuseOrderTest::flavor);
         check("antlr flavor", ReuseOrderTest::flavor, ORDERS);
@@ -64,6 +78,15 @@ public final class ReuseOrderTest {
             System.exit(1);
         }
         System.out.println("ReuseOrderTest: " + rows.size() + " answers in " + ORDERS + " orders, ok");
+    }
+
+    /** number runs run with pkg's states numbered on after from, and says whether that changed their sign. */
+    private static boolean number(String pkg, int from, Runnable run) throws ReflectiveOperationException {
+        Field count = Class.forName(pkg + ".FallbackParser").getDeclaredField("_stateCount");
+        count.setAccessible(true);
+        count.setInt(null, from);
+        run.run();
+        return count.getInt(null) < 0 != from < 0;
     }
 
     /** check parses the rows in orders 0 to orders - 1. */

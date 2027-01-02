@@ -19,6 +19,9 @@ final class Caches {
   final int fullContexts;
   final int fullResets;
 
+  /** resets is how often all of them started over. */
+  final int resets;
+
   /** held are the contexts the states' configurations reach, EMPTY included. */
   final int sllHeld;
 
@@ -28,7 +31,8 @@ final class Caches {
     List<Integer> sll = new ArrayList<>();
     int states = 0;
     int width = (Integer) get(parser, null, "_WIDTH");
-    for (Object dfa : (Object[]) get(parser, null, "_DFAS")) {
+    Object caches = get(parser, null, "_caches");
+    for (Object dfa : (Object[]) get(caches.getClass(), caches, "dfas")) {
       List<Object> all = new ArrayList<>(((Map<?, ?>) get(dfa.getClass(), dfa, "starts")).values());
       all.addAll(Arrays.asList((Object[]) get(dfa.getClass(), dfa, "states")));
       for (Object state : all) {
@@ -43,7 +47,7 @@ final class Caches {
       }
     }
     List<Integer> full = new ArrayList<>();
-    Collection<?> automata = ((Map<?, ?>) get(parser, null, "_FULL_STATES")).keySet();
+    Collection<?> automata = ((Map<?, ?>) get(caches.getClass(), caches, "fullStates")).keySet();
     for (Object key : automata) {
       // The decision, then state, alternative and context of each configuration.
       int[] a = (int[]) get(key.getClass(), key, "a");
@@ -51,8 +55,8 @@ final class Caches {
         full.add(a[i]);
       }
     }
-    Object sllPool = get(parser, null, "_SLL_POOL");
-    Object fullPool = get(parser, null, "_fullPool");
+    Object sllPool = get(caches.getClass(), caches, "sllPool");
+    Object fullPool = get(caches.getClass(), caches, "fullPool");
     sllStates = states;
     sllContexts = (Integer) get(sllPool.getClass(), sllPool, "kept");
     sllHeld = held(sllPool, sllContexts, sll);
@@ -60,6 +64,7 @@ final class Caches {
     fullContexts = (Integer) get(fullPool.getClass(), fullPool, "kept");
     fullHeld = held(fullPool, fullContexts, full);
     fullResets = (Integer) get(parser, null, "_fullResets");
+    resets = (Integer) get(parser, null, "_resets");
   }
 
   static Caches of(Class<?> parser) {
