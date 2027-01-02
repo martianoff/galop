@@ -54,6 +54,11 @@ lists every merged pull request.
   the change above, and PostgreSQL's in 87 instead of 110. Parsing is as fast as
   before. Code that reads the modules' tables, whose names start with an
   underscore, may find them in another form.
+- **Changed:** parsers in Python, TypeScript, Java and Rust no longer test tokens
+  ahead where every outcome is the same. For a large grammar the code is smaller:
+  PostgreSQL's parser, its predicates removed, is 1.1 to 1.2 MB smaller in the
+  first three, of 6 to 7.5 MB. Go's parsers left these tests out already. Trees and
+  errors are the same.
 
 ## 1.0.4
 
