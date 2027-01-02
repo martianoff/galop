@@ -24,6 +24,12 @@ lists every merged pull request.
   memory: with 16 threads on those Dart files and a grammar with code it was about
   300 MB more than the limit, and with a heap of 512 MB 68 of 1,922 parses failed
   (1,985 of 2,307 without the limit), with 1 GB none.
+- **Less memory, faster:** TypeScript parsers of both flavors keep much less for
+  later parses too. After a set of Snowflake queries, a process held 1.4 GB before,
+  and 43 MB now; on three other grammars it is 6 to 16 times less. The Dart files
+  above ended Node.js with "heap out of memory" even at a limit of 4 GB, and now
+  take 0.85 GB. Parsing such an input for the first time takes a quarter to half as
+  long as before, and later parses are no slower. Trees and errors are the same.
 
 ## 1.0.4
 

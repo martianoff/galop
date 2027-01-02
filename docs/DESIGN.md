@@ -4224,6 +4224,21 @@ flowchart LR
   key without the marks. The `ParseError`s `parse<Rule>WithRecovery` returns
   carry no stack trace, which made recovering from an error several times slower
   than ANTLR's SLL parse.
+- The prediction caches (`_Caches`) keep only the contexts their states hold, as
+  the Java target's do (see [the Java target](#the-java-target)), in a pool each
+  for the SLL DFAs and the full-context automata (`_Pool`), and a step's other
+  contexts are gone when it ends. They are stored in numbers rather than objects:
+  a pool's contexts and the configurations of the SLL DFAs' states, four numbers
+  each (five in a grammar with code), lie in a row in one growing `Int32Array`
+  each, and hash tables of ids find them. Before, every context was an array and
+  had a string as its key, every merge had one too, and so had each configuration
+  of a state. A program can catch the `RangeError` of a deeply nested input and go on
+  parsing, as in Java: what prediction keeps is stored only when it is complete.
+
+  After one pass over Snowflake's inputs, a process held 1,374 MB before, and 43
+  MB now; with the chain input of the performance gate 1,275 and 80 MB, with
+  PL/SQL's 698 and 110 MB. The first pass takes a quarter to half of the time it
+  took, as the collector has far less to look at, and later ones are no slower.
 - A grammar with code in its parser rules gets ANTLR's parser and context
   classes, and its code runs as in ANTLR (see [code in parser
   rules](#code-in-parser-rules)); one with what that rejects gets a parser
