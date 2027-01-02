@@ -589,6 +589,8 @@ val predictTemplate = `
     final int decision;
     final int prec;
     final boolean loopEntry;
+    // shared says that loop's operators share a state (see _start).
+    final boolean shared;
     final int rule;
     // pool holds the contexts of the configurations the prediction makes.
     _Pool pool;
@@ -605,6 +607,7 @@ val predictTemplate = `
       this.prec = prec;
       this.pool = pool;
       this.loopEntry = _DEC_LOOP_ENTRY[decision] != 0;
+      this.shared = _DEC_LOOP_ENTRY[decision] == 2;
       this.rule = _S_RULE[_DEC_STATE[decision]];
     }
   }
@@ -800,18 +803,37 @@ val predictTemplate = `
     _Configs out = new _Configs(pr.pool);
     int st = _DEC_STATE[pr.decision];
     int first = _TRANS_START[st];
-    for (int i = first; i < _TRANS_START[st + 1]; i++) {
+    int from = first;
+    // alt1 is, by state, the context the filter compares with.
+    HashMap<Integer, Integer> alt1 = new HashMap<>();
+    boolean shared = pr.shared && !full;
+    if (shared) {
+      // Operators that share a state, one at a time: ANTLR keeps their
+      // configurations apart until the filter, which knows the last one's.
+      int block = _TRANS[3 * from++ + 1];
+      for (int i = _TRANS_START[block]; i < _TRANS_START[block + 1]; i++) {
+        _Configs one = new _Configs(pr.pool);
+/*p*/        _closure(pr, _TRANS[3 * i + 1], 1, ctx, 0, false, one, new HashSet<>(), true, false, 0, false);
+/*P*/        _closure(pr, _TRANS[3 * i + 1], 1, ctx, 0, false, 0, one, new HashSet<>(), true, false, 0, false);
+        for (_Config c : one.items) {
+          alt1.put(c.state, c.ctx);
+          out.addConfig(c);
+        }
+      }
+    }
+    for (int i = from; i < _TRANS_START[st + 1]; i++) {
 /*p*/      _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, out, new HashSet<>(), true, full, 0, false);
 /*P*/      _closure(pr, _TRANS[3 * i + 1], i - first + 1, ctx, 0, false, 0, out, new HashSet<>(), true, full, 0, false);
     }
     if (full || !pr.loopEntry) {
       return out;
     }
-    HashMap<Integer, Integer> alt1 = new HashMap<>();
     _Configs kept = new _Configs(pr.pool);
     for (_Config c : out.items) {
       if (c.alt == 1) {
-        alt1.put(c.state, c.ctx);
+        if (!shared) {
+          alt1.put(c.state, c.ctx);
+        }
         kept.addConfig(c);
       }
     }

@@ -181,6 +181,48 @@ func PredicateHits(a atn.ATN, nullable Array[bool], semantic bool) Array[bool] {
     leadingTo(a.States.Size(), along.AppendAll(pastRules(a)), ArrayTabulate(a.States.Size(), (s) => s).Filter((s) => called.Get(s)))
 }
 
+// operatorsShare says whether two alternatives of the loop whose entry is dec, a
+// left-recursive rule's, can reach one state before they read a token: two operators
+// that start with the same rule (`e cmp e | e cmp ANY e`). Runtime prediction then
+// goes through them one at a time: ANTLR keeps the configurations of operators of
+// different precedence apart until its precedence filter, which knows one context of
+// a state, the last operator's (applyPrecedenceFilter).
+func operatorsShare(a atn.ATN, nullable Array[bool], dec atn.Decision) bool {
+    val operators = a.State(a.State(dec.State).Out.Head().Target()).Out.Map(_.Target())
+    if (!dec.Precedence || operators.Size() < 2) {
+        return false
+    }
+    // owner is, by state, the operator that reached it, from 1.
+    val owner = m.ArrayFill(a.States.Size(), 0)
+    operators.ZipWithIndex().Exists((oi) => {
+        val work = m.ArrayOf(oi.V1)
+        var met = false
+        for !met && work.NonEmpty() {
+            val s = work.RemoveLast()
+            val by = owner.Get(s)
+            if (by == 0) {
+                owner.Set(s, oi.V2 + 1)
+                a.State(s).Out.ForEach((t) => t match {
+                    case atn.RuleCall(start, rule, follow) => {
+                        work.Append(start)
+                        if (nullable.Get(rule)) {
+                            work.Append(follow)
+                        }
+                    }
+                    case _ => {
+                        if (t.IsEpsilon()) {
+                            work.Append(t.Target())
+                        }
+                    }
+                })
+            } else {
+                met = by != oi.V2 + 1
+            }
+        }
+        met
+    })
+}
+
 // withinRules lists where a path goes on in the rule it is in without reading
 // a token, as edges from state to state.
 func withinRules(a atn.ATN, nullable Array[bool]) Array[Tuple[int, int]] =
