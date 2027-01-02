@@ -4282,6 +4282,34 @@ flowchart LR
   MB now; with the chain input of the performance gate 1,275 and 80 MB, with
   PL/SQL's 698 and 110 MB. The first pass takes a quarter to half of the time it
   took, as the collector has far less to look at, and later ones are no slower.
+- The caches are bounded, as the Java target's are (see [the Java
+  target](#the-java-target)), and for the same reasons a walk keeps its own to its
+  end and lets go of them then. The bound is 2^23 contexts, or a quarter of the
+  largest heap V8 may have (`heap_size_limit`), read once, when the module is
+  loaded, for each parser module on its own. The module has no dependency, so it
+  asks for `node:v8` through `process.getBuiltinModule`, which Node.js has since
+  20.16 and 22.3, and not with an import that bundlers and browsers could not
+  follow. Where the runtime has no such function, in a browser or an older Node.js,
+  the bound is 256 MB, however large the heap may be: the sets of Snowflake, PL/SQL
+  and two other grammars we measured need 28 to 146 MB. Deno gives V8's number, as
+  Node.js does. Bun has the function too, but no V8, and returns ten times what the
+  process has used so far, so it gets the 256 MB. So does a Cloudflare Worker, which
+  returns 0; it may use only 128 MB, so there the bound protects from nothing. There
+  is no option for it; the number is in `_cacheBytes`.
+
+  `Int32Array`s are not on V8's heap, so `--max-old-space-size` does not stop a
+  process whose arrays grow, as it did when the caches were objects: the bound of
+  the caches takes its place. They are most of what the caches take, so it counts
+  them and the objects together. It is at least 16 MB and at most 2 GB, whatever
+  the heap's limit, as an array can only be indexed by its own numbers up to
+  2^31. Where an array cannot grow, as a runtime may allow less, the caches start
+  over as if they were full, and the prediction is made again. Only a walk fails
+  then, with the runtime's `RangeError`, and the parses after it do not.
+
+  What the objects take is estimated, by how V8 grows an array: on 554 Dart files
+  853 MB were counted and 848 MB taken. With a heap limit of 512 MB, so 140 MB
+  for the caches, these files start them over 9 times and take 32 s in every
+  pass, where 23 s and then 1.3 s are enough with room for all.
 - A grammar with code in its parser rules gets ANTLR's parser and context
   classes, and its code runs as in ANTLR (see [code in parser
   rules](#code-in-parser-rules)); one with what that rejects gets a parser

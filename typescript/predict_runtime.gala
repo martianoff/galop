@@ -148,9 +148,51 @@ const _EMPTY_RET = 0x7fffffff;
 // after a step that grew them: clearing a large one at every step takes time.
 const _STEP_TABLE = 256;
 
+// _MAX_INTS is how many numbers an array of the prediction caches may have, well
+// below 2^31, from where an Int32Array could not hold its own indices. The bound of
+// the caches is below it, but a walk may pass that (see _Caches).
+const _MAX_INTS = 1 << 30;
+
+// _noRoom says that an array could not grow since _Predictor._adaptive last looked.
+let _noRoom = false;
+
+// _leaving is error e, which leaves a parse. V8 notes the objects on the stack of an
+// error, and keeps them until something reads that, so an error of a full stack or
+// of no room that a program keeps would keep the parser, and with it caches that
+// were replaced. Here it is read.
+function _leaving(e: unknown): unknown {
+  if (e instanceof RangeError) {
+    try {
+      void e.stack;
+    } catch {
+      // Too little stack is left to write it out.
+      e.stack = "RangeError: " + e.message;
+    }
+  }
+  return e;
+}
+
+// _grown is a new array of n numbers, for one that has to grow. Where the runtime has
+// no room for it, as where its arrays may not be that large, the caches can take no
+// more, and later parses start with new ones: with these, each would fail that needs
+// a new state. The error goes on to _Predictor._adaptive.
+function _grown(n: number): Int32Array {
+  try {
+    if (n > _MAX_INTS) {
+      throw new RangeError("an array of the prediction caches would have " + n + " numbers");
+    }
+    return new Int32Array(n);
+  } catch (e) {
+    _caches = new _Caches();
+    _resets++;
+    _noRoom = true;
+    throw e;
+  }
+}
+
 // _larger is a with room for n numbers at least, and for half as many more.
 function _larger(a: Int32Array, n: number): Int32Array {
-  const b = new Int32Array(Math.max(n, a.length + (a.length >> 1)));
+  const b = _grown(Math.max(n, Math.min(a.length + (a.length >> 1), _MAX_INTS)));
   b.set(a);
   return b;
 }
@@ -239,7 +281,7 @@ class _Pool {
       const start = this.start;
       const data = this.data;
       // to is 1 for a context to keep, and then its new id.
-      const to = new Int32Array(n - first);
+      const to = _grown(n - first);
       for (const c of items) {
         if (c.ctx >= first) {
           to[c.ctx - first] = 1;
@@ -318,7 +360,7 @@ class _Pool {
   // is the table: another one with room where it was half full.
   put(table: Int32Array, id: number, first: number): Int32Array {
     if (2 * (id - first + 1) > table.length) {
-      const larger = new Int32Array(2 * table.length);
+      const larger = _grown(2 * table.length);
       for (let other = first; other < id; other++) {
         larger[this.find(larger, other)] = other;
       }
@@ -384,6 +426,11 @@ class _Pool {
     return this.intern(4);
   }
 
+  // bytes is how much its arrays take.
+  bytes(): number {
+    return 4 * (this.start.length + this.data.length + this.ids.length + this.stepIds.length + 3 * this.merges.length);
+  }
+
   hasEmptyPath(ctx: number): boolean {
     return this.data[this.start[ctx + 1] - 2] === _EMPTY_RET;
   }
@@ -400,9 +447,9 @@ class _Pool {
     const m = this.mergeUncached(a, b);
     if (2 * (this.mergeCount + 1) > this.mergeA.length) {
       const size = 2 * this.mergeA.length;
-      const moreA = new Int32Array(size);
-      const moreB = new Int32Array(size);
-      const more = new Int32Array(size);
+      const moreA = _grown(size);
+      const moreB = _grown(size);
+      const more = _grown(size);
       for (let k = 0; k < this.mergeA.length; k++) {
         if (this.mergeA[k] !== 0 || this.mergeB[k] !== 0) {
           const to = _mergeSlot(moreA, moreB, this.mergeA[k], this.mergeB[k]);
@@ -1181,6 +1228,7 @@ class _DFA {
       caches.used = at + length;
       s = new _DFAState(at, length, 0);
       this.starts.set(pr.prec, s);
+      caches.add(_STATE_BYTES);
     }
     return s;
   }
@@ -1197,7 +1245,11 @@ class _DFA {
       pr.pool.keep(reach.items);
       nxt = this.state(reach.items);
     }
+    const before = s.edges.length;
     s.edges[t + 1] = nxt;
+    if (s.edges.length > before) {
+      this.caches.add(_edgeBytes(s.edges.length) - _edgeBytes(before));
+    }
     return nxt;
   }
 
@@ -1302,8 +1354,20 @@ class _DFA {
     }
     this.states[_freeSlot(this.states, hash)] = st;
     this.size++;
+    caches.add(_STATE_BYTES);
     return st;
   }
+}
+
+// _STATE_BYTES is about the size of a DFA state but for its configurations and
+// edges, with its places in the tables.
+const _STATE_BYTES = 200;
+
+// _edgeBytes is about the size of a state's edges where that array's length is n.
+// V8 makes room for half as many elements more and 16, and keeps long arrays with
+// few elements as hash tables.
+function _edgeBytes(n: number): number {
+  return n === 0 ? 0 : n <= 320 ? 12 * n + 128 : 500;
 }
 
 // _rehash is a table twice as large as table with its states, by hashOf.
@@ -1365,12 +1429,52 @@ const _FULL_MAX_STATES = 1 << 15;
 const _FULL_MAX_CONFIGS = 1 << 21;
 const _FULL_CREDIT = 4096;
 
+// _CACHE_BYTES and _CACHE_CONTEXTS bound the prediction caches (see _Caches), each
+// parser module's on their own: about the bytes they may take, and the contexts
+// they may keep.
+const _CACHE_BYTES = _cacheBytes();
+const _CACHE_CONTEXTS = 1 << 23;
+
+// _cacheBytes is a quarter of the largest heap V8 may have, where the runtime says
+// how large that is without an import, as Node.js does since 20.16 and 22.3, and
+// 256 MB elsewhere. It is 16 MB at least, as with much less the caches would start
+// over at every few states, and 2 GB at most, so that the arrays stay below
+// _MAX_INTS. Bun has no V8 and makes the number up, from what the process has
+// used so far, and Cloudflare's says 0.
+function _cacheBytes(): number {
+  try {
+    const globals = globalThis as unknown as {
+      [name: string]: {
+        versions?: { bun?: string };
+        getBuiltinModule?(id: string): { getHeapStatistics(): { heap_size_limit: number } } | undefined;
+      } | undefined;
+    };
+    const node = globals["process"];
+    const limit = node?.getBuiltinModule?.("node:v8")?.getHeapStatistics().heap_size_limit;
+    if (limit !== undefined && limit > 0 && node?.versions?.bun === undefined) {
+      return Math.max(2 ** 24, Math.min(limit / 4, 2 ** 31));
+    }
+  } catch {
+    // A runtime that has the function, but not this.
+  }
+  return 1 << 28;
+}
+
 // _Caches are the prediction caches: the decisions' SLL DFAs, the full-context
-// automata, and the contexts of their states. Every parse shares _caches. They only
-// save work: what is in them changes no answer. Any step that adds to them can end
-// early with an error the program catches, as where the stack is full, and later
-// parses go on with what is stored. So each stores a thing only when it is
-// complete, and can be made again.
+// automata, and the contexts of their states. _caches are those a parse starts
+// with, shared by every parse. They only save work: what is in them changes no
+// answer.
+//
+// Once they reach a bound, _caches are new, empty ones, and the others are gone
+// when no parse uses them. A prediction goes on with those it started with, so
+// they pass the bound by what it adds. A replay uses the same ones to its end, as
+// it goes through ANTLR's states by which it met first (see _DFA.rep), so one of a
+// large input with a syntax error can pass it by far. In a grammar with code, that
+// is every parse.
+//
+// Any step that adds to them can end early with an error the program catches, as
+// where the stack is full, and later parses go on with what is stored. So each
+// stores a thing only when it is complete, and can be made again.
 class _Caches {
   readonly sllPool = new _Pool(true);
   readonly dfas: _DFA[] = Array.from(_DEC_STATE, () => new _DFA(this));
@@ -1378,6 +1482,15 @@ class _Caches {
   // up to used.
   configs: Int32Array = new Int32Array(1024);
   used = 0;
+  // bytes is about the size of what the caches hold but for the pools and configs.
+  // An empty _DFA takes about 600.
+  bytes = 600 * _DEC_STATE.length;
+  // fullBytes is the part of it that full, fullSeen and fullStates have, and
+  // seenBytes the part that fullSeen has.
+  fullBytes = 0;
+  seenBytes = 0;
+/*P*/  // predBytes is the part that fullPred has.
+/*P*/  predBytes = 0;
 
   // Full-context prediction is a function of the decision, the precedence its
   // rule was called with, the call stack and the tokens it reads, and ANTLR
@@ -1412,6 +1525,52 @@ class _Caches {
   fullConfigs = 0;
   fullCredit = _FULL_CREDIT;
 
+  // add notes that the caches hold n bytes more, and replaces them if they have
+  // reached a bound.
+  add(n: number): void {
+    this.bytes += n;
+    if (_caches === this
+      && (this.bytes + 4 * this.configs.length + this.sllPool.bytes() + this.fullPool.bytes() >= _CACHE_BYTES
+        || this.sllPool.kept + this.fullPool.kept >= _CACHE_CONTEXTS)) {
+      _caches = new _Caches();
+      _resets++;
+    }
+  }
+
+  addFull(n: number): void {
+    this.fullBytes += n;
+    this.add(n);
+  }
+
+  // seen says whether key was predicted before, and notes that it is now.
+  seen(key: string): boolean {
+    if (this.fullSeen.has(key)) {
+      return true;
+    }
+    if (this.fullSeen.size >= _FULL_MAX) {
+      this.fullSeen.clear();
+      this.bytes -= this.seenBytes;
+      this.fullBytes -= this.seenBytes;
+      this.seenBytes = 0;
+    }
+    this.fullSeen.add(key);
+    this.seenBytes += key.length + 60;
+    this.addFull(key.length + 60);
+    return false;
+  }
+/*P*/
+/*P*/  // addPred notes that key's start state collects a predicate.
+/*P*/  addPred(key: string): void {
+/*P*/    if (this.fullPred.size >= _FULL_MAX) {
+/*P*/      this.fullPred.clear();
+/*P*/      this.bytes -= this.predBytes;
+/*P*/      this.predBytes = 0;
+/*P*/    }
+/*P*/    this.fullPred.add(key);
+/*P*/    this.predBytes += key.length + 60;
+/*P*/    this.add(key.length + 60);
+/*P*/  }
+
   // addConfigs packs configurations items into configs past used, and is how many
   // numbers they take. They stay where used then counts them.
   addConfigs(items: readonly _Config[]): number {
@@ -1440,6 +1599,7 @@ class _Caches {
       st = new _FullState(key);
       this.fullStates.set(key, st);
       this.fullConfigs += items.length;
+      this.addFull(key.length + 500);
     }
     return st;
   }
@@ -1461,10 +1621,15 @@ class _Caches {
     this.fullPool = new _Pool(false);
     this.fullConfigs = 0;
     this.fullCredit = _FULL_CREDIT;
+    this.bytes -= this.fullBytes;
+    this.fullBytes = 0;
+    this.seenBytes = 0;
   }
 }
 
-const _caches = new _Caches();
+let _caches = new _Caches();
+// _resets counts how often _caches were replaced, for galop's own tests.
+let _resets = 0;
 
 // _KEEP_MAX bounds what a parse remembers of its full-context predictions (see
 // _Parser.fulls), in characters of their keys, some 16 MB. Each counts
@@ -1500,7 +1665,9 @@ abstract class _Predictor {
   // peek is the furthest token prediction read.
   peek = 0;
   sll = false;
-  readonly caches = _caches;
+  // caches are the prediction caches it uses, for one prediction at least, and in a
+  // replay to its end.
+  caches = _caches;
   // reps are a replay's states by class (see _DFA.rep); null in a first pass.
   reps: Map<number, _DFAState> | null = null;
   // keeps says whether fulls keeps the full-context predictions (see _Parser).
@@ -1523,6 +1690,21 @@ abstract class _Predictor {
   }
 
   abstract _deadEnd(decision: number, at: number): number;
+
+  // _renew goes over to the current prediction caches.
+  _renew(): void {
+    this.caches = _caches;
+  }
+
+  // _release lets the prediction caches go: a parser object keeps its last walk, and
+  // the exceptions of its tree keep the parser. It predicts no more after this.
+  _release(): void {
+    const ended: { caches: _Caches | null; reps: unknown } = this;
+    ended.caches = null;
+    ended.reps = null;
+/*P*/    // A walk that an error ended did not read them.
+/*P*/    this.skipped = null;
+  }
 /*P*/
 /*P*/  // _evalPred evaluates semantic predicate k for prediction, with the input
 /*P*/  // at token at; see _Recovery.
@@ -1577,8 +1759,26 @@ abstract class _Predictor {
   }
 
   // _adaptive is ANTLR's adaptivePredict in LL mode for decision d, whose
-  // rule was called with precedence prec.
+  // rule was called with precedence prec. Where the caches had no room to grow it
+  // predicts again, once, with the new ones, but not in a replay, which fails.
   _adaptive(d: number, prec: number): number {
+    if (this.reps === null && this.caches !== _caches) {
+      this._renew();
+    }
+    try {
+      return this._predict(d, prec);
+    } catch (e) {
+      const noRoom = _noRoom;
+      _noRoom = false;
+      if (!noRoom || !(e instanceof RangeError) || this.reps !== null || this.caches === _caches) {
+        throw e;
+      }
+    }
+    this._renew();
+    return this._predict(d, prec);
+  }
+
+  _predict(d: number, prec: number): number {
     const dfa = this.caches.dfas[d];
     const pool = this.caches.sllPool;
     const reps = this.reps;
@@ -1672,11 +1872,7 @@ abstract class _Predictor {
 /*P*/    }
     let cached = caches.full.get(key);
     if (cached === undefined) {
-      if (!caches.fullSeen.has(key)) {
-        if (caches.fullSeen.size >= _FULL_MAX) {
-          caches.fullSeen.clear();
-        }
-        caches.fullSeen.add(key);
+      if (!caches.seen(key)) {
         return this._predictFullStack(pr);
       }
 /*P*/      // With no evaluator, the start state notes the predicates it collects.
@@ -1684,10 +1880,7 @@ abstract class _Predictor {
       pr.pool.begin();
       const start = _start(pr, this._outerCtx(pr.pool), true).items;
 /*P*/      if (pr.met) {
-/*P*/        if (caches.fullPred.size >= _FULL_MAX) {
-/*P*/          caches.fullPred.clear();
-/*P*/        }
-/*P*/        caches.fullPred.add(key);
+/*P*/        caches.addPred(key);
 /*P*/        return this._predictFullStack(pr);
 /*P*/      }
       const st0 = caches.full.size < _FULL_MAX ? caches.fullState(pr.decision, start) : caches.fullRefuse();
@@ -1720,6 +1913,7 @@ abstract class _Predictor {
           }
         }
         st.edges.set(t, nxt);
+        caches.addFull(90);
       }
       if (i > this.peek) {
         this.peek = i;

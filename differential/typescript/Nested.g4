@@ -14,6 +14,8 @@ prog  : stat EOF {inner.holds = () => true;} ;
 stat  : IF stat ( {inner.holds()}? ELSE stat | ) | X ;
 // The same without a predicate, so its full-context prediction is cached.
 plain : IF plain ( ELSE plain | ) | X ;
+// With an action after an ambiguity no predicate settles.
+acts  : plain EOF {inner.holds = () => true;} ;
 IF    : 'if' ;
 ELSE  : 'else' ;
 X     : 'x' ;
