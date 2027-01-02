@@ -24,7 +24,10 @@ The examples are what galop generates for
 Files: `calc_lexer.py` and, for a combined grammar or a parser grammar with
 `tokenVocab`, `calc_parser.py`, which imports the lexer module. No dependency;
 Python 3.10 or later. Any number of threads may lex and parse with one module
-at once.
+at once. The first import compiles the modules, which takes 1 to 2 seconds for
+a large grammar; where Python cannot keep the result
+(`PYTHONDONTWRITEBYTECODE`, a read-only install), every start pays for it, so
+run `python -m compileall` on them when the program is installed.
 
 ### Lexer (`calc_lexer.py`)
 

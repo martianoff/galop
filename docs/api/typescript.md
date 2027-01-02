@@ -324,6 +324,14 @@ antlr flavor with the `antlr4` npm package 4.13.2 and ANTLR 4.13.1's
 TypeScript target. Those are the versions known to work, not floors that
 older versions were checked against.
 
+A program that starts often, such as a command-line tool, spends most of its
+start-up compiling the generated modules, above all for a large grammar.
+Node.js 22 and later can keep the compiled code on disk: set
+`NODE_COMPILE_CACHE=<directory>`, or call `module.enableCompileCache()` (from
+`node:module`) before importing the parser with `import()`. For a grammar of
+85 KB, importing the native flavor's lexer and parser took 71 ms without the
+cache and 24 ms with it, from the second run on.
+
 ## Not part of the API
 
 Names starting with `_` (`_galopItems` included), the protected `__` methods
