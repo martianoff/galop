@@ -3,7 +3,7 @@
 Changes that affect galop's users, newest first. Each release on GitHub also
 lists every merged pull request.
 
-## Unreleased
+## 1.0.4
 
 - **Fixed:** what a parser makes of an input no longer depends on what the process
   parsed before, in Python, TypeScript, Java and Rust, in both flavors where there
