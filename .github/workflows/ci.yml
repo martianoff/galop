@@ -49,13 +49,15 @@ env:
 # Pull requests can only read caches saved on main. Pushes to main
 # run cold when the cache is stale and fill it for the
 # pull requests after them. A fully cold run (for example right after a GALA
-# version bump, which invalidates the Go build cache) takes about 2 hours on
-# macOS (-p=1) and about 45 minutes on Windows (gala#872); with main's cache a
-# cold macOS build (-p=1) takes about an hour,
+# version bump, which invalidates the Go build cache) takes about
+# 45 minutes on Windows (gala#872),
 # a cold Linux run about 40 minutes, and Windows needs about 8 minutes after
 # its tests to save the Go cache. Pull
 # requests get the same limits as main: a change to the generator recompiles
 # everything, which a short limit would turn into a red timeout.
+# macOS saves no cache, so it always runs cold (about 2 hours, -p=1): its copy
+# took a tenth of the repository's 10 GB, and the quota is better spent on the
+# lanes that pull requests wait for.
 jobs:
   # `bazel test //...`, in shards that run in parallel, each on its own
   # runner with its own disk cache (.github/scripts/shards.sh defines them):
@@ -114,8 +116,8 @@ jobs:
           key: bazel-lockfile-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel') }}
           restore-keys: bazel-lockfile-
 
-      # The generator's part of Bazel's disk cache (the build of //analysis,
-      # //golang and //guess, which every shard starts with), saved once by
+      # The generator's part of Bazel's disk cache (the build of //cmd/galop,
+      # which every shard starts with), saved once by
       # the core shard and restored first by every job that builds with
       # Bazel. Its files are listed so that no shard saves them again: they
       # were about half of the nine shards' caches, and with them the
@@ -168,8 +170,12 @@ jobs:
           # so build those packages (and, in core, their tests) one action at a
           # time first. Every shard needs them: they are the generator.
           bazel build //analysis //golang //guess --jobs=1
+          bazel build //cmd/galop --jobs=2
+          # What the generator's build used is the generator's cache, which the
+          # core shard saves. The other shards drop it from theirs, also when
+          # this run's change made it new: each would save a copy of it.
+          .github/scripts/cache.sh note ~/.cache/bazel-disk "$RUNNER_TEMP/generator-files"
           if [ "${{ matrix.shard }}" = core ]; then
-            # What the generator's build used is the generator's cache.
             .github/scripts/cache.sh collect ~/.cache/bazel-disk ~/.cache/bazel-generator
             touch "$RUNNER_TEMP/generator-collected"
             bazel build //analysis:all //golang:all //guess:all --jobs=1
@@ -249,7 +255,8 @@ jobs:
           git diff --exit-code -- '*.bazel'
 
       # The generator's cache holds the files the restored generator cache
-      # brought, so the shard's cache drops them.
+      # brought and those this run's build of the generator used, so the
+      # shard's cache drops them.
       - name: Drop cache entries this run did not use
         if: always()
         run: .github/scripts/cache.sh trim ~/.cache/bazel-disk "$RUNNER_TEMP/generator-files"
@@ -310,20 +317,23 @@ jobs:
   # differential/perf/java_baseline.json, and of its Rust lexers, judged
   # against differential/perf/rust_baseline.json. It reports in the job summary and keeps
   # its numbers as an artifact; with PERF_ENFORCE "true" a regression fails
-  # the job. A cold cache must never turn a pull request red: the build and
-  # the measurement run under a time budget, and running out of it skips the
-  # gate with a warning instead of failing; on pushes to main a skipped gate
-  # fails the job.
+  # the job. So does a gate that did not finish: the build and the measurement
+  # run under a time budget that leaves room for a cold cache, and a gate that
+  # runs out of it has measured nothing. The gates after one that failed still
+  # run. This job is for pull requests and runs on demand; perf-main, below,
+  # for pushes to main.
   perf:
-    name: performance gate
+    name: performance gate (pull request)
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 105
     env: &perf-env
       PERF_ENFORCE: "true"
-      # Seconds for the build and the measurement of each gate, inside the
-      # job limit.
-      PERF_BUDGET: 1500
+      # Seconds for the build and the measurement of each gate; together they
+      # fit inside the job limit. The Go gate comes first, so its budget holds
+      # the cold build of the generator and everything it generates (up to half
+      # an hour) besides its measurement (9 to 12 minutes).
+      PERF_BUDGET: 3000
       PY_PERF_BUDGET: 900
       TS_PERF_BUDGET: 600
       JAVA_PERF_BUDGET: 600
@@ -416,56 +426,57 @@ jobs:
           echo "common --disk_cache=$HOME/.cache/bazel-disk" >> ~/.bazelrc
           set +e
           # The largest packages compile one at a time, as in the bazel job.
+          # Not their tests: no gate runs them, and only the core shard's cache,
+          # which this job does not restore, has them.
           timeout "$PERF_BUDGET" bash -c '
-            bazel build //analysis:all //golang:all --jobs=1 &&
+            bazel build //analysis //golang //guess --jobs=1 &&
             bazel run //differential/cmd/perfgate --jobs=2 -- -enforce=$PERF_ENFORCE -json="$RUNNER_TEMP/perf.json"'
           status=$?
           if [ "$status" -eq 124 ]; then
-            echo "::warning::Performance gate skipped: the build and measurement ran past ${PERF_BUDGET}s (a cold cache)."
-            echo "Performance gate" >> "$RUNNER_TEMP/skipped"
-            exit 0
+            echo "::error::Performance gate not measured: the build and the measurement ran past ${PERF_BUDGET}s."
+            echo "**Performance gate: not measured** (ran past ${PERF_BUDGET}s)" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
 
       # The same gate over galop's Python parsers, judged against
       # differential/perf/python_baseline.json with the same rules.
       - name: Python performance gate
+        if: ${{ !cancelled() }}
         run: |
           set +e
           timeout "$PY_PERF_BUDGET" bazel run //differential/python:perfgate --jobs=2 -- --enforce=$PERF_ENFORCE --json="$RUNNER_TEMP/perf-python.json"
           status=$?
           if [ "$status" -eq 124 ]; then
-            echo "::warning::Python performance gate skipped: the build and measurement ran past ${PY_PERF_BUDGET}s (a cold cache)."
-            echo "Python performance gate" >> "$RUNNER_TEMP/skipped"
-            exit 0
+            echo "::error::Python performance gate not measured: the build and the measurement ran past ${PY_PERF_BUDGET}s."
+            echo "**Python performance gate: not measured** (ran past ${PY_PERF_BUDGET}s)" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
 
       # The same gate over galop's TypeScript parsers, judged against
       # differential/perf/typescript_baseline.json with the same rules.
       - name: TypeScript performance gate
+        if: ${{ !cancelled() }}
         run: |
           set +e
           timeout "$TS_PERF_BUDGET" bazel run //differential/typescript:perfgate --jobs=2 -- --enforce=$PERF_ENFORCE --json="$RUNNER_TEMP/perf-typescript.json"
           status=$?
           if [ "$status" -eq 124 ]; then
-            echo "::warning::TypeScript performance gate skipped: the build and measurement ran past ${TS_PERF_BUDGET}s (a cold cache)."
-            echo "TypeScript performance gate" >> "$RUNNER_TEMP/skipped"
-            exit 0
+            echo "::error::TypeScript performance gate not measured: the build and the measurement ran past ${TS_PERF_BUDGET}s."
+            echo "**TypeScript performance gate: not measured** (ran past ${TS_PERF_BUDGET}s)" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
 
       # The same gate over galop's Java lexers and parsers, judged against
       # differential/perf/java_baseline.json with the same rules.
       - name: Java performance gate
+        if: ${{ !cancelled() }}
         run: |
           set +e
           timeout "$JAVA_PERF_BUDGET" bazel run //differential/java:perfgate --jobs=2 -- --enforce=$PERF_ENFORCE --json="$RUNNER_TEMP/perf-java.json"
           status=$?
           if [ "$status" -eq 124 ]; then
-            echo "::warning::Java performance gate skipped: the build and measurement ran past ${JAVA_PERF_BUDGET}s (a cold cache)."
-            echo "Java performance gate" >> "$RUNNER_TEMP/skipped"
-            exit 0
+            echo "::error::Java performance gate not measured: the build and the measurement ran past ${JAVA_PERF_BUDGET}s."
+            echo "**Java performance gate: not measured** (ran past ${JAVA_PERF_BUDGET}s)" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
 
@@ -473,29 +484,16 @@ jobs:
       # judged against differential/perf/rust_baseline.json with the same
       # rules.
       - name: Rust performance gate
+        if: ${{ !cancelled() }}
         run: |
           set +e
           timeout "$RUST_PERF_BUDGET" bazel run //differential/rust:perfgate --jobs=2 -- -enforce=$PERF_ENFORCE -json="$RUNNER_TEMP/perf-rust.json"
           status=$?
           if [ "$status" -eq 124 ]; then
-            echo "::warning::Rust performance gate skipped: the build and measurement ran past ${RUST_PERF_BUDGET}s (a cold cache)."
-            echo "Rust performance gate" >> "$RUNNER_TEMP/skipped"
-            exit 0
+            echo "::error::Rust performance gate not measured: the build and the measurement ran past ${RUST_PERF_BUDGET}s."
+            echo "**Rust performance gate: not measured** (ran past ${RUST_PERF_BUDGET}s)" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
-
-      # On main the gates run after the bazel job's shards and start from the
-      # caches those shards saved in the same run, which hold the gates'
-      # binaries, so a gate that runs out of its budget there is not a cold
-      # cache to wait out: the run goes red. Pull requests still pass with
-      # the warning (a change to the generator rebuilds everything).
-      - name: No gate skipped on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          if [ -s "$RUNNER_TEMP/skipped" ]; then
-            echo "::error::skipped on main: $(paste -sd, "$RUNNER_TEMP/skipped")"
-            exit 1
-          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -511,16 +509,15 @@ jobs:
 
   # The same gates on pushes to main, after the bazel job's shards: they
   # restore the caches the shards of this run saved, so a change that
-  # rebuilds the generator does not leave the gates a cold cache (and the
-  # last step, which fails the job when a gate skips, a false failure). It
+  # rebuilds the generator does not leave the gates a cold cache. It
   # runs even when a shard fails, to keep the numbers. Its steps and env are
   # the perf job's (YAML anchors).
   perf-main:
-    name: performance gate
+    name: performance gate (main)
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: bazel
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 105
     env: *perf-env
     steps: *perf-steps
 
@@ -694,7 +691,7 @@ jobs:
       matrix:
         # Pull requests: Linux. Pushes to main: Linux, macOS, Windows. On demand:
         # Linux and Windows, plus macOS when the `macos` input is ticked.
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","asset":"gala-linux-amd64","goflags":"-p=2","timeout":45,"tests":30}]' || (github.event_name == 'push' || inputs.macos) && '[{"os":"ubuntu-latest","asset":"gala-linux-amd64","goflags":"-p=2","timeout":45,"tests":30},{"os":"macos-latest","asset":"gala-darwin-arm64","goflags":"-p=1","timeout":150,"tests":130,"optional":true},{"os":"windows-latest","asset":"gala-windows-amd64.exe","goflags":"-p=2","timeout":75,"tests":50}]' || '[{"os":"ubuntu-latest","asset":"gala-linux-amd64","goflags":"-p=2","timeout":45,"tests":30},{"os":"windows-latest","asset":"gala-windows-amd64.exe","goflags":"-p=2","timeout":75,"tests":50}]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","asset":"gala-linux-amd64","goflags":"-p=2","timeout":55,"tests":40}]' || (github.event_name == 'push' || inputs.macos) && '[{"os":"ubuntu-latest","asset":"gala-linux-amd64","goflags":"-p=2","timeout":55,"tests":40},{"os":"macos-latest","asset":"gala-darwin-arm64","goflags":"-p=1","timeout":150,"tests":130,"optional":true},{"os":"windows-latest","asset":"gala-windows-amd64.exe","goflags":"-p=2","timeout":75,"tests":50}]' || '[{"os":"ubuntu-latest","asset":"gala-linux-amd64","goflags":"-p=2","timeout":55,"tests":40},{"os":"windows-latest","asset":"gala-windows-amd64.exe","goflags":"-p=2","timeout":75,"tests":50}]') }}
     defaults:
       run:
         shell: bash
@@ -730,12 +727,14 @@ jobs:
 
       # Go's build cache, so unchanged packages (the GALA stdlib, and galop
       # packages a change doesn't touch) aren't recompiled. Saved even when the
-      # job fails or times out, so one cold run warms the next.
+      # job fails or times out, so one cold run warms the next. Not on macOS
+      # (see the top of this file).
       - name: Locate Go build cache
         id: gocache
         run: echo "dir=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/restore@v4
+        if: ${{ !matrix.optional }}
         with:
           path: ${{ steps.gocache.outputs.dir }}
           key: gobuild-${{ matrix.os }}-${{ github.run_id }}
@@ -779,7 +778,7 @@ jobs:
 
       - uses: actions/cache/save@v4
         id: save
-        if: always() && github.ref == 'refs/heads/main'
+        if: always() && github.ref == 'refs/heads/main' && !matrix.optional
         with:
           path: ${{ steps.gocache.outputs.dir }}
           key: gobuild-${{ matrix.os }}-${{ github.run_id }}
