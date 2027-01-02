@@ -169,9 +169,10 @@ val predictTemplate = `
 /*P*/  }
 
   // _Pool holds prediction contexts. They are graph-structured stacks, interned
-  // so that equal contexts of a pool have equal ids: rets.get(id) and
-  // pars.get(id) are a context's return states, ascending, and their parents'
-  // ids. Context 0 is EMPTY, whose only pair is (_EMPTY_RET, -1).
+  // so that equal contexts of a pool have equal ids. A context is its return
+  // states, ascending, each with its parent's id: context id's pairs are data
+  // from start[id] to start[id + 1]. Context 0 is EMPTY, whose only pair is
+  // (_EMPTY_RET, -1).
   //
   // Building a state of a DFA makes many more contexts than the state holds in
   // the end: the closure interns one at every rule call, and a merge replaces
@@ -182,46 +183,60 @@ val predictTemplate = `
   // own or ends with begin.
   //
   // A step can end early with an error the program catches (see _DFA). Nothing
-  // holds its temporary contexts then, and the next begin drops them.
+  // holds its temporary contexts then, and the next begin drops them. Only who
+  // holds _LOCK reads or writes a pool that is shared.
   private static final class _Pool {
     // wildcard is rootIsWildcard of ANTLR's merges, in SLL prediction.
     final boolean wildcard;
-    private final ArrayList<int[]> rets = new ArrayList<>();
-    private final ArrayList<int[]> pars = new ArrayList<>();
-    // The contexts below kept stay, and ids finds them. The others are the
-    // step's temporary ones, which stepIds finds.
-    private final HashMap<_Key, Integer> ids = new HashMap<>();
+    int[] start = new int[64];
+    int[] data = new int[256];
+    // The contexts below kept stay, and those from there to n are the step's
+    // temporary ones.
     private int kept = 1;
-    private HashMap<_Key, Integer> stepIds = new HashMap<>();
-    // merged caches the step's merges, by the pair of contexts.
-    private HashMap<Long, Integer> merged = new HashMap<>();
+    private int n = 1;
+    // ids and stepIds find the kept contexts and the temporary ones by their
+    // pairs: hash tables with open addressing, 0 for a free entry (nothing looks
+    // for EMPTY). used says that stepIds may have some.
+    private int[] ids = new int[64];
+    private int[] stepIds = new int[_STEP_TABLE];
+    private boolean used;
+    // merges is the step's merges, a table as well: the pair of contexts at
+    // 2 * i in pairs, and the merge of them. No pair is of EMPTY twice.
+    private long[] pairs = new long[_STEP_TABLE];
+    private int[] merges = new int[_STEP_TABLE];
+    private int mergeCount;
+
+    // _STEP_TABLE is the size the step's tables start with, and go back to after
+    // a step that grew them: clearing a large one at every step takes time.
+    private static final int _STEP_TABLE = 256;
 
     _Pool(boolean wildcard) {
       this.wildcard = wildcard;
-      rets.add(new int[] {_EMPTY_RET});
-      pars.add(new int[] {-1});
-      ids.put(key(rets.get(0), pars.get(0)), 0);
-    }
-
-    private static _Key key(int[] rets, int[] pars) {
-      int[] key = Arrays.copyOf(rets, rets.length + pars.length);
-      System.arraycopy(pars, 0, key, rets.length, pars.length);
-      return new _Key(key);
+      data[0] = _EMPTY_RET;
+      data[1] = -1;
+      start[1] = 2;
     }
 
     // begin starts a step, and drops what the last one left.
     void begin() {
-      if (rets.size() > kept) {
-        rets.subList(kept, rets.size()).clear();
+      n = kept;
+      if (used) {
+        if (stepIds.length > _STEP_TABLE) {
+          stepIds = new int[_STEP_TABLE];
+        } else {
+          Arrays.fill(stepIds, 0);
+        }
+        used = false;
       }
-      if (pars.size() > kept) {
-        pars.subList(kept, pars.size()).clear();
-      }
-      if (!stepIds.isEmpty()) {
-        stepIds = new HashMap<>();
-      }
-      if (!merged.isEmpty()) {
-        merged = new HashMap<>();
+      if (mergeCount > 0) {
+        if (pairs.length > _STEP_TABLE) {
+          // The smaller array first, so that an error leaves indexes in range.
+          pairs = new long[_STEP_TABLE];
+          merges = new int[_STEP_TABLE];
+        } else {
+          Arrays.fill(pairs, 0);
+        }
+        mergeCount = 0;
       }
     }
 
@@ -231,7 +246,6 @@ val predictTemplate = `
     // once kept counts it: wherever an error ends this, the pool is right.
     void keep(List<_Config> items) {
       int first = kept;
-      int n = pars.size();
       if (n > first) {
         // to is 1 for a context to keep, and then its new id.
         int[] to = new int[n - first];
@@ -242,9 +256,9 @@ val predictTemplate = `
         }
         for (int id = n - 1; id >= first; id--) {
           if (to[id - first] != 0) {
-            for (int p : pars.get(id)) {
-              if (p >= first) {
-                to[p - first] = 1;
+            for (int i = start[id] + 1; i < start[id + 1]; i += 2) {
+              if (data[i] >= first) {
+                to[data[i] - first] = 1;
               }
             }
           }
@@ -253,18 +267,19 @@ val predictTemplate = `
           if (to[id - first] == 0) {
             continue;
           }
-          int[] r = rets.get(id);
-          int[] p = pars.get(id).clone();
-          for (int i = 0; i < p.length; i++) {
-            if (p[i] >= first) {
-              p[i] = to[p[i] - first];
-            }
-          }
+          // It moves down over contexts that are not kept, or stays.
           int next = kept;
-          rets.set(next, r);
-          pars.set(next, p);
+          int from = start[id];
+          int length = start[id + 1] - from;
+          int at = start[next];
+          for (int i = 0; i < length; i += 2) {
+            int parent = data[from + i + 1];
+            data[at + i] = data[from + i];
+            data[at + i + 1] = parent >= first ? to[parent - first] : parent;
+          }
+          start[next + 1] = at + length;
           kept = next + 1;
-          ids.put(key(r, p), next);
+          ids = put(ids, next);
           to[id - first] = next;
         }
         for (_Config c : items) {
@@ -276,23 +291,91 @@ val predictTemplate = `
       begin();
     }
 
-    private int intern(int[] rets, int[] pars) {
-      _Key k = key(rets, pars);
+    // count is how many contexts are kept, EMPTY included.
+    int count() {
+      return kept;
+    }
+
+    private int hash(int id) {
+      int h = 0;
+      for (int i = start[id]; i < start[id + 1]; i++) {
+        h = (h ^ data[i]) * 0x9E3779B1;
+        h ^= h >>> 15;
+      }
+      return h;
+    }
+
+    // find is where table, ids or stepIds, has a context with context id's
+    // pairs, or has none free for it.
+    private int find(int[] table, int id) {
+      int from = start[id];
+      int length = start[id + 1] - from;
+      int i = hash(id) & (table.length - 1);
+      for (int other = table[i]; other != 0; other = table[i]) {
+        int at = start[other];
+        if (start[other + 1] - at == length) {
+          int k = 0;
+          while (k < length && data[at + k] == data[from + k]) {
+            k++;
+          }
+          if (k == length) {
+            return i;
+          }
+        }
+        i = (i + 1) & (table.length - 1);
+      }
+      return i;
+    }
+
+    // put adds context id, which is new, to table, and is the table: another one
+    // with room, where id's place in it says that it was half full.
+    private int[] put(int[] table, int id) {
+      int first = table == stepIds ? kept : 1;
+      if (2 * (id - first + 1) > table.length) {
+        int[] larger = new int[2 * table.length];
+        for (int other = first; other < id; other++) {
+          larger[find(larger, other)] = other;
+        }
+        table = larger;
+      }
+      table[find(table, id)] = id;
+      return table;
+    }
+
+    // room makes room for length more numbers of a new context n, and is where
+    // they go.
+    private int room(int length) {
+      if (n + 2 > start.length) {
+        start = Arrays.copyOf(start, start.length + (start.length >> 1));
+      }
+      int at = start[n];
+      if (at + length > data.length) {
+        data = Arrays.copyOf(data, Math.max(at + length, data.length + (data.length >> 1)));
+      }
+      return at;
+    }
+
+    // intern is the id of the context whose length numbers are in data past the
+    // last context's.
+    private int intern(int length) {
+      int id = n;
+      int at = start[id];
+      start[id + 1] = at + length;
       // A context with a temporary parent is temporary too.
       boolean old = true;
-      for (int p : pars) {
-        old &= p < kept;
+      for (int i = at + 1; i < at + length; i += 2) {
+        old &= data[i] < kept;
       }
-      Integer id = old ? ids.get(k) : null;
-      if (id == null) {
-        id = stepIds.get(k);
+      int found = old ? ids[find(ids, id)] : 0;
+      if (found == 0) {
+        found = stepIds[find(stepIds, id)];
       }
-      if (id == null) {
-        id = this.pars.size();
-        this.rets.add(rets);
-        this.pars.add(pars);
-        stepIds.put(k, id);
+      if (found != 0) {
+        return found;
       }
+      used = true;
+      stepIds = put(stepIds, id);
+      n = id + 1;
       return id;
     }
 
@@ -300,12 +383,23 @@ val predictTemplate = `
       if (parent == -1 && ret == _EMPTY_RET) {
         return 0;
       }
-      return intern(new int[] {ret}, new int[] {parent});
+      int at = room(2);
+      data[at] = ret;
+      data[at + 1] = parent;
+      return intern(2);
+    }
+
+    private int pair(int ret1, int parent1, int ret2, int parent2) {
+      int at = room(4);
+      data[at] = ret1;
+      data[at + 1] = parent1;
+      data[at + 2] = ret2;
+      data[at + 3] = parent2;
+      return intern(4);
     }
 
     boolean hasEmptyPath(int ctx) {
-      int[] rets = this.rets.get(ctx);
-      return rets[rets.length - 1] == _EMPTY_RET;
+      return data[start[ctx + 1] - 2] == _EMPTY_RET;
     }
 
     // merge is ANTLR's PredictionContext.merge.
@@ -313,49 +407,63 @@ val predictTemplate = `
       if (a == b) {
         return a;
       }
-      // Long.hashCode is the xor of a key's halves, a small number many pairs of
-      // contexts made one after the other share, so the pair is spread over the
-      // key, by an odd factor, which keeps the keys of two pairs distinct.
-      long key = (((long) a << 32) | (b & 0xffffffffL)) * 0x9E3779B97F4A7C15L;
-      Integer m = merged.get(key);
-      if (m == null) {
-        m = mergeUncached(a, b);
-        merged.put(key, m);
+      long pair = ((long) a << 32) | b;
+      int i = slot(pairs, pair);
+      if (pairs[i] == pair) {
+        return merges[i];
       }
+      int m = mergeUncached(a, b);
+      if (2 * (mergeCount + 1) > pairs.length) {
+        long[] morePairs = new long[2 * pairs.length];
+        int[] moreMerges = new int[2 * pairs.length];
+        for (int k = 0; k < pairs.length; k++) {
+          if (pairs[k] != 0) {
+            int to = slot(morePairs, pairs[k]);
+            morePairs[to] = pairs[k];
+            moreMerges[to] = merges[k];
+          }
+        }
+        merges = moreMerges;
+        pairs = morePairs;
+      }
+      // mergeUncached merged others, so the place can be another.
+      i = slot(pairs, pair);
+      mergeCount++;
+      merges[i] = m;
+      pairs[i] = pair;
       return m;
     }
 
+    // slot is where table has pair, or has none free for it.
+    private static int slot(long[] table, long pair) {
+      long h = pair * 0x9E3779B97F4A7C15L;
+      int i = (int) (h >>> 32) & (table.length - 1);
+      while (table[i] != 0 && table[i] != pair) {
+        i = (i + 1) & (table.length - 1);
+      }
+      return i;
+    }
+
     private int mergeUncached(int a, int b) {
-      if (rets.get(a).length == 1 && rets.get(b).length == 1) {
+      if (start[a + 1] - start[a] == 2 && start[b + 1] - start[b] == 2) {
         return mergeSingletons(a, b);
       }
-      if (wildcard) {
-        if (a == 0) {
-          return a;
-        }
-        if (b == 0) {
-          return b;
-        }
+      if (wildcard && (a == 0 || b == 0)) {
+        return 0;
       }
       return mergeArrays(a, b);
     }
 
     private int mergeSingletons(int a, int b) {
-      int ra = rets.get(a)[0];
-      int pa = pars.get(a)[0];
-      int rb = rets.get(b)[0];
-      int pb = pars.get(b)[0];
-      if (wildcard) {
-        if (a == 0 || b == 0) {
+      int ra = data[start[a]];
+      int pa = data[start[a] + 1];
+      int rb = data[start[b]];
+      int pb = data[start[b] + 1];
+      if (a == 0 || b == 0) {
+        if (wildcard) {
           return 0;
         }
-      } else {
-        if (a == 0) {
-          return intern(new int[] {rb, _EMPTY_RET}, new int[] {pb, -1});
-        }
-        if (b == 0) {
-          return intern(new int[] {ra, _EMPTY_RET}, new int[] {pa, -1});
-        }
+        return a == 0 ? pair(rb, pb, _EMPTY_RET, -1) : pair(ra, pa, _EMPTY_RET, -1);
       }
       if (ra == rb) {
         int parent = merge(pa, pb);
@@ -367,54 +475,42 @@ val predictTemplate = `
         }
         return singleton(parent, ra);
       }
-      if (ra > rb) {
-        int r = ra;
-        ra = rb;
-        rb = r;
-        int p = pa;
-        pa = pb;
-        pb = p;
-      }
-      return intern(new int[] {ra, rb}, new int[] {pa, pb});
+      return ra < rb ? pair(ra, pa, rb, pb) : pair(rb, pb, ra, pa);
     }
 
     private int mergeArrays(int a, int b) {
-      int[] ra = rets.get(a);
-      int[] pa = pars.get(a);
-      int[] rb = rets.get(b);
-      int[] pb = pars.get(b);
-      int i = 0;
-      int j = 0;
-      _Ints outRets = new _Ints(ra.length + rb.length);
-      _Ints outPars = new _Ints(ra.length + rb.length);
-      while (i < ra.length && j < rb.length) {
-        if (ra[i] == rb[j]) {
-          outRets.add(ra[i]);
-          outPars.add(pa[i] == pb[j] ? pa[i] : merge(pa[i], pb[j]));
-          i++;
-          j++;
-        } else if (ra[i] < rb[j]) {
-          outRets.add(ra[i]);
-          outPars.add(pa[i]);
-          i++;
+      int i = start[a];
+      int j = start[b];
+      int endA = start[a + 1];
+      int endB = start[b + 1];
+      // Merging parents adds contexts, so this one's pairs wait in out.
+      int[] out = new int[endA - i + endB - j];
+      int length = 0;
+      while (i < endA || j < endB) {
+        if (j == endB || (i < endA && data[i] < data[j])) {
+          out[length] = data[i];
+          out[length + 1] = data[i + 1];
+          i += 2;
+        } else if (i == endA || data[j] < data[i]) {
+          out[length] = data[j];
+          out[length + 1] = data[j + 1];
+          j += 2;
         } else {
-          outRets.add(rb[j]);
-          outPars.add(pb[j]);
-          j++;
+          int pa = data[i + 1];
+          int pb = data[j + 1];
+          out[length] = data[i];
+          out[length + 1] = pa == pb ? pa : merge(pa, pb);
+          i += 2;
+          j += 2;
         }
+        length += 2;
       }
-      for (; i < ra.length; i++) {
-        outRets.add(ra[i]);
-        outPars.add(pa[i]);
+      if (length == 2) {
+        return singleton(out[1], out[0]);
       }
-      for (; j < rb.length; j++) {
-        outRets.add(rb[j]);
-        outPars.add(pb[j]);
-      }
-      if (outRets.n == 1) {
-        return singleton(outPars.a[0], outRets.a[0]);
-      }
-      return intern(outRets.toArray(), outPars.toArray());
+      int at = room(length);
+      System.arraycopy(out, 0, data, at, length);
+      return intern(length);
     }
   }
 
@@ -518,10 +614,12 @@ val predictTemplate = `
       HashSet<_Key> busy, boolean collect, boolean full, int depth, boolean eof) {
     if (_S_STOP[st] != 0) {
       if (ctx != 0) {
-        int[] rets = pr.pool.rets.get(ctx);
-        int[] pars = pr.pool.pars.get(ctx);
-        for (int i = 0; i < rets.length; i++) {
-          if (rets[i] == _EMPTY_RET) {
+        // The closure adds contexts, which can replace data, but not ctx's pairs.
+        int end = pr.pool.start[ctx + 1];
+        for (int i = pr.pool.start[ctx]; i < end; i += 2) {
+          int ret = pr.pool.data[i];
+          int parent = pr.pool.data[i + 1];
+          if (ret == _EMPTY_RET) {
             if (full) {
 /*p*/              out.add(st, alt, 0, outer, sup);
 /*P*/              out.add(st, alt, 0, outer, sup, sem);
@@ -531,8 +629,8 @@ val predictTemplate = `
             }
             continue;
           }
-/*p*/          _closure(pr, rets[i], alt, pars[i], outer, sup, out, busy, collect, full, depth - 1, eof);
-/*P*/          _closure(pr, rets[i], alt, pars[i], outer, sup, sem, out, busy, collect, full, depth - 1, eof);
+/*p*/          _closure(pr, ret, alt, parent, outer, sup, out, busy, collect, full, depth - 1, eof);
+/*P*/          _closure(pr, ret, alt, parent, outer, sup, sem, out, busy, collect, full, depth - 1, eof);
         }
         return;
       }
@@ -687,8 +785,8 @@ val predictTemplate = `
     if (ctx == 0 || pool.hasEmptyPath(ctx)) {
       return false;
     }
-    for (int ret : pool.rets.get(ctx)) {
-      if (_LOOP_RETURN[ret] != st) {
+    for (int i = pool.start[ctx]; i < pool.start[ctx + 1]; i += 2) {
+      if (_LOOP_RETURN[pool.data[i]] != st) {
         return false;
       }
     }
@@ -727,16 +825,16 @@ val predictTemplate = `
     return kept;
   }
 
-  // _reach is ANTLR's computeReachSet: the configurations items lead to after
-  // token t, or null.
-  private static _Configs _reach(_Prediction pr, List<_Config> items, int t, boolean full) {
+  // _reach is ANTLR's computeReachSet: the configurations those packed in items
+  // (see _pack) lead to after token t, or null.
+  private static _Configs _reach(_Prediction pr, int[] items, int t, boolean full) {
     _Configs intermediate = new _Configs(pr.pool);
     ArrayList<_Config> skipped = new ArrayList<>();
-    for (_Config c : items) {
-      int st = c.state;
+    for (int at = 0; at < items.length; at += _WIDTH) {
+      int st = items[at];
       if (_S_STOP[st] != 0) {
         if (full || t == EOF) {
-          skipped.add(c);
+          skipped.add(_unpack(items, at));
         }
         continue;
       }
@@ -744,8 +842,9 @@ val predictTemplate = `
       for (int i = _TRANS_START[st]; i < end; i++) {
         int kind = _TRANS[3 * i];
         if ((kind == 2 && _TRANS[3 * i + 2] == t) || (kind == 3 && _TSETS[_TRANS[3 * i + 2]].has(t))) {
-/*p*/          intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup);
-/*P*/          intermediate.add(_TRANS[3 * i + 1], c.alt, c.ctx, c.outer, c.sup, c.sem);
+          int x = items[at + 3];
+/*p*/          intermediate.add(_TRANS[3 * i + 1], items[at + 1], items[at + 2], x >> 1, (x & 1) != 0);
+/*P*/          intermediate.add(_TRANS[3 * i + 1], items[at + 1], items[at + 2], x >> 1, (x & 1) != 0, items[at + 4]);
         }
       }
     }
@@ -866,13 +965,14 @@ val predictTemplate = `
 
   // _finishedEntryRule is getAltThatFinishedDecisionEntryRule: ANTLR's
   // fallback where no alternative is viable, the lowest one that left the
-  // decision's rule. pool holds their contexts.
-  private static int _finishedEntryRule(_Pool pool, List<_Config> items) {
+  // decision's rule. The configurations are packed in items (see _pack), and
+  // pool holds their contexts.
+  private static int _finishedEntryRule(_Pool pool, int[] items) {
     int alt = 0;
-    for (_Config c : items) {
-      if (c.outer > 0 || (_S_STOP[c.state] != 0 && pool.hasEmptyPath(c.ctx))) {
-        if (alt == 0 || c.alt < alt) {
-          alt = c.alt;
+    for (int at = 0; at < items.length; at += _WIDTH) {
+      if (items[at + 3] > 1 || (_S_STOP[items[at]] != 0 && pool.hasEmptyPath(items[at + 2]))) {
+        if (alt == 0 || items[at + 1] < alt) {
+          alt = items[at + 1];
         }
       }
     }
@@ -966,27 +1066,101 @@ val predictTemplate = `
     return sorted;
   }
 
-  // _configsKey is the key of a set of configurations in an SLL DFA: theirs,
-/*p*/  // sorted, each with whether it left the decision's rule (_LEFT).
-/*P*/  // each with whether it left the decision's rule (_LEFT). They are not
-/*P*/  // sorted: a state's predicates are evaluated in the order of its
-/*P*/  // configurations (see _predAlts), and ANTLR's states differ by it too.
-  private static _Key _configsKey(List<_Config> items) {
-/*p*/    int[] key = new int[4 * items.size()];
-/*P*/    int[] key = new int[5 * items.size()];
+  // _pack is configurations items as a DFA state keeps them: _WIDTH numbers each,
+  // state, alternative, context, and twice outer plus one where sup is set
+/*P*/  // and the semantic context
+  // (see _unpack).
+  private static int[] _pack(List<_Config> items) {
+    int[] a = new int[_WIDTH * items.size()];
     int at = 0;
-/*p*/    for (_Config c : _sorted(items)) {
-/*P*/    for (_Config c : items) {
-      key[at++] = c.state;
-      key[at++] = c.alt;
-      key[at++] = c.ctx;
-      key[at++] = (c.sup ? 1 : 0) | (c.outer > 0 ? _LEFT : 0);
-/*P*/      key[at++] = c.sem;
+    for (_Config c : items) {
+      a[at] = c.state;
+      a[at + 1] = c.alt;
+      a[at + 2] = c.ctx;
+      a[at + 3] = 2 * c.outer + (c.sup ? 1 : 0);
+/*P*/      a[at + 4] = c.sem;
+      at += _WIDTH;
     }
-    return new _Key(key);
+    return a;
+  }
+
+/*p*/  private static final int _WIDTH = 4;
+/*P*/  private static final int _WIDTH = 5;
+
+  // _unpack is the configurations packed in a.
+  private static List<_Config> _unpack(int[] a) {
+    ArrayList<_Config> items = new ArrayList<>(a.length / _WIDTH);
+    for (int at = 0; at < a.length; at += _WIDTH) {
+      items.add(_unpack(a, at));
+    }
+    return items;
+  }
+
+  // _unpack is the configuration packed in a from at.
+  private static _Config _unpack(int[] a, int at) {
+/*p*/    return new _Config(a[at], a[at + 1], a[at + 2], a[at + 3] >> 1, (a[at + 3] & 1) != 0);
+/*P*/    return new _Config(a[at], a[at + 1], a[at + 2], a[at + 3] >> 1, (a[at + 3] & 1) != 0, a[at + 4]);
+  }
+
+  // _flags is what states are told apart by of the number x that has a
+  // configuration's outer and sup: sup, and whether it left the decision's rule
+  // (_LEFT), not how far.
+  private static int _flags(int x) {
+    return (x & 1) | (x > 1 ? _LEFT : 0);
   }
 
   private static final int _LEFT = 2;
+
+  // _hash is a hash code of the configurations packed in a, in any order.
+  private static int _hash(int[] a) {
+    int sum = 0;
+    for (int i = 0; i < a.length; i += _WIDTH) {
+      int h = (a[i] * 31 + a[i + 1]) * 0x9E3779B1;
+      h = ((h ^ (h >>> 15)) + a[i + 2]) * 0x85EBCA6B;
+      h = ((h ^ (h >>> 13)) + _flags(a[i + 3])) * 0xC2B2AE35;
+/*P*/      h = ((h ^ (h >>> 16)) + a[i + 4]) * 0x9E3779B1;
+      sum += h ^ (h >>> 16);
+    }
+    return sum;
+  }
+
+  // _same says whether the configurations packed in a and b make one state of an
+/*p*/  // SLL DFA: the same ones, each with the same _flags, in any order.
+/*P*/  // SLL DFA: the same ones, each with the same _flags, in the same order, as a
+/*P*/  // state's predicates are evaluated in the order of its configurations (see
+/*P*/  // _predAlts), and ANTLR's states differ by it too.
+  private static boolean _same(int[] a, int[] b) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (int i = 0; i < a.length; i += _WIDTH) {
+      if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]
+/*p*/          || _flags(a[i + 3]) != _flags(b[i + 3])) {
+/*P*/          || _flags(a[i + 3]) != _flags(b[i + 3]) || a[i + 4] != b[i + 4]) {
+/*p*/        // They are often in the same order, and mostly differ where not.
+/*p*/        return _configsKey(a).equals(_configsKey(b));
+/*P*/        return false;
+      }
+    }
+    return true;
+  }
+
+  // _configsKey is the key of the configurations packed in a: the same for all
+  // that are _same.
+  private static _Key _configsKey(int[] a) {
+    int[] key = new int[a.length];
+    int at = 0;
+/*p*/    for (_Config c : _sorted(_unpack(a))) {
+/*P*/    for (_Config c : _unpack(a)) {
+      key[at] = c.state;
+      key[at + 1] = c.alt;
+      key[at + 2] = c.ctx;
+      key[at + 3] = (c.sup ? 1 : 0) | (c.outer > 0 ? _LEFT : 0);
+/*P*/      key[at + 4] = c.sem;
+      at += _WIDTH;
+    }
+    return new _Key(key);
+  }
 
   // _fullKey is the key of a state of decision d's full-context automata: d,
   // then the state, alternative and context of each of its configurations,
@@ -1018,7 +1192,9 @@ val predictTemplate = `
 /*P*/  // is final, so a parse reads it without _LOCK; an edge is set once, under
 /*P*/  // _LOCK.
   private static final class _DFAState {
-    final ArrayList<_Config> items;
+    // items is its configurations (see _pack), and hash their _hash.
+    final int[] items;
+    final int hash;
     final _DFAState[] edges = new _DFAState[_NUM_EDGES];
     final int alt;
     final boolean full;
@@ -1026,18 +1202,14 @@ val predictTemplate = `
 /*P*/    final _PredAlt[] preds;
     // id numbers the states, from 1, and cls is the id of the first state met
     // that ANTLR takes for the same one, 0 until it is asked for (see
-    // _DFA.classify). key is the state's configurations (see _configsKey), null
-    // in a start state until it is asked for. cls and key are set under _LOCK,
-    // and key is read under it; cls may be read without, as an int is either
-    // not set yet or right.
+    // _DFA.classify). It is set under _LOCK, but may be read without, as an int
+    // is either not set yet or right.
     final int id = ++_stateCount;
     int cls;
-    _Key key;
 
-    _DFAState(ArrayList<_Config> items, _Key key, boolean answers) {
-      items.trimToSize();
-      this.items = items;
-      this.key = key;
+    _DFAState(List<_Config> items, int[] packed, int hash, boolean answers) {
+      this.items = packed;
+      this.hash = hash;
       int unique = answers && !items.isEmpty() ? _uniqueAlt(items) : 0;
       boolean conflict = answers && unique == 0 && !items.isEmpty() && _sllConflict(items);
       int min = 0;
@@ -1058,7 +1230,7 @@ val predictTemplate = `
   // _stateCount counts the DFA states made, under _LOCK.
   private static int _stateCount;
 
-  private static final _DFAState _ERROR = new _DFAState(new ArrayList<>(), null, false);
+  private static final _DFAState _ERROR = new _DFAState(new ArrayList<>(), new int[0], 0, false);
 
   // _DFA is a decision's SLL DFA, cached across parses: its start states (one
   // per precedence for a left-recursive rule's decision) and its states by
@@ -1077,7 +1249,10 @@ val predictTemplate = `
   // stores a thing only when it is complete, and can be called again.
   private static final class _DFA {
     final ConcurrentHashMap<Integer, _DFAState> starts = new ConcurrentHashMap<>();
-    final HashMap<_Key, _DFAState> states = new HashMap<>();
+    // states is a hash table with open addressing, null for a free entry, and
+    // size says how many it has.
+    _DFAState[] states = new _DFAState[8];
+    int size;
     // classes are a state of each of ANTLR's states, by what ANTLR compares;
     // twins says that one has states with another key.
     final HashMap<_Key, _DFAState> classes = new HashMap<>();
@@ -1093,9 +1268,10 @@ val predictTemplate = `
       _DFAState s = starts.get(pr.prec);
       if (s == null) {
         pr.pool.begin();
-        ArrayList<_Config> items = _start(pr, 0, false).items;
+        List<_Config> items = _start(pr, 0, false).items;
         pr.pool.keep(items);
-        s = new _DFAState(items, null, false);
+        int[] packed = _pack(items);
+        s = new _DFAState(items, packed, _hash(packed), false);
         starts.put(pr.prec, s);
       }
       return s;
@@ -1125,43 +1301,63 @@ val predictTemplate = `
     // classify is cls of state st, which it sets. ANTLR takes two sets for
     // one state where they have the same configurations and both, or neither,
     // have one that left the decision's rule; where prediction ends follows
-    // from the configurations, but a start state never ends one. That is st's
-    // key without _LEFT. Most states are never asked for this.
+    // from the configurations, but a start state never ends one. That is
+    // _configsKey without _LEFT. Most states are never asked for this.
     int classify(_DFAState st) {
       if (st.cls != 0) {
         return st.cls;
       }
-      if (st.key == null) {
-        st.key = _configsKey(st.items);
-      }
-      int[] key = st.key.a;
-      int[] k = Arrays.copyOf(key, key.length + 2);
+      int[] k = Arrays.copyOf(_configsKey(st.items).a, st.items.length + 2);
       int left = 0;
-/*p*/      for (int i = 3; i < key.length; i += 4) {
-/*P*/      for (int i = 3; i < key.length; i += 5) {
+      for (int i = 3; i < st.items.length; i += _WIDTH) {
         left |= k[i] & _LEFT;
         k[i] &= ~_LEFT;
       }
-      k[key.length] = st.alt;
-      k[key.length + 1] = left | (st.full ? 1 : 0);
+      k[st.items.length] = st.alt;
+      k[st.items.length + 1] = left | (st.full ? 1 : 0);
       _DFAState same = classes.putIfAbsent(new _Key(k), st);
       if (same == null) {
         same = st;
       }
       // twins comes first: a state with its cls is not looked at again.
-      twins |= !same.key.equals(st.key);
+      twins |= !_same(same.items, st.items);
       st.cls = same.id;
       return st.cls;
     }
 
-    _DFAState state(ArrayList<_Config> items) {
-      _Key k = _configsKey(items);
-      _DFAState st = states.get(k);
-      if (st == null) {
-        st = new _DFAState(items, k, true);
-        states.put(k, st);
+    // state is the state with configurations items, added if there is none.
+    _DFAState state(List<_Config> items) {
+      int[] packed = _pack(items);
+      int hash = _hash(packed);
+      int i = hash & (states.length - 1);
+      for (; states[i] != null; i = (i + 1) & (states.length - 1)) {
+        if (states[i].hash == hash && _same(states[i].items, packed)) {
+          return states[i];
+        }
       }
+      _DFAState st = new _DFAState(items, packed, hash, true);
+      if (2 * (size + 1) > states.length) {
+        _DFAState[] larger = new _DFAState[2 * states.length];
+        for (_DFAState other : states) {
+          if (other != null) {
+            larger[free(larger, other.hash)] = other;
+          }
+        }
+        states = larger;
+        i = free(states, hash);
+      }
+      states[i] = st;
+      size++;
       return st;
+    }
+
+    // free is the first free place in table for a state with hash.
+    private static int free(_DFAState[] table, int hash) {
+      int i = hash & (table.length - 1);
+      while (table[i] != null) {
+        i = (i + 1) & (table.length - 1);
+      }
+      return i;
     }
   }
 
@@ -1180,8 +1376,7 @@ val predictTemplate = `
   // _FullState), or the answer (an Integer: an alternative; 0 where
   // prediction fails with no alternative to fall back on). A state is kept
   // for as long as the cache is, and its configurations are read only to
-  // compute an edge, so they are 12 bytes each in the key rather than
-  // _Config objects with an index.
+  // compute an edge, so they are 12 bytes each in the key.
   private static final class _FullState {
     final _Key key;
     final HashMap<Integer, Object> edges = new HashMap<>();
@@ -1190,13 +1385,14 @@ val predictTemplate = `
       this.key = key;
     }
 
-    // items is the state's configurations.
-    List<_Config> items() {
-      ArrayList<_Config> out = new ArrayList<>(key.a.length / 3);
+    // items is the state's configurations, packed (see _pack).
+    int[] items() {
       int[] a = key.a;
-      for (int i = 1; i < a.length; i += 3) {
-/*p*/        out.add(new _Config(a[i], a[i + 1], a[i + 2], 0, false));
-/*P*/        out.add(new _Config(a[i], a[i + 1], a[i + 2], 0, false, 0));
+      int[] out = new int[a.length / 3 * _WIDTH];
+      for (int i = 1, at = 0; i < a.length; i += 3, at += _WIDTH) {
+        out[at] = a[i];
+        out[at + 1] = a[i + 1];
+        out[at + 2] = a[i + 2];
       }
       return out;
     }
@@ -1408,8 +1604,8 @@ val predictTemplate = `
 /*P*/          invalid.add(c);
 /*P*/        }
 /*P*/      }
-/*P*/      int alt = _finishedEntryRule(pool, valid);
-/*P*/      return alt != 0 || invalid.isEmpty() ? alt : _finishedEntryRule(pool, invalid);
+/*P*/      int alt = _finishedEntryRule(pool, _pack(valid));
+/*P*/      return alt != 0 || invalid.isEmpty() ? alt : _finishedEntryRule(pool, _pack(invalid));
 /*P*/    }
 
     int _outerCtx(_Pool pool) {
@@ -1514,7 +1710,7 @@ val predictTemplate = `
       synchronized (_LOCK) {
 /*p*/        alt = _finishedEntryRule(_SLL_POOL, s.items);
 /*P*/        // It evaluates the configurations' predicates.
-/*P*/        alt = _finished(_SLL_POOL, s.items);
+/*P*/        alt = _finished(_SLL_POOL, _unpack(s.items));
       }
       return alt != 0 ? alt : _deadEnd(d, i);
     }
@@ -1569,7 +1765,7 @@ val predictTemplate = `
 /*P*/        }
         cached = _FULL.size() < _FULL_MAX ? _fullState(pr.decision, start) : _fullRefuse();
         if (cached == null) {
-          return _predictFullRest(pr, start, pos);
+          return _predictFullRest(pr, _pack(start), pos);
         }
         _FULL.put(key, cached);
       }
@@ -1583,7 +1779,7 @@ val predictTemplate = `
         int t = types[i];
         Object nxt = st.edges.get(t);
         if (nxt == null) {
-          List<_Config> items = st.items();
+          int[] items = st.items();
           pr.pool.begin();
           _Configs reach = _reach(pr, items, t, true);
           if (reach == null) {
@@ -1628,12 +1824,12 @@ val predictTemplate = `
       // Its contexts go with the prediction. A predicate it evaluates can parse
       // with this parser's class itself, which may begin steps of the others.
       pr.pool = new _Pool(false);
-      return _predictFullFrom(pr, _start(pr, _outerCtx(pr.pool), true).items, pos);
+      return _predictFullFrom(pr, _pack(_start(pr, _outerCtx(pr.pool), true).items), pos);
     }
 
     // _predictFullRest is the rest of a prediction the cache refuses a state,
     // from configurations items at token i, in the step that made them.
-    private int _predictFullRest(_Prediction pr, List<_Config> items, int i) {
+    private int _predictFullRest(_Prediction pr, int[] items, int i) {
       int alt = _predictFullFrom(pr, items, i);
       pr.pool.begin();
       return alt;
@@ -1641,7 +1837,7 @@ val predictTemplate = `
 
     // _predictFullFrom is execATNWithFullContext, uncached, from
     // configurations prev at token i. It keeps none of the contexts it makes.
-    private int _predictFullFrom(_Prediction pr, List<_Config> prev, int i) {
+    private int _predictFullFrom(_Prediction pr, int[] prev, int i) {
       int[] types = this.types;
       for (;;) {
         int t = types[i];
@@ -1660,7 +1856,7 @@ val predictTemplate = `
         if (alt != 0) {
           return alt;
         }
-        prev = reach.items;
+        prev = _pack(reach.items);
         if (t != EOF) {
           i++;
         }

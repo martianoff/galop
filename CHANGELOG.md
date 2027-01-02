@@ -7,10 +7,11 @@ lists every merged pull request.
 
 - **Less memory:** Java parsers of both flavors keep much less for later parses.
   While they predict, they make many more contexts than the prediction states they
-  store need, and kept them all. Parsing 554 Dart files with the grammar of a
-  SonarQube plugin left 5.8 GB in the process before, and 2.3 GB now. They
-  are also faster the first time they parse an input: by about a quarter on those
-  files, and by 5% to 33% on four other grammars. Trees and errors are the same.
+  store need, and kept them all. They now keep only what the states need, and in
+  plain number arrays. Parsing 554 Dart files with the grammar of a SonarQube
+  plugin left 5.8 GB in the process before, and 0.7 GB now, where ANTLR's parser
+  leaves 1.4 GB. They are also faster: the first pass over those files takes about
+  half the time. Trees and errors are the same.
 
 ## 1.0.4
 

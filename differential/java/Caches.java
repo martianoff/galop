@@ -2,6 +2,7 @@ package galopdiff;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -26,13 +27,17 @@ final class Caches {
   private Caches(Class<?> parser) throws ReflectiveOperationException {
     List<Integer> sll = new ArrayList<>();
     int states = 0;
+    int width = (Integer) get(parser, null, "_WIDTH");
     for (Object dfa : (Object[]) get(parser, null, "_DFAS")) {
-      for (String map : new String[] {"starts", "states"}) {
-        Collection<?> all = ((Map<?, ?>) get(dfa.getClass(), dfa, map)).values();
-        states += all.size();
-        for (Object state : all) {
-          for (Object config : (List<?>) get(state.getClass(), state, "items")) {
-            sll.add((Integer) get(config.getClass(), config, "ctx"));
+      List<Object> all = new ArrayList<>(((Map<?, ?>) get(dfa.getClass(), dfa, "starts")).values());
+      all.addAll(Arrays.asList((Object[]) get(dfa.getClass(), dfa, "states")));
+      for (Object state : all) {
+        if (state != null) {
+          states++;
+          // State, alternative, context and more of each configuration.
+          int[] items = (int[]) get(state.getClass(), state, "items");
+          for (int i = 2; i < items.length; i += width) {
+            sll.add(items[i]);
           }
         }
       }
@@ -67,7 +72,8 @@ final class Caches {
 
   /** held counts the contexts of pool that contexts ids reach, and EMPTY. A parent's id is below its child's. */
   private static int held(Object pool, int kept, List<Integer> ids) throws ReflectiveOperationException {
-    List<?> pars = (List<?>) get(pool.getClass(), pool, "pars");
+    int[] start = (int[]) get(pool.getClass(), pool, "start");
+    int[] data = (int[]) get(pool.getClass(), pool, "data");
     boolean[] reached = new boolean[kept];
     reached[0] = true;
     for (int id : ids) {
@@ -77,9 +83,10 @@ final class Caches {
     for (int id = kept - 1; id >= 0; id--) {
       if (reached[id]) {
         n++;
-        for (int parent : (int[]) pars.get(id)) {
-          if (parent >= 0) {
-            reached[parent] = true;
+        // Its pairs of a return state and a parent.
+        for (int i = start[id] + 1; i < start[id + 1]; i += 2) {
+          if (data[i] >= 0) {
+            reached[data[i]] = true;
           }
         }
       }

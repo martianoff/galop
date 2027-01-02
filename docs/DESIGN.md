@@ -4604,7 +4604,7 @@ its tables and runtime follow the TypeScript ones; what differs is below.
 - The caches keep only the contexts their states hold, as the Go target's do
   (see [Concurrency](#concurrency)), in a pool each for the SLL DFAs and the
   full-context automata (`_Pool`). The contexts a step makes come after the kept
-  ones in the pool's lists, are found through a map of their own, and are gone
+  ones in the pool, are found through a table of their own, and are gone
   with the step's merges when it ends. Where the step built a state, `keep` first
   adds those the state's configurations reach to the kept ones, one by one and
   parents first, and the state is stored after them: an error that ends this
@@ -4619,8 +4619,19 @@ its tables and runtime follow the TypeScript ones; what differs is below.
   built. 554 Dart files of the Flutter repository, parsed recovering by the
   native parser of a Dart 2 grammar that a SonarQube plugin uses, left 5.8 GB in
   one process: 19.0 million contexts, of which the states held 6.9 million. Now
-  they leave 2.3 GB, with the same trees and errors, and the first pass takes 27%
-  less time.
+  they leave 0.7 GB, half of what ANTLR's parser does, with the same trees and
+  errors.
+
+  Part of that is how the caches store them. A pool keeps its contexts in two
+  `int` arrays, the pairs of return state and parent of all of them in a row and
+  where each context's begin, and finds a context by its pairs through a hash
+  table of ids. A DFA state keeps its configurations in one `int` array, four
+  numbers each (five in a grammar with code), which is its key as well: two sets
+  are compared as they are and sorted only where their order differs. As objects
+  and maps with keys of their own, the same states and contexts took 2.3 GB. Only
+  a parse that holds the lock reads or writes these arrays, or replaces one with a
+  larger one. What a parse reads without it, a state's answer, edges and class
+  number, is where it was.
 - `parse<Rule>WithRecovery(tokens)` recovers as ANTLR's default error
   strategy does, as the TypeScript parser's does, and returns a
   `Recovered<XNode>`: `root`, the tree ANTLR's recovery builds, and
