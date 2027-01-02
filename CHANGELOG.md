@@ -30,6 +30,19 @@ lists every merged pull request.
   above ended Node.js with "heap out of memory" even at a limit of 4 GB, and now
   take 0.85 GB. Parsing such an input for the first time takes a quarter to half as
   long as before, and later parses are no slower. Trees and errors are the same.
+- **Fixed:** in the antlr flavor of Python, TypeScript and Java, a program that
+  calls a rule method again on the same parser after a syntax error, as in a loop
+  over a statement rule, gets ANTLR's errors and trees. The second call could
+  report an error that ANTLR does not, as ANTLR still recovers from the first one
+  until a token matches, and where it failed at the same token again it did not
+  skip it as ANTLR does. Under `BailErrorStrategy`, a second failed prediction
+  was reported too, which ANTLR does not do. In Java, the expected tokens in such
+  a message can still differ after a call without errors (see
+  [DESIGN.md](docs/DESIGN.md#the-java-antlr-flavor)). In Go, only a program that
+  gives the parser another error strategy between the calls was affected.
+  Parsers of grammars with code in their parser rules are ANTLR's own in Python,
+  TypeScript and Java, and were right. Every release up to 1.0.4 is
+  affected.
 
 ## 1.0.4
 

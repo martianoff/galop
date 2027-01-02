@@ -3588,6 +3588,18 @@ stop under that strategy either: the generated rule clears the strategy's
 parser reports a failed prediction (`no viable alternative at input ';'`)
 where galop's reports the mismatch ANTLR's default strategy reports
 (`mismatched input ';' expecting ...`).
+
+In ANTLR the strategy object keeps the error recovery state (whether the parse
+is in error recovery mode, and where the last error was). Its fields are not
+exported, so galop's parser keeps them itself, for each strategy the program
+sets: a new strategy starts without an error, one set again goes on where it
+was, and `SetTokenStream` clears the state of the one that is set. **Two
+differences** follow: the strategy's own `InErrorRecoveryMode(parser)` stays
+false, and a parser remembers only the last 16 strategies that were replaced
+while recovering, so that a program that sets a new one for each call does not
+make it grow.
+`//differential/calls:calls_test` compares several calls of rule methods, with
+each of these between them, to ANTLR's parser.
 `TestANTLRFlavorStrategies` in `calc_api_test.go` pins both.
 
 **Difference:** for the same reason, under the antlr flavor's parser an error
@@ -4066,6 +4078,17 @@ flowchart LR
   token it was made at. The stream's position is where ANTLR's parse left
   it: a failed prediction back at the decision's first token, otherwise at
   the token that failed.
+- **Several rule calls on one parser.** ANTLR's `DefaultErrorStrategy` keeps
+  `errorRecoveryMode`, `lastErrorIndex` and `lastErrorStates` from one call
+  of a rule method to the next. Until a token matches, a second call reports
+  no error, and it skips a token that the first call failed at in the same
+  state. The recovering walk starts from the
+  fields of the parser's strategy and writes them back, a parse without errors
+  that matched a token clears them, and the bail replay reports nothing in
+  error recovery mode. As the state is on ANTLR's own object,
+  `parser.reset()`, `setTokenStream` and another strategy count as they do in
+  ANTLR. `calls_test.py` compares all of these for every input of up to 5
+  tokens of a small grammar (`//differential/calls:Calls.g4`).
 - **`parse_<rule>()`**, the first-error entry, as the Go antlr flavor's
   `Parse<Rule>()`: the lexer's errors go to its error listeners first, all
   of them, as the stream fills; then the first pass. On a syntax error the
@@ -4373,6 +4396,9 @@ flowchart LR
   which the runtime does not export, with the contexts of the rules being
   parsed marked with the `RecognitionException`, and the stream where ANTLR
   leaves it.
+- **Several rule calls on one parser** go on from the error strategy's state
+  and leave it as ANTLR's parser does, as in the Python flavor (see above).
+  `calls.ts` checks it.
 - **Types.** ANTLR's generated TypeScript does not type-check against the
   `antlr4` package's declarations, so it is compiled with `tsc --noCheck`.
   galop's modules pass `tsc --strict` against the declarations of ANTLR's
@@ -4979,6 +5005,23 @@ static fields, with the same values, and its public methods. One of them,
   reports itself) or its `recoverInline` (after a failed match) is. A
   grammar with code in its parser rules gets ANTLR's parser, which calls the
   strategy as ANTLR's does. `ApiTest.java` pins both.
+- **Several rule calls on one parser** go on in the error recovery state the
+  last one ended in, as in the Python flavor. `DefaultErrorStrategy`'s fields
+  are protected, so the parser keeps them itself, for each strategy it has had
+  (`_Kept`), and clears them in `reset()`, which `setTokenStream` calls. What it
+  keeps for a strategy goes when the program no longer has that strategy. Two
+  differences from ANTLR follow:
+  - `strategy.inErrorRecoveryMode(parser)` is false after such a parse, where
+    ANTLR's strategy says true.
+  - The strategy also remembers the context a sync noted (`nextTokensState`,
+    `nextTokensContext`), which neither a later call nor `reset()` clears.
+    galop carries over what a parse with errors noted, but a parse without
+    errors does not track it. After a valid call, the expected tokens in the
+    message of a later call's error can differ from ANTLR's, or only the
+    exception's state and context. `CallsTest.java` pins the inputs: 4 of the
+    19,531 of up to 6 tokens where one rule is called three times (the
+    exception's state), and 8 of 3,906 where another rule is called between
+    (the message).
 - The parser's interpreter (`getInterpreter()`) has DFAs of its own, which
   only the error strategy reads; galop's prediction fills neither them nor
   `CalcParser`'s.
